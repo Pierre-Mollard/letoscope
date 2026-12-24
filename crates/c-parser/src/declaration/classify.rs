@@ -1,0 +1,438 @@
+//! Decides what a declaration declares, once all its parts are known.
+
+use std::ops::Range;
+
+use super::DeclarationKind;
+use super::declarator::{Declarator, Specifiers};
+use super::node::{Node, Part, collect_words, flatten, group};
+use super::words::*;
+use crate::code::{Bracket, Code, Shape};
+use crate::token::TokenKind;
+
+/// Something declared. The numbers are indexes of tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Found {
+    pub kind: DeclarationKind,
+    pub name: Option<usize>,
+    pub defined: bool,
+    pub is_static: bool,
+    /// The braces.
+    pub body: Option<(usize, usize)>,
+    pub text: Vec<usize>,
+}
+
+pub(super) enum Verdict {
+    /// Empty for a lone semicolon, an assertion or some assembly.
+    Found(Vec<Found>),
+    Statement,
+    NotUnderstood,
+}
+
+/// `struct name`, with its content if it is there.
+pub(super) struct TypeHead {
+    pub name: Option<usize>,
+    pub body: Option<(usize, usize)>,
+    /// The index of the node after it.
+    pub end: usize,
+}
+
+/// A type with a name and a content. The numbers are indexes of tokens.
+pub(super) struct NamedType {
+    pub keyword: usize,
+    pub name: usize,
+    pub open: usize,
+}
+
+/// `f(a, b)`, which can be the start of an old function: `int f(a, b) int a; char *b; { }`.
+pub(super) struct OldStyleHead {
+    pub names: Vec<String>,
+    /// One of the names is written again after the last semicolon or the closing parenthesis.
+    pub names_are_typed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Classifier<'s, 'a> {
+    pub code: Code<'s, 'a>,
+}
+
+impl Classifier<'_, '_> {
+    pub fn classify(&self, parts: &[Part]) -> Verdict {
+        let code = self.code;
+        let Some(nodes) = group(code, parts) else {
+            return Verdict::NotUnderstood;
+        };
+        let has_body = matches!(parts.last(), Some(Part::Braces(..)))
+            && self.is_last_brace(&parts[..parts.len() - 1]);
+        let mut nodes = self.without_attributes(nodes);
+        if nodes.last().is_some_and(|node| code.node_is(node, ";")) {
+            nodes.pop();
+        }
+        match nodes.first() {
+            None => return Verdict::Found(Vec::new()),
+            Some(first) if code.node_is_word_in(first, ASSERTS) => {
+                return Verdict::Found(Vec::new());
+            }
+            Some(first) if code.node_is_word_in(first, STATEMENTS) => return Verdict::Statement,
+            Some(Node::Word(_)) => {}
+            Some(_) => return Verdict::NotUnderstood,
+        }
+
+        let mut body = None;
+        if has_body && let Some(&Node::Braces(open, close)) = nodes.last() {
+            body = Some((open, close));
+            nodes.pop();
+        }
+        // The types of the arguments of an old function say nothing more.
+        if nodes.iter().any(|node| code.node_is(node, ";"))
+            && let Some(at) = nodes.iter().position(Node::is_round)
+        {
+            nodes.truncate(at + 1);
+        }
+        self.skip_leading_macros(&mut nodes, body.is_some());
+
+        let mut found = Vec::new();
+        self.types(&nodes, &mut found);
+        if self.declarators(&nodes, body, &mut found) {
+            Verdict::Found(found)
+        } else {
+            Verdict::NotUnderstood
+        }
+    }
+
+    fn without_attributes(&self, nodes: Vec<Node>) -> Vec<Node> {
+        let mut kept = Vec::with_capacity(nodes.len());
+        let mut nodes = nodes.into_iter().peekable();
+        while let Some(node) = nodes.next() {
+            match &node {
+                Node::Word(index) if self.code.is_in(*index, ATTRIBUTES) => {
+                    // `asm volatile ("...")`
+                    while nodes
+                        .next_if(|next| self.code.node_is_word_in(next, QUALIFIERS))
+                        .is_some()
+                    {}
+                    if nodes.next_if(Node::is_round).is_none() {
+                        kept.push(node);
+                    }
+                }
+                Node::Word(index) if self.code.is_in(*index, LONE_ATTRIBUTES) => {}
+                // `[[attribute]]`
+                Node::Square(_, inside, _) if matches!(inside[..], [Node::Square(..)]) => {}
+                _ => kept.push(node),
+            }
+        }
+        kept
+    }
+
+    /// `__printf(1, 2) int f(...)`: the first macro says nothing about what is declared.
+    fn skip_leading_macros(&self, nodes: &mut Vec<Node>, has_body: bool) {
+        // The last parentheses are the arguments of the function.
+        let last_round = nodes.iter().rposition(Node::is_round);
+        let mut start = 0;
+        while let [Node::Word(name), Node::Round(..), Node::Word(_), ..] = nodes[start..]
+            && !self.code.is_in(name, TYPEOF)
+            && !self.code.is_in(name, QUALIFIERS)
+            // `main() attribute {`
+            && (!has_body || last_round > Some(start + 1))
+        {
+            start += 2;
+        }
+        nodes.drain(..start);
+    }
+
+    /// The structs, unions and enums that are defined, or announced by `struct a;`.
+    fn types(&self, nodes: &[Node], found: &mut Vec<Found>) {
+        for (at, node) in nodes.iter().enumerate() {
+            let Node::Word(keyword) = node else {
+                continue;
+            };
+            let Some(kind) = self.type_kind(*keyword) else {
+                continue;
+            };
+            let head = self.type_head(nodes, at);
+            // `struct a;`, maybe after a macro.
+            let is_first = nodes[..at]
+                .iter()
+                .all(|node| matches!(node, Node::Word(word) if self.code.is_upper(*word)));
+            let is_announced = is_first && head.end == nodes.len() && head.name.is_some();
+            if head.body.is_some() || is_announced {
+                found.push(Found {
+                    kind,
+                    name: head.name,
+                    defined: head.body.is_some(),
+                    is_static: false,
+                    body: head.body,
+                    text: std::iter::once(*keyword).chain(head.name).collect(),
+                });
+            }
+        }
+    }
+
+    pub fn type_kind(&self, keyword: usize) -> Option<DeclarationKind> {
+        match &*self.code.text(keyword) {
+            b"struct" => Some(DeclarationKind::Struct),
+            b"union" => Some(DeclarationKind::Union),
+            b"enum" => Some(DeclarationKind::Enum),
+            _ => None,
+        }
+    }
+
+    /// Reads a type from its keyword, `struct`, `union` or `enum`.
+    pub fn type_head(&self, nodes: &[Node], keyword: usize) -> TypeHead {
+        let rest = &nodes[keyword + 1..];
+        let brace = rest
+            .iter()
+            .position(|node| matches!(node, Node::Braces(..)));
+        if let Some(brace) = brace
+            && let Node::Braces(open, close) = rest[brace]
+            && self.can_be_type_head(&rest[..brace])
+        {
+            // What comes after a colon is the type of the values of an enum.
+            let before = rest[..brace]
+                .split(|node| self.code.node_is(node, ":"))
+                .next()
+                .unwrap_or_default();
+            let words: Vec<_> = before
+                .iter()
+                .enumerate()
+                .filter_map(|(at, node)| match node {
+                    // A word before parentheses is an attribute.
+                    Node::Word(word) if !before.get(at + 1).is_some_and(Node::is_round) => {
+                        Some(*word)
+                    }
+                    _ => None,
+                })
+                .collect();
+            return TypeHead {
+                name: (!words.is_empty()).then(|| self.tag(&words)),
+                body: Some((open, close)),
+                end: keyword + 1 + brace + 1,
+            };
+        }
+        let (name, length) = match rest {
+            // `struct NAME(1) a;`
+            [Node::Word(name), Node::Round(..), Node::Word(_), ..] if self.code.is_upper(*name) => {
+                (Some(*name), 2)
+            }
+            [Node::Word(name), ..] => (Some(*name), 1),
+            _ => (None, 0),
+        };
+        TypeHead {
+            name,
+            body: None,
+            end: keyword + 1 + length,
+        }
+    }
+
+    /// Whether these nodes can be between `struct` and `{`: a name, attributes, or the type
+    /// of the values of an enum.
+    fn can_be_type_head(&self, nodes: &[Node]) -> bool {
+        nodes.iter().enumerate().all(|(at, node)| match node {
+            Node::Word(_) | Node::Square(..) => true,
+            Node::Other(index) => self.code.is(*index, ":"),
+            Node::Round(_, inside, _) => {
+                at > 0
+                    && matches!(nodes[at - 1], Node::Word(word) if self.code.is_macro_like(word))
+                    && !self.looks_like_arguments(inside)
+            }
+            Node::Braces(..) => false,
+        })
+    }
+
+    /// The name among the words between `struct` and `{`: the others are attributes.
+    fn tag(&self, words: &[usize]) -> usize {
+        let is_name = |word: &&usize| !self.code.is_macro_like(**word);
+        let last = &words[words.len() - 1];
+        *words.iter().find(is_name).unwrap_or(last)
+    }
+
+    /// The types with a name and a content among these tokens.
+    pub fn named_types(&self, range: Range<usize>) -> Vec<NamedType> {
+        let mut types = Vec::new();
+        // From the last keyword.
+        let mut words = Vec::new();
+        for index in self.code.significant(range) {
+            if self.code.tokens[index].kind == TokenKind::Word {
+                if self.code.is_in(index, TAGGED) {
+                    words.clear();
+                    words.push(index);
+                } else if !words.is_empty() {
+                    words.push(index);
+                }
+                continue;
+            }
+            if words.len() > 1 && self.code.bracket(index) == Some(Bracket::Open(Shape::Curly)) {
+                types.push(NamedType {
+                    keyword: words[0],
+                    name: self.tag(&words[1..]),
+                    open: index,
+                });
+            }
+            words.clear();
+        }
+        types
+    }
+
+    /// The names declared after the type: `*b` and `c[2]` in `int *b, c[2];`. False when they
+    /// can't be understood.
+    fn declarators(
+        &self,
+        nodes: &[Node],
+        body: Option<(usize, usize)>,
+        found: &mut Vec<Found>,
+    ) -> bool {
+        use DeclarationKind::*;
+        let code = self.code;
+        let specifiers = Specifiers::read(code, nodes, body.is_some());
+        let mut type_end = 0;
+        for (number, segment) in nodes.split(|node| code.node_is(node, ",")).enumerate() {
+            let is_first = number == 0;
+            let value = segment.iter().position(|node| code.node_is(node, "="));
+            let declared = &segment[..value.unwrap_or(segment.len())];
+            let (declarator, start) =
+                self.declarator(declared, is_first, &specifiers, value.is_some());
+            if is_first {
+                type_end = start;
+            }
+
+            let (kind, name, length) = match declarator {
+                Declarator::NotUnderstood => return false,
+                Declarator::Nothing => {
+                    // `struct a { ... };` and `int;` declare no name.
+                    let is_alone = is_first && segment.len() == nodes.len();
+                    let is_type = !found.is_empty() || declared.iter().all(Node::is_word);
+                    return is_alone && (is_type || value.is_some());
+                }
+                Declarator::Macro(name) => (MacroUse, name, declared.len()),
+                Declarator::Function { name, end } => (Function, name, end),
+                Declarator::Variable(name) => (Variable, name, declared.len()),
+            };
+            let kind = if specifiers.is_typedef && kind != MacroUse {
+                Typedef
+            } else {
+                kind
+            };
+            let can_have_body = matches!(kind, Function | MacroUse);
+            let mut text = Vec::new();
+            if !is_first {
+                flatten(&nodes[..type_end], &mut text);
+            }
+            flatten(&declared[..length], &mut text);
+            found.push(Found {
+                kind,
+                name: Some(name),
+                defined: match kind {
+                    Function | MacroUse => body.is_some(),
+                    Variable => !specifiers.is_extern || value.is_some(),
+                    _ => true,
+                },
+                is_static: specifiers.is_static,
+                body: body.filter(|_| can_have_body),
+                text,
+            });
+            if kind == MacroUse {
+                return true;
+            }
+        }
+        // The code of a function must belong to something.
+        body.is_none() || found.iter().any(|found| found.body == body)
+    }
+
+    /// Whether a `{` after these parts opens the code of a function, which ends the declaration.
+    /// Otherwise it opens the content of a type or a value, and something can follow.
+    pub fn is_last_brace(&self, parts: &[Part]) -> bool {
+        let Some(nodes) = group(self.code, parts) else {
+            return true;
+        };
+        // `int f(a) int a; {`
+        if nodes.iter().any(|node| self.code.node_is(node, ";")) {
+            return true;
+        }
+        if nodes.iter().any(|node| self.code.node_is(node, "=")) {
+            return false;
+        }
+        let keyword = nodes
+            .iter()
+            .rposition(|node| self.code.node_is_word_in(node, TAGGED));
+        !keyword.is_some_and(|at| self.can_be_type_head(&nodes[at + 1..]))
+    }
+
+    /// Whether the parts are only `NAME(...)`, maybe after other macros such as `BEGIN`: it can
+    /// be a whole declaration without a semicolon.
+    pub fn is_lone_macro(&self, parts: &[Part]) -> bool {
+        let code = self.code;
+        let Some(nodes) = group(code, parts) else {
+            return false;
+        };
+        let [before @ .., Node::Word(name), Node::Round(..)] = &nodes[..] else {
+            return false;
+        };
+        let can_be_macro = code.is_upper(*name) || !code.is_reserved(*name);
+        let is_keyword = [TYPEOF, ATTRIBUTES, QUALIFIERS]
+            .iter()
+            .any(|list| code.is_in(*name, list));
+        let is_after_macros = code.is_upper(*name)
+            && before
+                .iter()
+                .all(|node| matches!(node, Node::Word(word) if code.is_upper(*word)));
+        can_be_macro && !is_keyword && (before.is_empty() || is_after_macros)
+    }
+
+    pub fn old_style_head(&self, parts: &[Part]) -> Option<OldStyleHead> {
+        let nodes = group(self.code, parts)?;
+        let at = nodes.iter().position(Node::is_round)?;
+        let Node::Round(_, inside, _) = &nodes[at] else {
+            return None;
+        };
+        if at == 0 || !nodes[at - 1].is_word() {
+            return None;
+        }
+        let names = self.name_list(inside)?;
+        let last_semicolon = nodes
+            .iter()
+            .rposition(|node| self.code.node_is(node, ";"))
+            .unwrap_or(at);
+        let mut words = Vec::new();
+        collect_words(&nodes[last_semicolon + 1..], &mut words);
+        // `int f(a), b;` is not an old function.
+        let names_are_typed = nodes.get(at + 1).is_some_and(Node::is_word)
+            && words
+                .iter()
+                .any(|&word| names.contains(&self.code.string(word)));
+        Some(OldStyleHead {
+            names,
+            names_are_typed,
+        })
+    }
+
+    /// `a, b, c`, without any type.
+    pub fn name_list(&self, inside: &[Node]) -> Option<Vec<String>> {
+        inside
+            .split(|node| self.code.node_is(node, ","))
+            .map(|part| match part {
+                [Node::Word(index)] if !self.code.is_in(*index, TYPES) => {
+                    Some(self.code.string(*index))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether this can be the typed arguments of a function: `int a, char *b`.
+    pub fn looks_like_arguments(&self, inside: &[Node]) -> bool {
+        let first = inside
+            .split(|node| self.code.node_is(node, ","))
+            .next()
+            .unwrap_or_default();
+        match first {
+            [Node::Word(index)] => self.code.is_in(*index, TYPES),
+            [Node::Other(index)] => self.code.is(*index, "..."),
+            [Node::Word(_), Node::Round(..)] => false,
+            [Node::Word(_), rest @ ..] => rest.iter().all(|node| match node {
+                Node::Other(_) => self.code.node_is_star(node),
+                Node::Braces(..) => false,
+                _ => true,
+            }),
+            _ => false,
+        }
+    }
+}

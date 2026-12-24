@@ -3,8 +3,9 @@
 A tool to understand, see and navigate huge codebases: it maps a codebase (C first, other
 languages later) to an interactive graph in a web page.
 
-**Status: specification.** Only the prototype below is approved. Don't start the real
-implementation until Pierre says the spec is ready.
+**Status: the C parser is being built, the rest is still being specified.** The parser's spec is
+in `docs/c-parser.md`, and Pierre approved starting it. The rest is in `docs/spec.md`: don't
+implement it until Pierre says it is ready.
 
 ## Who does what
 
@@ -23,6 +24,9 @@ This project is fully vibe coded.
 - Never commit, amend or push. Leave the changes in the working tree.
 - Pierre tests by using the program, not by reading the code: at the end of a task, say what
   changed, how to try it, and what wasn't tested or doesn't work yet.
+- When a ticket is implemented and about to be committed, move it to "Testing" in Jira, never to
+  "Done". Testing means: committed, and waiting for Pierre to try it, then approve it or leave
+  notes. Only Pierre closes tickets.
 
 ## Constraints already known
 
@@ -36,8 +40,12 @@ This project is fully vibe coded.
   3D. Its code isn't kept as a base.
 - 3D is in the foundations, not added later.
 - There is a holistic view: the whole project with no filter, so that large-scale patterns
-  emerge. One point is a function or a struct.
-- Two layouts for it: pure force (the default), and height = layer.
+  emerge. One point is a file. Finer points, such as functions, come later.
+- Its first layout: files of the same folder stay close, and links pull related folders closer.
+- Links between files are real uses. Includes are recorded separately.
+- All the compilation paths of a project are covered at once.
+- The C parser is our own, isolated so that it could become its own project. Clang is only used
+  in tests, to compare results.
 - Drawing only some of the links while the camera moves is an optimization the user can turn
   on and off. A still picture always shows all the links.
 - Architecture rules are set per project in a config file, with opinionated defaults.
@@ -49,7 +57,8 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
 
 - `model`: nodes, links, "certain" or "possible" links (core)
 - `analysis`: layouts, architecture rules, flows (core)
-- `lang-c`: C code to graph, with libclang
+- `c-parser`: our own C parser, which knows nothing about letoscope
+- `lang-c`: C code to graph, with `c-parser`
 - `store`: saves and loads the index, in SQLite
 - `editor`: opens code, Neovim first
 - `protocol`: messages between the server and the page
