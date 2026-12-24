@@ -1,11 +1,14 @@
 //! Questions about the tokens that follow a place, taking the first side of each `#if`.
 
+use std::ops::Deref;
+
 use super::UseKind;
 use super::state::{Kind, State};
 use super::walker::{Walker, Word};
 use crate::code::{Bracket, Shape};
 use crate::declaration::DeclarationKind;
 use crate::declaration::flow::Place;
+use crate::mark::Mark;
 use crate::token::TokenKind;
 
 /// Expressions are looked at this far, in tokens.
@@ -18,6 +21,24 @@ pub(super) struct Inside {
     pub decided: Option<(usize, UseKind)>,
     /// `(NAME)(a)`: a type only if another place says so.
     pub can_be_type: Option<usize>,
+}
+
+/// The next tokens. There are few of them, and this question is asked for most names: they are not
+/// worth a vector.
+#[derive(Default)]
+struct Next {
+    indexes: [usize; MAX_NEXT],
+    length: usize,
+}
+
+const MAX_NEXT: usize = 20;
+
+impl Deref for Next {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.indexes[..self.length]
+    }
 }
 
 impl<'a> Walker<'_, 'a> {
@@ -45,12 +66,12 @@ impl<'a> Walker<'_, 'a> {
     }
 
     pub fn is_star(&self, index: usize) -> bool {
-        self.code.is_in(index, &["*", "^"])
+        self.code.mark(index) == Mark::Star
     }
 
     /// The tokens after a place, without the attributes.
-    fn without_attributes(&self, place: Place, length: usize) -> Vec<usize> {
-        let mut kept = Vec::new();
+    fn without_attributes(&self, place: Place, length: usize) -> Next {
+        let mut kept = Next::default();
         let mut depth = 0;
         let mut after_attribute = false;
         for index in self.after(place).take(FAR) {
@@ -75,8 +96,9 @@ impl<'a> Walker<'_, 'a> {
                     _ => {}
                 }
             }
-            kept.push(index);
-            if kept.len() == length {
+            kept.indexes[kept.length] = index;
+            kept.length += 1;
+            if kept.length == length {
                 break;
             }
         }
@@ -89,7 +111,7 @@ impl<'a> Walker<'_, 'a> {
         let Some(&first) = next.first() else {
             return false;
         };
-        if let Some(local) = state.local(&self.code.text(word)) {
+        if let Some(local) = self.local(state, &self.code.text(word)) {
             // Two names never follow each other in a value: this one is not really a variable.
             let is_before_name = self.is_name(first)
                 && !self.code.is_macro_like(first)
@@ -126,8 +148,8 @@ impl<'a> Walker<'_, 'a> {
                 Some(after) => {
                     // `a * b;` alone would be useless as a multiplication.
                     self.code.is_in(after, &[";", "=", ",", "[", ")", "("])
-                        && state
-                            .local(&self.code.text(name))
+                        && self
+                            .local(state, &self.code.text(name))
                             .is_none_or(|local| !local.is_type)
                 }
                 None => false,
@@ -147,7 +169,7 @@ impl<'a> Walker<'_, 'a> {
 
     /// Whether a name at the start of an argument is a type: `foo_t *`, `foo_t a`.
     pub fn starts_argument(&self, state: &State, place: Place, word: usize) -> bool {
-        if let Some(local) = state.local(&self.code.text(word)) {
+        if let Some(local) = self.local(state, &self.code.text(word)) {
             return local.is_type;
         }
         let next = self.without_attributes(place, 12);
@@ -259,7 +281,7 @@ impl<'a> Walker<'_, 'a> {
 
     fn is_on_another_line(&self, first: usize, second: usize) -> bool {
         let line = |index: usize| {
-            let start = self.code.tokens[index].start;
+            let start = self.code.tokens[index].start();
             self.code.source.position(start).line
         };
         line(first) != line(second)
@@ -324,13 +346,13 @@ impl<'a> Walker<'_, 'a> {
         let text = self.code.text(word);
         self.code.is_sized_type(word)
             || self.typedefs.contains(&*text)
-            || state.local(&text).is_some_and(|local| local.is_type)
+            || self.local(state, &text).is_some_and(|local| local.is_type)
     }
 
     /// Whether `struct` is followed by a content, and the name between them.
     pub fn definition(&self, place: Place) -> Option<Option<usize>> {
         let mut words = Vec::new();
-        for index in self.without_attributes(place, 20) {
+        for &index in self.without_attributes(place, MAX_NEXT).iter() {
             if self.code.is_word(index) || self.code.is(index, ":") {
                 words.push(index);
             } else if self.code.bracket(index) == Some(Bracket::Open(Shape::Curly)) {
@@ -415,7 +437,7 @@ impl<'a> Walker<'_, 'a> {
             }
             _ => return group,
         }
-        let local = state.local(&self.code.text(first));
+        let local = self.local(state, &self.code.text(first));
         if local.is_some_and(|local| !local.is_type) {
             return group;
         }

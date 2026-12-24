@@ -12,12 +12,15 @@ mod node;
 mod reader;
 pub(crate) mod words;
 
-use std::collections::HashMap;
 use std::ops::Range;
+
+use flow::Flow;
 
 use crate::code::Code;
 use crate::condition::Condition;
 use crate::directive::Directives;
+use crate::hash::HashMap;
+use crate::mark::Mark;
 use crate::problem::Problem;
 use crate::source::Source;
 use crate::token::Token;
@@ -71,21 +74,25 @@ impl Declaration {
     /// `int NAME(b);`.
     pub(crate) fn can_be_macro(&self, code: Code) -> bool {
         self.name.is_some_and(|name| {
-            let is_first = self.range.start == name.start;
-            is_first || code.is_upper(code.index_at(name.start))
+            let is_first = self.range.start == name.start();
+            is_first || code.is_upper(code.index_at(name.start()))
         })
     }
 
     /// Where to show it: its name, or its start when it has none.
     pub fn offset(&self) -> usize {
-        self.name.map_or(self.range.start, |name| name.start)
+        self.name.map_or(self.range.start, |name| name.start())
     }
 }
 
 impl Declarations {
     pub fn read(source: &Source, tokens: &[Token], directives: &Directives) -> Self {
         let code = Code { source, tokens };
-        let mut declarations = reader::read(code, directives);
+        Self::read_flow(code, directives, &Flow::new(code, directives))
+    }
+
+    pub(crate) fn read_flow(code: Code, directives: &Directives, flow: &Flow) -> Self {
+        let mut declarations = reader::read(code, directives, flow);
         declarations.follow_typeof(code);
         declarations
     }
@@ -104,7 +111,7 @@ impl Declarations {
         if copies.is_empty() {
             return;
         }
-        let mut kinds = HashMap::new();
+        let mut kinds = HashMap::default();
         let mut copies = copies.into_iter().peekable();
         let mut is_useless = vec![false; self.list.len()];
         for (number, declaration) in self.list.iter_mut().enumerate() {
@@ -139,13 +146,13 @@ fn copied_type(code: Code, declaration: &Declaration) -> Option<usize> {
     let [.., word, open, model, close, name] = declaration.text[..] else {
         return None;
     };
-    let is_same = code.is_in(word, words::TYPEOF)
+    let is_same = code.mark(word) == Mark::TypeOf
         && code.is(open, "(")
         && code.is_word(model)
-        && !words::is_keyword(&code.text(model))
+        && !code.mark(model).is_keyword()
         && code.is(close, ")")
         && declaration
             .name
-            .is_some_and(|known| known.start == code.tokens[name].start);
+            .is_some_and(|known| known.start() == code.tokens[name].start());
     is_same.then_some(model)
 }

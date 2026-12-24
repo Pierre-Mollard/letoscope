@@ -5,8 +5,8 @@ use std::ops::Range;
 use super::DeclarationKind;
 use super::declarator::{Declarator, Specifiers};
 use super::node::{Node, Part, collect_words, flatten, group};
-use super::words::*;
 use crate::code::{Bracket, Code, Shape};
+use crate::mark::Mark;
 use crate::token::TokenKind;
 
 /// Something declared. The numbers are indexes of tokens.
@@ -69,10 +69,10 @@ impl Classifier<'_, '_> {
         }
         match nodes.first() {
             None => return Verdict::Found(Vec::new()),
-            Some(first) if code.node_is_word_in(first, ASSERTS) => {
+            Some(first) if code.node_mark(first) == Mark::Assert => {
                 return Verdict::Found(Vec::new());
             }
-            Some(first) if code.node_is_word_in(first, STATEMENTS) => return Verdict::Statement,
+            Some(first) if code.node_mark(first) == Mark::Statement => return Verdict::Statement,
             Some(Node::Word(_)) => {}
             Some(_) => return Verdict::NotUnderstood,
         }
@@ -104,17 +104,17 @@ impl Classifier<'_, '_> {
         let mut nodes = nodes.into_iter().peekable();
         while let Some(node) = nodes.next() {
             match &node {
-                Node::Word(index) if self.code.is_in(*index, ATTRIBUTES) => {
+                Node::Word(index) if self.code.mark(*index).is_attribute() => {
                     // `asm volatile ("...")`
                     while nodes
-                        .next_if(|next| self.code.node_is_word_in(next, QUALIFIERS))
+                        .next_if(|next| self.code.node_mark(next) == Mark::Qualifier)
                         .is_some()
                     {}
                     if nodes.next_if(Node::is_round).is_none() {
                         kept.push(node);
                     }
                 }
-                Node::Word(index) if self.code.is_in(*index, LONE_ATTRIBUTES) => {}
+                Node::Word(index) if self.code.mark(*index) == Mark::LoneAttribute => {}
                 // `[[attribute]]`
                 Node::Square(_, inside, _) if matches!(inside[..], [Node::Square(..)]) => {}
                 _ => kept.push(node),
@@ -129,8 +129,7 @@ impl Classifier<'_, '_> {
         let last_round = nodes.iter().rposition(Node::is_round);
         let mut start = 0;
         while let [Node::Word(name), Node::Round(..), Node::Word(_), ..] = nodes[start..]
-            && !self.code.is_in(name, TYPEOF)
-            && !self.code.is_in(name, QUALIFIERS)
+            && !matches!(self.code.mark(name), Mark::TypeOf | Mark::Qualifier)
             // `main() attribute {`
             && (!has_body || last_round > Some(start + 1))
         {
@@ -263,12 +262,12 @@ impl Classifier<'_, '_> {
                 parentheses -= usize::from(self.code.is(index, ")"));
                 continue;
             }
-            after_attribute = !words.is_empty() && self.code.is_in(index, ATTRIBUTES);
+            after_attribute = !words.is_empty() && self.code.mark(index).is_attribute();
             if after_attribute {
                 continue;
             }
             if self.code.tokens[index].kind == TokenKind::Word {
-                if self.code.is_in(index, TAGGED) {
+                if self.code.mark(index) == Mark::Tag {
                     words.clear();
                     words.push(index);
                 } else if !words.is_empty() {
@@ -442,7 +441,7 @@ impl Classifier<'_, '_> {
         }
         let keyword = nodes
             .iter()
-            .rposition(|node| self.code.node_is_word_in(node, TAGGED));
+            .rposition(|node| self.code.node_mark(node) == Mark::Tag);
         !keyword.is_some_and(|at| self.can_be_type_head(&nodes[at + 1..]))
     }
 
@@ -464,9 +463,8 @@ impl Classifier<'_, '_> {
             return false;
         };
         let can_be_macro = code.is_upper(*name) || !code.is_reserved(*name);
-        let is_keyword = [TYPEOF, ATTRIBUTES, QUALIFIERS]
-            .iter()
-            .any(|list| code.is_in(*name, list));
+        let mark = code.mark(*name);
+        let is_keyword = matches!(mark, Mark::TypeOf | Mark::Qualifier) || mark.is_attribute();
         let is_after_macros = code.is_upper(*name)
             && before
                 .iter()
@@ -506,7 +504,7 @@ impl Classifier<'_, '_> {
         inside
             .split(|node| self.code.node_is(node, ","))
             .map(|part| match part {
-                [Node::Word(index)] if !self.code.is_in(*index, TYPES) => {
+                [Node::Word(index)] if self.code.mark(*index) != Mark::Type => {
                     Some(self.code.string(*index))
                 }
                 _ => None,
@@ -521,7 +519,7 @@ impl Classifier<'_, '_> {
             .next()
             .unwrap_or_default();
         match first {
-            [Node::Word(index)] => self.code.is_in(*index, TYPES),
+            [Node::Word(index)] => self.code.mark(*index) == Mark::Type,
             [Node::Other(index)] => self.code.is(*index, "..."),
             [Node::Word(_), Node::Round(..)] => false,
             [Node::Word(_), rest @ ..] => rest.iter().all(|node| match node {

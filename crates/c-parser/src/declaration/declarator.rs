@@ -4,8 +4,8 @@
 
 use super::classify::Classifier;
 use super::node::Node;
-use super::words::*;
 use crate::code::Code;
+use crate::mark::Mark;
 use crate::token::TokenKind;
 
 /// The numbers are indexes of tokens.
@@ -53,7 +53,7 @@ impl Specifiers {
             nodes
                 .iter()
                 .take_while(|node| matches!(node, Node::Word(_) | Node::Braces(..)))
-                .any(|node| code.node_is_word_in(node, &[word]))
+                .any(|node| matches!(node, Node::Word(index) if code.is(*index, word)))
         };
         Self {
             is_typedef: has("typedef"),
@@ -91,17 +91,18 @@ impl Classifier<'_, '_> {
         while at < nodes.len() {
             let is_called = nodes.get(at + 1).is_some_and(Node::is_round);
             match &nodes[at] {
-                Node::Word(word) if code.is_in(*word, STORAGE) => before.has_storage = true,
+                Node::Word(word) if code.mark(*word) == Mark::Storage => before.has_storage = true,
                 // `typeof(a) b`, `_Atomic(int) b`
                 Node::Word(word)
-                    if code.is_in(*word, TYPEOF) || (is_called && code.is(*word, "_Atomic")) =>
+                    if code.mark(*word) == Mark::TypeOf
+                        || (is_called && code.is(*word, "_Atomic")) =>
                 {
                     at += 1;
                     before.found_type();
                 }
-                Node::Word(word) if code.is_in(*word, QUALIFIERS) => {}
-                Node::Word(word) if code.is_in(*word, TYPES) => before.found_type(),
-                Node::Word(word) if code.is_in(*word, TAGGED) => {
+                Node::Word(word) if code.mark(*word) == Mark::Qualifier => {}
+                Node::Word(word) if code.mark(*word) == Mark::Type => before.found_type(),
+                Node::Word(word) if code.mark(*word) == Mark::Tag => {
                     let head = self.type_head(nodes, at);
                     at = head.end - 1;
                     before.is_complete = head.body.is_some() && !specifiers.is_typedef;
@@ -282,7 +283,7 @@ impl Classifier<'_, '_> {
                     has_star = true;
                     name = None;
                 }
-                Node::Word(word) if self.code.is_in(*word, QUALIFIERS) => {}
+                Node::Word(word) if self.code.mark(*word) == Mark::Qualifier => {}
                 Node::Word(word) => name = Some(*word),
                 Node::Round(_, deeper, _) => {
                     return match name {
@@ -379,7 +380,7 @@ impl Classifier<'_, '_> {
             let is_type = matches!(inside, [Node::Word(word)] if code.text(*word).ends_with(b"_t"));
             // `NAMES_abc`, then `END(name)` on the next line.
             let is_new_line = || {
-                let line = |word: usize| code.source.position(code.tokens[word].start).line;
+                let line = |word: usize| code.source.position(code.tokens[word].start()).line;
                 !before.has_storage && others.last().is_some_and(|&last| line(last) != line(name))
             };
             if code.is_upper(name)

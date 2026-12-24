@@ -1,7 +1,6 @@
 //! Puts what was found in the text without macros back at its place in the original file.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::Read;
@@ -9,6 +8,7 @@ use super::replace::Replaced;
 use super::text::{CHOICE, Origin, Part};
 use crate::code::Code;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
+use crate::hash::HashSet;
 use crate::problem::Problem;
 use crate::token::Token;
 use crate::uses::{Use, UseKind, Uses};
@@ -51,13 +51,13 @@ pub(super) fn restore(
 impl Restorer<'_, '_, '_> {
     /// `None` when it comes from the definition of a macro.
     fn name(&self, token: &Token) -> Option<Name> {
-        let (start, source) = self.replaced.text.part_at(token.start);
-        let at = |index: usize| self.file.tokens[index];
+        let (start, source) = self.replaced.text.part_at(token.start());
+        let at = |index: u32| self.file.tokens[index as usize];
         match source {
             Part::Same(original) => {
-                let index = self.file.index_at(original + token.start - start);
+                let index = self.file.index_at(original + token.start() - start);
                 Some(Name {
-                    token: at(index),
+                    token: self.file.tokens[index],
                     full: None,
                 })
             }
@@ -67,7 +67,7 @@ impl Restorer<'_, '_, '_> {
                     full: None,
                 }),
                 Origin::Pasted(index) => {
-                    let text = &self.replaced.text.bytes[token.start..token.end];
+                    let text = &self.replaced.text.bytes[token.start()..token.end()];
                     Some(Name {
                         token: at(index),
                         full: Some(String::from_utf8_lossy(text).into()),
@@ -88,7 +88,7 @@ impl Restorer<'_, '_, '_> {
                     origin: Origin::Original(index),
                     ..
                 },
-            ) => Some(self.file.tokens[index].start + offset - start),
+            ) => Some(self.file.tokens[index as usize].start() + offset - start),
             _ => None,
         }
     }
@@ -131,7 +131,7 @@ impl Restorer<'_, '_, '_> {
     fn declarations(&self, found: Declarations, first: &Declarations) -> Declarations {
         let mut list: Vec<Declaration> = Vec::new();
         // The macros that declare something.
-        let mut useful = HashSet::new();
+        let mut useful = HashSet::default();
         for declaration in found.list {
             let name = declaration.name.as_ref();
             let source = self.replaced.text.part_at(declaration.offset()).1;
@@ -179,7 +179,7 @@ impl Restorer<'_, '_, '_> {
         let is_left = |declaration: &&Declaration| {
             declaration.kind == DeclarationKind::MacroUse
                 && declaration.name.is_some_and(|name| {
-                    replaced.contains(&name.start) && !useful.contains(&name.start)
+                    replaced.contains(&name.start()) && !useful.contains(&name.start())
                 })
         };
         list.extend(first.list.iter().filter(is_left).cloned());
@@ -205,7 +205,7 @@ impl Restorer<'_, '_, '_> {
         }
         let mut text = Vec::new();
         for &index in &declaration.text {
-            let offset = self.tokens[index].start;
+            let offset = self.tokens[index].start();
             match self.replaced.text.part_at(offset) {
                 (start, Part::Same(original)) => {
                     text.push(self.file.index_at(original + offset - start));
@@ -215,7 +215,7 @@ impl Restorer<'_, '_, '_> {
         }
         // Several tokens can come from the same macro. The order can be the one of a second
         // name, as in `int a, *b`, so only the neighbours are compared.
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         text.retain(|index| seen.insert(*index));
         text
     }
@@ -237,49 +237,55 @@ impl Restorer<'_, '_, '_> {
         let declared = declarations.list.iter().filter_map(|declaration| {
             let name = declaration.name?;
             let is_macro = declaration.kind == DeclarationKind::MacroUse;
-            (!is_macro).then(|| (name.start, declaration.full_name.clone()))
+            (!is_macro).then(|| (name.start(), declaration.full_name.as_deref()))
         });
         let declared: HashSet<_> = declared.collect();
-        let mut kept: HashMap<(usize, Option<Box<str>>), Use> = HashMap::new();
+        let mut list = Vec::with_capacity(found.list.len() + self.replaced.names.len());
         for used in found.list {
             let Some(name) = self.name(&used.name) else {
                 continue;
             };
-            let key = (name.token.start, name.full.clone());
-            if declared.contains(&key) {
+            if declared.contains(&(name.token.start(), name.full.as_deref())) {
                 continue;
             }
             let field = used.field.and_then(|field| self.name(&field));
-            let restored = Use {
+            list.push(Use {
                 name: name.token,
                 full_name: name.full,
                 field: field.map(|field| field.token),
                 ..used
-            };
-            // The same argument can be there several times: the clearest use is kept.
-            let known = kept.entry(key).or_insert_with(|| restored.clone());
-            if clarity(&restored) > clarity(known) {
-                *known = restored;
-            }
-        }
-        for &(start, kind) in &self.replaced.names {
-            let name = self.file.tokens[self.file.index_at(start)];
-            let key = (start, None);
-            kept.entry(key).or_insert(Use {
-                name,
-                full_name: None,
-                kind,
-                field: None,
-                is_local: false,
             });
         }
-        let mut list: Vec<_> = kept.into_values().collect();
-        list.sort_by(|one, other| {
-            let key = |used: &Use| (used.name.start, used.full_name.clone());
-            key(one).cmp(&key(other))
-        });
+        // The macros themselves come after what is known about the same names.
+        let is_from_text = list.len();
+        let mut order: Vec<usize> = (0..is_from_text).collect();
+        list.extend(self.replaced.names.iter().map(|&(start, kind)| Use {
+            name: self.file.tokens[self.file.index_at(start)],
+            full_name: None,
+            kind,
+            field: None,
+            is_local: false,
+        }));
+        order.extend(is_from_text..list.len());
+        let key = |at: usize| (list[at].name.start(), list[at].full_name.as_deref());
+        order.sort_by(|&one, &other| key(one).cmp(&key(other)));
+        // The same argument can be there several times: the clearest use is kept.
+        let clearest = order
+            .chunk_by(|&one, &other| key(one) == key(other))
+            .map(|same| {
+                let mut best = same[0];
+                for &at in &same[1..] {
+                    if at < is_from_text && clarity(&list[at]) > clarity(&list[best]) {
+                        best = at;
+                    }
+                }
+                best
+            });
+        let clearest: Vec<_> = clearest.collect();
+        let mut list: Vec<_> = list.into_iter().map(Some).collect();
+        let kept = clearest.into_iter().filter_map(|at| list[at].take());
         Uses {
-            list,
+            list: kept.collect(),
             in_macros: Vec::new(),
             problems: self.problems(found.problems),
         }

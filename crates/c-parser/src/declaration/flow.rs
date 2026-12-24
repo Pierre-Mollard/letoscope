@@ -3,14 +3,16 @@
 use crate::code::Code;
 use crate::condition::Condition;
 use crate::directive::{BranchId, DirectiveKind, Directives};
+use crate::mark::Mark;
 
 /// Blocks of code. The first one is the file, the others are the sides of each `#if`.
 pub(crate) struct Flow {
     blocks: Vec<Block>,
+    forks: Vec<Fork>,
 }
 
 struct Block {
-    steps: Vec<Step>,
+    steps: Vec<PackedStep>,
     /// Where the code continues after the block: `None` for the file.
     after: Option<Place>,
     /// The number of the block among the sides of its `#if`.
@@ -21,11 +23,18 @@ struct Block {
     has_semicolon: bool,
 }
 
-pub(crate) enum Step {
+#[derive(Clone, Copy)]
+pub(crate) enum Step<'f> {
     /// The index of a token which is neither a space nor a comment.
     Token(usize),
-    If(Fork),
+    If(&'f Fork),
 }
+
+/// The index of a token, or of a fork with `FORK` added. There is one for each token of the file.
+#[derive(Clone, Copy)]
+struct PackedStep(u32);
+
+const FORK: u32 = 1 << 31;
 
 /// An `#if` with all its sides.
 pub(crate) struct Fork {
@@ -53,23 +62,31 @@ impl Flow {
         let mut builder = Builder {
             directives,
             blocks: vec![Block::new()],
+            forks: Vec::new(),
             current: 0,
             open: Vec::new(),
         };
         builder.blocks[0].steps.reserve(code.tokens.len() / 2);
         let mut next = directives.list.iter().peekable();
-        for index in code.significant(0..code.tokens.len()) {
-            let start = code.tokens[index].start;
-            while let Some(directive) = next.next_if(|directive| directive.end <= start) {
-                builder.directive(&directive.kind, directive.start);
+        // Where the next directive is.
+        let mut line = next.peek().map(|next| next.start..next.end);
+        for (index, token) in code.tokens.iter().enumerate() {
+            if !token.kind.is_significant() {
+                continue;
             }
-            let is_in_directive = next
-                .peek()
-                .is_some_and(|directive| directive.start <= start);
+            let start = token.start();
+            while let Some(range) = &line
+                && range.end <= start
+            {
+                let directive = next.next().expect("it has a range");
+                builder.directive(&directive.kind, directive.start);
+                line = next.peek().map(|next| next.start..next.end);
+            }
+            let is_in_directive = line.as_ref().is_some_and(|line| line.start <= start);
             if !is_in_directive {
                 let block = &mut builder.blocks[builder.current];
-                block.steps.push(Step::Token(index));
-                block.has_semicolon |= code.is(index, ";");
+                block.steps.push(PackedStep(index as u32));
+                block.has_semicolon |= token.mark() == Mark::Semicolon;
             }
         }
         for directive in next {
@@ -82,12 +99,19 @@ impl Flow {
         builder.blocks[0].end = end;
         Self {
             blocks: builder.blocks,
+            forks: builder.forks,
         }
     }
 
     /// What comes at a place, without leaving the block.
-    pub fn step(&self, place: Place) -> Option<&Step> {
-        self.blocks[place.block].steps.get(place.step)
+    #[inline]
+    pub fn step(&self, place: Place) -> Option<Step<'_>> {
+        let step = self.blocks[place.block].steps.get(place.step)?.0;
+        Some(if step < FORK {
+            Step::Token(step as usize)
+        } else {
+            Step::If(&self.forks[(step - FORK) as usize])
+        })
     }
 
     pub fn has_semicolon(&self, fork: &Fork) -> bool {
@@ -102,7 +126,7 @@ impl Flow {
     }
 
     /// The next step, after leaving the blocks that end here. `None` at the end of the file.
-    pub fn next(&self, mut place: Place) -> Option<(Place, &Step)> {
+    pub fn next(&self, mut place: Place) -> Option<(Place, Step<'_>)> {
         loop {
             if let Some(step) = self.step(place) {
                 return Some((place, step));
@@ -119,7 +143,7 @@ impl Flow {
                 match step {
                     Step::Token(index) => {
                         place = here.after();
-                        return Some(*index);
+                        return Some(index);
                     }
                     Step::If(fork) => place = Place::start_of(fork.sides[0].block),
                 }
@@ -141,9 +165,13 @@ impl Flow {
 
     /// The sides of the `#if` just before a place.
     pub fn sides_before(&self, place: Place) -> &[Side] {
-        match &self.blocks[place.block].steps[place.step - 1] {
-            Step::If(fork) => &fork.sides,
-            Step::Token(_) => &[],
+        let before = Place {
+            step: place.step - 1,
+            ..place
+        };
+        match self.step(before) {
+            Some(Step::If(fork)) => &fork.sides,
+            _ => &[],
         }
     }
 }
@@ -178,6 +206,7 @@ impl Block {
 struct Builder<'d> {
     directives: &'d Directives,
     blocks: Vec<Block>,
+    forks: Vec<Fork>,
     current: usize,
     open: Vec<OpenIf>,
 }
@@ -283,7 +312,9 @@ impl Builder<'_> {
             start: open.start,
             sides,
         };
-        self.blocks[open.around].steps.push(Step::If(fork));
+        let step = PackedStep(FORK + self.forks.len() as u32);
+        self.forks.push(fork);
+        self.blocks[open.around].steps.push(step);
     }
 }
 

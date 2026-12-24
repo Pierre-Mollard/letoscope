@@ -6,9 +6,9 @@ fn tokens(code: &[u8]) -> Vec<(TokenKind, std::string::String, bool)> {
     let tokens = source.tokens();
     let mut end = 0;
     for token in &tokens {
-        assert_eq!(token.start, end, "gap or overlap");
-        assert!(token.end > token.start, "empty token");
-        end = token.end;
+        assert_eq!(token.start(), end, "gap or overlap");
+        assert!(token.end() > token.start(), "empty token");
+        end = token.end();
     }
     assert_eq!(end, code.len(), "the end of the file is missing");
     tokens
@@ -175,7 +175,7 @@ fn positions() {
             .iter()
             .find(|token| *source.text(token) == *name.as_bytes())
             .unwrap();
-        let Position { line, column } = source.position(token.start);
+        let Position { line, column } = source.position(token.start());
         (line, column)
     };
     assert_eq!(at("x", "x"), (1, 1));

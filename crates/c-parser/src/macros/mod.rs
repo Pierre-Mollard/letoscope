@@ -2,6 +2,7 @@
 //!
 //! - `definition` is what is written after `#define`.
 //! - `headers` says which headers a file can see.
+//! - `local` has the macros of one file, and their places.
 //! - `lookup` finds the definitions that apply at a place.
 //! - `summary` says what a definition does: its `shape`, and how it uses each argument.
 //! - `expand` replaces macros in a list of tokens, and `replace` in a file. When a macro has
@@ -13,6 +14,7 @@ mod definition;
 mod definition_uses;
 mod expand;
 mod headers;
+mod local;
 mod lookup;
 mod replace;
 mod restore;
@@ -20,19 +22,20 @@ mod shape;
 mod summary;
 mod text;
 
-use std::collections::{HashMap, HashSet};
-
 pub(crate) use definition_uses::read as definition_uses;
 
 use crate::code::Code;
 use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
+use crate::file::read_code;
+use crate::hash::{HashMap, HashSet};
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
 use crate::token::Token;
 use crate::uses::Uses;
 use headers::{File, Graph, HeaderId};
-use lookup::{Local, Lookup, Shared, View};
+use local::Local;
+use lookup::{Lookup, Shared, View};
 use replace::Replacer;
 use text::Context;
 
@@ -66,11 +69,13 @@ impl Macros {
         let id = self.headers.len();
         let file = File::read(path, header, &directives);
         self.headers.push(file);
-        for (name, definitions) in Local::of_macros(code, &directives, Context::Header(id)).shared()
-        {
-            if !definitions.is_empty() {
-                let known = self.definitions.entry(name.into()).or_default();
-                known.extend(definitions);
+        for (name, definitions) in Local::shared(code, &directives, Context::Header(id)) {
+            if definitions.is_empty() {
+                continue;
+            }
+            match self.definitions.get_mut(&*name) {
+                Some(known) => known.extend(definitions),
+                None => _ = self.definitions.insert(name.into(), definitions),
             }
         }
         for declaration in &declarations.list {
@@ -128,7 +133,7 @@ pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declaration
     };
     let lookup = Lookup::new(macros, Some(view));
     let replacer = Replacer::new(&first, lookup, &local);
-    let mut refused = HashSet::new();
+    let mut refused = HashSet::default();
     // A definition can make the code around it impossible to read: these macros are then left as
     // they are written. Usually once is enough.
     for _ in 0..4 {
@@ -138,8 +143,7 @@ pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declaration
         let source = Source::new(&replaced.text.bytes);
         let tokens = source.tokens();
         let directives = Directives::read(&source, &tokens);
-        let declarations = Declarations::read(&source, &tokens, &directives);
-        let uses = Uses::read(&source, &tokens, &directives, &declarations);
+        let (declarations, uses) = read_code(&source, &tokens, &directives);
         let mut wrong = replaced.calls_with_problems(&declarations.problems, &first.declarations);
         wrong.extend(replaced.calls_with_problems(&uses.problems, &first.declarations));
         wrong.retain(|call| !refused.contains(call));
@@ -174,13 +178,13 @@ fn add_problems<'l, 's, 'a: 'l>(
         if declaration.kind == DeclarationKind::MacroUse
             && let Some(name) = declaration.name
         {
-            let is_refused = refused.remove(&name.start) || replacer.is_too_long(name.start);
+            let is_refused = refused.remove(&name.start()) || replacer.is_too_long(name.start());
             if is_refused {
                 let kind = ProblemKind::MacroNotUnderstood;
-                declarations.problems.push(problem(name.start, kind));
+                declarations.problems.push(problem(name.start(), kind));
             } else if has_project && !replacer.is_known(&name) {
                 let kind = ProblemKind::UnknownMacro;
-                declarations.problems.push(problem(name.start, kind));
+                declarations.problems.push(problem(name.start(), kind));
             }
         }
     }

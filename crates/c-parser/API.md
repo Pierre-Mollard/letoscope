@@ -103,7 +103,7 @@ time, and the uses inside the definition are in `Uses::in_macros` of the header.
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | `TokenKind` | see below |
-| `start`, `end` | `usize` | its offsets |
+| `start()`, `end()` | `usize` | its offsets |
 | `closed` | `bool` | false for a string, a character or a comment that is never closed |
 
 Tokens follow each other without any gap: put back together, they give the original file.
@@ -261,7 +261,7 @@ definition of a name is not searched: it can be in another file.
 | `field` | `Option<Token>` | the field that receives the value: `read` for `my_read` in `.read = my_read` or `a->read = my_read` |
 | `is_local` | `bool` | a local variable or a parameter, only for a `PointerCall` |
 
-Its condition is given by `directives.condition_at(name.start)`.
+Its condition is given by `directives.condition_at(name.start())`.
 
 | `UseKind` | Example |
 |---|---|

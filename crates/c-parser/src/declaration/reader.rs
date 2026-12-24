@@ -15,6 +15,7 @@ use super::{Declaration, DeclarationKind, Declarations};
 use crate::code::{Bracket, Code, Shape};
 use crate::condition::Condition;
 use crate::directive::Directives;
+use crate::mark::Mark;
 use crate::problem::{Problem, ProblemKind};
 use crate::token::TokenKind;
 
@@ -32,11 +33,11 @@ const MAX_CONDITION: usize = 200;
 const MAX_FAILED_SEARCHES: usize = 20;
 const SHORT_SEARCH: usize = 1000;
 
-pub(super) fn read(code: Code, directives: &Directives) -> Declarations {
+pub(super) fn read(code: Code, directives: &Directives, flow: &Flow) -> Declarations {
     let mut reader = Reader {
         code,
         directives,
-        flow: Flow::new(code, directives),
+        flow,
         classifier: Classifier { code },
         found: Declarations::default(),
         arrivals: BTreeMap::new(),
@@ -61,7 +62,7 @@ pub(super) fn read(code: Code, directives: &Directives) -> Declarations {
 struct Reader<'s, 'a> {
     code: Code<'s, 'a>,
     directives: &'s Directives,
-    flow: Flow,
+    flow: &'s Flow,
     classifier: Classifier<'s, 'a>,
     found: Declarations,
     /// The places left to read, in the order of the file: when a place is read, all the ways to
@@ -121,7 +122,7 @@ struct ClosingBrace {
     is_sure: bool,
 }
 
-impl Reader<'_, '_> {
+impl<'s> Reader<'s, '_> {
     fn read(&mut self) {
         self.arrive(Place::START, Condition::Always);
         while let Some(((_, place), arrival)) = self.arrivals.pop_first() {
@@ -189,7 +190,7 @@ impl Reader<'_, '_> {
     /// Where a place is in the file. It always grows along a path.
     fn offset(&self, place: Place) -> usize {
         match self.flow.step(place) {
-            Some(Step::Token(index)) => self.code.tokens[*index].start,
+            Some(Step::Token(index)) => self.code.tokens[index].start(),
             Some(Step::If(fork)) => fork.start,
             None => self.flow.block_end(place.block),
         }
@@ -199,7 +200,7 @@ impl Reader<'_, '_> {
     fn end_before(&self, place: Place) -> usize {
         let next = self.code.index_at(self.offset(place));
         let last = self.code.significant(0..next).next_back();
-        last.map_or(0, |index| self.code.tokens[index].end)
+        last.map_or(0, |index| self.code.tokens[index].end())
     }
 
     /// Reads one declaration along every path, and prepares the reading of what follows.
@@ -255,7 +256,6 @@ impl Reader<'_, '_> {
                     self.problem(start, ProblemKind::TooManyVariants, None);
                 }
                 Some((place, Step::Token(index))) => {
-                    let index = *index;
                     // The declaration is probably cut: what follows is not a part of it.
                     if now.restart.is_some() && now.parts.len() > self.search_limit() {
                         let start = self.start_of(&now, index);
@@ -308,13 +308,13 @@ impl Reader<'_, '_> {
             Some(Open(_)) => now.depth += 1,
             Some(Close(shape)) => {
                 if shape == Shape::Curly || now.depth == 0 {
-                    let offset = self.code.tokens[index].start;
+                    let offset = self.code.tokens[index].start();
                     return Some(self.give_up(now, offset, ProblemKind::UnexpectedClosing));
                 }
                 now.depth -= 1;
                 now.groups += usize::from(now.depth == 0);
             }
-            None if self.code.is(index, ";") => return self.semicolon(now, index),
+            None if self.code.mark(index) == Mark::Semicolon => return self.semicolon(now, index),
             None => now.in_value |= now.depth == 0 && self.code.is(index, "="),
         }
         now.parts.push(Part::Token(index));
@@ -322,7 +322,7 @@ impl Reader<'_, '_> {
     }
 
     fn braces(&mut self, now: &mut Variant, place: Place, index: usize) -> Option<Ending> {
-        let offset = self.code.tokens[index].start;
+        let offset = self.code.tokens[index].start();
         if self.is_cpp_block(&now.parts) {
             return Some(self.give_up(now, offset, ProblemKind::NotUnderstood));
         }
@@ -416,7 +416,7 @@ impl Reader<'_, '_> {
             return false;
         };
         let line = |index: usize| {
-            let start = self.code.tokens[index].start;
+            let start = self.code.tokens[index].start();
             self.code.source.position(start).line
         };
         if self.code.bracket(close) != Some(Bracket::Close(Shape::Round))
@@ -475,7 +475,7 @@ impl Reader<'_, '_> {
             while let Some((here, step)) = self.flow.next(place) {
                 place = here.after();
                 let index = match step {
-                    Step::Token(index) => *index,
+                    Step::Token(index) => index,
                     Step::If(fork) => {
                         let allowed = |side: &&Side| assumptions.allow(&side.condition);
                         let mut sides = fork.sides.iter();
@@ -521,14 +521,14 @@ impl Reader<'_, '_> {
     }
 
     fn is_at_line_start(&self, index: usize) -> bool {
-        let start = self.code.tokens[index].start;
+        let start = self.code.tokens[index].start();
         self.code.source.position(start).column == 1
     }
 
     /// The offset of the first token of the declaration, `token` if there is nothing before it.
     fn start_of(&self, now: &Variant, token: usize) -> usize {
         let first = now.parts.first().map_or(token, |part| part.first());
-        self.code.tokens[first].start
+        self.code.tokens[first].start()
     }
 
     fn problem(&mut self, offset: usize, kind: ProblemKind, skipped: Option<(usize, usize)>) {
@@ -543,7 +543,7 @@ impl Reader<'_, '_> {
     /// next declaration.
     fn give_up(&mut self, now: &Variant, offset: usize, kind: ProblemKind) -> Ending {
         let start = match now.parts.first() {
-            Some(part) => self.code.tokens[part.first()].start.min(offset),
+            Some(part) => self.code.tokens[part.first()].start().min(offset),
             None => offset,
         };
         let after = now.restart.unwrap_or(now.place);
@@ -558,8 +558,8 @@ impl Reader<'_, '_> {
         let (Some(first), Some(last)) = (now.parts.first(), now.parts.last()) else {
             return ending;
         };
-        let start = self.code.tokens[first.first()].start;
-        ending.end = self.code.tokens[last.last()].end;
+        let start = self.code.tokens[first.first()].start();
+        ending.end = self.code.tokens[last.last()].end();
         let kind = match self.classifier.classify(&now.parts) {
             Verdict::Found(found) => {
                 ending.found = found;
@@ -640,7 +640,7 @@ impl Reader<'_, '_> {
                 range: start..end,
                 body: found
                     .body
-                    .map(|(open, close)| tokens[open].start..tokens[close].end),
+                    .map(|(open, close)| tokens[open].start()..tokens[close].end()),
                 text: found.text,
             });
         }
@@ -650,9 +650,9 @@ impl Reader<'_, '_> {
     fn inner_types(&mut self, open: usize, close: usize, around: &Condition) {
         let tokens = self.code.tokens;
         for inner in self.classifier.named_types(open + 1..close) {
-            let start = tokens[inner.keyword].start;
+            let start = tokens[inner.keyword].start();
             let condition = self.inner_condition(start, open, around);
-            let end = tokens[self.closing(inner.open, close)].end;
+            let end = tokens[self.closing(inner.open, close)].end();
             self.found.list.push(Declaration {
                 full_name: None,
                 kind: self
@@ -664,7 +664,7 @@ impl Reader<'_, '_> {
                 is_static: false,
                 condition,
                 range: start..end,
-                body: Some(tokens[inner.open].start..end),
+                body: Some(tokens[inner.open].start()..end),
                 text: vec![inner.keyword, inner.name],
             });
         }
@@ -678,8 +678,8 @@ impl Reader<'_, '_> {
             name: Some(token),
             defined: true,
             is_static: false,
-            condition: self.inner_condition(token.start, open, around),
-            range: token.start..token.end,
+            condition: self.inner_condition(token.start(), open, around),
+            range: token.start()..token.end(),
             body: None,
             text: vec![name],
         });
@@ -688,7 +688,7 @@ impl Reader<'_, '_> {
     /// The condition of something inside the braces of a type, which has the condition `around`.
     fn inner_condition(&self, offset: usize, open: usize, around: &Condition) -> Condition {
         let branch_at = |offset| self.directives.branch_at(offset);
-        if branch_at(offset) == branch_at(self.code.tokens[open].start) {
+        if branch_at(offset) == branch_at(self.code.tokens[open].start()) {
             around.clone()
         } else {
             self.directives.condition_at(offset)

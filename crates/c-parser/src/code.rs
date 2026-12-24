@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::mark::Mark;
 use crate::source::Source;
 use crate::token::{Token, TokenKind};
 
@@ -25,6 +26,7 @@ pub(crate) enum Shape {
 }
 
 impl<'a> Code<'_, 'a> {
+    #[inline]
     pub fn text(&self, index: usize) -> Cow<'a, [u8]> {
         self.source.text(&self.tokens[index])
     }
@@ -33,39 +35,35 @@ impl<'a> Code<'_, 'a> {
         String::from_utf8_lossy(&self.text(index)).into_owned()
     }
 
+    #[inline]
     pub fn is(&self, index: usize, text: &str) -> bool {
-        self.is_in(index, &[text])
+        *self.text(index) == *text.as_bytes()
     }
 
+    #[inline]
     pub fn is_in(&self, index: usize, words: &[&str]) -> bool {
         let text = self.text(index);
         words.iter().any(|word| *word.as_bytes() == *text)
     }
 
+    #[inline]
     pub fn is_word(&self, index: usize) -> bool {
         self.tokens[index].kind == TokenKind::Word
     }
 
-    /// Some old keyboards had no brackets: C also accepts `<%`, `%>`, `<:` and `:>`.
+    #[inline]
+    pub fn mark(&self, index: usize) -> Mark {
+        self.tokens[index].mark()
+    }
+
+    #[inline]
     pub fn bracket(&self, index: usize) -> Option<Bracket> {
-        use Bracket::*;
-        if self.tokens[index].kind != TokenKind::Symbol {
-            return None;
-        }
-        match &*self.text(index) {
-            b"(" => Some(Open(Shape::Round)),
-            b")" => Some(Close(Shape::Round)),
-            b"[" | b"<:" => Some(Open(Shape::Square)),
-            b"]" | b":>" => Some(Close(Shape::Square)),
-            b"{" | b"<%" => Some(Open(Shape::Curly)),
-            b"}" | b"%>" => Some(Close(Shape::Curly)),
-            _ => None,
-        }
+        self.mark(index).bracket()
     }
 
     /// The index of the first token at `offset` or after it.
     pub fn index_at(&self, offset: usize) -> usize {
-        self.tokens.partition_point(|token| token.start < offset)
+        self.tokens.partition_point(|token| token.start() < offset)
     }
 
     /// The tokens that are neither spaces, ends of lines nor comments.

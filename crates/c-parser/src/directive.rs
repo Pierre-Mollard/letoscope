@@ -122,6 +122,23 @@ impl Directives {
         Condition::all(parts)
     }
 
+    /// The same as references, one for each part. `None` when it is never true.
+    pub(crate) fn conditions_of(&self, branch: Option<BranchId>) -> Option<Vec<&Condition>> {
+        let mut parts = Vec::new();
+        let mut next = branch;
+        while let Some(id) = next {
+            let branch = self.branch(id);
+            match &branch.condition {
+                Condition::Always => {}
+                Condition::Never => return None,
+                Condition::All(inner) => parts.extend(inner),
+                other => parts.push(other),
+            }
+            next = branch.parent;
+        }
+        Some(parts)
+    }
+
     /// The full condition of the code at `offset`.
     pub fn condition_at(&self, offset: usize) -> Condition {
         self.full_condition(self.branch_at(offset))
@@ -170,7 +187,7 @@ impl Reader<'_, '_> {
             line.extend(self.code.significant(first + 1..end));
             let next_line_offset = tokens
                 .get(end)
-                .map_or(self.code.source.bytes().len(), |newline| newline.end);
+                .map_or(self.code.source.bytes().len(), |newline| newline.end());
             self.directive(first, &line, next_line_offset);
         }
         self.close_all();
@@ -208,8 +225,8 @@ impl Reader<'_, '_> {
     /// `line` has the indexes of the significant tokens after the `#`.
     fn directive(&mut self, hash: usize, line: &[usize], next_line: usize) {
         let tokens = self.code.tokens;
-        let start = tokens[hash].start;
-        let end = tokens[*line.last().unwrap_or(&hash)].end;
+        let start = tokens[hash].start();
+        let end = tokens[*line.last().unwrap_or(&hash)].end();
         let name = line.first().map(|&at| self.code.string(at));
         let name = name.unwrap_or_default();
         let rest = line.get(1..).unwrap_or_default();

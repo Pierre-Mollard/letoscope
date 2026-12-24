@@ -1,14 +1,57 @@
+use std::borrow::Cow;
+use std::fmt;
+
+use crate::mark::Mark;
 use crate::source::Source;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One piece of a file.
+///
+/// There are many of them, so they are kept small: a file can't be longer than 2 GB.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Token {
+    start: u32,
+    end: u32,
     pub kind: TokenKind,
-    /// Offset of the first byte in the file.
-    pub start: usize,
-    /// Offset after the last byte.
-    pub end: usize,
     /// False for a string, a character or a comment that is never closed.
     pub closed: bool,
+    /// Without one, the text is exactly the one of the file.
+    has_backslash: bool,
+    mark: Mark,
+}
+
+impl Token {
+    /// Offset of the first byte in the file.
+    #[inline]
+    pub fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    /// Offset after the last byte.
+    #[inline]
+    pub fn end(&self) -> usize {
+        self.end as usize
+    }
+
+    #[inline]
+    pub(crate) fn has_backslash(&self) -> bool {
+        self.has_backslash
+    }
+
+    #[inline]
+    pub(crate) fn mark(&self) -> Mark {
+        self.mark
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Token")
+            .field("kind", &self.kind)
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("closed", &self.closed)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,19 +75,12 @@ pub enum TokenKind {
 
 impl TokenKind {
     /// Neither a space, an end of line nor a comment.
+    #[inline]
     pub fn is_significant(self) -> bool {
         use TokenKind::*;
         !matches!(self, Space | Newline | LineComment | BlockComment)
     }
 }
-
-/// Longest first, so that the first match is the right one.
-const SYMBOLS: &[&[u8]] = &[
-    b"%:%:", b"...", b"<<=", b">>=", b"->", b"++", b"--", b"<<", b">>", b"<=", b">=", b"==", b"!=",
-    b"&&", b"||", b"*=", b"/=", b"%=", b"+=", b"-=", b"&=", b"^=", b"|=", b"##", b"<:", b":>",
-    b"<%", b"%>", b"%:", b"[", b"]", b"(", b")", b"{", b"}", b".", b"&", b"*", b"+", b"-", b"~",
-    b"!", b"/", b"%", b"<", b">", b"^", b"|", b"?", b":", b";", b"=", b",", b"#",
-];
 
 const UTF8_MARK: &[u8] = b"\xef\xbb\xbf";
 
@@ -57,89 +93,253 @@ enum Line {
     Other,
 }
 
+/// What a byte can start, or continue for a word.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// `$` is a GNU extension. The bytes from 0x80 are letters outside ASCII, in any encoding.
+    Letter,
+    /// A letter that can also start a string: `L"a"`.
+    Prefix,
+    Digit,
+    Quote,
+    Symbol,
+    Space,
+    LineEnd,
+    Backslash,
+    Unknown,
+}
+
+const CLASSES: [Class; 256] = {
+    let mut classes = [Class::Unknown; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        classes[byte] = match byte as u8 {
+            b'L' | b'u' | b'U' => Class::Prefix,
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 0x80.. => Class::Letter,
+            b'0'..=b'9' => Class::Digit,
+            b'"' | b'\'' => Class::Quote,
+            b' ' | b'\t' | b'\x0b' | b'\x0c' => Class::Space,
+            b'\n' | b'\r' => Class::LineEnd,
+            b'\\' => Class::Backslash,
+            b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'.' | b'&' | b'*' | b'+' | b'-' | b'~'
+            | b'!' | b'/' | b'%' | b'<' | b'>' | b'^' | b'|' | b'?' | b':' | b';' | b'=' | b','
+            | b'#' => Class::Symbol,
+            _ => Class::Unknown,
+        };
+        byte += 1;
+    }
+    classes
+};
+
+#[inline]
+fn class(byte: u8) -> Class {
+    CLASSES[byte as usize]
+}
+
+#[inline]
+fn is_word_byte(byte: u8) -> bool {
+    matches!(class(byte), Class::Letter | Class::Prefix | Class::Digit)
+}
+
+/// The symbols of several bytes that start with a byte, the longest first.
+fn long_symbols(first: u8) -> &'static [&'static [u8]] {
+    match first {
+        b'%' => &[b"%:%:", b"%=", b"%>", b"%:"],
+        b'.' => &[b"..."],
+        b'<' => &[b"<<=", b"<<", b"<=", b"<:", b"<%"],
+        b'>' => &[b">>=", b">>", b">="],
+        b'-' => &[b"->", b"--", b"-="],
+        b'+' => &[b"++", b"+="],
+        b'=' => &[b"=="],
+        b'!' => &[b"!="],
+        b'&' => &[b"&&", b"&="],
+        b'|' => &[b"||", b"|="],
+        b'*' => &[b"*="],
+        b'/' => &[b"/="],
+        b'^' => &[b"^="],
+        b'#' => &[b"##"],
+        b':' => &[b":>"],
+        _ => &[],
+    }
+}
+
+/// # Panics
+///
+/// When the file is longer than 2 GB.
 pub(crate) fn tokenize(source: &Source) -> Vec<Token> {
-    let mut lexer = Lexer { source, at: 0 };
+    let length = source.bytes().len();
+    assert!(i32::try_from(length).is_ok(), "a file of more than 2 GB");
+    let mut lexer = Lexer {
+        source,
+        at: 0,
+        has_backslash: false,
+    };
     let mut line = Line::Start;
     // Close to the usual size of a token, spaces included.
-    let mut tokens = Vec::with_capacity(source.bytes().len() / 3);
-    while lexer.at < source.bytes().len() {
+    let mut tokens = Vec::with_capacity(length / 3);
+    while lexer.at < length {
         let start = lexer.at;
+        lexer.has_backslash = false;
         let (kind, closed) = lexer.token(line == Line::Include);
-        let token = Token {
-            kind,
-            start,
-            end: lexer.at,
-            closed,
+        let has_backslash = lexer.has_backslash;
+        let is_named = matches!(kind, TokenKind::Word | TokenKind::Symbol);
+        let mut joined = Cow::Borrowed(&[][..]);
+        if is_named && has_backslash {
+            joined = source.joined(start..lexer.at);
+        }
+        let text = match has_backslash {
+            true => &joined,
+            false => &source.bytes()[start..lexer.at],
         };
-        line = line_after(source, line, &token);
-        tokens.push(token);
+        let mark = match kind {
+            TokenKind::Word => Mark::of_word(text),
+            TokenKind::Symbol => Mark::of_symbol(text),
+            _ => Mark::None,
+        };
+        if line != Line::Other || kind == TokenKind::Newline {
+            line = line_after(line, kind, text);
+        }
+        // Written at once: a token that is changed after it is made takes much more time.
+        tokens.push(Token {
+            kind,
+            start: start as u32,
+            end: lexer.at as u32,
+            closed,
+            has_backslash,
+            mark,
+        });
     }
     tokens
 }
 
-fn line_after(source: &Source, line: Line, token: &Token) -> Line {
+#[inline]
+fn line_after(line: Line, kind: TokenKind, text: &[u8]) -> Line {
     use TokenKind::*;
-    match (line, token.kind) {
+    match (line, kind) {
         (_, Newline) => Line::Start,
         (_, Space | LineComment | BlockComment) => line,
-        (Line::Start, Symbol) if matches!(&*source.text(token), b"#" | b"%:") => Line::Hash,
-        (Line::Hash, Word)
-            if matches!(
-                &*source.text(token),
-                b"include" | b"include_next" | b"import"
-            ) =>
-        {
+        (Line::Start, Symbol) if matches!(text, b"#" | b"%:") => Line::Hash,
+        (Line::Hash, Word) if matches!(text, b"include" | b"include_next" | b"import") => {
             Line::Include
         }
         _ => Line::Other,
     }
 }
 
+/// The offset of the first byte that is one of `stops`, eight bytes at a time.
+#[inline]
+pub(crate) fn find<const N: usize>(bytes: &[u8], stops: [u8; N]) -> usize {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    let mut at = 0;
+    for word in bytes.as_chunks::<8>().0 {
+        let word = u64::from_ne_bytes(*word);
+        let mut found = 0;
+        for stop in stops {
+            // A byte is 0 where `word` contains `stop`.
+            let zeros = word ^ (ONES * u64::from(stop));
+            found |= zeros.wrapping_sub(ONES) & !zeros & HIGHS;
+        }
+        if found != 0 {
+            break;
+        }
+        at += 8;
+    }
+    let rest = bytes[at..].iter().position(|byte| stops.contains(byte));
+    rest.map_or(bytes.len(), |rest| at + rest)
+}
+
 struct Lexer<'s, 'a> {
     source: &'s Source<'a>,
     at: usize,
+    /// The current token contains a backslash.
+    has_backslash: bool,
 }
 
 impl Lexer<'_, '_> {
     /// Reads one token, of at least one byte. The caller checks that there is something left.
+    #[inline]
     fn token(&mut self, header_expected: bool) -> (TokenKind, bool) {
-        if let Some(end) = self.source.newline_end(self.at) {
-            self.at = end;
-            return (TokenKind::Newline, true);
+        let bytes = self.source.bytes();
+        let first = bytes[self.at];
+        match class(first) {
+            Class::Letter if self.at > 0 || first != UTF8_MARK[0] => {
+                self.word();
+                return (TokenKind::Word, true);
+            }
+            Class::LineEnd => {
+                if let Some(end) = self.source.newline_end(self.at) {
+                    self.at = end;
+                    return (TokenKind::Newline, true);
+                }
+            }
+            Class::Space => {
+                self.at += 1;
+                while bytes
+                    .get(self.at)
+                    .is_some_and(|&byte| class(byte) == Class::Space)
+                {
+                    self.at += 1;
+                }
+                // It can continue on the next line.
+                if matches!(bytes.get(self.at), Some(b'\\' | b'\r')) {
+                    self.space();
+                }
+                return (TokenKind::Space, true);
+            }
+            _ => {}
         }
-        if self.space() {
+        let is_symbol = class(first) == Class::Symbol;
+        if !is_symbol && self.space() {
             return (TokenKind::Space, true);
         }
         if header_expected && self.header_name() {
             return (TokenKind::HeaderName, true);
         }
-        // The first byte avoids trying everything for every token.
-        match self.peek() {
-            Some(b'/') => {
-                if self.eat(b"//") {
-                    self.rest_of_line();
-                    return (TokenKind::LineComment, true);
-                }
-                if self.eat(b"/*") {
-                    return (TokenKind::BlockComment, self.block_comment());
-                }
+        match class(first) {
+            Class::Letter => {
+                self.word();
+                return (TokenKind::Word, true);
             }
-            Some(b'"' | b'\'' | b'L' | b'u' | b'U') => {
+            Class::Prefix | Class::Quote => {
+                // Most words that start with these letters are only words.
+                let next = bytes.get(self.at + 1).copied();
+                if next.is_some_and(|next| next != b'8' && is_word_byte(next))
+                    && first != b'"'
+                    && first != b'\''
+                {
+                    self.word();
+                    return (TokenKind::Word, true);
+                }
                 if self.eat_first(&[b"\"", b"L\"", b"u8\"", b"u\"", b"U\""]) {
                     return (TokenKind::String, self.quoted(b'"'));
                 }
                 if self.eat_first(&[b"'", b"L'", b"u'", b"U'"]) {
                     return (TokenKind::Character, self.quoted(b'\''));
                 }
+                self.word();
+                return (TokenKind::Word, true);
             }
-            Some(b'.' | b'0'..=b'9') if self.number() => return (TokenKind::Number, true),
+            Class::Digit => {
+                self.number();
+                return (TokenKind::Number, true);
+            }
+            Class::Symbol => {
+                match first {
+                    b'/' if self.eat(b"//") => {
+                        self.rest_of_line();
+                        return (TokenKind::LineComment, true);
+                    }
+                    b'/' if self.eat(b"/*") => {
+                        return (TokenKind::BlockComment, self.block_comment());
+                    }
+                    b'.' if self.number() => return (TokenKind::Number, true),
+                    _ => {}
+                }
+                self.symbol(first);
+                return (TokenKind::Symbol, true);
+            }
             _ => {}
-        }
-        if self.eat_while(is_word_byte) {
-            return (TokenKind::Word, true);
-        }
-        if self.symbol() {
-            return (TokenKind::Symbol, true);
         }
         self.bump();
         (TokenKind::Unknown, true)
@@ -150,6 +350,7 @@ impl Lexer<'_, '_> {
     }
 
     fn bump(&mut self) {
+        self.has_backslash |= self.source.bytes().get(self.at) == Some(&b'\\');
         self.at = match self.source.next_byte(self.at) {
             Some((_, next)) => next,
             None => self.source.bytes().len(),
@@ -157,6 +358,7 @@ impl Lexer<'_, '_> {
     }
 
     /// Moves after `expected` if it comes next.
+    #[inline]
     fn eat(&mut self, expected: &[u8]) -> bool {
         let mut at = self.at;
         for &wanted in expected {
@@ -165,6 +367,7 @@ impl Lexer<'_, '_> {
                 _ => return false,
             }
         }
+        self.has_backslash |= at - self.at != expected.len();
         self.at = at;
         true
     }
@@ -173,28 +376,30 @@ impl Lexer<'_, '_> {
         choices.iter().any(|choice| self.eat(choice))
     }
 
-    fn symbol(&mut self) -> bool {
-        let first = self.peek();
-        SYMBOLS
-            .iter()
-            .any(|symbol| Some(symbol[0]) == first && self.eat(symbol))
-    }
-
-    /// Moves to the next byte that is one of `stops`, which must include the backslash.
-    fn skip_to(&mut self, stops: &[u8]) {
-        let left = &self.source.bytes()[self.at..];
-        self.at += left
-            .iter()
-            .position(|byte| stops.contains(byte))
-            .unwrap_or(left.len());
-    }
-
-    fn eat_while(&mut self, accepted: impl Fn(u8) -> bool) -> bool {
-        let start = self.at;
-        while self.peek().is_some_and(&accepted) {
-            self.bump();
+    #[inline]
+    fn symbol(&mut self, first: u8) {
+        let next = self.source.bytes().get(self.at + 1).copied();
+        // Nothing starts with these after another symbol, and they are very common.
+        let is_alone =
+            next.is_some_and(|next| !matches!(class(next), Class::Symbol | Class::Backslash));
+        if is_alone || !self.eat_first(long_symbols(first)) {
+            self.at += 1;
         }
-        self.at > start
+    }
+
+    /// Reads the rest of a word.
+    #[inline]
+    fn word(&mut self) {
+        let bytes = self.source.bytes();
+        while bytes.get(self.at).is_some_and(|&byte| is_word_byte(byte)) {
+            self.at += 1;
+        }
+        // It can continue on the next line.
+        if bytes.get(self.at) == Some(&b'\\') {
+            while self.peek().is_some_and(is_word_byte) {
+                self.bump();
+            }
+        }
     }
 
     fn at_line_end(&self) -> bool {
@@ -205,6 +410,7 @@ impl Lexer<'_, '_> {
         at >= self.source.bytes().len() || self.source.newline_end(at).is_some()
     }
 
+    #[inline]
     fn space(&mut self) -> bool {
         let start = self.at;
         if start == 0 && self.source.bytes().starts_with(UTF8_MARK) {
@@ -214,7 +420,10 @@ impl Lexer<'_, '_> {
             self.at = match self.source.bytes().get(self.at) {
                 Some(b' ' | b'\t' | b'\x0b' | b'\x0c') => self.at + 1,
                 Some(b'\r') if self.source.newline_end(self.at).is_none() => self.at + 1,
-                Some(b'\\') if let Some(end) = self.source.line_join_end(self.at) => end,
+                Some(b'\\') if let Some(end) = self.source.line_join_end(self.at) => {
+                    self.has_backslash = true;
+                    end
+                }
                 _ => return self.at > start,
             };
         }
@@ -239,17 +448,23 @@ impl Lexer<'_, '_> {
         false
     }
 
+    /// Moves to the next byte that is one of `stops`, which must include the backslash.
+    #[inline]
+    fn skip_to<const N: usize>(&mut self, stops: [u8; N]) {
+        self.at += find(&self.source.bytes()[self.at..], stops);
+    }
+
     fn rest_of_line(&mut self) {
-        self.skip_to(b"\\\n\r");
+        self.skip_to(*b"\\\n\r");
         while !self.at_line_end() {
             self.bump();
-            self.skip_to(b"\\\n\r");
+            self.skip_to(*b"\\\n\r");
         }
     }
 
     fn block_comment(&mut self) -> bool {
         loop {
-            self.skip_to(b"\\*");
+            self.skip_to(*b"\\*");
             if self.peek().is_none() {
                 break;
             }
@@ -258,6 +473,7 @@ impl Lexer<'_, '_> {
             }
             self.bump();
         }
+        self.has_backslash = true;
         self.at = self.source.bytes().len();
         false
     }
@@ -265,7 +481,7 @@ impl Lexer<'_, '_> {
     /// Reads up to the closing quote. Without one, stops at the end of the line, as compilers do.
     fn quoted(&mut self, quote: u8) -> bool {
         loop {
-            self.skip_to(&[b'\\', b'\n', b'\r', quote]);
+            self.skip_to([b'\\', b'\n', b'\r', quote]);
             if self.at_line_end() {
                 return false;
             }
@@ -288,6 +504,13 @@ impl Lexer<'_, '_> {
             self.at = start;
             return false;
         }
+        let bytes = self.source.bytes();
+        // Most numbers have no exponent, which can contain a sign.
+        while bytes.get(self.at).is_some_and(|&byte| {
+            byte == b'.' || (is_word_byte(byte) && !matches!(byte, b'e' | b'E' | b'p' | b'P'))
+        }) {
+            self.at += 1;
+        }
         while let Some(byte) = self.peek() {
             if byte != b'.' && !is_word_byte(byte) {
                 break;
@@ -299,9 +522,4 @@ impl Lexer<'_, '_> {
         }
         true
     }
-}
-
-/// `$` is a GNU extension. The bytes from 0x80 are letters outside ASCII, in any encoding.
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..)
 }

@@ -12,6 +12,7 @@ use std::ops::Range;
 
 use crate::code::Code;
 use crate::declaration::Declarations;
+use crate::declaration::flow::Flow;
 use crate::directive::Directives;
 use crate::problem::Problem;
 use crate::source::Source;
@@ -71,7 +72,12 @@ impl Uses {
         directives: &Directives,
         declarations: &Declarations,
     ) -> Self {
-        walker::read(Code { source, tokens }, directives, declarations)
+        let code = Code { source, tokens };
+        Self::read_flow(code, &Flow::new(code, directives), declarations)
+    }
+
+    pub(crate) fn read_flow(code: Code, flow: &Flow, declarations: &Declarations) -> Self {
+        walker::read(code, flow, declarations)
     }
 
     /// The uses in a part of the file, such as the range or the body of a declaration.
@@ -86,6 +92,6 @@ impl Uses {
 }
 
 fn within<'u>(list: &'u [Use], range: &Range<usize>) -> &'u [Use] {
-    let at = |offset| list.partition_point(|used| used.name.start < offset);
+    let at = |offset| list.partition_point(|used| used.name.start() < offset);
     &list[at(range.start)..at(range.end).max(at(range.start))]
 }

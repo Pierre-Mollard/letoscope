@@ -1,13 +1,16 @@
 use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::OnceLock;
 
-use crate::token::{Token, tokenize};
+use crate::token::{Token, find, tokenize};
 
 /// The content of one file.
 ///
 /// It is made of bytes and not of characters, because old files are not always in UTF-8.
 pub struct Source<'a> {
     bytes: &'a [u8],
-    line_starts: Vec<usize>,
+    /// Found when they are needed.
+    line_starts: OnceLock<Vec<usize>>,
     /// Lines end with a lone `\r`, as on old Macs. Only when the file has no `\n` at all:
     /// elsewhere a lone `\r` is a stray character, and editors don't count a line for it.
     cr_lines: bool,
@@ -24,18 +27,10 @@ pub struct Position {
 
 impl<'a> Source<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        let cr_lines = !bytes.contains(&b'\n');
-        let line_end = if cr_lines { b'\r' } else { b'\n' };
-        let after_line_ends = bytes
-            .iter()
-            .enumerate()
-            .filter(|&(_, &byte)| byte == line_end)
-            .map(|(at, _)| at + 1);
-        let line_starts = std::iter::once(0).chain(after_line_ends).collect();
         Self {
             bytes,
-            line_starts,
-            cr_lines,
+            line_starts: OnceLock::new(),
+            cr_lines: !bytes.contains(&b'\n'),
         }
     }
 
@@ -50,16 +45,17 @@ impl<'a> Source<'a> {
     }
 
     pub fn position(&self, offset: usize) -> Position {
-        let line = self.line_starts.partition_point(|&start| start <= offset);
+        let line = self.line_starts().partition_point(|&start| start <= offset);
         Position {
             line,
-            column: offset - self.line_starts[line - 1] + 1,
+            column: offset - self.line_starts()[line - 1] + 1,
         }
     }
 
     /// The token exactly as it is in the file.
+    #[inline]
     pub fn raw_text(&self, token: &Token) -> &'a [u8] {
-        &self.bytes[token.start..token.end]
+        &self.bytes[token.start()..token.end()]
     }
 
     /// The token as the compiler sees it: when it is cut by a backslash at the end of a line,
@@ -67,13 +63,18 @@ impl<'a> Source<'a> {
     #[inline]
     pub fn text(&self, token: &Token) -> Cow<'a, [u8]> {
         let raw = self.raw_text(token);
-        if raw.len() == 1 || !raw.contains(&b'\\') {
+        if !token.has_backslash() {
             return Cow::Borrowed(raw);
         }
-        let mut joined = Vec::with_capacity(raw.len());
-        let mut at = token.start;
+        self.joined(token.start()..token.end())
+    }
+
+    #[cold]
+    pub(crate) fn joined(&self, range: Range<usize>) -> Cow<'a, [u8]> {
+        let mut joined = Vec::with_capacity(range.len());
+        let mut at = range.start;
         while let Some((byte, next)) = self.next_byte(at) {
-            if next > token.end {
+            if next > range.end {
                 break;
             }
             joined.push(byte);
@@ -84,7 +85,19 @@ impl<'a> Source<'a> {
 
     /// The offset where each line starts.
     pub(crate) fn line_starts(&self) -> &[usize] {
-        &self.line_starts
+        self.line_starts.get_or_init(|| {
+            let line_end = if self.cr_lines { b'\r' } else { b'\n' };
+            // A usual length for a line.
+            let mut starts = Vec::with_capacity(self.bytes.len() / 30 + 1);
+            let mut at = 0;
+            loop {
+                starts.push(at);
+                at += find(&self.bytes[at..], [line_end]) + 1;
+                if at > self.bytes.len() {
+                    return starts;
+                }
+            }
+        })
     }
 
     /// The byte at `at` and the offset after it, once the continued lines are joined.
@@ -105,6 +118,7 @@ impl<'a> Source<'a> {
 
     /// If a backslash at `at` continues the line, the offset where the next line starts.
     /// Like gcc and clang, accepts spaces between the backslash and the end of the line.
+    #[inline]
     pub(crate) fn line_join_end(&self, at: usize) -> Option<usize> {
         if self.bytes.get(at) != Some(&b'\\') {
             return None;
@@ -117,6 +131,7 @@ impl<'a> Source<'a> {
     }
 
     /// If a line ends at `at`, the offset where the next one starts.
+    #[inline]
     pub(crate) fn newline_end(&self, at: usize) -> Option<usize> {
         match self.bytes.get(at)? {
             b'\n' => Some(at + 1),

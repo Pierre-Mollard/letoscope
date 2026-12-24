@@ -7,7 +7,8 @@
 //! - a macro that is only a value or a type stays as it is written. Only its arguments change,
 //!   to say how it uses them: `NAME(a)` becomes `NAME((a)0)` when `a` has to be a type.
 
-use std::cell::{Cell, RefCell};
+use std::borrow::Cow;
+use std::cell::{Cell, LazyCell, RefCell};
 use std::rc::Rc;
 
 use super::definition::{Arguments, Definition};
@@ -15,7 +16,7 @@ use super::lookup::{Known, Lookup};
 use super::shape::Shape;
 use super::summary::{Role, Summary};
 use super::text::{Item, Origin, Piece};
-use crate::declaration::words;
+use crate::mark::Mark;
 use crate::token::TokenKind;
 use crate::uses::UseKind;
 
@@ -33,7 +34,7 @@ pub(super) struct Run<'r, 'l> {
     lookup: &'r Lookup<'l>,
     moment: usize,
     /// Each one has a name, and the index of the next one. The first one is empty.
-    hidden: RefCell<Vec<(Vec<u8>, usize)>>,
+    hidden: RefCell<Vec<(Cow<'l, [u8]>, u32)>>,
     /// The macros of the file that are not in the result, and how each one is used.
     replaced: RefCell<Vec<(usize, UseKind)>>,
     length: Cell<usize>,
@@ -44,6 +45,11 @@ pub(super) struct Run<'r, 'l> {
     /// How many arguments the last parameter has changes the result.
     needs_arguments: Cell<bool>,
 }
+
+/// The names that some arguments become, by the number of the argument. They are often used several
+/// times, and macros that paste names are deep: searching each one again would take twice the
+/// time at each level.
+pub(super) type Names<'l> = RefCell<Vec<(usize, Option<Piece<'l>>)>>;
 
 /// `NAME(a, b)`
 pub(super) struct Call<'l> {
@@ -81,7 +87,7 @@ impl<'l> Run<'_, 'l> {
         Run {
             lookup,
             moment,
-            hidden: RefCell::new(vec![(Vec::new(), 0)]),
+            hidden: RefCell::new(vec![(Cow::Borrowed(&[][..]), 0)]),
             replaced: RefCell::default(),
             length: Cell::new(0),
             rest,
@@ -119,13 +125,14 @@ impl<'l> Run<'_, 'l> {
             }
             let is_field = matches!(
                 out.last(),
-                Some(Item::Piece(last)) if last.is_symbol(".") || last.is_symbol("->")
+                Some(Item::Piece(last)) if last.mark == Mark::Access
             );
             // Nothing from the file is in it: only its brackets could change something, and it
             // is already inside others.
-            let is_useless = brackets > 0 && !piece.is_original() && !has_original(&input);
-            let known = self.known(&piece).filter(|_| !is_field && !is_useless);
-            let has_arguments = input.last().is_some_and(|next| next.is_symbol("("));
+            let is_useless = || brackets > 0 && !piece.is_original() && !has_original(&input);
+            let known = self.known(&piece);
+            let known = known.filter(|_| !is_field && !is_useless());
+            let has_arguments = input.last().is_some_and(Piece::is_open);
             let mut sides = match known {
                 Some(known)
                     if known.has_parameters() || (has_arguments && self.gives_macro(&known)) =>
@@ -158,7 +165,7 @@ impl<'l> Run<'_, 'l> {
     }
 
     fn known(&self, piece: &Piece) -> Option<Rc<Known<'l>>> {
-        if !piece.is_word() || words::is_keyword(&piece.text) || self.is_hidden(piece) {
+        if !piece.is_word() || piece.mark.is_keyword() || self.is_hidden(piece) {
             return None;
         }
         self.lookup.known(&piece.text, piece.context, self.moment)
@@ -168,7 +175,7 @@ impl<'l> Run<'_, 'l> {
         let hidden = self.hidden.borrow();
         let mut at = piece.hidden;
         while at != 0 {
-            let (name, next) = &hidden[at];
+            let (name, next) = &hidden[at as usize];
             if **name == *piece.text {
                 return true;
             }
@@ -178,15 +185,15 @@ impl<'l> Run<'_, 'l> {
     }
 
     /// The macro is not replaced again in what comes from its own definition.
-    fn hide(&self, piece: &Piece) -> usize {
+    fn hide(&self, piece: &Piece<'l>) -> u32 {
         let mut hidden = self.hidden.borrow_mut();
-        hidden.push((piece.text.to_vec(), piece.hidden));
-        hidden.len() - 1
+        hidden.push((piece.text.clone(), piece.hidden));
+        hidden.len() as u32 - 1
     }
 
     /// The macro `b` in `#define a b`.
-    fn other_macro(&self, definition: &Definition, summary: &Summary) -> Option<Rc<Known<'l>>> {
-        let name = summary.other_name.as_ref()?;
+    fn other_macro(&self, definition: &Definition) -> Option<Rc<Known<'l>>> {
+        let name = definition.other_name()?;
         self.lookup.known(name, definition.context, self.moment)
     }
 
@@ -194,11 +201,16 @@ impl<'l> Run<'_, 'l> {
         &self,
         definition: &'l Definition,
         arguments: &Arguments<'l>,
-        hidden: usize,
+        names: &Names<'l>,
+        hidden: u32,
     ) -> Vec<Piece<'l>> {
-        definition.substitute(arguments, hidden, |argument| {
-            let name = self.name_from_macro(argument);
-            name.map_or_else(|| argument.to_vec(), |name| vec![name])
+        definition.substitute(arguments, hidden, |number| {
+            if let Some((_, name)) = names.borrow().iter().find(|(known, _)| *known == number) {
+                return name.clone();
+            }
+            let name = self.name_from_macro(&arguments[number]);
+            names.borrow_mut().push((number, name.clone()));
+            name
         })
     }
 
@@ -208,13 +220,14 @@ impl<'l> Run<'_, 'l> {
         let (first, rest) = argument.split_first()?;
         let known = self.known(first)?;
         if rest.is_empty() {
-            let [(definition, summary)] = &known.definitions[..] else {
+            let [(definition, _)] = known.definitions[..] else {
                 return None;
             };
-            let name = summary.other_name.clone();
+            let name = definition.other_name();
             let name = name.filter(|_| definition.parameters.is_none() && !first.is_original())?;
             return Some(Piece {
-                text: name.into_vec().into(),
+                mark: Mark::of_word(name),
+                text: name.into(),
                 context: definition.context,
                 hidden: self.hide(first),
                 ..*first
@@ -239,7 +252,7 @@ impl<'l> Run<'_, 'l> {
 
     fn is_replaced(&self, piece: &Piece, kind: UseKind) {
         if let Origin::Original(index) = piece.origin {
-            self.replaced.borrow_mut().push((index, kind));
+            self.replaced.borrow_mut().push((index as usize, kind));
         }
     }
 
@@ -296,7 +309,9 @@ impl<'l> Run<'_, 'l> {
         let hidden = self.hide(piece);
         let definitions = known.definitions.iter().take(count);
         definitions
-            .map(|(definition, _)| Side::Pieces(self.substitute(definition, &Vec::new(), hidden)))
+            .map(|(definition, _)| {
+                Side::Pieces(self.substitute(definition, &Vec::new(), &Names::default(), hidden))
+            })
             .collect()
     }
 
@@ -316,20 +331,35 @@ impl<'l> Run<'_, 'l> {
         if meaning.syntax.len() > MAX_SIDES {
             return Ok(Vec::new());
         }
+        // The arguments are only needed as they are written after `#define a b`.
         let start = input.len() - call.length;
-        let written = input.split_off(start);
+        let is_name = |&at: &usize| call.known.definitions[at].0.parameters.is_none();
+        let written = if meaning.syntax.iter().any(is_name) {
+            input.split_off(start)
+        } else {
+            input.truncate(start);
+            Vec::new()
+        };
         let mut sides = Vec::new();
         if !meaning.syntax.is_empty() {
             self.is_replaced(piece, UseKind::Call);
         }
         let hidden = self.hide(piece);
+        let names = Names::default();
         for at in meaning.syntax {
             let definition = call.known.definitions[at].0;
             sides.push(Side::Pieces(match definition.fit(&call.arguments) {
-                Some(arguments) => self.substitute(definition, &arguments, hidden),
+                Some(Cow::Borrowed(arguments)) => {
+                    self.substitute(definition, arguments, &names, hidden)
+                }
+                // They are grouped in another way.
+                Some(Cow::Owned(arguments)) => {
+                    self.substitute(definition, &arguments, &Names::default(), hidden)
+                }
                 // `#define a b`: it is `b` that has the arguments.
                 None => {
-                    let mut pieces = self.substitute(definition, &Vec::new(), hidden);
+                    let mut pieces =
+                        self.substitute(definition, &Vec::new(), &Names::default(), hidden);
                     pieces.extend(written.iter().rev().cloned());
                     pieces
                 }
@@ -361,7 +391,7 @@ impl<'l> Run<'_, 'l> {
             arguments = more;
         }
         if let Some(rest) = self.rest {
-            let is_rest = |piece: &Piece| piece.origin == Origin::Original(rest);
+            let is_rest = |piece: &Piece| piece.origin == Origin::Original(rest as u32);
             for (number, argument) in arguments.iter().enumerate() {
                 if !outside_parentheses(argument).any(is_rest) {
                     continue;
@@ -415,8 +445,8 @@ impl<'l> Run<'_, 'l> {
     /// `#define a b`, where `b` takes arguments.
     fn gives_macro(&self, known: &Known<'l>) -> bool {
         let mut definitions = known.definitions.iter();
-        definitions.any(|(definition, summary)| {
-            let other = self.other_macro(definition, summary);
+        definitions.any(|(definition, _)| {
+            let other = self.other_macro(definition);
             other.is_some_and(|other| other.has_parameters())
         })
     }
@@ -452,10 +482,10 @@ impl<'l> Run<'_, 'l> {
 
     fn meaning(&self, call: &Call<'l>) -> Meaning {
         let is_file_macro = call.arguments.iter().flatten().any(Piece::is_original);
-        let has_statements = call
-            .arguments
-            .iter()
-            .any(|argument| has_statement(argument));
+        let has_statements = LazyCell::new(|| {
+            let mut arguments = call.arguments.iter();
+            arguments.any(|argument| has_statement(argument))
+        });
         let mut syntax = Vec::new();
         let mut simple: Vec<(usize, &Summary)> = Vec::new();
         let mut is_function = call.known.is_function;
@@ -463,14 +493,14 @@ impl<'l> Run<'_, 'l> {
             let (definition, summary) = &call.known.definitions[at];
             if definition.parameters.is_none() {
                 // `#define a b`
-                let other = self.other_macro(definition, summary);
+                let other = self.other_macro(definition);
                 if summary.shape == Shape::Syntax || other.is_some() {
                     syntax.push(at);
                 } else {
                     is_function = true;
                 }
             } else if summary.shape == Shape::Syntax
-                || has_statements
+                || *has_statements
                 || (self.has_content && is_file_macro && summary.shape == Shape::Type)
                 || self.calls_macro(&call.arguments, summary)
             {
@@ -652,7 +682,7 @@ impl<'l> Run<'_, 'l> {
 /// The name, when it is the whole argument.
 fn lone_name<'p, 'l>(argument: &'p [Piece<'l>]) -> Option<&'p Piece<'l>> {
     match argument {
-        [name] if name.is_word() && !words::is_keyword(&name.text) => Some(name),
+        [name] if name.is_word() && !name.mark.is_keyword() => Some(name),
         _ => None,
     }
 }
@@ -663,7 +693,7 @@ fn is_marked(argument: &[Piece], role: Role) -> bool {
         .iter()
         .rev()
         .nth(1)
-        .is_some_and(|before| before.is_symbol(".") || before.is_symbol("->"));
+        .is_some_and(|before| before.mark == Mark::Access);
     let is_pointed = matches!(argument, [star, name] if star.is_symbol("*") && lone_name(std::slice::from_ref(name)).is_some());
     match role {
         Role::Value => false,
@@ -676,23 +706,23 @@ fn is_marked(argument: &[Piece], role: Role) -> bool {
 
 /// The arguments at the end of an input in reverse order, and the number of tokens they take.
 fn arguments<'t>(input: &[Piece<'t>]) -> Option<(Arguments<'t>, usize)> {
-    if !input.last()?.is_symbol("(") {
+    if !input.last()?.is_open() {
         return None;
     }
     let mut arguments = vec![Vec::new()];
     let mut depth = 0usize;
     for (at, piece) in input.iter().rev().enumerate() {
-        if piece.is_symbol("(") {
+        if piece.is_open() {
             depth += 1;
             if depth == 1 {
                 continue;
             }
-        } else if piece.is_symbol(")") {
+        } else if piece.is_close() {
             depth -= 1;
             if depth == 0 {
                 return Some((arguments, at + 1));
             }
-        } else if piece.is_symbol(",") && depth == 1 {
+        } else if piece.mark == Mark::Comma && depth == 1 {
             arguments.push(Vec::new());
             continue;
         }
@@ -707,9 +737,9 @@ fn arguments<'t>(input: &[Piece<'t>]) -> Option<(Arguments<'t>, usize)> {
 fn has_original(input: &[Piece]) -> bool {
     let mut depth = 0usize;
     for piece in input.iter().rev() {
-        if piece.is_symbol("(") {
+        if piece.is_open() {
             depth += 1;
-        } else if piece.is_symbol(")") {
+        } else if piece.is_close() {
             depth = depth.saturating_sub(1);
         } else if piece.is_original() && depth > 0 {
             return true;
@@ -726,9 +756,9 @@ fn outside_parentheses<'p, 'l>(
 ) -> impl Iterator<Item = &'p Piece<'l>> + use<'p, 'l> {
     let mut depth = 0usize;
     pieces.iter().filter(move |piece| {
-        if piece.is_symbol("(") {
+        if piece.is_open() {
             depth += 1;
-        } else if piece.is_symbol(")") {
+        } else if piece.is_close() {
             depth = depth.saturating_sub(1);
         }
         depth == 0
@@ -752,7 +782,7 @@ fn has_statement(argument: &[Piece]) -> bool {
             b";" if open.last() != Some(&true) => return true,
             _ => {}
         }
-        is_after_round = piece.is_symbol("(");
+        is_after_round = piece.is_open();
     }
     false
 }
@@ -773,6 +803,7 @@ fn number_item<'l>() -> Item<'l> {
 
 fn owned_word<'l>(word: &[u8]) -> Item<'l> {
     Item::Piece(Piece {
+        mark: Mark::of_word(word),
         text: word.to_vec().into(),
         ..Piece::word("")
     })

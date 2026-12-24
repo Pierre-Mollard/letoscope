@@ -1,19 +1,17 @@
 //! What is known at one place of the code. It is copied at each `#if`, so that every side starts
 //! from the same place.
 
-use std::borrow::Cow;
-
 use super::UseKind;
 use crate::code::Shape;
 
 #[derive(Clone)]
-pub(super) struct State<'a> {
+pub(super) struct State {
     /// The group of declarations being read.
     pub region: Option<usize>,
     /// The open brackets. The first one is the declaration itself.
     pub frames: Vec<Frame>,
     /// By increasing depth.
-    pub locals: Vec<Local<'a>>,
+    pub locals: Vec<Local>,
     /// The last token.
     pub previous: Option<usize>,
     /// The last token ends a value: a `*` or a `(` after it doesn't start another one.
@@ -51,11 +49,15 @@ pub(super) enum Tag {
     Defined { kind: UseKind, name: Option<usize> },
 }
 
-#[derive(Clone)]
-pub(super) struct Local<'a> {
-    pub name: Cow<'a, [u8]>,
+/// The number of a local name: see `Walker::local_names`.
+pub(super) type NameId = u32;
+
+/// All of them are copied at each `#if`, so they are kept small.
+#[derive(Clone, Copy)]
+pub(super) struct Local {
+    pub name: NameId,
     /// It disappears when there are fewer open brackets than this.
-    pub depth: usize,
+    pub depth: u32,
     pub is_type: bool,
 }
 
@@ -189,7 +191,7 @@ impl Frame {
     }
 }
 
-impl<'a> State<'a> {
+impl State {
     pub fn new(region: Option<usize>) -> Self {
         Self {
             region,
@@ -247,11 +249,12 @@ impl<'a> State<'a> {
         }
     }
 
-    pub fn local(&self, name: &[u8]) -> Option<&Local<'a>> {
-        self.locals.iter().rev().find(|local| *local.name == *name)
+    pub fn local(&self, name: NameId) -> Option<&Local> {
+        self.locals.iter().rev().find(|local| local.name == name)
     }
 
-    pub fn declare(&mut self, name: Cow<'a, [u8]>, depth: usize) {
+    pub fn declare(&mut self, name: NameId, depth: usize) {
+        let depth = depth as u32;
         // `typedef` is before the parentheses in `typedef int (*a)(int);`.
         let mut around = self.frames.iter().rev();
         let is_type = around
@@ -280,7 +283,11 @@ impl<'a> State<'a> {
     /// Keeps only the first `length` brackets.
     pub fn close_to(&mut self, length: usize) {
         self.frames.truncate(length);
-        while self.locals.last().is_some_and(|local| local.depth > length) {
+        while self
+            .locals
+            .last()
+            .is_some_and(|local| local.depth as usize > length)
+        {
             self.locals.pop();
         }
     }
@@ -318,7 +325,7 @@ impl<'a> State<'a> {
             let is_known = merged.locals[common..length]
                 .iter()
                 .any(|known| known.depth == local.depth && known.name == local.name);
-            if !is_known && local.depth <= merged.frames.len() {
+            if !is_known && local.depth as usize <= merged.frames.len() {
                 merged.locals.push(local);
             }
         }

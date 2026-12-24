@@ -1,36 +1,36 @@
 //! Replaces the macros in a file.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::Read;
 use super::expand::Run;
-use super::lookup::{Local, Lookup};
+use super::local::Local;
+use super::lookup::Lookup;
 use super::shape::Shape;
 use super::text::{Context, Origin, Part, Piece, Text};
-use crate::code::Code;
+use crate::code::{Code, Shape as Bracket};
 use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directive;
+use crate::hash::HashSet;
+use crate::mark::Mark;
 use crate::problem::Problem;
 use crate::token::{Token, TokenKind};
 use crate::uses::UseKind;
 
-const TAGS: &[&str] = &["struct", "union", "enum"];
-
 pub(super) struct Replacer<'l, 's, 'a> {
     code: Code<'s, 'a>,
     directives: &'s [Directive],
-    local: &'l Local,
+    local: &'l Local<'l>,
     lookup: Lookup<'l>,
     /// The offsets of the names that the file declares.
     declared: HashSet<usize>,
     /// The offsets of the macros that have code between braces, outside the functions.
     with_code: HashSet<usize>,
-    /// How each name is used, in the first reading.
-    uses: HashMap<usize, (UseKind, bool)>,
-    /// The parenthesis that closes each open one.
-    closing: HashMap<usize, usize>,
+    /// The offset of each name, how it is used in the first reading, and whether it is local.
+    uses: Vec<(usize, UseKind, bool)>,
+    /// For each token, the parenthesis that closes it. 0 for the tokens that open nothing.
+    closing: Vec<u32>,
     /// The offsets of the macros that become too long.
     too_long: RefCell<HashSet<usize>>,
 }
@@ -46,20 +46,20 @@ pub(super) struct Replaced {
 }
 
 impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
-    pub fn new(first: &Read<'s, 'a>, lookup: Lookup<'l>, local: &'l Local) -> Self {
-        let mut declared = HashSet::new();
-        let mut with_code = HashSet::new();
+    pub fn new(first: &Read<'s, 'a>, lookup: Lookup<'l>, local: &'l Local<'l>) -> Self {
+        let mut declared = HashSet::default();
+        let mut with_code = HashSet::default();
         for declaration in &first.declarations.list {
             let Some(name) = declaration.name else {
                 continue;
             };
             if declaration.kind != DeclarationKind::MacroUse {
                 // `f(int, int);` can also be a macro.
-                if declaration.range.start != name.start {
-                    declared.insert(name.start);
+                if declaration.range.start != name.start() {
+                    declared.insert(name.start());
                 }
             } else if declaration.body.is_some() {
-                with_code.insert(name.start);
+                with_code.insert(name.start());
             }
         }
         let uses = first.uses.list.iter();
@@ -76,7 +76,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
             declared,
             with_code,
             uses: uses
-                .map(|used| (used.name.start, (used.kind, used.is_local)))
+                .map(|used| (used.name.start(), used.kind, used.is_local))
                 .collect(),
             too_long: RefCell::default(),
         }
@@ -89,7 +89,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
     /// Whether a macro has a definition.
     pub fn is_known(&self, name: &Token) -> bool {
         let text = self.code.source.text(name);
-        let moment = self.local.moment(name.start);
+        let moment = self.local.moment(name.start());
         self.lookup.known(&text, Context::File, moment).is_some()
     }
 
@@ -105,9 +105,10 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         let mut previous = None;
         while index < code.tokens.len() {
             let token = &code.tokens[index];
-            if let Some(directive) = directives.next_if(|directive| directive.start <= token.start)
+            if let Some(directive) =
+                directives.next_if(|directive| directive.start <= token.start())
             {
-                while index < code.tokens.len() && code.tokens[index].start < directive.end {
+                while index < code.tokens.len() && code.tokens[index].start() < directive.end {
                     index += 1;
                 }
                 continue;
@@ -116,7 +117,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
                 index += 1;
                 continue;
             }
-            let is_candidate = token.kind == TokenKind::Word && !refused.contains(&token.start);
+            let is_candidate = token.kind == TokenKind::Word && !refused.contains(&token.start());
             let last = is_candidate
                 .then(|| self.one(previous, index, &mut replaced, &mut left))
                 .flatten()
@@ -140,15 +141,17 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         left: &mut usize,
     ) -> Option<usize> {
         let code = self.code;
-        let start = code.tokens[index].start;
-        let used = self.uses.get(&start);
-        let is_tag = previous.is_some_and(|previous| code.is_in(previous, TAGS));
-        if code.is_keyword(index)
-            || previous.is_some_and(|previous| code.is_in(previous, &[".", "->"]))
+        let start = code.tokens[index].start();
+        let after = self.uses.partition_point(|used| used.0 <= start);
+        let used = after.checked_sub(1).map(|at| self.uses[at]);
+        let used = used.filter(|used| used.0 == start);
+        let is_tag = previous.is_some_and(|previous| code.mark(previous) == Mark::Tag);
+        if code.mark(index).is_keyword()
+            || previous.is_some_and(|previous| code.mark(previous) == Mark::Access)
             // `int f(int a) { }`, when `f` is also a macro in another configuration.
             || (self.declared.contains(&start) && !code.is_upper(index) && !is_tag)
             // A local variable.
-            || used.is_some_and(|&(_, is_local)| is_local)
+            || used.is_some_and(|(_, _, is_local)| is_local)
         {
             return None;
         }
@@ -173,7 +176,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
             let next = code.significant(index + 1..code.tokens.len()).next();
             let is_before = |next| code.is_word(next) || code.is(next, "*");
             let can_be_attribute = match used {
-                Some((UseKind::Macro | UseKind::Type, _)) => true,
+                Some((_, UseKind::Macro | UseKind::Type, _)) => true,
                 // `struct __packed a`
                 _ if is_tag => next.is_some_and(|next| code.is_word(next)),
                 // `(__stdcall *f)(int)`: nothing can't be a value.
@@ -208,7 +211,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         replaced
             .text
             .same(&code.source.bytes()[*left..start], *left);
-        let range = start..code.tokens[last].end;
+        let range = start..code.tokens[last].end();
         *left = range.end;
         let call = replaced.calls.len();
         replaced.calls.push(range);
@@ -216,7 +219,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         let names = names.into_iter();
         replaced
             .names
-            .extend(names.map(|(name, kind)| (code.tokens[name].start, kind)));
+            .extend(names.map(|(name, kind)| (code.tokens[name].start(), kind)));
         Some(last)
     }
 
@@ -224,8 +227,9 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         let code = self.code;
         let pieces = code.significant(range).map(|index| Piece {
             kind: code.tokens[index].kind,
+            mark: code.mark(index),
             text: code.text(index),
-            origin: Origin::Original(index),
+            origin: Origin::Original(index as u32),
             context: Context::File,
             hidden: 0,
         });
@@ -236,17 +240,18 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
     /// no arguments, or a directive inside them.
     fn call_end(&self, name: usize) -> Option<usize> {
         let mut after = self.code.significant(name + 1..self.code.tokens.len());
-        self.closing.get(&after.next()?).copied()
+        let close = self.closing[after.next()?] as usize;
+        (close > 0).then_some(close)
     }
 }
 
 /// The index of the parenthesis that closes each open one, when no directive is between them.
-fn closing(code: Code, directives: &[Directive]) -> HashMap<usize, usize> {
-    let mut closing = HashMap::new();
+fn closing(code: Code, directives: &[Directive]) -> Vec<u32> {
+    let mut closing = vec![0; code.tokens.len()];
     let mut open = Vec::new();
     let mut directives = directives.iter().peekable();
     for index in code.significant(0..code.tokens.len()) {
-        let start = code.tokens[index].start;
+        let start = code.tokens[index].start();
         while directives
             .next_if(|directive| directive.end <= start)
             .is_some()
@@ -256,12 +261,12 @@ fn closing(code: Code, directives: &[Directive]) -> HashMap<usize, usize> {
         if directives.peek().is_some_and(|next| next.start <= start) {
             continue;
         }
-        if code.is(index, "(") {
+        if code.mark(index) == Mark::Open(Bracket::Round) {
             open.push(index);
-        } else if code.is(index, ")")
+        } else if code.mark(index) == Mark::Close(Bracket::Round)
             && let Some(start) = open.pop()
         {
-            closing.insert(start, index);
+            closing[start] = index as u32;
         }
     }
     closing

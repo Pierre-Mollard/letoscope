@@ -21,7 +21,7 @@ pub fn tokens(source: &Source, file: &CFile) -> String {
 }
 
 pub fn token(source: &Source, token: &Token) -> String {
-    let position = source.position(token.start);
+    let position = source.position(token.start());
     let place = format!("{}:{}", position.line, position.column);
     let kind = format!("{:?}", token.kind);
     let text = text(source, token).replace('\n', "\\n");
@@ -130,7 +130,7 @@ fn name(source: &Source, declaration: &Declaration) -> String {
 }
 
 fn add_use(out: &mut String, source: &Source, directives: &Directives, used: &Use) {
-    let line = source.position(used.name.start).line;
+    let line = source.position(used.name.start()).line;
     let name = match &used.full_name {
         Some(name) => name.to_string(),
         None => text(source, &used.name),
@@ -139,7 +139,7 @@ fn add_use(out: &mut String, source: &Source, directives: &Directives, used: &Us
     if let Some(field) = &used.field {
         let _ = write!(out, "   stored in .{}", text(source, field));
     }
-    let condition = directives.condition_at(used.name.start);
+    let condition = directives.condition_at(used.name.start());
     if condition != Condition::Always {
         let _ = write!(out, "   when {condition}");
     }

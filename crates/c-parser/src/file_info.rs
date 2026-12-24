@@ -195,7 +195,10 @@ impl Reader<'_, '_> {
         // The line of the current token.
         let mut at = 0;
         for token in self.code.tokens {
-            while starts.get(at + 1).is_some_and(|&next| next <= token.start) {
+            while starts
+                .get(at + 1)
+                .is_some_and(|&next| next <= token.start())
+            {
                 at += 1;
             }
             let kind = match token.kind {
@@ -203,21 +206,21 @@ impl Reader<'_, '_> {
                 TokenKind::LineComment | TokenKind::BlockComment => Line::Comment,
                 _ => {
                     while skipped
-                        .next_if(|part| part.range.end <= token.start)
+                        .next_if(|part| part.range.end <= token.start())
                         .is_some()
                     {}
                     while directives
-                        .next_if(|directive| directive.end <= token.start)
+                        .next_if(|directive| directive.end <= token.start())
                         .is_some()
                     {}
                     // A directive inside a skipped declaration was still understood.
                     let is_valid_directive = directives.peek().is_some_and(|directive| {
-                        directive.start <= token.start
+                        directive.start <= token.start()
                             && !matches!(directive.kind, DirectiveKind::Invalid)
                     });
                     let is_skipped = skipped
                         .peek()
-                        .is_some_and(|part| part.range.start <= token.start);
+                        .is_some_and(|part| part.range.start <= token.start());
                     if is_skipped && !is_valid_directive {
                         Line::Skipped
                     } else {
@@ -226,7 +229,7 @@ impl Reader<'_, '_> {
                 }
             };
             let mut line = at;
-            while starts.get(line).is_some_and(|&start| start < token.end) {
+            while starts.get(line).is_some_and(|&start| start < token.end()) {
                 if lines[line] < kind {
                     lines[line] = kind;
                 }
@@ -255,14 +258,14 @@ impl Reader<'_, '_> {
         let mut directive_since_comment = false;
         for token in self.code.tokens {
             while directives
-                .next_if(|directive| directive.end <= token.start)
+                .next_if(|directive| directive.end <= token.start())
                 .is_some()
             {}
             if let Some(directive) = directives.peek()
-                && directive.start <= token.start
+                && directive.start <= token.start()
                 && (token.kind.is_significant() || token.kind == TokenKind::Newline)
             {
-                if token.start == directive.start {
+                if token.start() == directive.start {
                     only_guard_before &= self.belongs_to_guard(directive);
                     last_is_line_comment = false;
                     directive_since_comment = true;

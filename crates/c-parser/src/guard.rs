@@ -90,7 +90,7 @@ impl GuardSearch {
         let content = &found.branch(branch).content;
         let is_define = |index: usize| {
             let range = define.as_ref().map(|(_, range)| range);
-            range.is_some_and(|range| range.contains(&code.tokens[index].start))
+            range.is_some_and(|range| range.contains(&code.tokens[index].start()))
         };
         let protects_something = code
             .significant(code.index_at(content.start)..code.index_at(content.end))

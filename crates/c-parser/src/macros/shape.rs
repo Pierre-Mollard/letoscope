@@ -1,9 +1,9 @@
 //! What a macro becomes: a value, a type, or something that changes how the code around it is
 //! read.
 
-use super::text::{Item, Piece};
+use super::text::Item;
 use crate::code;
-use crate::declaration::words;
+use crate::mark::Mark;
 use crate::token::TokenKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +115,7 @@ fn units<'i>(items: &'i [Item]) -> Option<Vec<Unit<'i>>> {
     for item in items {
         let unit = match item {
             Item::Piece(piece) => {
-                if let Some(shape) = opened(piece) {
+                if let Mark::Open(shape) = piece.mark {
                     open.push(Group {
                         shape,
                         is_empty: true,
@@ -123,7 +123,7 @@ fn units<'i>(items: &'i [Item]) -> Option<Vec<Unit<'i>>> {
                     });
                     continue;
                 }
-                if let Some(shape) = closed(piece) {
+                if let Mark::Close(shape) = piece.mark {
                     let group = open.pop().filter(|group| group.shape == shape)?;
                     Some(Unit::Group(group))
                 } else {
@@ -165,38 +165,15 @@ fn units<'i>(items: &'i [Item]) -> Option<Vec<Unit<'i>>> {
     open.is_empty().then_some(units)
 }
 
-fn opened(piece: &Piece) -> Option<code::Shape> {
-    if piece.kind != TokenKind::Symbol {
-        return None;
-    }
-    match &*piece.text {
-        b"(" => Some(code::Shape::Round),
-        b"[" | b"<:" => Some(code::Shape::Square),
-        b"{" | b"<%" => Some(code::Shape::Curly),
-        _ => None,
-    }
-}
-
-fn closed(piece: &Piece) -> Option<code::Shape> {
-    if piece.kind != TokenKind::Symbol {
-        return None;
-    }
-    match &*piece.text {
-        b")" => Some(code::Shape::Round),
-        b"]" | b":>" => Some(code::Shape::Square),
-        b"}" | b"%>" => Some(code::Shape::Curly),
-        _ => None,
-    }
-}
-
 fn without_attributes<'i>(units: &[Unit<'i>]) -> Vec<Unit<'i>> {
     let mut kept = Vec::with_capacity(units.len());
     let mut units = units.iter().copied().peekable();
     while let Some(unit) = units.next() {
         match unit {
-            Unit::Word(word) if is_in(word, words::LONE_ATTRIBUTES) => {}
+            Unit::Word(word) if Mark::of_word(word) == Mark::LoneAttribute => {}
             Unit::Word(word)
-                if is_in(word, words::ATTRIBUTES) && !is_in(word, &["asm", "__asm__", "__asm"]) =>
+                if Mark::of_word(word).is_attribute()
+                    && !is_in(word, &["asm", "__asm__", "__asm"]) =>
             {
                 units.next_if(|next| matches!(next, Unit::Group(_)));
             }
@@ -212,15 +189,15 @@ fn is_type(units: &[Unit]) -> bool {
     let mut units = units.iter().peekable();
     while let Some(unit) = units.next() {
         match unit {
-            Unit::Word(word) if is_in(word, words::QUALIFIERS) => {}
-            Unit::Word(word) if is_in(word, words::TYPES) => has_type = true,
-            Unit::Word(word) if is_in(word, words::TYPEOF) => {
+            Unit::Word(word) if Mark::of_word(word) == Mark::Qualifier => {}
+            Unit::Word(word) if Mark::of_word(word) == Mark::Type => has_type = true,
+            Unit::Word(word) if Mark::of_word(word) == Mark::TypeOf => {
                 if !matches!(units.next(), Some(Unit::Group(_))) {
                     return false;
                 }
                 has_type = true;
             }
-            Unit::Word(word) if is_in(word, words::TAGGED) => {
+            Unit::Word(word) if Mark::of_word(word) == Mark::Tag => {
                 if !matches!(units.next(), Some(Unit::Word(_))) {
                     return false;
                 }
@@ -239,7 +216,7 @@ fn is_expression(units: &[Unit]) -> bool {
     let mut has_value = false;
     for (at, unit) in units.iter().enumerate() {
         has_value = match unit {
-            Unit::Word(word) if words::is_type_or_statement(word) => return false,
+            Unit::Word(word) if Mark::of_word(word).is_type_or_statement() => return false,
             Unit::Word(b"sizeof") if !has_value => false,
             Unit::Word(_) | Unit::Literal | Unit::String if !has_value => true,
             // `(foo_t)a`
@@ -280,7 +257,7 @@ fn is_text(units: &[Unit]) -> bool {
     let is_first_text = parts.next().is_some_and(|first| {
         first.iter().any(|unit| matches!(unit, Unit::String))
             && first.iter().all(|unit| match unit {
-                Unit::Word(word) => !words::is_type_or_statement(word),
+                Unit::Word(word) => !Mark::of_word(word).is_type_or_statement(),
                 Unit::String => true,
                 Unit::Group(group) => group.shape == code::Shape::Round,
                 _ => false,

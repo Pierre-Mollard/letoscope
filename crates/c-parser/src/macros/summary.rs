@@ -4,17 +4,18 @@
 
 use std::borrow::Cow;
 
-use super::definition::{Definition, Part};
-use super::expand::Run;
+use super::definition::Definition;
+use super::expand::{Names, Run};
 use super::lookup::Lookup;
 use super::shape::{STATEMENTS, Shape, is_in, shape};
 use super::text::{Item, Origin, Piece, Text};
 use crate::code::Code;
-use crate::declaration::{Declarations, words};
 use crate::directive::Directives;
+use crate::file::read_code;
+use crate::mark::Mark;
 use crate::source::Source;
 use crate::token::TokenKind;
-use crate::uses::{UseKind, Uses};
+use crate::uses::UseKind;
 
 /// What a macro does with a name given as an argument. When it does several things, the last one
 /// of this list says the most.
@@ -46,38 +47,36 @@ pub(super) struct Summary {
     is_variadic: bool,
     /// The words such as `static`, for an attribute.
     pub storage: Vec<Box<[u8]>>,
-    /// `b` in `#define a b`.
-    pub other_name: Option<Box<[u8]>>,
 }
 
 impl Summary {
     pub fn of<'l>(definition: &'l Definition, lookup: &Lookup<'l>, moment: usize) -> Self {
         let count = definition.parameters.unwrap_or(0);
-        let other_name = match &definition.body[..] {
-            [Part::Token(TokenKind::Word, name)] => Some(name.clone()),
-            _ => None,
-        };
         let mut summary = Self {
             shape: Shape::Syntax,
             roles: Vec::new(),
             is_variadic: definition.is_variadic,
             storage: Vec::new(),
-            other_name,
         };
         if definition.pastes_parameter() {
             return summary;
         }
         let argument = |number: usize| Piece {
             kind: TokenKind::Word,
+            mark: Mark::None,
             text: Cow::Owned(format!("c_parser_argument_{number}").into_bytes()),
-            origin: Origin::Original(number),
+            origin: Origin::Original(number as u32),
             context: definition.context,
             hidden: 0,
         };
         let arguments = (0..count).map(|number| vec![argument(number)]).collect();
         let rest = definition.is_variadic.then(|| count - 1);
         let run = Run::new(lookup, moment, rest);
-        let Ok(items) = run.pieces(run.substitute(definition, &arguments, 0), 0, 0) else {
+        let Ok(items) = run.pieces(
+            run.substitute(definition, &arguments, &Names::default(), 0),
+            0,
+            0,
+        ) else {
             // It is too long to say something: read as it is written.
             summary.shape = Shape::Value;
             summary.roles = vec![Role::Value; count];
@@ -89,9 +88,7 @@ impl Summary {
         summary.shape = shape(&items);
         if summary.shape == Shape::Attribute {
             let storage = items.iter().filter_map(|item| match item {
-                Item::Piece(piece) if is_in(&piece.text, words::STORAGE) => {
-                    Some((*piece.text).into())
-                }
+                Item::Piece(piece) if piece.mark == Mark::Storage => Some((*piece.text).into()),
                 _ => None,
             });
             summary.storage = storage.collect();
@@ -135,8 +132,7 @@ fn roles(items: &[Item], shape: Shape, count: usize) -> Vec<Role> {
     let source = Source::new(&text.bytes);
     let tokens = source.tokens();
     let directives = Directives::read(&source, &tokens);
-    let declarations = Declarations::read(&source, &tokens, &directives);
-    let uses = Uses::read(&source, &tokens, &directives, &declarations);
+    let (_, uses) = read_code(&source, &tokens, &directives);
     let code = Code {
         source: &source,
         tokens: &tokens,
@@ -145,11 +141,12 @@ fn roles(items: &[Item], shape: Shape, count: usize) -> Vec<Role> {
     let mut roles = vec![Role::Nothing; count];
     let mut add = |offset: usize, role: Role| {
         if let Some(Origin::Original(number)) = text.origin_at(offset) {
-            roles[number] = roles[number].max(role);
+            let known = &mut roles[number as usize];
+            *known = (*known).max(role);
         }
     };
     for used in &uses.list {
-        let start = used.name.start;
+        let start = used.name.start();
         let role = match used.kind {
             UseKind::ValueOrType if is_value_in_parentheses(code, code.index_at(start)) => {
                 Role::Value
@@ -167,7 +164,7 @@ fn roles(items: &[Item], shape: Shape, count: usize) -> Vec<Role> {
         add(start, role);
     }
     for field in fields(code) {
-        add(tokens[field].start, Role::Field);
+        add(tokens[field].start(), Role::Field);
     }
     roles
 }

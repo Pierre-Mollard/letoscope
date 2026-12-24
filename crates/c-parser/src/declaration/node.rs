@@ -1,4 +1,5 @@
 use crate::code::{Bracket, Code, Shape};
+use crate::mark::Mark;
 
 /// Nobody nests more parentheses than this: beyond, the file is not C.
 const MAX_DEPTH: usize = 200;
@@ -112,12 +113,15 @@ impl Code<'_, '_> {
         matches!(node, Node::Other(index) if self.is(*index, symbol))
     }
 
-    pub(super) fn node_is_word_in(&self, node: &Node, words: &[&str]) -> bool {
-        matches!(node, Node::Word(index) if self.is_in(*index, words))
+    pub(super) fn node_mark(&self, node: &Node) -> Mark {
+        match node {
+            Node::Word(index) => self.mark(*index),
+            _ => Mark::None,
+        }
     }
 
     /// `*`, or `^` for the blocks of Apple.
     pub(super) fn node_is_star(&self, node: &Node) -> bool {
-        self.node_is(node, "*") || self.node_is(node, "^")
+        matches!(node, Node::Other(index) if self.mark(*index) == Mark::Star)
     }
 }

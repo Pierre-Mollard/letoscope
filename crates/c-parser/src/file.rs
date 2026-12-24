@@ -1,10 +1,25 @@
+use crate::code::Code;
 use crate::declaration::Declarations;
+use crate::declaration::flow::Flow;
 use crate::directive::Directives;
 use crate::file_info::FileInfo;
 use crate::macros::{self, Macros};
 use crate::source::Source;
 use crate::token::Token;
 use crate::uses::Uses;
+
+/// The declarations and the uses together: both follow the same paths.
+pub(crate) fn read_code(
+    source: &Source,
+    tokens: &[Token],
+    directives: &Directives,
+) -> (Declarations, Uses) {
+    let code = Code { source, tokens };
+    let flow = Flow::new(code, directives);
+    let declarations = Declarations::read_flow(code, directives, &flow);
+    let uses = Uses::read_flow(code, &flow, &declarations);
+    (declarations, uses)
+}
 
 /// Everything the parser knows about one file.
 #[derive(Debug)]
@@ -27,8 +42,7 @@ impl CFile {
     pub fn read_with(source: &Source, path: &str, macros: &Macros) -> Self {
         let tokens = source.tokens();
         let directives = Directives::read(source, &tokens);
-        let declarations = Declarations::read(source, &tokens, &directives);
-        let uses = Uses::read(source, &tokens, &directives, &declarations);
+        let (declarations, uses) = read_code(source, &tokens, &directives);
         let first = macros::Read {
             source,
             tokens: &tokens,

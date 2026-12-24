@@ -9,7 +9,7 @@ fn condition_of_x(code: &str) -> String {
         .find(|token| *source.text(token) == *b"x")
         .expect("no x");
     Directives::read(&source, &tokens)
-        .condition_at(x.start)
+        .condition_at(x.start())
         .to_string()
 }
 

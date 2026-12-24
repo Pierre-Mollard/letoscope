@@ -40,7 +40,8 @@ assert_eq!(&*source.text(&close.name.unwrap()), b"close");
 Each step uses the result of the previous ones:
 
 1. **Tokens** (`token.rs`): cuts the text into words, symbols, spaces and comments. Nothing is
-   lost: put back together, the tokens give the original file.
+   lost: put back together, the tokens give the original file. Each token also keeps its `Mark`
+   (`mark.rs`): what a keyword or a bracket is. The next steps don't compare its text again.
 2. **Directives** (`directive.rs`, `guard.rs`): reads the lines that start with `#`, and gives
    each part of the file the `Condition` that must be true for it to be compiled.
 3. **Declarations** (`declaration/`): finds the functions, types and global variables.
@@ -68,7 +69,8 @@ something, it is read a second time without them.
   or that make names with `##`. The others stay, with their arguments marked with their role.
 - **Which definition** (`lookup.rs`, `headers.rs`): the one of the file at this place, then those of
   the headers it includes, and when there are none, all those of the project. When there are
-  several, all of them are read, as the sides of an `#if`.
+  several, all of them are read, as the sides of an `#if`. Most files of a big project see the
+  same thousands of headers: `headers.rs` finds this common part once, not again for each file.
 - **Back to the file** (`restore.rs`): everything found gets back its place in the original file.
 - When the code can't be read with a definition, the macro is left as it is written, and reported.
 
@@ -101,8 +103,18 @@ unknown.
 The part is skipped, reported as a `Problem`, and the reading continues at the next declaration.
 The coverage is the share of the lines of code without any skipped part.
 
+## Speed
+
+The parser uses one core and starts no thread. A program that reads a project can use all the
+cores: read the headers in several `Macros` and put them together with `join`, then share the
+result between threads that each read their own files.
+
+What is found about the headers is kept in `Macros`, so the first files take longer than the next
+ones.
+
 ## Known limits
 
+- A file of more than 2 GB is refused, with a panic.
 - `NAME(int, int);` looks exactly like a function: without the definition of `NAME`, it is read as
   one.
 - All the definitions of a macro are read, whatever the `#if` around them: in Linux, a system call

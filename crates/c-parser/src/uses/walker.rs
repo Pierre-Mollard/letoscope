@@ -3,9 +3,8 @@
 //! Each token is read once. At an `#if`, every side starts from the same state, then the reading
 //! continues with the state of the first one.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::LazyLock;
 
 use super::state::*;
 use super::{Use, UseKind, Uses};
@@ -13,23 +12,24 @@ use crate::code::{Bracket, Code, Shape};
 use crate::declaration::flow::{Flow, Place, Side, Step};
 use crate::declaration::words;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
-use crate::directive::Directives;
+use crate::hash::{HashMap, HashSet};
+use crate::mark::Mark;
 use crate::problem::{Problem, ProblemKind};
 use crate::token::TokenKind;
 
-pub(super) fn read(code: Code, directives: &Directives, declarations: &Declarations) -> Uses {
-    let flow = Flow::new(code, directives);
+pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations) -> Uses {
     let mut walker = Walker {
         code,
-        flow: &flow,
+        flow,
         regions: regions(declarations),
-        names: HashMap::new(),
-        bodies: HashSet::new(),
-        typedefs: HashSet::new(),
-        functions: HashSet::new(),
-        variables: HashSet::new(),
-        lone_arguments: HashSet::new(),
-        possible_types: HashSet::new(),
+        names: HashMap::default(),
+        bodies: HashSet::default(),
+        typedefs: HashSet::default(),
+        functions: HashSet::default(),
+        variables: HashSet::default(),
+        local_names: HashMap::default(),
+        lone_arguments: HashSet::default(),
+        possible_types: HashSet::default(),
         found: Uses::default(),
     };
     for declaration in &declarations.list {
@@ -41,20 +41,20 @@ pub(super) fn read(code: Code, directives: &Directives, declarations: &Declarati
         let Some(name) = declaration.name else {
             continue;
         };
-        let text = code.source.text(&name).into_owned();
+        let text = code.source.text(&name);
         match declaration.kind {
             DeclarationKind::Typedef => _ = walker.typedefs.insert(text),
             DeclarationKind::Function => _ = walker.functions.insert(text),
             DeclarationKind::Variable => _ = walker.variables.insert(text),
             _ => {}
         }
-        walker.names.insert(name.start, declaration.kind);
+        walker.names.insert(name.start(), declaration.kind);
     }
     // `foo_t f;` can declare a function: the definition says it.
     let functions = &walker.functions;
     walker.variables.retain(|name| !functions.contains(name));
     walker.read();
-    walker.found.list.sort_by_key(|used| used.name.start);
+    walker.found.list.sort_by_key(|used| used.name.start());
     walker.settle_unclear();
     walker.found
 }
@@ -96,9 +96,11 @@ pub(super) struct Walker<'s, 'a> {
     names: HashMap<usize, DeclarationKind>,
     /// The offset of the brace that opens the code of each function.
     bodies: HashSet<usize>,
-    pub typedefs: HashSet<Vec<u8>>,
-    pub functions: HashSet<Vec<u8>>,
-    variables: HashSet<Vec<u8>>,
+    pub typedefs: HashSet<Cow<'a, [u8]>>,
+    pub functions: HashSet<Cow<'a, [u8]>>,
+    variables: HashSet<Cow<'a, [u8]>>,
+    /// The number of each name that is local somewhere: they are compared all the time.
+    local_names: HashMap<Cow<'a, [u8]>, NameId>,
     /// The offsets of the names that are a whole argument: a macro can expect a type there.
     lone_arguments: HashSet<usize>,
     /// The offsets of the names between parentheses that look like a macro, but can be a type.
@@ -137,64 +139,47 @@ const COMPILER_QUESTIONS: &[&str] = &[
 
 const ASSEMBLY: &[&str] = &["asm", "__asm__", "__asm", "asm_inline"];
 
-static WORDS: LazyLock<HashMap<&[u8], Word>> = LazyLock::new(|| {
-    let size_of = &[
-        "sizeof",
-        "_Alignof",
-        "alignof",
-        "__alignof__",
-        "__alignof",
-        "_Alignas",
-        "alignas",
-    ];
-    let values = &[
-        "__func__",
-        "__FUNCTION__",
-        "__PRETTY_FUNCTION__",
-        "__VA_ARGS__",
-        "_Generic",
-        "__label__",
-    ];
-    let lists: [(&[&'static str], Word); 12] = [
-        (words::TYPES, Word::Type),
-        (words::TAGGED, Word::Tag),
-        (words::TYPEOF, Word::TypeOf),
-        (words::STORAGE, Word::Storage),
-        (words::QUALIFIERS, Word::Qualifier),
-        (words::ATTRIBUTES, Word::Attribute),
-        (words::LONE_ATTRIBUTES, Word::LoneAttribute),
-        (words::ASSERTS, Word::Assert),
-        (words::STATEMENTS, Word::Statement),
-        (size_of, Word::SizeOf),
-        (values, Word::Value),
-        // Linux defines it, for `asm __inline`.
-        (&["asm_inline"], Word::Attribute),
-    ];
-    let pairs = lists
-        .into_iter()
-        .flat_map(|(list, word)| list.iter().map(move |text| (text.as_bytes(), word)));
-    pairs.collect()
-});
-
 /// An `#if` whose sides are being read.
-struct OpenIf<'s, 'a> {
+struct OpenIf<'s> {
     sides: &'s [Side],
     /// The next side to read.
     next: usize,
     after: Place,
-    before: State<'a>,
-    merged: Option<State<'a>>,
+    before: State,
+    merged: Option<State>,
 }
 
 impl<'s, 'a> Walker<'s, 'a> {
     pub fn word(&self, index: usize) -> Word {
-        let text = self.code.text(index);
-        WORDS.get(&*text).copied().unwrap_or(Word::Name)
+        match self.code.mark(index) {
+            Mark::Type => Word::Type,
+            Mark::Tag => Word::Tag,
+            Mark::TypeOf => Word::TypeOf,
+            Mark::Storage => Word::Storage,
+            Mark::Qualifier => Word::Qualifier,
+            Mark::Attribute | Mark::AsmInline => Word::Attribute,
+            Mark::LoneAttribute => Word::LoneAttribute,
+            Mark::Assert => Word::Assert,
+            Mark::Statement => Word::Statement,
+            Mark::SizeOf | Mark::AlignOf | Mark::AlignAs => Word::SizeOf,
+            Mark::Value => Word::Value,
+            _ => Word::Name,
+        }
     }
 
     /// What the word declares, when it is the name of a declaration outside the functions.
     pub fn declared(&self, index: usize) -> Option<DeclarationKind> {
-        self.names.get(&self.code.tokens[index].start).copied()
+        self.names.get(&self.code.tokens[index].start()).copied()
+    }
+
+    pub fn local<'l>(&self, state: &'l State, name: &[u8]) -> Option<&'l Local> {
+        state.local(*self.local_names.get(name)?)
+    }
+
+    fn declare_local(&mut self, state: &mut State, name: Cow<'a, [u8]>, depth: usize) {
+        let next = self.local_names.len() as NameId;
+        let name = *self.local_names.entry(name).or_insert(next);
+        state.declare(name, depth);
     }
 
     fn region_has_code(&self, state: &State) -> bool {
@@ -205,15 +190,15 @@ impl<'s, 'a> Walker<'s, 'a> {
 
     fn read(&mut self) {
         let flow = self.flow;
-        let mut open: Vec<OpenIf<'s, 'a>> = Vec::new();
+        let mut open: Vec<OpenIf<'s>> = Vec::new();
         let mut state = State::new(None);
         let mut place = Place::START;
         loop {
             match flow.step(place) {
                 Some(Step::Token(index)) => {
-                    self.enter_region(&mut state, *index);
-                    if self.is_read(&state, *index) {
-                        self.token(&mut state, place, *index);
+                    self.enter_region(&mut state, index);
+                    if self.is_read(&state, index) {
+                        self.token(&mut state, place, index);
                     }
                     place = place.after();
                 }
@@ -264,13 +249,13 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.frames.len() == 1
             && state
                 .previous
-                .is_some_and(|previous| self.code.is(previous, ";"))
+                .is_some_and(|previous| self.code.mark(previous) == Mark::Semicolon)
     }
 
     /// Starts again from nothing in each group of declarations: a mistake in one of them doesn't
     /// change how the next ones are read.
-    fn enter_region(&self, state: &mut State<'a>, index: usize) {
-        let start = self.code.tokens[index].start;
+    fn enter_region(&self, state: &mut State, index: usize) {
+        let start = self.code.tokens[index].start();
         if state
             .region
             .is_some_and(|region| self.regions[region].range.contains(&start))
@@ -288,11 +273,11 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
     }
 
-    fn token(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn token(&mut self, state: &mut State, place: Place, index: usize) {
         let code = self.code;
         let after_field_access = state
             .previous
-            .is_some_and(|previous| code.is_in(previous, &[".", "->"]));
+            .is_some_and(|previous| code.mark(previous) == Mark::Access);
         if let Kind::Ignored(_) = state.kind() {
             match code.bracket(index) {
                 Some(Bracket::Open(Shape::Round)) if self.is_attribute_with_values(state) => {
@@ -370,7 +355,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         });
     }
 
-    fn open_round(&mut self, state: &mut State<'a>, place: Place) {
+    fn open_round(&mut self, state: &mut State, place: Place) {
         if state.expected == Expected::Parentheses(Kind::Ignored(Shape::Round)) {
             state.expected = Expected::Nothing;
             return state.open_attribute();
@@ -408,7 +393,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                     let inside = self.parentheses(state, place);
                     state.decided = inside.decided;
                     if let Some(name) = inside.can_be_type {
-                        self.possible_types.insert(self.code.tokens[name].start);
+                        self.possible_types.insert(self.code.tokens[name].start());
                     }
                     inside.kind
                 }
@@ -435,7 +420,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.after_value = false;
     }
 
-    fn open_curly(&mut self, state: &mut State<'a>, index: usize, after_cast: bool) {
+    fn open_curly(&mut self, state: &mut State, index: usize, after_cast: bool) {
         let tag = state.tag.take();
         let kind = if let Some(Tag::Defined { kind, .. }) = tag {
             if kind == UseKind::Enum {
@@ -443,7 +428,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             } else {
                 Kind::Fields
             }
-        } else if self.bodies.contains(&self.code.tokens[index].start) {
+        } else if self.bodies.contains(&self.code.tokens[index].start()) {
             Kind::Block
         } else if after_cast {
             Kind::Values
@@ -458,7 +443,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.after_value = false;
     }
 
-    fn close(&mut self, state: &mut State<'a>, index: usize, shape: Shape) {
+    fn close(&mut self, state: &mut State, index: usize, shape: Shape) {
         let matching = state
             .frames
             .iter()
@@ -466,7 +451,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         let is_last = matching.is_some_and(|at| at + 1 == state.frames.len());
         if !is_last {
             self.found.problems.push(Problem {
-                offset: self.code.tokens[index].start,
+                offset: self.code.tokens[index].start(),
                 kind: ProblemKind::UnexpectedClosing,
                 skipped: None,
             });
@@ -481,7 +466,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             let around = before.take_while(|frame| frame.kind == Kind::Declarator);
             let depth = at - around.count();
             for local in &mut state.locals {
-                local.depth = local.depth.min(depth);
+                local.depth = local.depth.min(depth as u32);
             }
         }
         state.close_to(at);
@@ -522,7 +507,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
     }
 
-    fn symbol(&mut self, state: &mut State<'a>, index: usize, last_field: Option<usize>) {
+    fn symbol(&mut self, state: &mut State, index: usize, last_field: Option<usize>) {
         use Mode::*;
         let text = self.code.text(index);
         let was_after_name = std::mem::take(&mut state.after_declared_name);
@@ -604,7 +589,7 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     /// A name after `.` or `->`.
-    fn field(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn field(&mut self, state: &mut State, place: Place, index: usize) {
         if self.is_called_later(state, place) {
             self.found(state, index, UseKind::FieldCall);
         }
@@ -612,7 +597,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.after_value = true;
     }
 
-    fn any_word(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn any_word(&mut self, state: &mut State, place: Place, index: usize) {
         use Mode::*;
         let is_start = matches!(state.mode(), Start | BeforeType);
         match self.word(index) {
@@ -693,7 +678,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
     }
 
-    fn statement(&mut self, state: &mut State<'a>, index: usize) {
+    fn statement(&mut self, state: &mut State, index: usize) {
         let text = self.code.text(index);
         // `asm goto (...)`
         if state.expected == Expected::Parentheses(Kind::Assembly) {
@@ -712,7 +697,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
     }
 
-    fn name(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn name(&mut self, state: &mut State, place: Place, index: usize) {
         use Mode::*;
         if state.expected == Expected::Label {
             state.expected = Expected::Nothing;
@@ -724,7 +709,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 // `struct a;`, or a type of the function.
                 Tag::Used(kind)
                     if self.declared(index).is_some()
-                        || state.local(&self.tag_name(kind, index)).is_some() =>
+                        || self.local(state, &self.tag_name(kind, index)).is_some() =>
                 {
                     state.tag = None;
                 }
@@ -739,7 +724,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 Tag::Defined { kind, name } if name == Some(index) => {
                     let mut around = state.frames.iter();
                     if let Some(block) = around.rposition(|frame| frame.kind == Kind::Block) {
-                        state.declare(self.tag_name(kind, index).into(), block + 1);
+                        self.declare_local(state, self.tag_name(kind, index).into(), block + 1);
                     }
                 }
                 // `enum a : foo_t {`
@@ -758,7 +743,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 .is_some_and(|previous| self.is_whole_call(previous))
             && !self.code.is_reserved(index)
             && self.next_is(place, &[";"])
-            && state.local(&self.code.text(index)).is_none();
+            && self.local(state, &self.code.text(index)).is_none();
         if is_after_type {
             state.set_mode(BeforeName);
         }
@@ -806,7 +791,7 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     /// Decides what starts with this name. It stays at the start when nothing is left to do.
-    fn start(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn start(&mut self, state: &mut State, place: Place, index: usize) {
         use Mode::*;
         let is_alone = self.next_is(place, &[",", ")"]);
         let is_before_colon = self.next_is(place, &[":"]);
@@ -816,10 +801,10 @@ impl<'s, 'a> Walker<'s, 'a> {
             Kind::Block if is_before_colon => return,
             Kind::Block | Kind::ForHead => {
                 if self.starts_declaration(state, place, index) {
-                    let name = self.code.text(index);
+                    let name = self.local_names.get(&self.code.text(index)).copied();
                     state
                         .locals
-                        .retain(|local| local.is_type || local.name != name);
+                        .retain(|local| local.is_type || Some(local.name) != name);
                     BeforeType
                 } else {
                     Expression
@@ -831,7 +816,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 return;
             }
             Kind::Parameters { has_code: true } if is_alone => {
-                state.declare(self.code.text(index), state.frames.len());
+                self.declare_local(state, self.code.text(index), state.frames.len());
                 state.is_old_style = true;
                 return;
             }
@@ -843,7 +828,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                         if is_first || self.is_known_type(state, index) {
                             return;
                         }
-                        state.declare(self.code.text(index), 1);
+                        self.declare_local(state, self.code.text(index), 1);
                         return;
                     }
                     Callee::OffsetOf { is_first: false } => return,
@@ -858,7 +843,7 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     /// The name of a value of an enum.
-    fn enum_value(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn enum_value(&mut self, state: &mut State, place: Place, index: usize) {
         if self.next_is(place, &["("]) {
             self.macro_name(state, place, index);
         } else if let Some(block) = state
@@ -866,14 +851,14 @@ impl<'s, 'a> Walker<'s, 'a> {
             .iter()
             .rposition(|frame| frame.kind == Kind::Block)
         {
-            state.declare(self.code.text(index), block + 1);
+            self.declare_local(state, self.code.text(index), block + 1);
         } else if self.declared(index).is_none() {
             self.macro_name(state, place, index);
         }
         state.set_mode(Mode::AfterName);
     }
 
-    fn before_type(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn before_type(&mut self, state: &mut State, place: Place, index: usize) {
         match self.declared(index) {
             Some(DeclarationKind::MacroUse) => {
                 state.set_mode(Mode::Expression);
@@ -898,13 +883,13 @@ impl<'s, 'a> Walker<'s, 'a> {
         if !is_type {
             return self.macro_name(state, place, index);
         }
-        if state.local(&self.code.text(index)).is_none() {
+        if self.local(state, &self.code.text(index)).is_none() {
             self.found(state, index, UseKind::Type);
         }
         state.set_mode(Mode::BeforeName);
     }
 
-    fn before_name(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn before_name(&mut self, state: &mut State, place: Place, index: usize) {
         let declared = self.declared(index);
         if declared.is_none() {
             let around = state
@@ -948,7 +933,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 && !state.frames[around].is_extern
                 && !is_function
             {
-                state.declare(self.code.text(index), depth);
+                self.declare_local(state, self.code.text(index), depth);
             }
         }
         state.has_code = declared == Some(DeclarationKind::Function) && self.region_has_code(state);
@@ -958,7 +943,7 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     /// A word that C doesn't expect here.
-    fn macro_name(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn macro_name(&mut self, state: &mut State, place: Place, index: usize) {
         // `int __attribute (*a)(void);`
         let is_attribute = state.mode() == Mode::BeforeName
             && self.code.is_reserved(index)
@@ -973,12 +958,12 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     /// A name in an expression.
-    fn value(&mut self, state: &mut State<'a>, place: Place, index: usize) {
+    fn value(&mut self, state: &mut State, place: Place, index: usize) {
         state.after_value = true;
         let decided = state.decided.take_if(|(name, _)| *name == index);
         let text = self.code.text(index);
         let is_called = self.next_is(place, &["("]);
-        if let Some(local) = state.local(&text) {
+        if let Some(local) = self.local(state, &text) {
             if !local.is_type && (is_called || self.is_called_later(state, place)) {
                 self.found(state, index, UseKind::PointerCall);
                 self.found.list.last_mut().expect("just added").is_local = true;
@@ -1036,7 +1021,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 && matches!(state.kind(), Kind::Arguments(_))
                 && self.next_is(place, &[",", ")"])
             {
-                self.lone_arguments.insert(self.code.tokens[index].start);
+                self.lone_arguments.insert(self.code.tokens[index].start());
                 if text.ends_with(b"_t") || self.is_after_unclear_type(state) {
                     self.found(state, index, UseKind::ValueOrType);
                     return;
@@ -1094,7 +1079,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 (first.kind, second.kind),
                 (UseKind::Macro, UseKind::Type) | (UseKind::Type, UseKind::Macro)
             );
-            let between = source.bytes().get(first.name.end..second.name.start);
+            let between = source.bytes().get(first.name.end()..second.name.start());
             are_type_and_macro
                 && between.is_some_and(|between| {
                     let mut words = between.split(u8::is_ascii_whitespace);
@@ -1107,7 +1092,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         if unsure.is_empty() {
             return;
         }
-        let mut votes: HashMap<_, isize> = HashMap::new();
+        let mut votes: HashMap<_, isize> = HashMap::default();
         let mut pairs = unsure.iter().copied().peekable();
         for (at, used) in list.iter().enumerate() {
             while pairs.next_if(|&pair| pair < at).is_some() {}
@@ -1144,19 +1129,19 @@ impl<'s, 'a> Walker<'s, 'a> {
     fn settle_unclear(&mut self) {
         let source = self.code.source;
         self.settle_macros();
-        let mut types = HashSet::new();
-        let mut values = HashSet::new();
+        let mut types = HashSet::default();
+        let mut values = HashSet::default();
         for used in &self.found.list {
             match used.kind {
                 UseKind::Type => _ = types.insert(source.text(&used.name)),
-                UseKind::Value if self.lone_arguments.contains(&used.name.start) => {}
+                UseKind::Value if self.lone_arguments.contains(&used.name.start()) => {}
                 UseKind::Value | UseKind::Call => _ = values.insert(source.text(&used.name)),
                 _ => {}
             }
         }
         for used in &mut self.found.list {
             let is_unclear = used.kind == UseKind::ValueOrType;
-            let can_be_type = self.possible_types.contains(&used.name.start);
+            let can_be_type = self.possible_types.contains(&used.name.start());
             if !is_unclear && !can_be_type && used.kind != UseKind::Value {
                 continue;
             }

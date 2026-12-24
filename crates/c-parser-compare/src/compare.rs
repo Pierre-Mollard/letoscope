@@ -127,8 +127,8 @@ pub fn compare(text: &[u8], path: &str, macros: &Macros, seen: &Seen) -> Result 
         };
         if declaration.kind == DeclarationKind::MacroUse {
             // Compared only if clang sees a macro too: it is also in the uses when it isn't clear.
-            if seen.macros.contains_key(&name.start) {
-                ours.entry(name.start).or_default().is_macro = true;
+            if seen.macros.contains_key(&name.start()) {
+                ours.entry(name.start()).or_default().is_macro = true;
             }
             continue;
         }
@@ -136,18 +136,21 @@ pub fn compare(text: &[u8], path: &str, macros: &Macros, seen: &Seen) -> Result 
             (declaration.kind, declaration.defined, declaration.is_static);
         if let Some(full_name) = &declaration.full_name {
             let made = made.entry(full_name.to_string()).or_default();
-            made.push((name.start, kind, defined, is_static));
+            made.push((name.start(), kind, defined, is_static));
             continue;
         }
         declared.insert(source.text(name).into_owned());
         let found = (kind, defined, is_static);
-        ours.entry(name.start).or_default().declarations.push(found);
+        ours.entry(name.start())
+            .or_default()
+            .declarations
+            .push(found);
     }
     for used in &file.uses.list {
         if used.full_name.is_some() {
             continue;
         }
-        let ours = ours.entry(used.name.start).or_default();
+        let ours = ours.entry(used.name.start()).or_default();
         ours.used = Some(used.kind);
         ours.is_local = used.is_local;
     }
@@ -301,7 +304,7 @@ impl Comparison<'_> {
     ) -> Option<Why> {
         let is_here = |offset: usize| range.contains(&offset);
         let uses = &self.file.uses;
-        let mut used = uses.list.iter().filter(|used| is_here(used.name.start));
+        let mut used = uses.list.iter().filter(|used| is_here(used.name.start()));
         let mut problems = self.file.declarations.problems.iter().chain(&uses.problems);
         let number = name.rsplit('_').next().unwrap_or_default();
         let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
@@ -411,7 +414,7 @@ impl Comparison<'_> {
         let list = &self.file.declarations.list;
         let mut here = list
             .iter()
-            .filter(|found| found.name.is_some_and(|name| name.start == offset));
+            .filter(|found| found.name.is_some_and(|name| name.start() == offset));
         here.any(|found| {
             let before = String::from_utf8_lossy(&self.text[found.range.start..offset]);
             let is_letter = |letter: char| letter.is_alphanumeric() || letter == '_';

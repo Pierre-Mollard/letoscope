@@ -1,11 +1,11 @@
 //! What the definition of each macro uses: the calls in `#define f(a) g(a, 1)`.
 
 use crate::code::Code;
-use crate::declaration::Declarations;
 use crate::directive::{DirectiveKind, Directives, Macro};
+use crate::file::read_code;
 use crate::source::Source;
 use crate::token::Token;
-use crate::uses::{Use, Uses};
+use crate::uses::Use;
 
 pub(crate) fn read(source: &Source, tokens: &[Token], directives: &Directives) -> Vec<Use> {
     let code = Code { source, tokens };
@@ -26,8 +26,8 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
     if words.count() == 0 {
         return;
     }
-    let start = code.tokens[written.body.start].start;
-    let end = code.tokens[written.body.end - 1].end;
+    let start = code.tokens[written.body.start].start();
+    let end = code.tokens[written.body.end - 1].end();
     let mut text = b"void f(".to_vec();
     for (number, name) in written.parameters.iter().flatten().enumerate() {
         if number > 0 {
@@ -47,14 +47,13 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
     let source = Source::new(&text);
     let tokens = source.tokens();
     let directives = Directives::default();
-    let declarations = Declarations::read(&source, &tokens, &directives);
-    let uses = Uses::read(&source, &tokens, &directives, &declarations);
+    let (_, uses) = read_code(&source, &tokens, &directives);
     let is_paste = |index: usize| code.is_in(index, &["##", "%:%:", "#", "%:"]);
     for used in uses.list {
-        if used.is_local || !(shift..shift + end - start).contains(&used.name.start) {
+        if used.is_local || !(shift..shift + end - start).contains(&used.name.start()) {
             continue;
         }
-        let at = |token: &Token| code.index_at(token.start - shift + start);
+        let at = |token: &Token| code.index_at(token.start() - shift + start);
         let index = at(&used.name);
         // `a##b`: these are only parts of a name.
         let next = code.significant(index + 1..written.body.end).next();
@@ -62,7 +61,7 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
         if next.is_some_and(is_paste) || previous.is_some_and(is_paste) {
             continue;
         }
-        let is_inside = |token: &&Token| token.start >= shift;
+        let is_inside = |token: &&Token| token.start() >= shift;
         found.push(Use {
             name: code.tokens[index],
             field: used

@@ -4,57 +4,19 @@
 //! the same for all the files, except those that define one of these other macros again.
 
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use super::Macros;
 use super::definition::Definition;
 use super::headers::{HeaderId, Headers};
+use super::local::{Local, hash};
 use super::summary::Summary;
 use super::text::Context;
-use super::{Macros, Read};
-use crate::code::Code;
-use crate::declaration::DeclarationKind;
-use crate::directive::{BranchId, DirectiveKind, Directives, Include};
+use crate::hash::{HashMap, HashSet};
 
 /// Beyond this number of definitions, the name is too common to say something.
 const MAX_DEFINITIONS: usize = 64;
-
-/// The macros that a file defines, and what it declares.
-#[derive(Default)]
-pub(super) struct Local {
-    changes: HashMap<Vec<u8>, Vec<Change>>,
-    /// The offsets of all the changes, in order.
-    places: Vec<usize>,
-    /// The offset of each `#include`, and its number. `None` when a macro gives the name.
-    includes: Vec<(usize, Option<u32>)>,
-    /// The names that change, by their hash.
-    names: HashMap<u64, Vec<u8>>,
-    /// Those whose new definitions change what the macros of the headers do.
-    has_effect: RefCell<HashMap<u64, bool>>,
-    declared: HashSet<Vec<u8>>,
-    functions: HashSet<Vec<u8>>,
-}
-
-struct Change {
-    /// How many there are before it in the file.
-    number: usize,
-    /// `None` for `#undef`.
-    definition: Option<Definition>,
-    /// The branches of `#if` around it, without the guard of the file.
-    branches: Vec<BranchId>,
-}
-
-/// The definitions of a name at one place of a file.
-struct Active<'l> {
-    definitions: Vec<&'l Definition>,
-    /// Those of the headers can still be there.
-    can_be_shared: bool,
-    /// They are all under a condition: under another one, it can be a function of a header.
-    are_conditional: bool,
-}
 
 /// A definition of a header.
 #[derive(Debug)]
@@ -93,6 +55,14 @@ struct Meaning {
     words: Arc<HashSet<u64>>,
 }
 
+/// A definition that a name can mean.
+#[derive(Clone, Copy)]
+struct Candidate<'l> {
+    definition: &'l Definition,
+    /// `None` when it is in the file.
+    shared: Option<&'l Shared>,
+}
+
 /// The definitions of a name.
 pub(super) struct Known<'l> {
     pub definitions: Vec<(&'l Definition, Arc<Summary>)>,
@@ -104,24 +74,39 @@ pub(super) struct Lookup<'l> {
     macros: &'l Macros,
     /// `None` to know only the headers.
     file: Option<View<'l>>,
-    /// The moment is the number of changes in the file before the place where the name is used.
-    found: RefCell<HashMap<(Context, usize), NamesKnown<'l>>>,
-    /// The same for each definition, by its address.
+    /// The names already looked at. `None` for those that are not a macro.
+    names: RefCell<HashMap<Box<[u8]>, MaybeName<'l>>>,
+    /// What each definition does, by its address and the moment.
     meanings: RefCell<HashMap<(usize, usize), Meaning>>,
     progress: RefCell<Progress>,
 }
 
-/// The file being read.
+/// The name of a macro.
+struct Name<'l> {
+    shared: &'l [Shared],
+    /// The headers that declare a function with this name.
+    functions: &'l [HeaderId],
+    /// The file defines it.
+    is_local: bool,
+    /// What it means at each moment.
+    found: RefCell<HashMap<(Context, usize), MaybeKnown<'l>>>,
+    /// The same when the moment doesn't matter.
+    always: RefCell<Vec<(Context, MaybeKnown<'l>)>>,
+}
+
+type MaybeName<'l> = Option<Rc<Name<'l>>>;
+type MaybeKnown<'l> = Option<Rc<Known<'l>>>;
+
+/// The file being read. The moment is the number of changes in it before the place where a name
+/// is used.
 #[derive(Clone, Copy)]
 pub(super) struct View<'l> {
-    pub local: &'l Local,
+    pub local: &'l Local<'l>,
     /// The headers it can see.
     pub seen: &'l Headers,
     /// When it is itself a header.
     pub id: Option<HeaderId>,
 }
-
-type NamesKnown<'l> = HashMap<Vec<u8>, Option<Rc<Known<'l>>>>;
 
 /// The names being looked at: each one is in a definition of the one before it.
 #[derive(Default)]
@@ -146,148 +131,15 @@ impl Shared {
     }
 }
 
-impl Local {
-    pub fn read(first: &Read) -> Self {
-        let code = Code {
-            source: first.source,
-            tokens: first.tokens,
-        };
-        let mut local = Self::of_macros(code, first.directives, Context::File);
-        for declaration in &first.declarations.list {
-            use DeclarationKind::*;
-            let Some(name) = declaration.name else {
-                continue;
-            };
-            if declaration.kind == Function && declaration.can_be_macro(code) {
-                continue;
-            }
-            let name = code.source.text(&name).into_owned();
-            match declaration.kind {
-                Function => {
-                    local.functions.insert(name.clone());
-                    local.declared.insert(name);
-                }
-                Variable | Typedef | EnumValue => _ = local.declared.insert(name),
-                Struct | Union | Enum | MacroUse => {}
-            }
-        }
-        local
-    }
-
-    pub fn of_macros(code: Code, directives: &Directives, context: Context) -> Self {
-        let mut local = Self::default();
-        for directive in &directives.list {
-            let (name, definition) = match &directive.kind {
-                DirectiveKind::Define(written) => {
-                    let condition = directives.condition_at(directive.start);
-                    if condition.needs_assembler() || condition.needs_cplusplus() {
-                        continue;
-                    }
-                    let definition = Definition::read(code, written, &condition, context);
-                    (&written.name, Some(definition))
-                }
-                DirectiveKind::Undef(name) => (name, None),
-                DirectiveKind::Include(include) => {
-                    let is_known = !matches!(include, Include::Computed(_));
-                    let known = local.includes.iter().filter(|(_, number)| number.is_some());
-                    let number = is_known.then(|| known.count() as u32);
-                    local.includes.push((directive.start, number));
-                    continue;
-                }
-                _ => continue,
-            };
-            let mut branches = Vec::new();
-            let mut around = directive.branch;
-            while let Some(id) = around {
-                let branch = directives.branch(id);
-                if branch.guard.is_none() {
-                    branches.push(id);
-                }
-                around = branch.parent;
-            }
-            let name = code.source.text(name).into_owned();
-            local.names.insert(hash(&name), name.clone());
-            local.changes.entry(name).or_default().push(Change {
-                number: local.places.len(),
-                definition,
-                branches,
-            });
-            local.places.push(directive.start);
-        }
-        local
-    }
-
-    pub fn moment(&self, offset: usize) -> usize {
-        self.places.partition_point(|&place| place <= offset)
-    }
-
-    fn active(&self, name: &[u8], moment: usize) -> Active<'_> {
-        let mut kept: Vec<&Change> = Vec::new();
-        let mut is_removed = false;
-        for change in self.changes.get(name).into_iter().flatten() {
-            if change.number >= moment {
-                break;
-            }
-            if change.definition.is_some() {
-                kept.push(change);
-                continue;
-            }
-            // Under a condition, `#undef` only removes what was defined under the same one.
-            match change.branches.first() {
-                Some(branch) => kept.retain(|kept| !kept.branches.contains(branch)),
-                None => {
-                    kept.clear();
-                    is_removed = true;
-                }
-            }
-        }
-        let are_conditional = kept.iter().all(|change| !change.branches.is_empty());
-        let definitions = kept.iter().filter_map(|change| change.definition.as_ref());
-        let definitions: Vec<_> = definitions.collect();
-        Active {
-            can_be_shared: !is_removed && definitions.iter().all(|found| found.is_default),
-            are_conditional,
-            definitions,
-        }
-    }
-
-    /// The names and definitions that the other files can use.
-    pub fn shared(self) -> Vec<(Vec<u8>, Vec<Shared>)> {
-        let names = self.changes.keys().map(|name| {
-            let useful = |definition: &&Definition| definition.is_useful(name);
-            let left = self.active(name, usize::MAX).definitions;
-            let left = left.into_iter().filter(useful);
-            let mut shared: Vec<_> = left.map(|found| (found, Scope::Everywhere)).collect();
-            if self.changes[name].len() > 1 {
-                for &(offset, number) in &self.includes {
-                    let active = self.active(name, self.moment(offset)).definitions;
-                    for definition in active.into_iter().filter(useful) {
-                        let mut known = shared.iter_mut();
-                        let known = known.find(|(known, _)| std::ptr::eq(*known, definition));
-                        match known {
-                            Some((_, scope)) => scope.add(number),
-                            None => shared.push((definition, Scope::new(number))),
-                        }
-                    }
-                }
-            }
-            let shared = shared.into_iter();
-            let shared = shared.map(|(definition, scope)| Shared::new(definition.clone(), scope));
-            (name.clone(), shared.collect())
-        });
-        names.collect()
-    }
-}
-
 impl Scope {
-    fn new(number: Option<u32>) -> Self {
+    pub fn new(number: Option<u32>) -> Self {
         Self::Included {
             numbers: number.into_iter().collect(),
             is_computed: number.is_none(),
         }
     }
 
-    fn add(&mut self, number: Option<u32>) {
+    pub fn add(&mut self, number: Option<u32>) {
         if let Self::Included {
             numbers,
             is_computed,
@@ -307,29 +159,62 @@ impl Known<'_> {
     }
 }
 
+impl<'l> From<&'l Shared> for Candidate<'l> {
+    fn from(shared: &'l Shared) -> Self {
+        Self {
+            definition: &shared.definition,
+            shared: Some(shared),
+        }
+    }
+}
+
+impl<'l> From<&'l Definition> for Candidate<'l> {
+    fn from(definition: &'l Definition) -> Self {
+        Self {
+            definition,
+            shared: None,
+        }
+    }
+}
+
 impl<'l> Lookup<'l> {
     pub fn new(macros: &'l Macros, file: Option<View<'l>>) -> Self {
         Self {
             macros,
             file,
-            found: RefCell::default(),
+            names: RefCell::default(),
             meanings: RefCell::default(),
             progress: RefCell::default(),
         }
     }
 
     /// `None` when the name is not the one of a macro.
-    pub fn known(&self, name: &[u8], context: Context, moment: usize) -> Option<Rc<Known<'l>>> {
-        let is_shared = self.macros.definitions.contains_key(name);
-        let is_local = self
-            .file
-            .is_some_and(|file| file.local.changes.contains_key(name));
+    fn name(&self, name: &[u8]) -> MaybeName<'l> {
+        if let Some(known) = self.names.borrow().get(name) {
+            return known.clone();
+        }
+        let shared = self.macros.definitions.get(name);
+        let is_local = self.file.is_some_and(|file| file.local.defines(name));
+        let found = (shared.is_some() || is_local).then(|| {
+            Rc::new(Name {
+                shared: shared.map_or(&[], |shared| shared),
+                functions: self.macros.functions.get(name).map_or(&[], |ids| ids),
+                is_local,
+                found: RefCell::default(),
+                always: RefCell::default(),
+            })
+        });
+        let mut names = self.names.borrow_mut();
+        names.insert(name.into(), found.clone());
+        found
+    }
+
+    /// `None` when the name is not the one of a macro.
+    pub fn known(&self, name: &[u8], context: Context, moment: usize) -> MaybeKnown<'l> {
         if self.file.is_none() {
             self.progress.borrow_mut().words.insert(hash(name));
         }
-        if !is_shared && !is_local {
-            return None;
-        }
+        let info = self.name(name)?;
         let stack_place = {
             let progress = self.progress.borrow();
             progress.stack.iter().position(|known| known == name)
@@ -340,69 +225,83 @@ impl<'l> Lookup<'l> {
         }
         // What was found inside another name can depend on it.
         let is_first = self.progress.borrow().stack.is_empty();
-        if is_first
-            && let Some(names) = self.found.borrow().get(&(context, moment))
-            && let Some(known) = names.get(name)
-        {
-            return known.clone();
+        if is_first {
+            let always = info.always.borrow();
+            if let Some((_, known)) = always.iter().find(|(known, _)| *known == context) {
+                return known.clone();
+            }
+            if let Some(known) = info.found.borrow().get(&(context, moment)) {
+                return known.clone();
+            }
         }
-        let (definitions, is_function) = self.definitions(name, context, moment);
-        let known = (!definitions.is_empty()).then(|| {
-            let definitions = definitions.into_iter();
-            let definitions = definitions.map(|found| (found, self.summary(name, found, moment)));
+        let (candidates, is_function) = self.candidates(name, &info, context, moment);
+        let mut is_always = !info.is_local;
+        let known = (!candidates.is_empty()).then(|| {
+            let definitions = candidates.into_iter().map(|candidate| {
+                let summary = match self.shared_meaning(name, candidate) {
+                    Some(meaning) => self.use_meaning(meaning),
+                    None => {
+                        is_always = false;
+                        self.summary(name, candidate, moment)
+                    }
+                };
+                (candidate.definition, summary)
+            });
             Rc::new(Known {
                 definitions: definitions.collect(),
                 is_function,
             })
         });
         if is_first {
-            let mut found = self.found.borrow_mut();
-            let names = found.entry((context, moment)).or_default();
-            names.insert(name.to_vec(), known.clone());
+            if is_always {
+                info.always.borrow_mut().push((context, known.clone()));
+            } else {
+                let mut found = info.found.borrow_mut();
+                found.insert((context, moment), known.clone());
+            }
         }
         known
     }
 
     /// The definitions that a name can mean, and whether it can also be a function.
-    fn definitions(
+    fn candidates(
         &self,
         name: &[u8],
+        info: &Name<'l>,
         context: Context,
         moment: usize,
-    ) -> (Vec<&'l Definition>, bool) {
-        let mut definitions = Vec::new();
+    ) -> (Vec<Candidate<'l>>, bool) {
+        let mut candidates: Vec<Candidate> = Vec::new();
         if let Some(file) = self.file {
             let local = file.local;
-            if local.changes.contains_key(name) {
+            if info.is_local {
                 let active = local.active(name, moment);
+                let definitions = active.definitions.into_iter().map(Candidate::from);
                 if !active.can_be_shared {
-                    let functions = self.macros.functions.get(name);
-                    let mut functions = functions.into_iter().flatten();
+                    let mut functions = info.functions.iter();
                     let is_function = local.functions.contains(name)
                         || (active.are_conditional && functions.any(|&id| file.seen.contains(id)));
-                    return (distinct(active.definitions), is_function);
+                    return (distinct(definitions), is_function);
                 }
-                definitions = active.definitions;
+                candidates.extend(definitions);
             } else if context == Context::File && local.declared.contains(name) {
                 return (Vec::new(), true);
             }
         }
-        let shared = self.macros.definitions.get(name);
         // Those of the file itself are already there, at the right moment.
         let file = self.file.and_then(|file| file.id).map(Context::Header);
         let is_other = |shared: &&Shared| Some(shared.definition.context) != file;
-        let shared = || shared.into_iter().flatten().filter(is_other);
-        let functions = self.macros.functions.get(name).map_or(&[][..], |ids| ids);
+        let shared = || info.shared.iter().filter(is_other);
 
         let own = || shared().filter(|shared| shared.definition.context == context);
         let has_own = context != Context::File && own().next().is_some();
         if has_own {
-            definitions.extend(own().map(|shared| &shared.definition));
+            candidates.extend(own().map(Candidate::from));
             // `#ifndef A`, `#define A`: usually, somebody else defines it.
             if own().any(|shared| !shared.definition.is_default) {
-                let mut functions = functions.iter();
+                let mut functions = info.functions.iter();
                 let is_function = functions.any(|&id| Context::Header(id) == context);
-                return (distinct(definitions), is_function);
+                return (distinct(candidates), is_function);
             }
         }
         let headers = &self.macros.headers;
@@ -430,36 +329,32 @@ impl<'l> Lookup<'l> {
                 (*is_computed && is_seen(id)) || user.is_some_and(is_included)
             }
         };
-        let is_function = functions.iter().any(|&id| is_seen(id));
-        let before = definitions.len();
-        definitions.extend(shared().filter(can_use).map(|shared| &shared.definition));
+        let is_function = info.functions.iter().any(|&id| is_seen(id));
+        let before = candidates.len();
+        candidates.extend(shared().filter(can_use).map(Candidate::from));
         // Some headers are included by the file that includes this one, or by the build.
-        if definitions.len() == before && !is_function && !has_own {
+        if candidates.len() == before && !is_function && !has_own {
             let everywhere = shared().filter(|shared| matches!(shared.scope, Scope::Everywhere));
-            definitions.extend(everywhere.map(|shared| &shared.definition));
-            return (distinct(definitions), !functions.is_empty());
+            candidates.extend(everywhere.map(Candidate::from));
+            return (distinct(candidates), !info.functions.is_empty());
         }
-        (distinct(definitions), is_function)
+        (distinct(candidates), is_function)
     }
 
-    fn summary(&self, name: &[u8], definition: &'l Definition, moment: usize) -> Arc<Summary> {
-        let address = std::ptr::from_ref(definition).addr();
-        let shared = (definition.context != Context::File).then(|| {
-            let shared = self.macros.definitions[name].iter();
-            let mut shared = shared.filter(|shared| std::ptr::eq(&shared.definition, definition));
-            shared.next().expect("it comes from there")
-        });
-        // The same in all the files.
-        if let Some(shared) = shared {
-            if self.file.is_some() && shared.meaning.get().is_none() {
-                Lookup::new(self.macros, None).summary(name, definition, 0);
-            }
-            if let Some(meaning) = shared.meaning.get()
-                && !meaning.words.iter().any(|&word| self.has_effect(word))
-            {
-                return self.use_meaning(meaning);
-            }
+    /// What a definition of a header does, when it is the same as in all the other files.
+    fn shared_meaning(&self, name: &[u8], candidate: Candidate<'l>) -> Option<&'l Meaning> {
+        let shared = candidate.shared?;
+        if self.file.is_some() && shared.meaning.get().is_none() {
+            Lookup::new(self.macros, None).summary(name, candidate, 0);
         }
+        let meaning = shared.meaning.get()?;
+        (!self.changes_something(&meaning.words)).then_some(meaning)
+    }
+
+    /// What a definition does at a moment.
+    fn summary(&self, name: &[u8], candidate: Candidate<'l>, moment: usize) -> Arc<Summary> {
+        let definition = candidate.definition;
+        let address = std::ptr::from_ref(definition).addr();
         if let Some(meaning) = self.meanings.borrow().get(&(address, moment)) {
             return self.use_meaning(meaning);
         }
@@ -489,7 +384,7 @@ impl<'l> Lookup<'l> {
         if let Some(lowest) = lowest.filter(|&lowest| lowest < level) {
             progress.met(lowest);
             progress.unfinished.insert(address, (meaning, lowest));
-        } else if let (Some(shared), None) = (shared, self.file) {
+        } else if let (Some(shared), None) = (candidate.shared, self.file) {
             // Another thread can have found it too.
             let _ = shared.meaning.set(meaning);
         } else {
@@ -507,34 +402,47 @@ impl<'l> Lookup<'l> {
         meaning.summary.clone()
     }
 
-    /// Whether the definitions of the file change something, when a macro of a header uses this
-    /// name. Often they don't: each file has its own `#define pr_fmt(fmt) "name: " fmt`.
-    fn has_effect(&self, name: u64) -> bool {
+    /// Whether the definitions of the file change what a macro of a header does, from all the
+    /// names that this macro uses.
+    fn changes_something(&self, words: &HashSet<u64>) -> bool {
         let Some(file) = self.file else {
             return false;
         };
+        let names = &file.local.names;
+        if names.len() < words.len() {
+            let mut names = names.keys().filter(|name| words.contains(name));
+            names.any(|&name| self.has_effect(file, name))
+        } else {
+            let mut words = words.iter().filter(|word| names.contains_key(word));
+            words.any(|&name| self.has_effect(file, name))
+        }
+    }
+
+    /// Whether a name that the file defines says more than a value. Often it doesn't: each file
+    /// has its own `#define pr_fmt(fmt) "name: " fmt`.
+    fn has_effect(&self, file: View<'l>, name: u64) -> bool {
         let local = file.local;
-        let Some(text) = local.names.get(&name) else {
-            return false;
-        };
         if let Some(&known) = local.has_effect.borrow().get(&name) {
             return known;
         }
         // It can be asked again before the end, when a macro uses itself.
         local.has_effect.borrow_mut().insert(name, true);
         let lookup = Lookup::new(self.macros, Some(file));
-        let is_plain = |definition: &'l Definition| {
-            let summary = lookup.summary(text, definition, usize::MAX);
-            let other = summary.other_name.as_ref();
+        let text = &local.names[&name];
+        let is_plain = |candidate: Candidate<'l>| {
+            let summary = match lookup.shared_meaning(text, candidate) {
+                Some(meaning) => meaning.summary.clone(),
+                None => lookup.summary(text, candidate, usize::MAX),
+            };
+            let definition = candidate.definition;
+            let other = definition.other_name();
             let other = other.and_then(|other| lookup.known(other, definition.context, usize::MAX));
             summary.is_plain() && other.is_none_or(|other| !other.has_parameters())
         };
-        let own = local.changes[text].iter();
-        let own = own.filter_map(|change| change.definition.as_ref());
+        let own = local.definitions(text).filter(|own| own.is_useful);
         let shared = self.macros.definitions.get(&**text).into_iter().flatten();
-        let shared = shared.map(|shared| &shared.definition);
-        let mut useful = own.filter(|own| own.is_useful(text)).chain(shared);
-        let has_effect = !useful.all(is_plain);
+        let mut all = own.map(Candidate::from).chain(shared.map(Candidate::from));
+        let has_effect = !all.all(is_plain);
         local.has_effect.borrow_mut().insert(name, has_effect);
         has_effect
     }
@@ -546,21 +454,16 @@ impl Progress {
     }
 }
 
-fn distinct<'l>(definitions: impl IntoIterator<Item = &'l Definition>) -> Vec<&'l Definition> {
-    let mut kept: Vec<&Definition> = Vec::new();
-    for definition in definitions {
-        if !kept.iter().any(|known| known.is_same(definition)) {
-            kept.push(definition);
+fn distinct<'l>(candidates: impl IntoIterator<Item = Candidate<'l>>) -> Vec<Candidate<'l>> {
+    let mut kept: Vec<Candidate> = Vec::new();
+    for candidate in candidates {
+        let mut known = kept.iter();
+        if !known.any(|known| known.definition.is_same(candidate.definition)) {
+            kept.push(candidate);
         }
     }
     if kept.len() > MAX_DEFINITIONS {
         kept.clear();
     }
     kept
-}
-
-fn hash(name: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    hasher.finish()
 }

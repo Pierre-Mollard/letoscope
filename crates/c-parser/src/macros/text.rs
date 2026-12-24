@@ -1,8 +1,11 @@
 //! A text made from the definitions of macros, that remembers where each part comes from.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use super::headers::HeaderId;
+use crate::code::Shape;
+use crate::mark::Mark;
 use crate::token::TokenKind;
 
 /// The name of the macros that choose between several definitions.
@@ -12,9 +15,9 @@ pub(super) const CHOICE: &str = "c_parser_choice_";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Origin {
     /// The index of a token of the file. In the summary of a macro, the number of a parameter.
-    Original(usize),
+    Original(u32),
     /// Made from a token of the file and something else: `sys_read` from `read`.
-    Pasted(usize),
+    Pasted(u32),
     /// From the definition of a macro.
     Definition,
 }
@@ -31,12 +34,13 @@ pub(super) enum Context {
 #[derive(Clone, Debug)]
 pub(super) struct Piece<'t> {
     pub kind: TokenKind,
+    pub mark: Mark,
     pub text: Cow<'t, [u8]>,
     pub origin: Origin,
     pub context: Context,
     /// The macros that can't be replaced in it, because it comes from their own definition. It
     /// is an index in `Run::hidden`.
-    pub hidden: usize,
+    pub hidden: u32,
 }
 
 #[derive(Debug)]
@@ -51,6 +55,11 @@ impl<'t> Piece<'t> {
     pub fn new(kind: TokenKind, text: &'t str) -> Self {
         Self {
             kind,
+            mark: match kind {
+                TokenKind::Word => Mark::of_word(text.as_bytes()),
+                TokenKind::Symbol => Mark::of_symbol(text.as_bytes()),
+                _ => Mark::None,
+            },
             text: Cow::Borrowed(text.as_bytes()),
             origin: Origin::Definition,
             context: Context::File,
@@ -66,14 +75,29 @@ impl<'t> Piece<'t> {
         Self::new(TokenKind::Word, text)
     }
 
+    /// `(`
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.mark == Mark::Open(Shape::Round)
+    }
+
+    /// `)`
+    #[inline]
+    pub fn is_close(&self) -> bool {
+        self.mark == Mark::Close(Shape::Round)
+    }
+
+    #[inline]
     pub fn is_symbol(&self, text: &str) -> bool {
         self.kind == TokenKind::Symbol && *self.text == *text.as_bytes()
     }
 
+    #[inline]
     pub fn is_word(&self) -> bool {
         self.kind == TokenKind::Word
     }
 
+    #[inline]
     pub fn is_original(&self) -> bool {
         self.origin != Origin::Definition
     }
@@ -99,6 +123,8 @@ pub(super) struct Text {
     pub bytes: Vec<u8>,
     /// In order, with the offset where each one starts.
     parts: Vec<Placed>,
+    /// The number of the last part looked at: the next one is often the same, or just after.
+    last: Cell<usize>,
 }
 
 impl Text {
@@ -173,7 +199,16 @@ impl Text {
     }
 
     fn number_of(&self, offset: usize) -> usize {
+        let start_of = |number: usize| self.parts.get(number).map_or(usize::MAX, |part| part.0);
+        let last = self.last.get();
+        for number in [last, last + 1] {
+            if (start_of(number)..start_of(number + 1)).contains(&offset) {
+                self.last.set(number);
+                return number;
+            }
+        }
         let after = self.parts.partition_point(|&(start, _)| start <= offset);
-        after.saturating_sub(1)
+        self.last.set(after.saturating_sub(1));
+        self.last.get()
     }
 }
