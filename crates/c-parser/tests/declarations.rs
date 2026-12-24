@@ -94,12 +94,31 @@ fn variables() {
 }
 
 #[test]
+fn macros_that_look_like_functions() {
+    check("param(int, a, 0, \"text\");", &["macrouse param"]);
+    check("__aligned DEFINE_LOCK(a);", &["macrouse DEFINE_LOCK"]);
+    check("__u32 NAME(foo_t);", &["function NAME declared"]);
+}
+
+#[test]
 fn types() {
     check("END\nstruct a;", &["struct a declared"]);
     check("struct a;", &["struct a declared"]);
     check("struct a { int b; };", &["struct a"]);
-    check("enum a { B, C = 2, };", &["enum a"]);
-    check("enum { B };", &["enum"]);
+    check(
+        "enum a { B, C = D(1, 2), E(1), };",
+        &["enum a", "enumvalue B", "enumvalue C"],
+    );
+    check(
+        "struct a { enum { B,\n#ifdef X\nC,\n#endif\n} d; } e;",
+        &[
+            "struct a",
+            "variable e",
+            "enumvalue B",
+            "enumvalue C when defined(X)",
+        ],
+    );
+    check("enum a b = { C };", &["variable b"]);
     check(
         "typedef struct a a_t, *a_p;",
         &["typedef a_t", "typedef a_p"],
@@ -382,4 +401,44 @@ fn random_code_never_breaks_it() {
             .collect();
         read(&code, |_, _| {});
     }
+}
+
+#[test]
+fn names_that_look_like_macros() {
+    check("unsigned int __a __b;", &["variable __a"]);
+    check("t __a __b = ~0;", &["variable __a"]);
+    check("typedef __u32 __b __a;", &["typedef __a"]);
+    check(
+        "extern void __error(\"text\") __a(void);",
+        &["function __a declared"],
+    );
+    check(
+        "char *__printf(3, 0) __malloc a(int b, char *c);",
+        &["function a declared"],
+    );
+    check("typedef t (__cdecl *a)(int);", &["typedef a"]);
+    check("typedef int __b(2, 3) (*a)(int);", &["typedef a"]);
+    check("typedef MAP(int, x) a;", &["typedef a"]);
+    check("static __b u64 __a;", &["variable __a"]);
+    check("typedef t (CDECL * a) (int);", &["typedef a"]);
+}
+
+#[test]
+fn macros_in_an_enum() {
+    check(
+        "enum e { A, LIST(b) C, D };",
+        &["enum e", "enumvalue A", "enumvalue C", "enumvalue D"],
+    );
+    check(
+        "enum e {\nLIST\nA,\nB\n};",
+        &["enum e", "enumvalue A", "enumvalue B"],
+    );
+}
+
+#[test]
+fn macro_before_a_storage_word() {
+    check(
+        "LIST_xxx\nEND(a)\n\nstatic const struct b c = {\n.d = 1,\n};",
+        &["macrouse END", "variable c"],
+    );
 }

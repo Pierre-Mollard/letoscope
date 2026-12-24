@@ -1,9 +1,10 @@
 # c-parser
 
 Reads C code as the developer wrote it, not as a compiler sees it: both sides of every `#ifdef`
-are kept, and macros are not replaced. What isn't understood is reported, never guessed silently.
+are kept, and what a macro hides is given at the place where the macro is used. What isn't
+understood is reported, never guessed silently.
 
-It needs only the text of one file: no build, no include paths, no compiler. It never reads the
+It needs only the text of the files: no build, no include paths, no compiler. It never reads the
 disk itself, and has no dependency. The specification is in `docs/c-parser.md`, and `API.md` lists
 everything it extracts.
 
@@ -15,6 +16,23 @@ let file = CFile::read(&source);
 let f = &file.declarations.list[0];
 assert_eq!(f.condition.to_string(), "defined(A)");
 assert_eq!(source.position(f.offset()).line, 2);
+```
+
+Alone, a file only knows its own macros. With those of its project, the functions that they define
+are found too:
+
+```rust
+use c_parser::{CFile, Macros, Source};
+
+let mut macros = Macros::default();
+let header = Source::new(b"#define DEFINE_CALL(name, arg) long sys_##name(arg)\n");
+macros.add("include/calls.h", &header);
+
+let source = Source::new(b"#include <calls.h>\nDEFINE_CALL(close, int fd)\n{\n}\n");
+let file = CFile::read_with(&source, "fs/open.c", &macros);
+let close = &file.declarations.list[0];
+assert_eq!(close.full_name.as_deref(), Some("sys_close"));
+assert_eq!(&*source.text(&close.name.unwrap()), b"close");
 ```
 
 ## How it works
@@ -31,7 +49,30 @@ Each step uses the result of the previous ones:
      middle of one, it reads each version, then merges those that declare the same thing.
    - `classify.rs` and `declarator.rs` decide what each one declares, from the place and the
      spelling of its words, because types and macros are not known.
-4. **File information** (`file_info.rs`, `comment.rs`): guard, lines, license, `main`...
+4. **Uses** (`uses/`): finds the calls, and the types, macros and variables that the code uses,
+   inside and outside the functions. It reads each token once, with what is known at that place:
+   the open brackets, the local names... Every side of an `#if` starts from the same point.
+5. **Macros** (`macros/`): see below.
+6. **File information** (`file_info.rs`, `comment.rs`): guard, lines, license, `main`...
+
+### Macros
+
+The file is first read as it is written. Then its macros are looked at, and when some of them hide
+something, it is read a second time without them.
+
+- **What a macro does** (`summary.rs`, `shape.rs`): each definition is read once, with a new name
+  as each argument. It says whether the macro is a value, a type, an attribute, nothing, or a part
+  of the syntax such as a loop or a whole function, and how it uses each argument: as a type, as
+  the name of a field...
+- **What is replaced** (`expand.rs`, `replace.rs`): only the macros that are a part of the syntax,
+  or that make names with `##`. The others stay, with their arguments marked with their role.
+- **Which definition** (`lookup.rs`, `headers.rs`): the one of the file at this place, then those of
+  the headers it includes, and when there are none, all those of the project. When there are
+  several, all of them are read, as the sides of an `#if`.
+- **Back to the file** (`restore.rs`): everything found gets back its place in the original file.
+- When the code can't be read with a definition, the macro is left as it is written, and reported.
+
+No name of macro is known in advance, from Linux or any other project.
 
 Everything is an offset in bytes in the file, or the index of a token. `Source::position` gives
 the line and the column.
@@ -45,20 +86,35 @@ the line and the column.
 | `tokens` | `check-tokens` | the tokens |
 | `directives` | `check-directives` | includes, macros and conditions |
 | `declarations` | `check-declarations` | functions, types and global variables |
+| `uses` | `check-uses` | what each function, type and variable uses |
 | `info` | `check-info` | what is known about the file as a whole |
 
+The folder of the project can be added at the end, to know the macros of its headers:
+`declarations fs/open.c .`. For a folder, those of its own headers are always known.
+
 For a folder, they print the problems and the totals. `check-coverage <folder>` prints the share
-of the code that was understood, and each part that was skipped.
+of the code that was understood, each part that was skipped, and each macro that hides something
+unknown.
 
 ## When something isn't understood
 
 The part is skipped, reported as a `Problem`, and the reading continues at the next declaration.
-The coverage is the share of the lines of code without any skipped part. The content of the
-functions counts as understood, because it is not read yet.
+The coverage is the share of the lines of code without any skipped part.
 
 ## Known limits
 
-- What a macro declares is not known: `DEFINE_LOCK(a)` is a macro use, not a variable `a`.
-- `NAME(int, int);` alone looks exactly like a function, so it is read as one.
-- The content of the functions is not read yet.
+- `NAME(int, int);` looks exactly like a function: without the definition of `NAME`, it is read as
+  one.
+- All the definitions of a macro are read, whatever the `#if` around them: in Linux, a system call
+  gives the functions of all the architectures. The condition of the definition is not kept.
+- The folders where the compiler looks for headers are not known: `<asm/page.h>` is the closest
+  header with this name, or all of them.
+- A macro defined in a `.c` file is not known in the lists that this file includes.
+- A header that changes a macro, then includes the same file again, is only partly followed: some
+  functions that the trace events of Linux make for `perf` are missing.
+- A definition that needs C++ or assembly is ignored.
+- One file is not enough to know what a name is: `f(a)` can be a function, a macro, or a pointer
+  defined in another file. The kind of a use only says how the name is written.
+- Without the definition of a macro, what it does with its arguments is not known: in
+  `list_entry(a, struct b, c)`, `c` is given as a value, not as the name of a field.
 - C++ is not read, even in a `.h` file.

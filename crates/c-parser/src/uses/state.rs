@@ -1,0 +1,330 @@
+//! What is known at one place of the code. It is copied at each `#if`, so that every side starts
+//! from the same place.
+
+use std::borrow::Cow;
+
+use super::UseKind;
+use crate::code::Shape;
+
+#[derive(Clone)]
+pub(super) struct State<'a> {
+    /// The group of declarations being read.
+    pub region: Option<usize>,
+    /// The open brackets. The first one is the declaration itself.
+    pub frames: Vec<Frame>,
+    /// By increasing depth.
+    pub locals: Vec<Local<'a>>,
+    /// The last token.
+    pub previous: Option<usize>,
+    /// The last token ends a value: a `*` or a `(` after it doesn't start another one.
+    pub after_value: bool,
+    pub expected: Expected,
+    /// The last closed parentheses contained the type of a cast.
+    pub after_cast: bool,
+    /// The last token is the name of a field.
+    pub last_field: Option<usize>,
+    /// The parentheses that come next belong to the name of a declaration.
+    pub after_declared_name: bool,
+    /// Between `struct` and its name or its content.
+    pub tag: Option<Tag>,
+    /// The next parentheses are the arguments of a function whose code follows.
+    pub has_code: bool,
+    /// Decided when the parentheses around a name were opened.
+    pub decided: Option<(usize, UseKind)>,
+    /// `int f(a) int a; { }`
+    pub is_old_style: bool,
+}
+
+/// What a keyword says about the token after it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Expected {
+    Nothing,
+    Parentheses(Kind),
+    Label,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Tag {
+    /// The next word is its name.
+    Used(UseKind),
+    /// Its content follows. The name is the index of a token.
+    Defined { kind: UseKind, name: Option<usize> },
+}
+
+#[derive(Clone)]
+pub(super) struct Local<'a> {
+    pub name: Cow<'a, [u8]>,
+    /// It disappears when there are fewer open brackets than this.
+    pub depth: usize,
+    pub is_type: bool,
+}
+
+/// An open bracket.
+#[derive(Clone)]
+pub(super) struct Frame {
+    pub kind: Kind,
+    pub mode: Mode,
+    /// The index of the name of the field that receives the value.
+    pub field: Option<usize>,
+    /// The number of `?` without their `:`. In assembly, the number of `:`.
+    pub questions: usize,
+    /// In a declaration.
+    pub is_extern: bool,
+    pub is_typedef: bool,
+    /// For an attribute, what was known before it.
+    pub before: Option<Before>,
+}
+
+/// An attribute can be anywhere: what follows it is read as if it wasn't there.
+#[derive(Clone, Copy)]
+pub(super) struct Before {
+    previous: Option<usize>,
+    after_value: bool,
+    after_declared_name: bool,
+    tag: Option<Tag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Kind {
+    /// Outside everything.
+    File,
+    /// Statements.
+    Block,
+    /// The content of a struct or a union.
+    Fields,
+    EnumValues,
+    /// The braces of a value.
+    Values,
+    /// The arguments of a function that is declared.
+    Parameters {
+        /// Its code follows: the names are its local variables.
+        has_code: bool,
+    },
+    ForHead,
+    /// After `if`, `while` or `switch`: a statement follows.
+    Condition,
+    /// Parentheses in an expression.
+    Group {
+        /// A call follows them: `(*f)(a)`.
+        is_called: bool,
+    },
+    /// A type between parentheses.
+    Cast,
+    SizeOf,
+    /// `typeof(...)`
+    TypeOf,
+    Arguments(Callee),
+    Index,
+    /// The parentheses in `int (*a)(void)`.
+    Declarator,
+    Assembly,
+    /// Attributes.
+    Ignored(Shape),
+}
+
+/// What is called, when it changes how the arguments are read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Callee {
+    Any,
+    /// `offsetof(type, field)`
+    OffsetOf {
+        is_first: bool,
+    },
+    /// `va_arg(list, type)`
+    VaArg {
+        is_first: bool,
+    },
+    /// `_Generic(a, type: b)`
+    Generic,
+    /// A macro that defines a function: the names are its arguments.
+    Definition {
+        is_first: bool,
+    },
+}
+
+/// Where the reading is inside a bracket.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mode {
+    /// Before a statement, a declaration or an argument.
+    Start,
+    /// In a declaration, before the end of the type.
+    BeforeType,
+    /// In a declaration, before the name.
+    BeforeName,
+    AfterName,
+    /// The value of a declaration: a comma ends it.
+    DeclaredValue,
+    Expression,
+}
+
+impl Kind {
+    pub fn shape(self) -> Option<Shape> {
+        match self {
+            Self::File => None,
+            Self::Block | Self::Fields | Self::EnumValues | Self::Values => Some(Shape::Curly),
+            Self::Index => Some(Shape::Square),
+            Self::Ignored(shape) => Some(shape),
+            _ => Some(Shape::Round),
+        }
+    }
+}
+
+impl Frame {
+    pub fn new(kind: Kind) -> Self {
+        let mode = match kind {
+            Kind::Group { .. } | Kind::Condition | Kind::Index | Kind::Assembly => Mode::Expression,
+            Kind::Cast => Mode::BeforeType,
+            Kind::Declarator => Mode::BeforeName,
+            _ => Mode::Start,
+        };
+        Self {
+            kind,
+            mode,
+            field: None,
+            questions: 0,
+            is_extern: false,
+            is_typedef: false,
+            before: None,
+        }
+    }
+}
+
+impl<'a> State<'a> {
+    pub fn new(region: Option<usize>) -> Self {
+        Self {
+            region,
+            frames: vec![Frame::new(Kind::File)],
+            locals: Vec::new(),
+            previous: None,
+            after_value: false,
+            expected: Expected::Nothing,
+            after_cast: false,
+            last_field: None,
+            after_declared_name: false,
+            tag: None,
+            has_code: false,
+            decided: None,
+            is_old_style: false,
+        }
+    }
+
+    pub fn top(&mut self) -> &mut Frame {
+        self.frames
+            .last_mut()
+            .expect("the first one is never removed")
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.frames[self.frames.len() - 1].kind
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.frames[self.frames.len() - 1].mode
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.top().mode = mode;
+    }
+
+    pub fn open_attribute(&mut self) {
+        let mut frame = Frame::new(Kind::Ignored(Shape::Round));
+        frame.before = Some(Before {
+            previous: self.previous,
+            after_value: self.after_value,
+            after_declared_name: self.after_declared_name,
+            tag: self.tag,
+        });
+        self.frames.push(frame);
+    }
+
+    /// Closes the last bracket of an attribute.
+    pub fn close_ignored(&mut self) {
+        if let Some(before) = self.frames.pop().and_then(|frame| frame.before) {
+            self.previous = before.previous;
+            self.after_value = before.after_value;
+            self.after_declared_name = before.after_declared_name;
+            self.tag = before.tag;
+        }
+    }
+
+    pub fn local(&self, name: &[u8]) -> Option<&Local<'a>> {
+        self.locals.iter().rev().find(|local| *local.name == *name)
+    }
+
+    pub fn declare(&mut self, name: Cow<'a, [u8]>, depth: usize) {
+        // `typedef` is before the parentheses in `typedef int (*a)(int);`.
+        let mut around = self.frames.iter().rev();
+        let is_type = around
+            .find(|frame| frame.kind != Kind::Declarator)
+            .is_some_and(|frame| frame.is_typedef);
+        let mut same_depth = self
+            .locals
+            .iter()
+            .rev()
+            .take_while(|local| local.depth == depth);
+        if !same_depth.any(|local| local.name == name) {
+            self.locals.push(Local {
+                name,
+                depth,
+                is_type,
+            });
+            // The parameters are declared when a deeper bracket is still open.
+            if let [.., before, _] = &self.locals[..]
+                && before.depth > depth
+            {
+                self.locals.sort_by_key(|local| local.depth);
+            }
+        }
+    }
+
+    /// Keeps only the first `length` brackets.
+    pub fn close_to(&mut self, length: usize) {
+        self.frames.truncate(length);
+        while self.locals.last().is_some_and(|local| local.depth > length) {
+            self.locals.pop();
+        }
+    }
+
+    /// A new declaration or a new statement.
+    pub fn restart(&mut self) {
+        let top = self.top();
+        top.mode = Mode::Start;
+        top.field = None;
+        top.questions = 0;
+        top.is_extern = false;
+        top.is_typedef = false;
+        self.after_value = false;
+        self.tag = None;
+        self.expected = Expected::Nothing;
+    }
+
+    /// After an `#if`, continues with the first side, but keeps the local names of all of them.
+    pub fn merge(self, other: Self) -> Self {
+        // One side can have left the declaration where the other one still is.
+        if self.region != other.region {
+            return if self.region > other.region {
+                self
+            } else {
+                other
+            };
+        }
+        let mut merged = self;
+        let length = merged.locals.len();
+        let is_same =
+            |(one, two): &(&Local, &Local)| one.name == two.name && one.depth == two.depth;
+        let common = merged.locals.iter().zip(&other.locals);
+        let common = common.take_while(is_same).count();
+        for local in other.locals.into_iter().skip(common) {
+            let is_known = merged.locals[common..length]
+                .iter()
+                .any(|known| known.depth == local.depth && known.name == local.name);
+            if !is_known && local.depth <= merged.frames.len() {
+                merged.locals.push(local);
+            }
+        }
+        if merged.locals.len() > length {
+            merged.locals.sort_by_key(|local| local.depth);
+        }
+        merged
+    }
+}

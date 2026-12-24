@@ -38,12 +38,14 @@ silently.
 
 1. **Tokens**: cut the text into words and symbols, with exact positions.
 2. **Directives**: `#include`, `#define`, `#undef`, and `#if` with its conditions.
-3. **Declarations**: functions (declared or defined, `static` or not), structs, unions, enums,
-   typedefs and global variables.
+3. **Declarations**: functions (declared or defined, `static` or not), structs, unions, enums
+   with their values, typedefs and global variables.
 4. **Function bodies**: calls, and uses of types, macros, global variables and functions passed
-   as values.
+   as values. When a value goes into a field, the name of the field is recorded, and so is the one
+   of a field used for a call: `.read = my_read` and `ops->read(a)`. The parser doesn't guess more.
 5. **Macros that define code**: such as `SYSCALL_DEFINE3` in Linux, found from their
-   definition, with no list of Linux names in the parser.
+   definition, with no list of Linux names in the parser. The caller gives the headers of the
+   project, with their paths, and the parser follows the `#include`s to choose the definition.
 6. **Old C**: functions written the K&R way (`int f(a) int a; { ... }`), missing return types,
    calls to functions that were never declared, and names that became keywords later, such as
    `inline` or `bool`. The user doesn't have to say which version of C a project uses.
@@ -70,6 +72,7 @@ silently.
 
 - **Against clang**: same functions, calls and types as clang, on projects that build, for the
   compilation path that clang sees. Every difference is either fixed or explained.
+  The tool is `crates/c-parser-compare`.
 - **Coverage**: the share of the code that was understood, for each project.
 - **Robustness**: no crash on any file, valid or not.
 - **Speed**: measured, with no target for now.

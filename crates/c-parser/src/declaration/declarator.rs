@@ -35,6 +35,7 @@ pub(super) struct Specifiers {
 struct Before {
     /// Something can only be a type, such as `int`, `struct a` or a star.
     has_type: bool,
+    is_typedef: bool,
     /// `static`, `extern`, `inline`...
     has_storage: bool,
     /// After `struct { ... }`, nothing else has to be declared.
@@ -83,6 +84,7 @@ impl Classifier<'_, '_> {
         let mut before = Before {
             // For `b` in `int a, b;`, the type comes before the first name.
             has_type: !is_first,
+            is_typedef: specifiers.is_typedef,
             ..Before::default()
         };
         let mut at = 0;
@@ -135,15 +137,47 @@ impl Classifier<'_, '_> {
 
     /// `__printf(1, 2)` in `static __printf(1, 2) int f(...)`.
     fn is_middle_attribute(&self, before: &Before, inside: &[Node], after: &[Node]) -> bool {
+        // `typedef TYPE(int) name;`
+        if let ([macro_name], [Node::Word(_)]) = (&before.words[..], after)
+            && before.is_typedef
+            && !before.has_type
+        {
+            return self.code.is_upper(*macro_name);
+        }
         before
             .words
             .last()
             .is_some_and(|&word| self.code.is_macro_like(word))
             && !self.looks_like_arguments(inside)
-            && matches!(after.first(), Some(Node::Word(word)) if !self.code.is_macro_like(*word))
-            && after
-                .iter()
-                .any(|node| matches!(node, Node::Round(..) | Node::Square(..)))
+            && match after.first() {
+                Some(Node::Word(word)) if !self.code.is_macro_like(*word) => after
+                    .iter()
+                    .any(|node| matches!(node, Node::Round(..) | Node::Square(..))),
+                // `int __attribute(1) (*name)(int)`
+                Some(Node::Round(_, inside, _)) => self.is_pointer(inside, after.get(1)),
+                // `void __error("text") __name(void)`
+                _ => after.windows(2).any(|pair| {
+                    matches!(pair, [Node::Word(_), Node::Round(_, arguments, _)]
+                        if self.are_arguments(arguments))
+                }),
+            }
+    }
+
+    fn are_arguments(&self, inside: &[Node]) -> bool {
+        inside.is_empty() || self.looks_like_arguments(inside)
+    }
+
+    /// Whether the parentheses are those of `(*name)(int)` or `(MACRO *name)(int)`.
+    fn is_pointer(&self, inside: &[Node], next: Option<&Node>) -> bool {
+        let macros = inside
+            .iter()
+            .take_while(|node| matches!(node, Node::Word(word) if self.code.is_macro_like(*word)))
+            .count();
+        let is_after_macros = matches!(next, Some(Node::Round(..)));
+        inside
+            .get(macros)
+            .is_some_and(|node| self.code.node_is_star(node))
+            && (macros == 0 || is_after_macros)
     }
 
     /// `int a`, `foo_t a[3]`, `struct { ... } a`... The nodes are read up to `end`.
@@ -168,7 +202,7 @@ impl Classifier<'_, '_> {
         {
             return (Declarator::Macro(name), end);
         }
-        let name = self.variable_name(words, before.has_type);
+        let name = self.variable_name(words, before);
         let position = nodes[before.words_start..]
             .iter()
             .position(|node| matches!(node, Node::Word(index) if *index == name))
@@ -178,17 +212,30 @@ impl Classifier<'_, '_> {
     }
 
     /// The name among words that can also be a type before it, and attributes around it.
-    fn variable_name(&self, words: &[usize], has_type: bool) -> usize {
-        let possible = if has_type || words.len() == 1 {
+    fn variable_name(&self, words: &[usize], before: &Before) -> usize {
+        let possible = if before.has_type || words.len() == 1 {
             words
         } else {
             &words[1..]
+        };
+        // `__attribute u32 __name;`
+        let possible = match possible
+            .iter()
+            .rposition(|&word| self.code.is_sized_type(word))
+        {
+            Some(at) if at + 1 < possible.len() => &possible[at + 1..],
+            _ => possible,
         };
         let from_last = || possible.iter().rev().copied();
         from_last()
             .find(|&word| !self.code.is_macro_like(word))
             .or_else(|| from_last().find(|&word| !self.code.is_reserved(word)))
-            .unwrap_or(possible[possible.len() - 1])
+            // `typedef int __attribute __name;`, but `int __name __attribute;`
+            .unwrap_or(if before.is_typedef {
+                possible[possible.len() - 1]
+            } else {
+                possible[0]
+            })
     }
 
     /// Something with parentheses, `inside`, at the node `at`.
@@ -211,6 +258,7 @@ impl Classifier<'_, '_> {
         };
         // `struct a { ... } __aligned(4);`
         if before.is_complete
+            && !before.has_storage
             && !self.looks_like_arguments(inside)
             && before
                 .words
@@ -272,9 +320,12 @@ impl Classifier<'_, '_> {
         let code = self.code;
         let others = &before.words[..before.words.len() - 1];
         let has_type = before.has_type;
-        let are_arguments = |nodes: &[Node]| nodes.is_empty() || self.looks_like_arguments(nodes);
-        let starts_with_star = inside.first().is_some_and(|node| code.node_is_star(node));
+        let are_arguments = |nodes: &[Node]| self.are_arguments(nodes);
+        let starts_with_star = self.is_pointer(inside, next);
         let function = Declarator::Function { name, end: at + 1 };
+        let has_values = inside.iter().any(|node| {
+            matches!(node, Node::Other(index) if code.tokens[*index].kind != TokenKind::Symbol)
+        });
 
         // Old headers hide the arguments from old compilers: `int name P((int a));`.
         if let [Node::Round(_, arguments, _)] = inside
@@ -305,7 +356,7 @@ impl Classifier<'_, '_> {
             // `main() { }`, `f(a, b) { }`
             let is_function =
                 are_arguments(inside) || (has_code && self.name_list(inside).is_some());
-            return if is_function && !code.is_upper(name) {
+            return if is_function && !code.is_upper(name) && !has_values {
                 function
             } else {
                 Declarator::Macro(name)
@@ -322,21 +373,24 @@ impl Classifier<'_, '_> {
             }
             // `int name ATTRIBUTE(8);`
             if others.len() > usize::from(!has_type) {
-                return Declarator::Variable(self.variable_name(others, has_type));
+                return Declarator::Variable(self.variable_name(others, before));
             }
-            // `static __attribute DEFINE_LOCK(name);`
+            // `static __attribute DEFINE_LOCK(name);`, but not `__u32 NAME(foo_t);`
+            let is_type = matches!(inside, [Node::Word(word)] if code.text(*word).ends_with(b"_t"));
+            // `NAMES_abc`, then `END(name)` on the next line.
+            let is_new_line = || {
+                let line = |word: usize| code.source.position(code.tokens[word].start).line;
+                !before.has_storage && others.last().is_some_and(|&last| line(last) != line(name))
+            };
             if code.is_upper(name)
                 && !has_type
-                && (before.has_storage || self.name_list(inside).is_none())
-                && others.iter().all(|&word| code.is_macro_like(word))
+                && (before.has_storage || !is_type)
+                && (others.iter().all(|&word| code.is_macro_like(word)) || is_new_line())
             {
                 return Declarator::Macro(name);
             }
         }
         // `static unsigned long DECLARE_MAP(name, 8);`
-        let has_values = inside.iter().any(|node| {
-            matches!(node, Node::Other(index) if code.tokens[*index].kind != TokenKind::Symbol)
-        });
         if has_values {
             Declarator::Macro(name)
         } else {

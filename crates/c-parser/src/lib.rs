@@ -8,9 +8,11 @@ mod directive;
 mod file;
 mod file_info;
 mod guard;
+mod macros;
 mod problem;
 mod source;
 mod token;
+mod uses;
 
 pub use condition::Condition;
 pub use declaration::{Declaration, DeclarationKind, Declarations};
@@ -18,9 +20,11 @@ pub use directive::{Branch, BranchId, Directive, DirectiveKind, Directives, Incl
 pub use file::CFile;
 pub use file_info::{FileInfo, LineCounts, Skipped};
 pub use guard::{BrokenGuard, BrokenGuardReason};
+pub use macros::Macros;
 pub use problem::{Problem, ProblemKind};
 pub use source::{Position, Source};
 pub use token::{Token, TokenKind};
+pub use uses::{Use, UseKind, Uses};
 
 /// Runs the example of the API document with the tests.
 #[cfg(doctest)]

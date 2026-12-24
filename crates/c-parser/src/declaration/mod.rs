@@ -7,11 +7,12 @@
 mod assumptions;
 mod classify;
 mod declarator;
-mod flow;
+pub(crate) mod flow;
 mod node;
 mod reader;
-mod words;
+pub(crate) mod words;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::code::Code;
@@ -34,6 +35,8 @@ pub struct Declaration {
     pub kind: DeclarationKind,
     /// `None` for a struct, a union or an enum without a name.
     pub name: Option<Token>,
+    /// The name, when a macro makes it from the word at `name`: `sys_read` from `read`.
+    pub full_name: Option<Box<str>>,
     /// False when it only announces something defined elsewhere.
     pub defined: bool,
     pub is_static: bool,
@@ -57,11 +60,22 @@ pub enum DeclarationKind {
     Struct,
     Union,
     Enum,
+    /// `RED` in `enum color { RED }`.
+    EnumValue,
     /// A macro used outside the functions. What it declares is not known here.
     MacroUse,
 }
 
 impl Declaration {
+    /// `NAME(int, b);` can be a macro, even if it looks like a function without a type. So can
+    /// `int NAME(b);`.
+    pub(crate) fn can_be_macro(&self, code: Code) -> bool {
+        self.name.is_some_and(|name| {
+            let is_first = self.range.start == name.start;
+            is_first || code.is_upper(code.index_at(name.start))
+        })
+    }
+
     /// Where to show it: its name, or its start when it has none.
     pub fn offset(&self) -> usize {
         self.name.map_or(self.range.start, |name| name.start)
@@ -70,6 +84,68 @@ impl Declaration {
 
 impl Declarations {
     pub fn read(source: &Source, tokens: &[Token], directives: &Directives) -> Self {
-        reader::read(Code { source, tokens }, directives)
+        let code = Code { source, tokens };
+        let mut declarations = reader::read(code, directives);
+        declarations.follow_typeof(code);
+        declarations
     }
+
+    /// `extern typeof(a) b;` declares a function when `a` is one. When nothing in the file says
+    /// what `a` is, `extern typeof(a) a;` only uses it.
+    fn follow_typeof(&mut self, code: Code) {
+        let mut copies = Vec::new();
+        for (number, declaration) in self.list.iter().enumerate() {
+            if declaration.kind == DeclarationKind::Variable
+                && let Some(model) = copied_type(code, declaration)
+            {
+                copies.push((number, code.text(model)));
+            }
+        }
+        if copies.is_empty() {
+            return;
+        }
+        let mut kinds = HashMap::new();
+        let mut copies = copies.into_iter().peekable();
+        let mut is_useless = vec![false; self.list.len()];
+        for (number, declaration) in self.list.iter_mut().enumerate() {
+            let Some(name) = declaration.name else {
+                continue;
+            };
+            if let Some((_, model)) = copies.next_if(|copy| copy.0 == number) {
+                match kinds.get(&model) {
+                    Some(DeclarationKind::Function) => {
+                        declaration.kind = DeclarationKind::Function;
+                        declaration.defined = false;
+                    }
+                    Some(_) => {}
+                    None => is_useless[number] = model == code.source.text(&name),
+                }
+            }
+            if matches!(
+                declaration.kind,
+                DeclarationKind::Function | DeclarationKind::Variable
+            ) && !is_useless[number]
+            {
+                kinds.insert(code.source.text(&name), declaration.kind);
+            }
+        }
+        let mut is_useless = is_useless.into_iter();
+        self.list.retain(|_| !is_useless.next().unwrap_or(false));
+    }
+}
+
+/// `a` in `extern typeof(a) b;`
+fn copied_type(code: Code, declaration: &Declaration) -> Option<usize> {
+    let [.., word, open, model, close, name] = declaration.text[..] else {
+        return None;
+    };
+    let is_same = code.is_in(word, words::TYPEOF)
+        && code.is(open, "(")
+        && code.is_word(model)
+        && !words::is_keyword(&code.text(model))
+        && code.is(close, ")")
+        && declaration
+            .name
+            .is_some_and(|known| known.start == code.tokens[name].start);
+    is_same.then_some(model)
 }

@@ -18,6 +18,10 @@ Source ── CFile::read ──► CFile
                           ├─ declarations: Declarations   what is outside the functions
                           │   ├─ list: Vec<Declaration>      functions, types, variables...
                           │   └─ problems: Vec<Problem>
+                          ├─ uses: Uses                   what the code uses
+                          │   ├─ list: Vec<Use>              calls, types, macros, variables...
+                          │   ├─ in_macros: Vec<Use>         the same, inside the #defines
+                          │   └─ problems: Vec<Problem>
                           └─ info: FileInfo               the file as a whole
 ```
 
@@ -61,8 +65,38 @@ The end of a range is always excluded.
 
 ## `CFile`: everything about one file
 
-`CFile::read(&source)` does all the steps. Each one can also be called alone, with the results of
-the previous ones: `Directives::read`, `Declarations::read`, `FileInfo::read`.
+| Function | Reads |
+|---|---|
+| `CFile::read(&source)` | a file alone: only the macros that it defines are known |
+| `CFile::read_with(&source, path, &macros)` | a file with the macros of its project |
+
+Each step can also be called alone, with the results of the previous ones: `Directives::read`,
+`Declarations::read`, `Uses::read`, `FileInfo::read`. The macros are then left as they are written.
+
+## `Macros`: the macros of a project
+
+| Function | |
+|---|---|
+| `Macros::default()` | none |
+| `add(path, &source)` | adds those of a header |
+| `join(other)` | adds those of another `Macros`, to read the headers with several threads |
+
+Give it all the headers, once. The paths are only used to follow the `#include`s: they must all
+start from the same folder, as the one given to `read_with`. Nothing is read from the disk.
+
+A macro can make several declarations and uses, all placed where it is written in the file. For
+example, with `#define DEFINE_CALL(name, arg) long sys_##name(arg)`:
+
+```text
+DEFINE_CALL(close, int fd) { drop(fd); }
+
+Function   name: `close`, full_name: "sys_close", range: from DEFINE_CALL to the last brace
+Call       DEFINE_CALL
+Call       drop
+```
+
+What comes only from the definition, with no name from the file, is not given: it is the same each
+time, and the uses inside the definition are in `Uses::in_macros` of the header.
 
 ## `Token`: a piece of the text
 
@@ -173,6 +207,7 @@ is written: a macro can be defined or removed later in the file.
 |---|---|---|
 | `kind` | `DeclarationKind` | see below |
 | `name` | `Option<Token>` | `None` for a struct, a union or an enum without a name |
+| `full_name` | `Option<Box<str>>` | when a macro makes the name: `sys_close`, where `name` is `close`. Several declarations can then have the same `name` |
 | `defined` | `bool` | false when it only announces something: `int f(void);`, `extern int a;`, `struct a;`. Always false for a `MacroUse` |
 | `is_static` | `bool` | private to the file |
 | `condition` | `Condition` | when it is compiled |
@@ -188,7 +223,8 @@ is written: a macro can be defined or removed later in the file.
 | `Variable` | `int a;`, `extern int a;` |
 | `Typedef` | `typedef int number;` |
 | `Struct`, `Union`, `Enum` | `struct a { int b; };`, `struct a;` |
-| `MacroUse` | `EXPORT_SYMBOL(f);`: what it declares is not known |
+| `EnumValue` | `RED` in `enum color { RED };` |
+| `MacroUse` | `MODULE_LICENSE("GPL");`: a macro that declares nothing, or whose definition is not known |
 
 One statement can give several declarations: `typedef struct a { } a_t;` gives a `Struct` and a
 `Typedef`, and `int a, b;` gives two `Variable`s.
@@ -202,6 +238,41 @@ int f(int a) { }      Function f, defined, when defined(B)
 int f(void) { }       Function f, defined, when !defined(B)
 #endif
 ```
+
+## `Uses`: what the code uses
+
+`list` gives the `Use`s, in the order of the file: one for each place where a name is used, inside
+and outside the functions. `within(&range)` gives those of a part of the file, such as the `range`
+or the `body` of a declaration.
+
+`in_macros` gives the uses inside the definitions of macros, and `within_macro(&range)` those of
+one `#define`, from the `start` and the `end` of its directive. The parameters are left out.
+
+The local variables and the parameters are left out, except to call a function through them. The
+definition of a name is not searched: it can be in another file.
+
+### `Use`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | `Token` | |
+| `full_name` | `Option<Box<str>>` | when a macro makes the name, as in a `Declaration` |
+| `kind` | `UseKind` | see below |
+| `field` | `Option<Token>` | the field that receives the value: `read` for `my_read` in `.read = my_read` or `a->read = my_read` |
+| `is_local` | `bool` | a local variable or a parameter, only for a `PointerCall` |
+
+Its condition is given by `directives.condition_at(name.start)`.
+
+| `UseKind` | Example |
+|---|---|
+| `Call` | `f(a)`: a function, a macro, or a pointer defined in another file |
+| `PointerCall` | `(*f)(a)`, `f[i](a)`, or `f(a)` when `f` is a variable of this file |
+| `FieldCall` | `a->read(b)`: the name is `read` |
+| `Value` | `a = b;`: a variable, a function that is not called, a value of an enum, or a macro |
+| `Type` | `foo_t *a;` |
+| `Struct`, `Union`, `Enum` | `struct a *b;` |
+| `Macro` | `__init` in `static int __init f(void)`: a word that has no place in C |
+| `ValueOrType` | `sizeof(a)`, when nothing in the file says which one it is |
 
 ## `FileInfo`: the file as a whole
 
@@ -247,11 +318,18 @@ and `lines.coverage()` gives the share of the code that was understood, from 0 t
 | `UnexpectedClosing` | a `)`, `]` or `}` that closes nothing |
 | `TooManyVariants` | too many `#if` inside one declaration: not all the versions were read |
 
+| In the macros | |
+|---|---|
+| `UnknownMacro` | used outside the functions, and nothing in the project defines it. Only with `read_with` |
+| `MacroNotUnderstood` | the code can't be read with its definition: it was read as it is written |
+
 ## What is not extracted
 
-- The content of the functions: calls, uses of variables, local variables (LETO-16).
-- The parameters of a function, the fields of a struct and the values of an enum, as data of their
-  own. The parameters are only in `Declaration::text`, and the rest is inside `body`.
+- The local variables of a function.
+- The parameters of a function and the fields of a struct, as data of their own. The parameters are
+  only in `Declaration::text`, and the fields are inside `body`.
+- Which definition of a macro gave a declaration, and its condition.
+- The macros tested by `#if`: they are only in the `Condition`s.
 - A struct, a union or an enum without a name inside another one. With a name, it is in the list.
-- `static_assert` and `asm(...)` outside the functions: ignored, without a `Problem`.
+- `asm(...)` outside the functions: ignored, without a `Problem`.
 - The message of `#error`, and which directive an `Other` is: read the text from `start` to `end`.

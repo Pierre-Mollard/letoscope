@@ -1,0 +1,10 @@
+[package]
+name = "c-parser-compare"
+description = "Compares c-parser with clang, on a project that builds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+c-parser = { path = "../c-parser" }

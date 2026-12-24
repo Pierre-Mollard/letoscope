@@ -250,7 +250,23 @@ impl Classifier<'_, '_> {
         let mut types = Vec::new();
         // From the last keyword.
         let mut words = Vec::new();
+        // `struct __attribute__((packed)) a {`
+        let mut after_attribute = false;
+        let mut parentheses = 0usize;
         for index in self.code.significant(range) {
+            if self.code.is(index, "(") && (after_attribute || parentheses > 0) {
+                parentheses += 1;
+                after_attribute = false;
+                continue;
+            }
+            if parentheses > 0 {
+                parentheses -= usize::from(self.code.is(index, ")"));
+                continue;
+            }
+            after_attribute = !words.is_empty() && self.code.is_in(index, ATTRIBUTES);
+            if after_attribute {
+                continue;
+            }
             if self.code.tokens[index].kind == TokenKind::Word {
                 if self.code.is_in(index, TAGGED) {
                     words.clear();
@@ -270,6 +286,80 @@ impl Classifier<'_, '_> {
             words.clear();
         }
         types
+    }
+
+    /// The names of the values of an enum, or of all the enums inside a struct.
+    pub fn enum_values(&self, open: usize, close: usize, is_enum: bool) -> Vec<usize> {
+        let mut names = Vec::new();
+        // For each open brace, whether it is the one of an enum.
+        let mut braces = vec![is_enum];
+        let mut parentheses = 0usize;
+        let mut after_enum = false;
+        let mut is_expected = is_enum;
+        let mut in_directive = false;
+        // `NAMES(a)`, without a comma after it.
+        let mut in_macro = false;
+        // The last name, while nothing follows it, and whether a line ended since.
+        let mut lone_name = false;
+        let mut is_new_line = false;
+        for index in open + 1..close {
+            let token = &self.code.tokens[index];
+            if token.kind == TokenKind::Newline {
+                in_directive = false;
+                is_new_line = true;
+            }
+            if !token.kind.is_significant() || in_directive {
+                continue;
+            }
+            if self.code.is_in(index, &["#", "%:"]) {
+                in_directive = true;
+                continue;
+            }
+            let was_lone_name = std::mem::take(&mut lone_name);
+            match self.code.bracket(index) {
+                Some(Bracket::Open(Shape::Curly)) => {
+                    is_expected = std::mem::take(&mut after_enum);
+                    braces.push(is_expected);
+                }
+                Some(Bracket::Close(Shape::Curly)) => {
+                    braces.pop();
+                    is_expected = false;
+                }
+                Some(Bracket::Open(_)) => {
+                    // `NAME(a)`: the macro gives the name.
+                    if parentheses == 0 && was_lone_name {
+                        names.pop();
+                        in_macro = true;
+                    }
+                    parentheses += 1;
+                }
+                Some(Bracket::Close(_)) => {
+                    parentheses = parentheses.saturating_sub(1);
+                    if parentheses == 0 && std::mem::take(&mut in_macro) {
+                        is_expected = true;
+                    }
+                }
+                None if self.code.is_word(index) => {
+                    // `NAMES`, then `a,` on the next line: the first one is a macro.
+                    if was_lone_name && is_new_line && !self.code.is_reserved(index) {
+                        names.pop();
+                        is_expected = true;
+                    }
+                    if std::mem::take(&mut is_expected) {
+                        names.push(index);
+                        lone_name = true;
+                        is_new_line = false;
+                    }
+                    after_enum |= self.code.is(index, "enum");
+                }
+                None if self.code.is(index, ";") => after_enum = false,
+                None if parentheses == 0 && self.code.is(index, ",") => {
+                    is_expected = braces.last() == Some(&true);
+                }
+                None => {}
+            }
+        }
+        names
     }
 
     /// The names declared after the type: `*b` and `c[2]` in `int *b, c[2];`. False when they
@@ -354,6 +444,13 @@ impl Classifier<'_, '_> {
             .iter()
             .rposition(|node| self.code.node_is_word_in(node, TAGGED));
         !keyword.is_some_and(|at| self.can_be_type_head(&nodes[at + 1..]))
+    }
+
+    /// Whether the last parts are `NAME(...)`, in upper case.
+    pub fn ends_with_macro(&self, parts: &[Part]) -> bool {
+        group(self.code, parts).is_some_and(|nodes| {
+            matches!(nodes[..], [.., Node::Word(name), Node::Round(..)] if self.code.is_upper(name))
+        })
     }
 
     /// Whether the parts are only `NAME(...)`, maybe after other macros such as `BEGIN`: it can

@@ -72,6 +72,21 @@ impl Condition {
         }
     }
 
+    /// The same condition without the tests of the macros whose name starts with `prefix`.
+    pub(crate) fn without(&self, prefix: &str) -> Self {
+        match self {
+            Self::Defined(name) if name.starts_with(prefix) => Self::Always,
+            Self::Not(inner) => match inner.without(prefix) {
+                // The test was removed, not its result.
+                Self::Always => Self::Always,
+                inner => inner.negated(),
+            },
+            Self::All(parts) => Self::all(parts.iter().map(|part| part.without(prefix))),
+            Self::Any(parts) => Self::any(parts.iter().map(|part| part.without(prefix))),
+            other => other.clone(),
+        }
+    }
+
     /// The number of tests in it.
     pub(crate) fn size(&self) -> usize {
         match self {
@@ -94,6 +109,10 @@ impl Condition {
     /// kernels.
     pub(crate) fn needs_assembler(&self) -> bool {
         self.needs_defined(&["__ASSEMBLER__", "__ASSEMBLY__"])
+    }
+
+    pub(crate) fn needs_cplusplus(&self) -> bool {
+        self.needs_defined(&["__cplusplus"])
     }
 
     /// Reads the expression of an `#if`, given as the text of its tokens without the spaces.

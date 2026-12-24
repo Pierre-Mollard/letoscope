@@ -421,8 +421,16 @@ impl Reader<'_, '_> {
         };
         if self.code.bracket(close) != Some(Bracket::Close(Shape::Round))
             || line(word) == line(close)
-            || !self.classifier.is_lone_macro(&now.parts)
         {
+            return false;
+        }
+        // `foo MACRO(a)`, then `static` on the next line.
+        if self.code.is_in(word, &["static", "extern", "typedef"])
+            && self.classifier.ends_with_macro(&now.parts)
+        {
+            return true;
+        }
+        if !self.classifier.is_lone_macro(&now.parts) {
             return false;
         }
         match self.classifier.old_style_head(&now.parts) {
@@ -611,7 +619,19 @@ impl Reader<'_, '_> {
             {
                 self.inner_types(open, close, &condition);
             }
+            if let Some((open, close)) = found.body
+                && matches!(
+                    found.kind,
+                    DeclarationKind::Struct | DeclarationKind::Union | DeclarationKind::Enum
+                )
+            {
+                let is_enum = found.kind == DeclarationKind::Enum;
+                for name in self.classifier.enum_values(open, close, is_enum) {
+                    self.enum_value(name, open, &condition);
+                }
+            }
             self.found.list.push(Declaration {
+                full_name: None,
                 kind: found.kind,
                 name: found.name.map(|index| tokens[index]),
                 defined: found.defined,
@@ -631,15 +651,10 @@ impl Reader<'_, '_> {
         let tokens = self.code.tokens;
         for inner in self.classifier.named_types(open + 1..close) {
             let start = tokens[inner.keyword].start;
-            let has_own_condition =
-                self.directives.branch_at(start) != self.directives.branch_at(tokens[open].start);
-            let condition = if has_own_condition {
-                self.directives.condition_at(start)
-            } else {
-                around.clone()
-            };
+            let condition = self.inner_condition(start, open, around);
             let end = tokens[self.closing(inner.open, close)].end;
             self.found.list.push(Declaration {
+                full_name: None,
                 kind: self
                     .classifier
                     .type_kind(inner.keyword)
@@ -652,6 +667,31 @@ impl Reader<'_, '_> {
                 body: Some(tokens[inner.open].start..end),
                 text: vec![inner.keyword, inner.name],
             });
+        }
+    }
+
+    fn enum_value(&mut self, name: usize, open: usize, around: &Condition) {
+        let token = self.code.tokens[name];
+        self.found.list.push(Declaration {
+            full_name: None,
+            kind: DeclarationKind::EnumValue,
+            name: Some(token),
+            defined: true,
+            is_static: false,
+            condition: self.inner_condition(token.start, open, around),
+            range: token.start..token.end,
+            body: None,
+            text: vec![name],
+        });
+    }
+
+    /// The condition of something inside the braces of a type, which has the condition `around`.
+    fn inner_condition(&self, offset: usize, open: usize, around: &Condition) -> Condition {
+        let branch_at = |offset| self.directives.branch_at(offset);
+        if branch_at(offset) == branch_at(self.code.tokens[open].start) {
+            around.clone()
+        } else {
+            self.directives.condition_at(offset)
         }
     }
 

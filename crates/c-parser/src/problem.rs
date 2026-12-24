@@ -29,6 +29,13 @@ pub enum ProblemKind {
     UnexpectedClosing,
     /// Only some of the paths through the `#if` of a declaration were followed.
     TooManyVariants,
+
+    // In the macros.
+    /// A macro used outside the functions, that nothing in the project defines. It is only
+    /// reported when the macros of the project are given.
+    UnknownMacro,
+    /// With its definition, the code can't be read: it was read as it is written.
+    MacroNotUnderstood,
 }
 
 impl fmt::Display for ProblemKind {
@@ -46,6 +53,8 @@ impl fmt::Display for ProblemKind {
             Self::BraceNeverClosed => "brace never closed",
             Self::UnexpectedClosing => "unexpected closing",
             Self::TooManyVariants => "too many #if inside one declaration",
+            Self::UnknownMacro => "macro without a definition",
+            Self::MacroNotUnderstood => "macro not understood",
         })
     }
 }

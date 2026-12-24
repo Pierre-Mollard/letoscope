@@ -1,0 +1,306 @@
+//! What is written after `#define`.
+
+use std::borrow::Cow;
+
+use super::text::{Context, Origin, Piece};
+use crate::code::Code;
+use crate::condition::Condition;
+use crate::declaration::words;
+use crate::directive::Macro;
+use crate::token::{Token, TokenKind};
+
+#[derive(Clone, Debug)]
+pub(super) struct Definition {
+    /// The header that contains it, or the file being read.
+    pub context: Context,
+    /// The number of parameters, `...` included. `None` for a macro used without parentheses.
+    pub parameters: Option<usize>,
+    /// The last parameter takes all the remaining arguments.
+    pub is_variadic: bool,
+    pub body: Vec<Part>,
+    /// Only used when nobody else defined the same name: `#ifndef A`, `#define A`.
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Part {
+    Token(TokenKind, Box<[u8]>),
+    Parameter(usize),
+    /// `#a`
+    Text,
+    /// `##`
+    Paste,
+}
+
+/// Counting arguments takes one number for each one: `COUNT(a, b, 3, 2, 1, 0)`.
+const MAX_NAME: usize = 100;
+/// The end of the names that contain a number given by the compiler.
+const UNIQUE: &[u8] = b"__COUNTER__";
+
+pub(super) type Arguments<'t> = Vec<Vec<Piece<'t>>>;
+
+impl Definition {
+    pub fn read(code: Code, written: &Macro, condition: &Condition, context: Context) -> Self {
+        let text = |token: &Token| code.source.text(token);
+        let mut names: Vec<_> = written.parameters.iter().flatten().map(text).collect();
+        // `a, ...` and not `a...`, where the last name is the one of all the arguments.
+        let has_no_name = written
+            .parameters
+            .iter()
+            .flatten()
+            .last()
+            .is_none_or(|last| {
+                let after = code.index_at(last.start) + 1;
+                let next = code.significant(after..written.body.start).next();
+                next.is_some_and(|next| code.is(next, ","))
+            });
+        if written.variadic && has_no_name {
+            names.push(b"__VA_ARGS__".into());
+        }
+        let indexes: Vec<_> = code.significant(written.body.clone()).collect();
+        let mut body = Vec::with_capacity(indexes.len());
+        let mut at = 0;
+        while at < indexes.len() {
+            let index = indexes[at];
+            at += 1;
+            let text = code.text(index);
+            let parameter = names.iter().position(|name| *name == text);
+            body.push(if let Some(number) = parameter {
+                Part::Parameter(number)
+            } else if code.is_in(index, &["##", "%:%:"]) {
+                Part::Paste
+            } else if code.is_in(index, &["#", "%:"]) && written.parameters.is_some() {
+                if indexes.get(at).is_some_and(|&next| code.is_word(next)) {
+                    at += 1;
+                }
+                Part::Text
+            } else {
+                Part::Token(code.tokens[index].kind, (*text).into())
+            });
+        }
+        let name = String::from_utf8_lossy(&text(&written.name)).into_owned();
+        let is_missing = Condition::Defined(name).negated();
+        let is_default = match condition {
+            Condition::All(parts) => parts.contains(&is_missing),
+            other => *other == is_missing,
+        };
+        Self {
+            context,
+            parameters: written.parameters.as_ref().map(|_| names.len()),
+            is_variadic: written.variadic,
+            body,
+            is_default,
+        }
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.parameters == other.parameters && self.body == other.body
+    }
+
+    /// Whether it can change how the code is read. Most macros are only names for a value, and
+    /// leaving them out matters: a project like Linux has millions of them.
+    pub fn is_useful(&self, name: &[u8]) -> bool {
+        if self.parameters.is_some() {
+            return true;
+        }
+        let is_token = |part: &Part, words: &[&str]| match part {
+            Part::Token(_, text) => words.iter().any(|word| word.as_bytes() == &**text),
+            _ => false,
+        };
+        match &self.body[..] {
+            [] => true,
+            // `#define a a`: only there for `#ifdef a`.
+            [Part::Token(kind, text)] => *kind == TokenKind::Word && **text != *name,
+            [first, ..] => {
+                let has = |words: &[&str]| self.body.iter().any(|part| is_token(part, words));
+                let is_literal = |part: &Part| {
+                    use TokenKind::*;
+                    matches!(part, Part::Token(Number | String | Character, _))
+                };
+                let is_value = is_token(first, &["("]) || self.body.iter().any(is_literal);
+                has(&["{", "}", ";", ","]) || has(words::ATTRIBUTES) || !is_value
+            }
+        }
+    }
+
+    /// Whether a name is made with a parameter: `sys_##name`.
+    pub fn pastes_parameter(&self) -> bool {
+        let is_parameter = |part: Option<&Part>| matches!(part, Some(Part::Parameter(_)));
+        self.body.iter().enumerate().any(|(at, part)| {
+            let before = at.checked_sub(1).and_then(|at| self.body.get(at));
+            // `, ##__VA_ARGS__` makes no name.
+            let is_after_comma =
+                matches!(before, Some(Part::Token(_, text)) if **text == *b",") && self.is_variadic;
+            *part == Part::Paste
+                && !is_after_comma
+                && (is_parameter(before) || is_parameter(self.body.get(at + 1)))
+        })
+    }
+
+    /// Whether it is short enough to be only a name: `a##b`, `PASTE(a, b)`.
+    pub fn can_be_name(&self) -> bool {
+        let is_simple = |part: &Part| match part {
+            Part::Token(kind, text) => {
+                matches!(kind, TokenKind::Word | TokenKind::Number)
+                    || matches!(&**text, b"(" | b")" | b",")
+            }
+            Part::Parameter(_) | Part::Paste => true,
+            Part::Text => false,
+        };
+        self.body.len() <= MAX_NAME && self.body.iter().all(is_simple)
+    }
+
+    /// Groups the arguments as the parameters. `None` when their number is wrong.
+    pub fn fit<'t>(&self, arguments: &Arguments<'t>) -> Option<Arguments<'t>> {
+        let expected = self.parameters?;
+        let is_empty = arguments.len() == 1 && arguments[0].is_empty();
+        if expected == 0 {
+            return is_empty.then(Vec::new);
+        }
+        let mut arguments = arguments.clone();
+        if self.is_variadic {
+            if arguments.len() + 1 == expected {
+                arguments.push(Vec::new());
+            }
+            if arguments.len() > expected {
+                let others = arguments.split_off(expected);
+                for other in others {
+                    let last = &mut arguments[expected - 1];
+                    last.push(Piece::symbol(","));
+                    last.extend(other);
+                }
+            }
+        }
+        (arguments.len() == expected).then_some(arguments)
+    }
+
+    /// The body, with the arguments at the place of the parameters. Next to `##`, C takes the
+    /// arguments as they are written. Elsewhere, `prepare` can change them.
+    pub fn substitute<'t>(
+        &'t self,
+        arguments: &Arguments<'t>,
+        hidden: usize,
+        prepare: impl Fn(&[Piece<'t>]) -> Vec<Piece<'t>>,
+    ) -> Vec<Piece<'t>> {
+        let mut out: Vec<Piece> = Vec::new();
+        // After `##`, the length of what is before it.
+        let mut paste_after = None;
+        // The parentheses of `__VA_OPT__(...)`, to remove or with all their content.
+        let mut optional: Option<(usize, bool)> = None;
+        for (at, part) in self.body.iter().enumerate() {
+            let is = |text: &str| match part {
+                Part::Token(_, known) => **known == *text.as_bytes(),
+                _ => false,
+            };
+            if let Some((depth, is_kept)) = &mut optional {
+                if is("(") {
+                    *depth += 1;
+                    if *depth == 1 {
+                        continue;
+                    }
+                } else if is(")") {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        optional = None;
+                        continue;
+                    }
+                }
+                if !*is_kept {
+                    continue;
+                }
+            } else if is("__VA_OPT__") && self.is_variadic {
+                let has_arguments = arguments.last().is_some_and(|last| !last.is_empty());
+                optional = Some((0, has_arguments));
+                continue;
+            }
+            let start = out.len();
+            match part {
+                Part::Paste => {
+                    paste_after = Some(start);
+                    continue;
+                }
+                Part::Token(kind, text) => out.push(Piece {
+                    kind: *kind,
+                    text: Cow::Borrowed(text),
+                    origin: Origin::Definition,
+                    context: self.context,
+                    hidden,
+                }),
+                Part::Text => out.push(Piece::new(TokenKind::String, "\"\"")),
+                Part::Parameter(number) => {
+                    let is_paste = |part: Option<&Part>| part == Some(&Part::Paste);
+                    let is_pasted = is_paste(self.body.get(at + 1))
+                        || is_paste(at.checked_sub(1).and_then(|at| self.body.get(at)));
+                    let argument = &arguments[*number];
+                    if is_pasted {
+                        out.extend(argument.iter().cloned());
+                    } else {
+                        out.extend(prepare(argument));
+                    }
+                }
+            }
+            let Some(left) = paste_after.take().filter(|&left| left > 0) else {
+                continue;
+            };
+            let is_rest = self.is_variadic
+                && matches!(part, Part::Parameter(number) if number + 1 == arguments.len());
+            if is_rest && *out[left - 1].text == *b"," {
+                // `, ##__VA_ARGS__`: without arguments, there is no comma either.
+                if out.len() == start {
+                    out.pop();
+                }
+            } else if out.len() > start && !self.is_nothing_before(at, arguments) {
+                let right = out.remove(left);
+                let pasted = paste(&out[left - 1], &right, self.context, hidden);
+                out[left - 1] = pasted;
+            }
+        }
+        out
+    }
+
+    /// Whether what is before the `##` that precedes a part is an empty argument.
+    fn is_nothing_before(&self, at: usize, arguments: &Arguments) -> bool {
+        at >= 2
+            && matches!(&self.body[at - 2],
+                Part::Parameter(number) if arguments[*number].is_empty())
+    }
+}
+
+fn paste<'t>(left: &Piece<'t>, right: &Piece<'t>, context: Context, hidden: usize) -> Piece<'t> {
+    let mut sides = [left, right].into_iter();
+    // Another name each time: nobody else can use it.
+    let is_unique = |piece: &Piece| {
+        let is_number = matches!(&*piece.text, b"__COUNTER__" | b"__LINE__");
+        is_number || piece.text.ends_with(UNIQUE)
+    };
+    if sides.clone().any(is_unique) {
+        let left = left.text.strip_suffix(UNIQUE).unwrap_or(&left.text);
+        return Piece {
+            kind: TokenKind::Word,
+            text: [left, UNIQUE].concat().into(),
+            origin: Origin::Definition,
+            context,
+            hidden,
+        };
+    }
+    let origin = sides.find_map(|piece| match piece.origin {
+        // `8` in `NAME(8)`, for `read##8`.
+        Origin::Original(index) | Origin::Pasted(index)
+            if piece.is_word() || piece.kind == TokenKind::Number =>
+        {
+            Some(index)
+        }
+        _ => None,
+    });
+    let kind = match left.kind {
+        TokenKind::Word | TokenKind::Number => left.kind,
+        _ => right.kind,
+    };
+    Piece {
+        kind,
+        text: [&*left.text, &*right.text].concat().into(),
+        origin: origin.map_or(Origin::Definition, Origin::Pasted),
+        context,
+        hidden,
+    }
+}

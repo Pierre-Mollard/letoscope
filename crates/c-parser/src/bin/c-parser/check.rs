@@ -8,7 +8,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use c_parser::{CFile, DirectiveKind, Directives, Include, LineCounts, Problem, Source, TokenKind};
+use c_parser::{
+    CFile, DirectiveKind, Directives, Include, LineCounts, Macros, Problem, ProblemKind, Source,
+    TokenKind,
+};
 
 use crate::{describe, with_path};
 
@@ -46,7 +49,7 @@ fn first_line(code: &[u8]) -> String {
     line.trim_end().into()
 }
 
-pub fn tokens(_: &Path, source: &Source) -> Report {
+pub fn tokens(_: &Path, source: &Source, _: &Project) -> Report {
     let mut report = Report::default();
     let mut rebuilt = Vec::with_capacity(source.bytes().len());
     let mut kinds = BTreeMap::new();
@@ -71,7 +74,14 @@ pub fn tokens(_: &Path, source: &Source) -> Report {
     report
 }
 
-pub fn directives(_: &Path, source: &Source) -> Report {
+/// What is known about all the files of a project.
+#[derive(Default)]
+pub struct Project {
+    folder: PathBuf,
+    macros: Macros,
+}
+
+pub fn directives(_: &Path, source: &Source, _: &Project) -> Report {
     let mut report = Report::default();
     let directives = Directives::read(source, &source.tokens());
     for directive in &directives.list {
@@ -95,9 +105,9 @@ pub fn directives(_: &Path, source: &Source) -> Report {
     report
 }
 
-pub fn declarations(_: &Path, source: &Source) -> Report {
+pub fn declarations(path: &Path, source: &Source, project: &Project) -> Report {
     let mut report = Report::default();
-    let file = CFile::read(source);
+    let file = project.read(path, source);
     for declaration in &file.declarations.list {
         report.count(describe::kind(declaration), 1);
     }
@@ -105,9 +115,23 @@ pub fn declarations(_: &Path, source: &Source) -> Report {
     report
 }
 
-pub fn coverage(_: &Path, source: &Source) -> Report {
+pub fn uses(path: &Path, source: &Source, project: &Project) -> Report {
     let mut report = Report::default();
-    let info = CFile::read(source).info;
+    let uses = project.read(path, source).uses;
+    for used in &uses.list {
+        report.count(describe::use_kind(used), 1);
+    }
+    for used in &uses.in_macros {
+        report.count(format!("in #define: {}", describe::use_kind(used)), 1);
+    }
+    report.problems(source, &uses.problems);
+    report
+}
+
+pub fn coverage(path: &Path, source: &Source, project: &Project) -> Report {
+    let mut report = Report::default();
+    let file = project.read(path, source);
+    let info = file.info;
     let LineCounts { code, skipped, .. } = info.lines;
     report.count(LINES_OF_CODE, code);
     report.count(LINES_SKIPPED, skipped);
@@ -126,12 +150,22 @@ pub fn coverage(_: &Path, source: &Source) -> Report {
             .remarks
             .push(format!("{first}-{last}: {}: {code}", part.kind));
     }
+    // Nothing is skipped for them, but what they hide is missing.
+    let problems = file.declarations.problems.iter().chain(&file.uses.problems);
+    let is_macro = |problem: &&Problem| {
+        matches!(
+            problem.kind,
+            ProblemKind::UnknownMacro | ProblemKind::MacroNotUnderstood
+        )
+    };
+    let macros: Vec<_> = problems.filter(is_macro).cloned().collect();
+    report.problems(source, &macros);
     report
 }
 
-pub fn info(path: &Path, source: &Source) -> Report {
+pub fn info(path: &Path, source: &Source, project: &Project) -> Report {
     let mut report = Report::default();
-    let info = CFile::read(source).info;
+    let info = project.read(path, source).info;
     report.count("lines: code", info.lines.code);
     report.count("lines: comment", info.lines.comment);
     report.count("lines: blank", info.lines.blank);
@@ -160,37 +194,23 @@ pub fn info(path: &Path, source: &Source) -> Report {
 }
 
 /// Checks every C file, on all the processor cores, then prints the reports in a fixed order.
-pub fn folder(folder: &Path, check: fn(&Path, &Source) -> Report) -> io::Result<ExitCode> {
+pub fn folder(
+    folder: &Path,
+    project: &Project,
+    check: fn(&Path, &Source, &Project) -> Report,
+) -> io::Result<ExitCode> {
     let mut files = Vec::new();
     find_c_files(folder, &mut files)?;
     files.sort();
 
-    let next = AtomicUsize::new(0);
-    let work = || -> io::Result<Vec<(usize, Report)>> {
-        let mut reports = Vec::new();
-        while let Some((at, path)) = {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            files.get(at).map(|path| (at, path))
-        } {
-            let bytes = with_path(path, fs::read(path))?;
-            reports.push((at, check(path, &Source::new(&bytes))));
-        }
-        Ok(reports)
-    };
-    let threads = thread::available_parallelism().map_or(1, |count| count.get());
-    let mut reports = Vec::new();
-    thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        for worker in workers {
-            reports.extend(worker.join().expect("a check crashed")?);
-        }
-        io::Result::Ok(())
+    let reports = in_parallel(&files, |path| {
+        let bytes = with_path(path, fs::read(path))?;
+        Ok(check(path, &Source::new(&bytes), project))
     })?;
-    reports.sort_by_key(|(at, _)| *at);
 
     let mut out = BufWriter::new(io::stdout().lock());
     let mut total = Report::default();
-    for (at, report) in reports {
+    for (at, report) in reports.into_iter().enumerate() {
         for remark in report.remarks {
             writeln!(out, "{}:{remark}", files[at].display())?;
         }
@@ -215,6 +235,69 @@ pub fn folder(folder: &Path, check: fn(&Path, &Source) -> Report) -> io::Result<
     } else {
         ExitCode::SUCCESS
     })
+}
+
+impl Project {
+    /// Reads the macros of all the headers of a folder.
+    pub fn new(folder: &Path) -> io::Result<Self> {
+        let folder = fs::canonicalize(folder)?;
+        let mut files = Vec::new();
+        find_c_files(&folder, &mut files)?;
+        files.retain(|path| path.extension().is_some_and(|extension| extension == "h"));
+        files.sort();
+        let found = in_parallel(&files, |path| {
+            let bytes = with_path(path, fs::read(path))?;
+            let mut macros = Macros::default();
+            macros.add(&relative(&folder, path), &Source::new(&bytes));
+            Ok(macros)
+        })?;
+        let mut macros = Macros::default();
+        for found in found {
+            macros.join(found);
+        }
+        Ok(Self { folder, macros })
+    }
+
+    pub fn read(&self, path: &Path, source: &Source) -> CFile {
+        let path = fs::canonicalize(path).unwrap_or_default();
+        CFile::read_with(source, &relative(&self.folder, &path), &self.macros)
+    }
+}
+
+/// The path from the folder of the project.
+fn relative(folder: &Path, path: &Path) -> String {
+    let path = path.strip_prefix(folder).unwrap_or(path);
+    path.to_string_lossy().into_owned()
+}
+
+/// Does the same work on every item, on all the processor cores. The results are in the order of
+/// the items.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> io::Result<R> + Sync,
+) -> io::Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let one_thread = || {
+        let mut results = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(at) else {
+                return io::Result::Ok(results);
+            };
+            results.push((at, work(item)?));
+        }
+    };
+    let threads = thread::available_parallelism().map_or(1, |count| count.get());
+    let mut results = Vec::with_capacity(items.len());
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(one_thread)).collect();
+        for worker in workers {
+            results.extend(worker.join().expect("a thread crashed")?);
+        }
+        io::Result::Ok(())
+    })?;
+    results.sort_by_key(|(at, _)| *at);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 /// Symbolic links are not followed: they could loop, or count a file twice.

@@ -5,14 +5,15 @@ use std::ops::Range;
 
 use c_parser::{
     BrokenGuard, BrokenGuardReason, CFile, Condition, Declaration, DeclarationKind, Directive,
-    DirectiveKind, Include, LineCounts, Problem, Source, Token, TokenKind,
+    DirectiveKind, Directives, Include, LineCounts, Problem, Source, Token, TokenKind, Use,
+    UseKind,
 };
 
-pub fn tokens(source: &Source) -> String {
+pub fn tokens(source: &Source, file: &CFile) -> String {
     let mut out = String::new();
-    for token in source.tokens() {
+    for token in &file.tokens {
         if !matches!(token.kind, TokenKind::Space | TokenKind::Newline) {
-            out += &self::token(source, &token);
+            out += &self::token(source, token);
             out.push('\n');
         }
     }
@@ -36,12 +37,14 @@ fn text(source: &Source, token: &Token) -> String {
     String::from_utf8_lossy(&source.text(token)).into_owned()
 }
 
-pub fn declarations(source: &Source) -> String {
-    let file = CFile::read(source);
+pub fn declarations(source: &Source, file: &CFile) -> String {
     let mut out = String::new();
     for declaration in &file.declarations.list {
         let line = source.position(declaration.offset()).line;
         let _ = write!(out, "{line:<7}{:<21}", kind(declaration));
+        if let Some(name) = &declaration.full_name {
+            let _ = write!(out, "{name}   from ");
+        }
         out += &declaration_text(source, &file.tokens, declaration);
         if let Some(body) = &declaration.body {
             let first = source.position(body.start).line;
@@ -71,8 +74,91 @@ pub fn kind(declaration: &Declaration) -> &'static str {
         (Union, false) => "union declared",
         (Enum, true) => "enum",
         (Enum, false) => "enum declared",
+        (EnumValue, _) => "enum value",
         (MacroUse, true) => "macro with code",
         (MacroUse, false) => "macro",
+    }
+}
+
+/// What each function, type and variable uses. Only the outermost declarations are printed: what
+/// is inside them is in their list.
+pub fn uses(source: &Source, file: &CFile) -> String {
+    let mut out = String::new();
+    let mut end = 0;
+    for declaration in &file.declarations.list {
+        if declaration.range.start < end {
+            continue;
+        }
+        end = declaration.range.end;
+        let used = file.uses.within(&declaration.range);
+        if used.is_empty() {
+            continue;
+        }
+        let line = source.position(declaration.offset()).line;
+        let _ = writeln!(
+            out,
+            "{line:<7}{} {}",
+            kind(declaration),
+            name(source, declaration)
+        );
+        for used in used {
+            add_use(&mut out, source, &file.directives, used);
+        }
+    }
+    for directive in &file.directives.list {
+        let used = file.uses.within_macro(&(directive.start..directive.end));
+        if let DirectiveKind::Define(defined) = &directive.kind
+            && !used.is_empty()
+        {
+            let line = source.position(directive.start).line;
+            let _ = writeln!(out, "{line:<7}#define {}", text(source, &defined.name));
+            for used in used {
+                add_use(&mut out, source, &file.directives, used);
+            }
+        }
+    }
+    add_problems(&mut out, source, &file.uses.problems);
+    out
+}
+
+fn name(source: &Source, declaration: &Declaration) -> String {
+    match (&declaration.full_name, &declaration.name) {
+        (Some(name), _) => name.to_string(),
+        (None, Some(name)) => text(source, name),
+        (None, None) => "(no name)".into(),
+    }
+}
+
+fn add_use(out: &mut String, source: &Source, directives: &Directives, used: &Use) {
+    let line = source.position(used.name.start).line;
+    let name = match &used.full_name {
+        Some(name) => name.to_string(),
+        None => text(source, &used.name),
+    };
+    let _ = write!(out, "  {line:<7}{:<15}{name}", use_kind(used));
+    if let Some(field) = &used.field {
+        let _ = write!(out, "   stored in .{}", text(source, field));
+    }
+    let condition = directives.condition_at(used.name.start);
+    if condition != Condition::Always {
+        let _ = write!(out, "   when {condition}");
+    }
+    out.push('\n');
+}
+
+pub fn use_kind(used: &Use) -> &'static str {
+    match used.kind {
+        UseKind::Call => "call",
+        UseKind::PointerCall if used.is_local => "call by local",
+        UseKind::PointerCall => "call by value",
+        UseKind::FieldCall => "call by field",
+        UseKind::Value => "value",
+        UseKind::Type => "type",
+        UseKind::Struct => "struct",
+        UseKind::Union => "union",
+        UseKind::Enum => "enum",
+        UseKind::Macro => "macro",
+        UseKind::ValueOrType => "value or type",
     }
 }
 
@@ -105,8 +191,8 @@ fn declaration_text(source: &Source, tokens: &[Token], declaration: &Declaration
     out
 }
 
-pub fn info(source: &Source) -> String {
-    let info = CFile::read(source).info;
+pub fn info(_: &Source, file: &CFile) -> String {
+    let info = &file.info;
     let yes_no = |value| if value { "yes" } else { "no" };
     let mut out = String::new();
     let mut line = |name: &str, value: &str| {
@@ -168,8 +254,7 @@ pub fn percentage(lines: usize, skipped: usize) -> String {
 
 /// One line per directive, moved to the right inside each `#if`. A condition is written in full,
 /// with the lines it applies to.
-pub fn directives(source: &Source) -> String {
-    let file = CFile::read(source);
+pub fn directives(source: &Source, file: &CFile) -> String {
     let directives = &file.directives;
     let mut out = String::new();
     for directive in &directives.list {
@@ -180,7 +265,7 @@ pub fn directives(source: &Source) -> String {
             around = directives.branch(id).parent;
         }
         let line = source.position(directive.start).line;
-        let what = self::directive(source, &file, directive);
+        let what = self::directive(source, file, directive);
         let _ = writeln!(out, "{line:<7}{}{what}", "  ".repeat(depth));
     }
     add_problems(&mut out, source, &file.directives.problems);
