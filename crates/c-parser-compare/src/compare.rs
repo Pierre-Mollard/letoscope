@@ -17,7 +17,9 @@ const WORDS_OF_C: &[&[u8]] = &[
     b"auto",
     b"bool",
     b"const",
+    b"float",
     b"inline",
+    b"int",
     b"noreturn",
     b"signed",
     b"static_assert",
@@ -28,7 +30,11 @@ const WORDS_OF_C: &[&[u8]] = &[
     b"__inline__",
     b"__signed__",
     b"__volatile__",
+    b"_Decimal32",
 ];
+
+/// A macro that only the build defines, with the name of the module, in Linux.
+const GIVEN_BY_BUILD: &str = "__KBUILD_MODNAME";
 
 /// Something that is not the same for clang and for us, at one place.
 pub struct Difference {
@@ -59,7 +65,10 @@ pub enum Why {
     Alias,
     IncludedInFunction,
     NumberedName,
+    NameFromBuild,
     TypeOf,
+    CompilerFunction,
+    VectorType,
 }
 
 impl fmt::Display for Why {
@@ -82,7 +91,12 @@ impl fmt::Display for Why {
             Self::IncludedInFunction => "in a file that is included inside a function",
             Self::MacroNamedLikeField => "a macro with the name of a field, a variable or a label",
             Self::NumberedName => "a name with a number chosen by the compiler",
+            Self::NameFromBuild => "a name with a part that only the build gives",
             Self::TypeOf => "`typeof(a) b`: one file is not enough to know what `a` is",
+            Self::CompilerFunction => {
+                "a function of the compiler, that clang replaces with another one"
+            }
+            Self::VectorType => "the type of the values of a vector: clang doesn't say it",
             Self::FieldNamedLikeMacro => "a field with a name that looks like a macro",
         })
     }
@@ -120,7 +134,7 @@ pub fn compare(text: &[u8], path: &str, macros: &Macros, seen: &Seen) -> Result 
     let mut ours: BTreeMap<usize, Ours> = BTreeMap::new();
     let mut declared = HashSet::new();
     // The names made by macros.
-    let mut made: HashMap<String, Vec<(usize, DeclarationKind, bool, bool)>> = HashMap::new();
+    let mut made = Made::new();
     for declaration in &file.declarations.list {
         let Some(name) = &declaration.name else {
             continue;
@@ -167,12 +181,22 @@ pub fn compare(text: &[u8], path: &str, macros: &Macros, seen: &Seen) -> Result 
     result
 }
 
+/// The places of each name made by a macro, its kind, whether it is defined, and `static`.
+type Made = HashMap<String, Vec<(usize, DeclarationKind, bool, bool)>>;
+
 struct Comparison<'f> {
     text: &'f [u8],
     seen: &'f Seen,
     file: &'f CFile,
     /// The names declared outside the functions.
     declared: HashSet<Vec<u8>>,
+}
+
+/// `__builtin_expect`, `__sync_fetch_and_add`...
+fn is_from_compiler(name: &[u8]) -> bool {
+    [&b"__builtin_"[..], b"__sync_", b"__atomic_"]
+        .iter()
+        .any(|start| name.starts_with(start))
 }
 
 impl Comparison<'_> {
@@ -231,11 +255,7 @@ impl Comparison<'_> {
     }
 
     /// Checks the names that are made by macros, such as `sys_read` from `read`.
-    fn check_made(
-        &self,
-        ours: &HashMap<String, Vec<(usize, DeclarationKind, bool, bool)>>,
-        result: &mut Result,
-    ) {
+    fn check_made(&self, ours: &Made, result: &mut Result) {
         for (&offset, names) in &self.seen.made {
             let end = self.seen.macros.get(&offset).copied().unwrap_or_default();
             // Without the macro itself, there is nothing to look at.
@@ -289,7 +309,7 @@ impl Comparison<'_> {
                         Some(found) => format!("{found:?}"),
                         None => "nothing".into(),
                     },
-                    why: self.why_made(name, offset..end, *fact, is_variable),
+                    why: self.why_made(name, offset..end, *fact, is_variable, ours),
                 });
             }
         }
@@ -301,7 +321,21 @@ impl Comparison<'_> {
         range: Range<usize>,
         fact: Fact,
         is_variable: bool,
+        ours: &Made,
     ) -> Option<Why> {
+        let mut here = ours.iter().flat_map(|(name, places)| {
+            let places = places.iter().filter(|(at, ..)| range.contains(at));
+            places.map(move |&(_, kind, defined, _)| (name, kind, defined))
+        });
+        let is_from_build = here.clone().any(|(ours, ..)| {
+            let parts = ours.split_once(GIVEN_BY_BUILD);
+            parts.is_some_and(|(start, end)| name.starts_with(start) && name.ends_with(end))
+        });
+        // `extern typeof(a) PREFIX_a __alias(a);`
+        let is_alias = matches!(fact, Fact::Variable { defined: true, .. })
+            && here.any(|(ours, kind, defined)| {
+                ours == name && kind == DeclarationKind::Variable && !defined
+            });
         let is_here = |offset: usize| range.contains(&offset);
         let uses = &self.file.uses;
         let mut used = uses.list.iter().filter(|used| is_here(used.name.start()));
@@ -309,8 +343,18 @@ impl Comparison<'_> {
         let number = name.rsplit('_').next().unwrap_or_default();
         let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
         let arguments = String::from_utf8_lossy(&self.text[range.clone()]);
-        if is_number && !arguments.contains(number) {
+        // `__LINE__`
+        let before = &self.text[..range.start];
+        let line = 1 + before.iter().filter(|byte| **byte == b'\n').count();
+        let has_line = name.ends_with(&line.to_string());
+        let is_letter = |letter: char| letter.is_alphanumeric() || letter == '_';
+        let mut words = arguments.split(|letter| !is_letter(letter));
+        if (is_number || has_line) && !words.any(|word| word.ends_with(number)) {
             Some(Why::NumberedName)
+        } else if is_from_build {
+            Some(Why::NameFromBuild)
+        } else if is_alias {
+            Some(Why::Alias)
         } else if (is_variable && matches!(fact, Fact::Function { defined: false, .. }))
             || used.any(|used| used.full_name.as_deref() == Some(name))
         {
@@ -392,6 +436,10 @@ impl Comparison<'_> {
             Some(Why::ContentFromMacro)
         } else if fact.is_none() && self.is_in_attribute(offset) {
             Some(Why::Attribute)
+        } else if fact.is_none() && ours.used == Some(UseKind::Call) && is_from_compiler(name) {
+            Some(Why::CompilerFunction)
+        } else if fact.is_none() && ours.used == Some(UseKind::Type) && self.is_vector(offset) {
+            Some(Why::VectorType)
         } else if fact == Some(&Fact::Macro)
             && (is_after_field_access || (ours.is_nothing() && is_declared_here))
         {
@@ -462,11 +510,27 @@ impl Comparison<'_> {
         is_defined && is_only_declared && rest.contains("alias")
     }
 
-    /// In the parentheses of an `__attribute__`.
+    /// In a declaration with the attribute `vector_size`.
+    fn is_vector(&self, offset: usize) -> bool {
+        let is_end = |byte: &u8| b";{}".contains(byte);
+        let before = self.text[..offset].iter().rposition(is_end);
+        let after = self.text[offset..].iter().position(is_end);
+        let end = after.map_or(self.text.len(), |after| offset + after);
+        let declaration = String::from_utf8_lossy(&self.text[before.unwrap_or(0)..end]);
+        declaration.contains("vector_size")
+    }
+
+    /// In the parentheses of an `__attribute__`, or of another word that clang only checks.
     fn is_in_attribute(&self, offset: usize) -> bool {
-        let word = b"__attribute__";
         let before = &self.text[offset.saturating_sub(300)..offset];
-        let Some(at) = before.windows(word.len()).rposition(|text| text == word) else {
+        let last = |word: &[u8]| before.windows(word.len()).rposition(|text| text == word);
+        let words = [
+            &b"__attribute__"[..],
+            b"_Alignas",
+            b"alignas",
+            b"_Static_assert",
+        ];
+        let Some(at) = words.into_iter().filter_map(last).max() else {
             return false;
         };
         let count = |bracket| {
@@ -477,7 +541,8 @@ impl Comparison<'_> {
     }
 
     fn name(&self, offset: usize) -> &[u8] {
-        let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        let is_letter =
+            |byte: &u8| byte.is_ascii_alphanumeric() || b"_\\".contains(byte) || !byte.is_ascii();
         let text = &self.text[offset..];
         &text[..text.iter().take_while(|byte| is_letter(byte)).count()]
     }

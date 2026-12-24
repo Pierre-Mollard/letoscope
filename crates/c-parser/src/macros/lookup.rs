@@ -3,7 +3,7 @@
 //! What a definition does depends on the other macros in it. For the macros of the headers, it is
 //! the same for all the files, except those that define one of these other macros again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -23,28 +23,28 @@ const MAX_DEFINITIONS: usize = 64;
 pub(super) struct Shared {
     pub definition: Definition,
     pub scope: Scope,
+    /// The header removes the definition of another one before it.
+    pub is_replacement: bool,
     /// What it does, once somebody needed to know it.
     meaning: OnceLock<Meaning>,
 }
 
 /// Which files can use a definition of a header.
-#[derive(Clone, Debug)]
-pub(super) enum Scope {
-    /// Those that include the header.
-    Everywhere,
-    /// Those that the header includes before it removes the definition:
-    ///
-    /// ```c
-    /// #define COLOR(name) name,
-    /// #include "colors.h"
-    /// #undef COLOR
-    /// ```
-    Included {
-        /// The numbers of the `#include`s.
-        numbers: Vec<u32>,
-        /// Also through an `#include` that a macro gives: it can be any file.
-        is_computed: bool,
-    },
+///
+/// ```c
+/// #define COLOR(name) name,
+/// #include "colors.h"
+/// #undef COLOR
+/// ```
+#[derive(Clone, Debug, Default)]
+pub(super) struct Scope {
+    /// Those that include the header: the definition is still there at its end.
+    pub is_everywhere: bool,
+    /// The numbers of the `#include`s of the header where the definition is there, when the
+    /// name has several definitions.
+    pub numbers: Vec<u32>,
+    /// There is also an `#include` that a macro gives: it can be any file.
+    pub is_computed: bool,
 }
 
 /// What a definition does.
@@ -68,6 +68,19 @@ pub(super) struct Known<'l> {
     pub definitions: Vec<(&'l Definition, Arc<Summary>)>,
     /// It is also a function: under other conditions, or because the macro has the same name.
     pub is_function: bool,
+    /// The definitions come from headers that nothing includes here: in a folder with several
+    /// programs, they can be those of another program.
+    pub is_guess: bool,
+    /// Where the name is written.
+    context: Context,
+}
+
+/// The definitions that a name can mean.
+#[derive(Default)]
+struct Candidates<'l> {
+    list: Vec<Candidate<'l>>,
+    is_function: bool,
+    is_guess: bool,
 }
 
 pub(super) struct Lookup<'l> {
@@ -79,6 +92,10 @@ pub(super) struct Lookup<'l> {
     /// What each definition does, by its address and the moment.
     meanings: RefCell<HashMap<(usize, usize), Meaning>>,
     progress: RefCell<Progress>,
+    /// Whether to give the definitions that are only a guess.
+    can_guess: Cell<bool>,
+    /// Whether some were given.
+    has_guessed: Cell<bool>,
 }
 
 /// The name of a macro.
@@ -122,32 +139,21 @@ struct Progress {
 }
 
 impl Shared {
-    pub fn new(definition: Definition, scope: Scope) -> Self {
+    pub fn new(definition: Definition, scope: Scope, is_replacement: bool) -> Self {
         Self {
             definition,
             scope,
+            is_replacement,
             meaning: OnceLock::new(),
         }
     }
 }
 
 impl Scope {
-    pub fn new(number: Option<u32>) -> Self {
-        Self::Included {
-            numbers: number.into_iter().collect(),
-            is_computed: number.is_none(),
-        }
-    }
-
+    /// Adds an `#include`. `None` when a macro gives its name.
     pub fn add(&mut self, number: Option<u32>) {
-        if let Self::Included {
-            numbers,
-            is_computed,
-        } = self
-        {
-            numbers.extend(number);
-            *is_computed |= number.is_none();
-        }
+        self.numbers.extend(number);
+        self.is_computed |= number.is_none();
     }
 }
 
@@ -156,6 +162,12 @@ impl Known<'_> {
     pub fn has_parameters(&self) -> bool {
         let mut definitions = self.definitions.iter();
         definitions.any(|(definition, _)| definition.parameters.is_some())
+    }
+
+    /// A guess can't say that an argument written in the file is not used: it could be another
+    /// macro.
+    pub fn can_miss_uses(&self) -> bool {
+        self.is_guess && self.context == Context::File
     }
 }
 
@@ -185,7 +197,20 @@ impl<'l> Lookup<'l> {
             names: RefCell::default(),
             meanings: RefCell::default(),
             progress: RefCell::default(),
+            can_guess: Cell::new(true),
+            has_guessed: Cell::new(false),
         }
+    }
+
+    /// Before each macro of the file: whether the definitions that are only a guess can be used.
+    pub fn start(&self, can_guess: bool) {
+        self.can_guess.set(can_guess);
+        self.has_guessed.set(false);
+    }
+
+    /// Whether what was found since the start depends on a guess.
+    pub fn has_guessed(&self) -> bool {
+        self.has_guessed.get()
     }
 
     /// `None` when the name is not the one of a macro.
@@ -211,6 +236,17 @@ impl<'l> Lookup<'l> {
 
     /// `None` when the name is not the one of a macro.
     pub fn known(&self, name: &[u8], context: Context, moment: usize) -> MaybeKnown<'l> {
+        let known = self.known_or_guess(name, context, moment)?;
+        if known.is_guess {
+            if !self.can_guess.get() {
+                return None;
+            }
+            self.has_guessed.set(true);
+        }
+        Some(known)
+    }
+
+    fn known_or_guess(&self, name: &[u8], context: Context, moment: usize) -> MaybeKnown<'l> {
         if self.file.is_none() {
             self.progress.borrow_mut().words.insert(hash(name));
         }
@@ -234,7 +270,11 @@ impl<'l> Lookup<'l> {
                 return known.clone();
             }
         }
-        let (candidates, is_function) = self.candidates(name, &info, context, moment);
+        let Candidates {
+            list: candidates,
+            is_function,
+            is_guess,
+        } = self.candidates(name, &info, context, moment);
         let mut is_always = !info.is_local;
         let known = (!candidates.is_empty()).then(|| {
             let definitions = candidates.into_iter().map(|candidate| {
@@ -250,6 +290,8 @@ impl<'l> Lookup<'l> {
             Rc::new(Known {
                 definitions: definitions.collect(),
                 is_function,
+                is_guess,
+                context,
             })
         });
         if is_first {
@@ -263,14 +305,18 @@ impl<'l> Lookup<'l> {
         known
     }
 
-    /// The definitions that a name can mean, and whether it can also be a function.
     fn candidates(
         &self,
         name: &[u8],
         info: &Name<'l>,
         context: Context,
         moment: usize,
-    ) -> (Vec<Candidate<'l>>, bool) {
+    ) -> Candidates<'l> {
+        let sure = |list: Vec<Candidate<'l>>, is_function| Candidates {
+            list: distinct(list),
+            is_function,
+            is_guess: false,
+        };
         let mut candidates: Vec<Candidate> = Vec::new();
         if let Some(file) = self.file {
             let local = file.local;
@@ -279,13 +325,13 @@ impl<'l> Lookup<'l> {
                 let definitions = active.definitions.into_iter().map(Candidate::from);
                 if !active.can_be_shared {
                     let mut functions = info.functions.iter();
-                    let is_function = local.functions.contains(name)
+                    let is_function = (!active.are_sure && local.functions.contains(name))
                         || (active.are_conditional && functions.any(|&id| file.seen.contains(id)));
-                    return (distinct(definitions), is_function);
+                    return sure(definitions.collect(), is_function);
                 }
                 candidates.extend(definitions);
             } else if context == Context::File && local.declared.contains(name) {
-                return (Vec::new(), true);
+                return sure(Vec::new(), true);
             }
         }
         // Those of the file itself are already there, at the right moment.
@@ -299,9 +345,23 @@ impl<'l> Lookup<'l> {
             candidates.extend(own().map(Candidate::from));
             // `#ifndef A`, `#define A`: usually, somebody else defines it.
             if own().any(|shared| !shared.definition.is_default) {
+                // `#undef A`, `#define A`: the same code does something else each time, and the
+                // other headers of the file can change it again in the same way.
+                if let Some(file) = self.file
+                    && own().any(|shared| shared.is_replacement)
+                {
+                    let is_seen = |shared: &&Shared| match shared.definition.context {
+                        Context::Header(id) => file.seen.contains(id),
+                        Context::File => false,
+                    };
+                    let others = shared().filter(|shared| {
+                        shared.is_replacement && shared.definition.context != context
+                    });
+                    candidates.extend(others.filter(is_seen).map(Candidate::from));
+                }
                 let mut functions = info.functions.iter();
                 let is_function = functions.any(|&id| Context::Header(id) == context);
-                return (distinct(candidates), is_function);
+                return sure(candidates, is_function);
             }
         }
         let headers = &self.macros.headers;
@@ -315,30 +375,28 @@ impl<'l> Lookup<'l> {
             (Context::File, None) => (None, None),
         };
         let is_seen = |id: HeaderId| seen.is_some_and(|seen| seen.contains(id));
-        let can_use = |shared: &&Shared| match (&shared.scope, shared.definition.context) {
-            (_, Context::File) => true,
-            (Scope::Everywhere, Context::Header(id)) => is_seen(id),
-            (
-                Scope::Included {
-                    numbers,
-                    is_computed,
-                },
-                Context::Header(id),
-            ) => {
-                let is_included = |user| headers.includes(id, numbers, user);
-                (*is_computed && is_seen(id)) || user.is_some_and(is_included)
-            }
+        let can_use = |shared: &&Shared| {
+            let Context::Header(id) = shared.definition.context else {
+                return true;
+            };
+            let scope = &shared.scope;
+            ((scope.is_everywhere || scope.is_computed) && is_seen(id))
+                || user.is_some_and(|user| headers.includes(id, &scope.numbers, user))
         };
         let is_function = info.functions.iter().any(|&id| is_seen(id));
         let before = candidates.len();
         candidates.extend(shared().filter(can_use).map(Candidate::from));
         // Some headers are included by the file that includes this one, or by the build.
         if candidates.len() == before && !is_function && !has_own {
-            let everywhere = shared().filter(|shared| matches!(shared.scope, Scope::Everywhere));
+            let everywhere = shared().filter(|shared| shared.scope.is_everywhere);
             candidates.extend(everywhere.map(Candidate::from));
-            return (distinct(candidates), !info.functions.is_empty());
+            return Candidates {
+                list: distinct(candidates),
+                is_function: !info.functions.is_empty(),
+                is_guess: true,
+            };
         }
-        (distinct(candidates), is_function)
+        sure(candidates, is_function)
     }
 
     /// What a definition of a header does, when it is the same as in all the other files.

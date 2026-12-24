@@ -64,7 +64,7 @@ impl Summary {
         let argument = |number: usize| Piece {
             kind: TokenKind::Word,
             mark: Mark::None,
-            text: Cow::Owned(format!("c_parser_argument_{number}").into_bytes()),
+            text: Cow::Owned(format!("{ARGUMENT}{number}").into_bytes()),
             origin: Origin::Original(number as u32),
             context: definition.context,
             hidden: 0,
@@ -110,6 +110,9 @@ impl Summary {
         *self.roles.get(number).or(last).unwrap_or(&Role::Nothing)
     }
 }
+
+/// The start of the names that replace the arguments of a macro when its definition is read alone.
+pub(super) const ARGUMENT: &str = "c_parser_argument_";
 
 /// Reads a definition where each argument is a name, to know how it is used.
 fn roles(items: &[Item], shape: Shape, count: usize) -> Vec<Role> {

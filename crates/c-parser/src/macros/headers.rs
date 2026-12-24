@@ -67,6 +67,8 @@ struct Links {
     targets: HashMap<Box<str>, TargetId>,
     /// All the headers that each target can be.
     candidates: Lists<HeaderId>,
+    /// The number of folders in the path of each target.
+    target_depths: Vec<u32>,
     /// One of the headers of the core.
     hub: Option<HeaderId>,
 }
@@ -224,7 +226,9 @@ impl Search<'_> {
                     Included::Header(header) => found.push(header),
                     Included::Target(target) => {
                         let candidates = self.links.candidates.get(target);
-                        found.extend(self.links.closest(candidates, self.folder, Some(id)));
+                        let depth = self.links.target_depths[target as usize];
+                        let closest = self.links.closest(candidates, depth, self.folder, Some(id));
+                        found.extend(closest);
                     }
                 }
                 for &header in &found {
@@ -239,6 +243,12 @@ impl Search<'_> {
 /// The names in a path. The last one is the file.
 fn names(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split('/').filter(|name| !matches!(*name, "" | "."))
+}
+
+/// The folders in an included path, from the last one. The part before `..` is ignored.
+fn folders_in(path: &str) -> impl Iterator<Item = &str> {
+    let folders = names(path).rev().skip(1);
+    folders.take_while(|folder| *folder != "..")
 }
 
 impl File {
@@ -312,7 +322,8 @@ impl Graph {
                     &searched
                 }
             };
-            for id in links.closest(candidates, search.folder, None) {
+            let depth = folders_in(&written.path).count() as u32;
+            for id in links.closest(candidates, depth, search.folder, None) {
                 search.see(id);
             }
         }
@@ -405,6 +416,7 @@ impl Links {
         let target = self.targets.get(path).copied().unwrap_or_else(|| {
             let target = self.candidates.len() as TargetId;
             self.candidates.push(self.ending_with(path));
+            self.target_depths.push(folders_in(path).count() as u32);
             self.targets.insert(path.into(), target);
             target
         });
@@ -497,10 +509,15 @@ impl Links {
     }
 
     /// When an `#include` can be several headers, it is the closest to the folder of the file,
-    /// then to the header that contains the `#include`.
+    /// then to the header that contains the `#include`. When several are as close,
+    /// `include/linux/a.h` is made for all the files around `include`, but `test/linux/a.h` only
+    /// for those of `test`.
+    ///
+    /// `depth` is the number of folders in the path of the `#include`.
     fn closest<'c>(
         &self,
         candidates: &'c [HeaderId],
+        depth: u32,
         folder: FolderId,
         from: Option<HeaderId>,
     ) -> impl Iterator<Item = HeaderId> + use<'c> {
@@ -509,7 +526,12 @@ impl Links {
             self.folders[around as usize].depth
         };
         let from = from.map(|from| self.folder_of[from as usize]);
-        let closeness = |&id: &HeaderId| (near(id, folder), from.map(|from| near(id, from)));
+        let closeness = |&id: &HeaderId| {
+            let near_file = near(id, folder);
+            let own = self.folders[self.folder_of[id as usize] as usize].depth;
+            let is_for_file = own <= near_file + depth + 1;
+            (near_file, from.map(|from| near(id, from)), is_for_file)
+        };
         let all: Vec<_> = candidates.iter().map(closeness).collect();
         let best = all.iter().max().copied();
         let all = candidates.iter().zip(all);
@@ -604,10 +626,9 @@ impl Links {
 
     /// The headers whose path ends like an included path. Its part before `..` is ignored.
     fn ending_with(&self, path: &str) -> Vec<HeaderId> {
-        let mut inside = names(path).rev();
-        let name = inside.next().unwrap_or_default();
-        let folders = inside.take_while(|folder| *folder != "..");
-        let folders: Option<Vec<_>> = folders.map(|name| self.names.get(name).copied()).collect();
+        let name = names(path).next_back().unwrap_or_default();
+        let folders = folders_in(path).map(|name| self.names.get(name).copied());
+        let folders: Option<Vec<_>> = folders.collect();
         let (Some(name), Some(folders)) = (self.names.get(name), folders) else {
             return Vec::new();
         };

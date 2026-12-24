@@ -119,6 +119,7 @@ pub(super) enum Word {
     Qualifier,
     Attribute,
     LoneAttribute,
+    AlignAs,
     Assert,
     Statement,
     SizeOf,
@@ -161,7 +162,8 @@ impl<'s, 'a> Walker<'s, 'a> {
             Mark::LoneAttribute => Word::LoneAttribute,
             Mark::Assert => Word::Assert,
             Mark::Statement => Word::Statement,
-            Mark::SizeOf | Mark::AlignOf | Mark::AlignAs => Word::SizeOf,
+            Mark::SizeOf | Mark::AlignOf => Word::SizeOf,
+            Mark::AlignAs => Word::AlignAs,
             Mark::Value => Word::Value,
             _ => Word::Name,
         }
@@ -179,7 +181,11 @@ impl<'s, 'a> Walker<'s, 'a> {
     fn declare_local(&mut self, state: &mut State, name: Cow<'a, [u8]>, depth: usize) {
         let next = self.local_names.len() as NameId;
         let name = *self.local_names.entry(name).or_insert(next);
-        state.declare(name, depth);
+        let scope = match state.kind() {
+            Kind::ForHead => state.unfinished.len() as u32,
+            _ => 0,
+        };
+        state.declare(name, depth, scope);
     }
 
     fn region_has_code(&self, state: &State) -> bool {
@@ -281,13 +287,11 @@ impl<'s, 'a> Walker<'s, 'a> {
         if let Kind::Ignored(_) = state.kind() {
             match code.bracket(index) {
                 Some(Bracket::Open(Shape::Round)) if self.is_attribute_with_values(state) => {
-                    state
-                        .frames
-                        .push(Frame::new(Kind::Group { is_called: false }));
+                    state.push(Frame::new(Kind::Group { is_called: false }));
                     state.after_value = false;
                     state.tag = None;
                 }
-                Some(Bracket::Open(shape)) => state.frames.push(Frame::new(Kind::Ignored(shape))),
+                Some(Bracket::Open(shape)) => state.push(Frame::new(Kind::Ignored(shape))),
                 Some(Bracket::Close(_)) => return state.close_ignored(),
                 None => {}
             }
@@ -300,23 +304,26 @@ impl<'s, 'a> Walker<'s, 'a> {
             Some(Bracket::Open(Shape::Round)) => self.open_round(state, place),
             Some(Bracket::Open(Shape::Square)) => {
                 // `[[attribute]]`, and the names of the operands in assembly.
-                let is_ignored = state.kind() == Kind::Assembly
-                    || (!state.after_value && self.next_is(place, &["["]));
-                let kind = if is_ignored {
+                if self.next_is(place, &["["]) && state.kind() != Kind::Assembly {
+                    state.open_attribute(Shape::Square);
+                    state.previous = Some(index);
+                    return;
+                }
+                let kind = if state.kind() == Kind::Assembly {
                     Kind::Ignored(Shape::Square)
                 } else {
                     Kind::Index
                 };
-                state.frames.push(Frame::new(kind));
+                state.push(Frame::new(kind));
                 state.after_value = false;
                 state.after_declared_name = false;
             }
             Some(Bracket::Open(Shape::Curly)) => self.open_curly(state, index, after_cast),
-            Some(Bracket::Close(shape)) => self.close(state, index, shape),
+            Some(Bracket::Close(shape)) => self.close(state, place, index, shape),
             None => match code.tokens[index].kind {
                 TokenKind::Word if after_field_access => self.field(state, place, index),
                 TokenKind::Word => self.any_word(state, place, index),
-                TokenKind::Symbol => self.symbol(state, index, last_field),
+                TokenKind::Symbol => self.symbol(state, place, index, last_field),
                 _ => {
                     if state.mode() == Mode::Start {
                         state.set_mode(Mode::Expression);
@@ -358,9 +365,16 @@ impl<'s, 'a> Walker<'s, 'a> {
     fn open_round(&mut self, state: &mut State, place: Place) {
         if state.expected == Expected::Parentheses(Kind::Ignored(Shape::Round)) {
             state.expected = Expected::Nothing;
-            return state.open_attribute();
+            return state.open_attribute(Shape::Round);
         }
         let after_declared_name = std::mem::take(&mut state.after_declared_name);
+        // `(*a)();`, without a type.
+        if state.kind() == Kind::File
+            && state.mode() == Mode::Start
+            && self.next(place).is_some_and(|next| self.is_star(next))
+        {
+            state.set_mode(Mode::BeforeName);
+        }
         let kind = match std::mem::replace(&mut state.expected, Expected::Nothing) {
             Expected::Parentheses(kind) => kind,
             _ => match state.mode() {
@@ -416,7 +430,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 frame.mode = Mode::BeforeType;
             }
         }
-        state.frames.push(frame);
+        state.push(frame);
         state.after_value = false;
     }
 
@@ -439,11 +453,11 @@ impl<'s, 'a> Walker<'s, 'a> {
             }
         };
         state.expected = Expected::Nothing;
-        state.frames.push(Frame::new(kind));
+        state.push(Frame::new(kind));
         state.after_value = false;
     }
 
-    fn close(&mut self, state: &mut State, index: usize, shape: Shape) {
+    fn close(&mut self, state: &mut State, place: Place, index: usize, shape: Shape) {
         let matching = state
             .frames
             .iter()
@@ -465,8 +479,18 @@ impl<'s, 'a> Walker<'s, 'a> {
             let before = state.frames[..at].iter().rev();
             let around = before.take_while(|frame| frame.kind == Kind::Declarator);
             let depth = at - around.count();
+            // Those of a function inside another one disappear at its end.
+            let is_inner = matches!(state.kind_at(depth - 1), Kind::Block | Kind::Arguments(_));
+            let scope = if is_inner {
+                state.unfinished.len() as u32
+            } else {
+                0
+            };
             for local in &mut state.locals {
-                local.depth = local.depth.min(depth as u32);
+                if local.depth > depth as u32 {
+                    local.depth = depth as u32;
+                    local.scope = scope;
+                }
             }
         }
         state.close_to(at);
@@ -476,8 +500,12 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.after_value = true;
         match kind {
             Kind::Block => {
-                if matches!(state.kind(), Kind::Block | Kind::File) {
+                // `MACRO(int f(int a) { ... })`
+                let is_argument =
+                    matches!(state.kind(), Kind::Arguments(_)) && state.is_in_statement();
+                if is_argument || matches!(state.kind(), Kind::Block | Kind::File) {
                     state.restart();
+                    self.end_statement(state, place);
                 }
             }
             Kind::Fields | Kind::EnumValues => {
@@ -507,7 +535,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
     }
 
-    fn symbol(&mut self, state: &mut State, index: usize, last_field: Option<usize>) {
+    fn symbol(&mut self, state: &mut State, place: Place, index: usize, last_field: Option<usize>) {
         use Mode::*;
         let text = self.code.text(index);
         let was_after_name = std::mem::take(&mut state.after_declared_name);
@@ -517,6 +545,8 @@ impl<'s, 'a> Walker<'s, 'a> {
                 state.restart();
                 if kind == Kind::ForHead {
                     state.set_mode(Expression);
+                } else {
+                    self.end_statement(state, place);
                 }
                 return;
             }
@@ -564,7 +594,11 @@ impl<'s, 'a> Walker<'s, 'a> {
                 _ => {}
             },
             b"?" => state.top().questions += 1,
-            b"*" | b"^" if matches!(mode, BeforeType | BeforeName) => {
+            // `*a;`, without a type, is an `int` in old code.
+            b"*" | b"^"
+                if matches!(mode, BeforeType | BeforeName)
+                    || (mode == Start && kind == Kind::File) =>
+            {
                 state.set_mode(BeforeName);
                 return;
             }
@@ -575,6 +609,10 @@ impl<'s, 'a> Walker<'s, 'a> {
                 return;
             }
             b"..." if was_after_name => {}
+            // `int *a &b;`, the way to write `int *a = &b;` before 1978.
+            b"&" | b"-" if kind == Kind::File && mode == AfterName => {
+                state.set_mode(DeclaredValue);
+            }
             _ => {
                 if mode == Start {
                     state.set_mode(Expression);
@@ -582,6 +620,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                 // `&&label`
                 if *text == *b"&&" && !state.after_value {
                     state.expected = Expected::Label;
+                } else if state.expected == Expected::Label {
+                    // `goto *a;`
+                    state.expected = Expected::Nothing;
                 }
             }
         }
@@ -668,6 +709,18 @@ impl<'s, 'a> Walker<'s, 'a> {
                 }
                 state.after_value = false;
             }
+            // `alignas(foo_t) char a[8];`
+            Word::AlignAs => {
+                if state.mode() == Start {
+                    state.set_mode(BeforeType);
+                }
+                state.expected = Expected::Parentheses(Kind::SizeOf);
+            }
+            // `__label__ a, b;`
+            Word::Value if self.code.is(index, "__label__") => {
+                state.set_mode(Expression);
+                state.expected = Expected::Labels;
+            }
             Word::Value => {
                 if state.mode() == Start {
                     state.set_mode(Expression);
@@ -687,20 +740,40 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.restart();
         state.set_mode(Mode::Expression);
         match &*text {
-            b"else" | b"do" => state.set_mode(Mode::Start),
-            b"if" | b"while" | b"switch" => {
+            b"else" => state.set_mode(Mode::Start),
+            b"do" => {
+                state.set_mode(Mode::Start);
+                state.start_in_scope(UnfinishedKind::Do);
+            }
+            b"if" => {
+                state.expected = Expected::Parentheses(Kind::Condition);
+                state.start_in_scope(UnfinishedKind::If);
+            }
+            b"while" | b"switch" => {
                 state.expected = Expected::Parentheses(Kind::Condition);
             }
-            b"for" => state.expected = Expected::Parentheses(Kind::ForHead),
+            b"for" => {
+                state.expected = Expected::Parentheses(Kind::ForHead);
+                state.start_scope();
+            }
             b"goto" => state.expected = Expected::Label,
             _ => {}
         }
     }
 
+    fn end_statement(&self, state: &mut State, place: Place) {
+        if state.is_in_statement() {
+            let next_is = |word| self.next_is(place, &[word]);
+            state.end_statement(next_is("else"), next_is("while"));
+        }
+    }
+
     fn name(&mut self, state: &mut State, place: Place, index: usize) {
         use Mode::*;
-        if state.expected == Expected::Label {
-            state.expected = Expected::Nothing;
+        if matches!(state.expected, Expected::Label | Expected::Labels) {
+            if state.expected == Expected::Label {
+                state.expected = Expected::Nothing;
+            }
             state.after_value = true;
             return;
         }
@@ -722,9 +795,8 @@ impl<'s, 'a> Walker<'s, 'a> {
                     }
                 }
                 Tag::Defined { kind, name } if name == Some(index) => {
-                    let mut around = state.frames.iter();
-                    if let Some(block) = around.rposition(|frame| frame.kind == Kind::Block) {
-                        self.declare_local(state, self.tag_name(kind, index).into(), block + 1);
+                    if let Some(block) = state.block() {
+                        self.declare_local(state, self.tag_name(kind, index).into(), block);
                     }
                 }
                 // `enum a : foo_t {`
@@ -804,7 +876,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                     let name = self.local_names.get(&self.code.text(index)).copied();
                     state
                         .locals
-                        .retain(|local| local.is_type || Some(local.name) != name);
+                        .retain(|local| local.is_type() || Some(local.name) != name);
                     BeforeType
                 } else {
                     Expression
@@ -815,7 +887,11 @@ impl<'s, 'a> Walker<'s, 'a> {
                 state.top().field = Some(index);
                 return;
             }
-            Kind::Parameters { has_code: true } if is_alone => {
+            // `void f(foo_t) { }` is allowed since C23.
+            Kind::Parameters { has_code: true }
+                if is_alone
+                    && (!self.is_known_type(state, index) || self.has_old_arguments(place)) =>
+            {
                 self.declare_local(state, self.code.text(index), state.frames.len());
                 state.is_old_style = true;
                 return;
@@ -846,12 +922,8 @@ impl<'s, 'a> Walker<'s, 'a> {
     fn enum_value(&mut self, state: &mut State, place: Place, index: usize) {
         if self.next_is(place, &["("]) {
             self.macro_name(state, place, index);
-        } else if let Some(block) = state
-            .frames
-            .iter()
-            .rposition(|frame| frame.kind == Kind::Block)
-        {
-            self.declare_local(state, self.code.text(index), block + 1);
+        } else if let Some(block) = state.block() {
+            self.declare_local(state, self.code.text(index), block);
         } else if self.declared(index).is_none() {
             self.macro_name(state, place, index);
         }
@@ -867,8 +939,24 @@ impl<'s, 'a> Walker<'s, 'a> {
             Some(_) => return self.before_name(state, place, index),
             None => {}
         }
-        // `auto a = b;`
-        if matches!(state.kind(), Kind::Block | Kind::ForHead) && self.next_is(place, &["="]) {
+        // `struct a { NAME(b) }`, when `NAME` has a definition for each place: some of them give
+        // statements, such as `b->c = d;`.
+        const AFTER_VALUE: [&str; 12] = [
+            "->", ".", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "[",
+        ];
+        if state.kind() == Kind::Fields && self.next_is(place, &AFTER_VALUE) {
+            state.set_mode(Mode::Expression);
+            return self.value(state, place, index);
+        }
+        // `auto a = b;`, and `register a;`, which is an `int`.
+        let is_after_storage = || {
+            let previous = state.previous.filter(|&word| self.code.is_word(word));
+            previous.is_some_and(|word| self.word(word) == Word::Storage)
+                && self.next_is(place, &[";", ",", "["])
+        };
+        if matches!(state.kind(), Kind::Block | Kind::ForHead)
+            && (self.next_is(place, &["="]) || is_after_storage())
+        {
             return self.before_name(state, place, index);
         }
         // `foo_t (*a)(int)`, `foo_t (f)(int)`
@@ -919,7 +1007,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                     .is_some_and(|next| self.code.is(next, ";") || self.code.is_word(next))
                 && state
                     .previous
-                    .is_some_and(|previous| self.code.is(previous, "}"));
+                    .is_some_and(|previous| self.code.is(previous, "}"))
+                // A variable of the function: `struct { ... } __a; __a.b = 1;`
+                && !(state.kind() == Kind::Block && self.is_used_later(place, index));
             // A field is never a function: `foo_t X(a);`
             let is_call = state.kind() == Kind::Fields && self.next_is(place, &["("]);
             let is_name = is_name && !is_attribute && !is_call;
@@ -927,13 +1017,39 @@ impl<'s, 'a> Walker<'s, 'a> {
                 return self.macro_name(state, place, index);
             };
             // `extern int a;` and `int f(void);` inside a function name something global.
-            let is_function = !matches!(state.kind(), Kind::Declarator | Kind::Parameters { .. })
-                && self.next_is(place, &["("]);
-            if state.frames[around].kind != Kind::Fields
-                && !state.frames[around].is_extern
-                && !is_function
-            {
+            let is_function = match state.kind() {
+                Kind::Parameters { .. } => false,
+                // `int (*f(void))[3];`
+                Kind::Declarator => state.frames[around].kind == Kind::Block,
+                _ => true,
+            } && self.next_is(place, &["("]);
+            let can_be_inner = matches!(state.kind(), Kind::Block | Kind::Arguments(_));
+            if is_function && can_be_inner && self.has_inner_code(place) {
                 self.declare_local(state, self.code.text(index), depth);
+                // It is not the last one when another `#if` has the same function.
+                let name = self.local_names.get(&self.code.text(index)).copied();
+                let mut locals = state.locals.iter_mut().rev();
+                if let Some(function) = locals.find(|local| Some(local.name) == name) {
+                    function.kind = LocalKind::Function;
+                }
+                state.start_scope();
+                state.set_mode(Mode::AfterName);
+                state.has_code = true;
+                state.after_declared_name = true;
+                state.after_value = true;
+                return;
+            }
+            if state.frames[around].kind != Kind::Fields {
+                let is_global = state.frames[around].is_extern || is_function;
+                let name = self.code.text(index);
+                if !is_global {
+                    self.declare_local(state, name, depth);
+                } else if self.local(state, &name).is_some() {
+                    self.declare_local(state, name, depth);
+                    if let Some(last) = state.locals.last_mut() {
+                        last.kind = LocalKind::Global;
+                    }
+                }
             }
         }
         state.has_code = declared == Some(DeclarationKind::Function) && self.region_has_code(state);
@@ -964,7 +1080,9 @@ impl<'s, 'a> Walker<'s, 'a> {
         let text = self.code.text(index);
         let is_called = self.next_is(place, &["("]);
         if let Some(local) = self.local(state, &text) {
-            if !local.is_type && (is_called || self.is_called_later(state, place)) {
+            if local.kind == LocalKind::Variable
+                && (is_called || self.is_called_later(state, place))
+            {
                 self.found(state, index, UseKind::PointerCall);
                 self.found.list.last_mut().expect("just added").is_local = true;
             }

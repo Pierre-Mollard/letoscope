@@ -88,7 +88,7 @@ impl<'a> Walker<'_, 'a> {
             after_attribute = false;
             if self.code.is_word(index) {
                 match self.word(index) {
-                    Word::Attribute => {
+                    Word::Attribute | Word::AlignAs => {
                         after_attribute = true;
                         continue;
                     }
@@ -105,6 +105,13 @@ impl<'a> Walker<'_, 'a> {
         kept
     }
 
+    /// A word that never follows a value: what is before it is an attribute, even when it is the
+    /// parameter of a macro.
+    fn starts_type(&self, index: usize) -> bool {
+        self.code.is_word(index)
+            && matches!(self.word(index), Word::Type | Word::Tag | Word::Storage)
+    }
+
     /// Whether a name at the start of a statement starts a declaration: `foo_t a`, `foo_t *a`.
     pub fn starts_declaration(&self, state: &State, place: Place, word: usize) -> bool {
         let next = self.without_attributes(place, 12);
@@ -116,7 +123,7 @@ impl<'a> Walker<'_, 'a> {
             let is_before_name = self.is_name(first)
                 && !self.code.is_macro_like(first)
                 && !self.is_on_another_line(word, first);
-            return local.is_type || is_before_name;
+            return local.is_type() || is_before_name || self.starts_type(first);
         }
         if self.code.is_word(first) {
             return match self.word(first) {
@@ -150,7 +157,7 @@ impl<'a> Walker<'_, 'a> {
                     self.code.is_in(after, &[";", "=", ",", "[", ")", "("])
                         && self
                             .local(state, &self.code.text(name))
-                            .is_none_or(|local| !local.is_type)
+                            .is_none_or(|local| !local.is_type())
                 }
                 None => false,
             };
@@ -169,13 +176,16 @@ impl<'a> Walker<'_, 'a> {
 
     /// Whether a name at the start of an argument is a type: `foo_t *`, `foo_t a`.
     pub fn starts_argument(&self, state: &State, place: Place, word: usize) -> bool {
-        if let Some(local) = self.local(state, &self.code.text(word)) {
-            return local.is_type;
-        }
         let next = self.without_attributes(place, 12);
         let Some(&first) = next.first() else {
             return false;
         };
+        if self.starts_type(first) {
+            return true;
+        }
+        if let Some(local) = self.local(state, &self.code.text(word)) {
+            return local.is_type();
+        }
         if self.code.is_word(first) {
             return match self.word(first) {
                 Word::Name => !self.code.is_upper(word) && !self.code.is_upper(first),
@@ -213,7 +223,9 @@ impl<'a> Walker<'_, 'a> {
                 !self.code.is_upper(word) && !is_attribute
             }
             // `struct { COMMON_FIELDS }`
-            Some(&next) if self.code.bracket(next) == Some(Bracket::Close(Shape::Curly)) => false,
+            Some(&next) if self.code.bracket(next) == Some(Bracket::Close(Shape::Curly)) => {
+                !self.code.is_macro_like(word)
+            }
             Some(&next) => !self.is_star(next),
             None => true,
         }
@@ -238,16 +250,52 @@ impl<'a> Walker<'_, 'a> {
             })
     }
 
+    /// Whether a function is defined inside another one: its code follows the parentheses that
+    /// open at a place.
+    pub fn has_inner_code(&self, place: Place) -> bool {
+        let next = self.after_parentheses(place, 0);
+        next.is_some_and(|next| self.code.bracket(next) == Some(Bracket::Open(Shape::Curly)))
+    }
+
+    /// Whether the types of the arguments are after the parentheses that contain a place:
+    /// `int f(a) int a; { }`.
+    pub fn has_old_arguments(&self, place: Place) -> bool {
+        let next = self.after_parentheses(place, 1);
+        next.is_some_and(|next| self.code.is_word(next))
+    }
+
+    /// What follows some parentheses. `depth` is how many of them are already open.
+    fn after_parentheses(&self, place: Place, mut depth: i32) -> Option<usize> {
+        let mut after = self.after(place).take(FAR).skip_while(|&index| {
+            match self.code.bracket(index) {
+                Some(Bracket::Open(_)) => depth += 1,
+                Some(Bracket::Close(_)) => depth -= 1,
+                None => {}
+            }
+            depth > 0
+        });
+        // The last closing bracket.
+        after.next();
+        after.next()
+    }
+
     /// Whether the name of a declaration is in the parentheses that follow a place:
     /// `(*a)`, `(MACRO *a)(int)`, `(a)`.
     pub fn is_declarator(&self, state: &State, place: Place) -> bool {
-        let next: Vec<_> = self.after(place).take(12).collect();
+        let mut next: Vec<_> = self.after(place).take(12).collect();
         let [open, first, ..] = next[..] else {
             return false;
         };
         if !self.is_open_round(open) {
             return false;
         }
+        // `int (__attribute__((const)) *a)(int)`
+        if self.code.is_word(first) && self.word(first) == Word::Attribute {
+            next = self.without_attributes(place, 12).to_vec();
+        }
+        let [_, first, ..] = next[..] else {
+            return false;
+        };
         if self.is_star(first) || self.declared(first).is_some() {
             return true;
         }
@@ -346,7 +394,9 @@ impl<'a> Walker<'_, 'a> {
         let text = self.code.text(word);
         self.code.is_sized_type(word)
             || self.typedefs.contains(&*text)
-            || self.local(state, &text).is_some_and(|local| local.is_type)
+            || self
+                .local(state, &text)
+                .is_some_and(|local| local.is_type())
     }
 
     /// Whether `struct` is followed by a content, and the name between them.
@@ -409,12 +459,41 @@ impl<'a> Walker<'_, 'a> {
         self.parentheses_of(state, &inside, None)
     }
 
+    /// `a ? f : g`, but not `f[a ? 1 : 2]`.
+    fn is_choice(&self, inside: &[usize]) -> bool {
+        let mut depth = 0;
+        inside.iter().any(|&index| {
+            match self.code.bracket(index) {
+                Some(Bracket::Open(_)) => depth += 1,
+                Some(Bracket::Close(_)) => depth -= 1,
+                None => {}
+            }
+            depth == 0 && self.code.is(index, "?")
+        })
+    }
+
+    /// Whether a name is used after a place, and not only as an attribute: `} __packed;`.
+    pub fn is_used_later(&self, place: Place, name: usize) -> bool {
+        let text = self.code.text(name);
+        let mut previous = None;
+        self.after(place).take(1000).any(|index| {
+            let before = previous.replace(index);
+            self.code.is_word(index)
+                && self.code.text(index) == text
+                && before.is_some_and(|before| !self.code.is(before, "}"))
+        })
+    }
+
     fn parentheses_of(&self, state: &State, inside: &[usize], after: Option<usize>) -> Inside {
         // `(*f)(a)`, `(*(f))(a)`, but not `(a + b)(c)`
         let is_called = after.is_some_and(|after| {
             self.is_open_round(after)
                 || (self.code.is(after, ")") && state.kind() == Kind::Group { is_called: true })
-        }) && !inside.iter().any(|&index| self.code.is(index, "+"));
+        }) && !inside.iter().any(|&index| self.code.is(index, "+"))
+            && !self.is_choice(inside)
+            // `((foo_t)f)(a)`
+            && !matches!(*inside, [.., close, name]
+                if self.code.is(close, ")") && self.is_name(name));
         let group = Inside {
             kind: Kind::Group { is_called },
             decided: None,
@@ -438,7 +517,7 @@ impl<'a> Walker<'_, 'a> {
             _ => return group,
         }
         let local = self.local(state, &self.code.text(first));
-        if local.is_some_and(|local| !local.is_type) {
+        if local.is_some_and(|local| !local.is_type()) {
             return group;
         }
         if let [_, .., last] = *inside {

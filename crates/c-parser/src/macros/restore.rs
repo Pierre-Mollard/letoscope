@@ -43,7 +43,7 @@ pub(super) fn restore(
         },
     };
     let declarations = restorer.declarations(declarations, &first.declarations);
-    let uses = restorer.uses(uses, &declarations);
+    let uses = restorer.uses(uses, &declarations, &first.uses);
     first.declarations = declarations;
     first.uses = uses;
 }
@@ -233,7 +233,44 @@ impl Restorer<'_, '_, '_> {
         list
     }
 
-    fn uses(&self, found: Uses, declarations: &Declarations) -> Uses {
+    /// What a side that no macro was given uses, from the first reading. It doesn't know the
+    /// names that the macro declares: these are the names that are also written in the side that
+    /// was read, without being used there.
+    fn uses_of_side(&self, side: &Range<usize>, found: &[Use], first: &Uses) -> Vec<Use> {
+        let place = |offset| {
+            first
+                .list
+                .partition_point(|used| used.name.start() < offset)
+        };
+        let mut uses = first.list[place(side.start)..place(side.end)].to_vec();
+        let calls = &self.replaced.calls;
+        let after = calls.partition_point(|call| call.start <= side.start);
+        let Some(call) = after.checked_sub(1).map(|at| &calls[at]) else {
+            return uses;
+        };
+        let text = |token: &Token| self.file.source.text(token);
+        let is_here = |used: &&Use| call.contains(&used.name.start());
+        let used: HashSet<_> = found
+            .iter()
+            .filter(is_here)
+            .map(|one| text(&one.name))
+            .collect();
+        let is_read = |index: &usize| {
+            let start = self.file.tokens[*index].start();
+            let mut sides = self.replaced.other_sides.iter();
+            !sides.any(|side| side.contains(&start))
+        };
+        let tokens = self.file.index_at(call.start)..self.file.index_at(call.end);
+        let tokens = self.file.significant(tokens).filter(is_read);
+        let written: HashSet<_> = tokens.map(|index| self.file.text(index)).collect();
+        uses.retain(|one| {
+            let name = text(&one.name);
+            used.contains(&name) || !written.contains(&name)
+        });
+        uses
+    }
+
+    fn uses(&self, found: Uses, declarations: &Declarations, first: &Uses) -> Uses {
         let declared = declarations.list.iter().filter_map(|declaration| {
             let name = declaration.name?;
             let is_macro = declaration.kind == DeclarationKind::MacroUse;
@@ -255,6 +292,10 @@ impl Restorer<'_, '_, '_> {
                 field: field.map(|field| field.token),
                 ..used
             });
+        }
+        for side in &self.replaced.other_sides {
+            let others = self.uses_of_side(side, &list, first);
+            list.extend(others);
         }
         // The macros themselves come after what is known about the same names.
         let is_from_text = list.len();

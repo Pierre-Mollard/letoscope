@@ -442,3 +442,108 @@ fn macro_before_a_storage_word() {
         &["macrouse END", "variable c"],
     );
 }
+
+#[test]
+fn old_values() {
+    // Before 1978, there was no `=`.
+    check("int a 5;", &["variable a"]);
+    check(
+        "int a 1, b 2, *c 0;",
+        &["variable a", "variable b", "variable c"],
+    );
+    check("int a[] { 1, 2 };", &["variable a"]);
+    check("char a[4] { 'a' }, b;", &["variable a", "variable b"]);
+    check("int a -1; int *b &a;", &["variable a", "variable b"]);
+    check(
+        "struct s { int a; } b[] { { 1 }, { 2 } };",
+        &["struct s", "variable b"],
+    );
+    check("struct s { int a; };", &["struct s"]);
+    // In C++.
+    let class = "class a { int b; void f(int c); };";
+    assert_eq!(problems(class), [ProblemKind::NotUnderstood]);
+}
+
+#[test]
+fn types_that_are_not_written() {
+    check(
+        "*a; (*b)(); *c[3];",
+        &["variable a", "variable b", "variable c"],
+    );
+    check("f() { } static g(a) { }", &["function f", "function g"]);
+}
+
+#[test]
+fn types_inside_old_arguments() {
+    check(
+        "f(a, b) struct { int c; } *a; union u { int d; } b; { }",
+        &["function f"],
+    );
+    // A macro can write all of them.
+    check("f(a)\nARGS;\n{ }\nint b;", &["function f", "variable b"]);
+    check(
+        "NAME(a)\nOTHER;\nint b;",
+        &["macrouse NAME", "macrouse OTHER", "variable b"],
+    );
+}
+
+#[test]
+fn gnu_declarations() {
+    check(
+        "int (__attribute__((const)) f)(a, b) int a; int b; { }",
+        &["function f"],
+    );
+    check(
+        "int __attribute__((noinline)) f(a) int a; { }",
+        &["function f"],
+    );
+    check(
+        "_Float64x a; unsigned _BitInt(3) b;",
+        &["variable a", "variable b"],
+    );
+    check("struct A B() { }", &["function B"]);
+    check("const struct a;", &["struct a declared"]);
+    check(
+        "int alignas(16) a; struct s alignas(8) b;",
+        &["variable a", "variable b"],
+    );
+    check("struct EMPTY() s { int a; };", &["struct s"]);
+    check("struct s ALIGNED() { int a; };", &["struct s"]);
+    check("struct SIX_BYTES SIX_ZEROS() { }", &["function SIX_ZEROS"]);
+}
+
+#[test]
+fn words_added_to_c_later() {
+    check("int inline, bool;", &["variable inline", "variable bool"]);
+    check("struct a *inline(b) int b; { }", &["function inline"]);
+    check("const(a, b) int *a; { }", &["function const"]);
+    check("static inline bool f(void) { }", &["function f"]);
+    check(
+        "typedef float _Float32; typedef struct { float a; } _Float64x; _Float32 b;",
+        &[
+            "typedef _Float32",
+            "struct",
+            "typedef _Float64x",
+            "variable b",
+        ],
+    );
+}
+
+#[test]
+fn old_and_rare_forms() {
+    check("NAME(p) int *p; { }", &["function NAME"]);
+    check(
+        "f(void (*const (g)(int)), const long a) { }",
+        &["function f"],
+    );
+    check("volatile a; const b;", &["variable a", "variable b"]);
+    check("extern struct s;", &["struct s declared"]);
+    check(
+        "enum { A } __f();",
+        &["enum", "function __f declared", "enumvalue A"],
+    );
+    check(
+        "typedef int f_t(int); f_t f; f_t *g;",
+        &["typedef f_t", "function f declared", "variable g"],
+    );
+}

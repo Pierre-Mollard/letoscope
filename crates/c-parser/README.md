@@ -42,6 +42,8 @@ Each step uses the result of the previous ones:
 1. **Tokens** (`token.rs`): cuts the text into words, symbols, spaces and comments. Nothing is
    lost: put back together, the tokens give the original file. Each token also keeps its `Mark`
    (`mark.rs`): what a keyword or a bracket is. The next steps don't compare its text again.
+   Words that are keywords now but ordinary names in old code, such as `int inline;`, lose it
+   (`names.rs`).
 2. **Directives** (`directive.rs`, `guard.rs`): reads the lines that start with `#`, and gives
    each part of the file the `Condition` that must be true for it to be compiled.
 3. **Declarations** (`declaration/`): finds the functions, types and global variables.
@@ -68,7 +70,8 @@ something, it is read a second time without them.
 - **What is replaced** (`expand.rs`, `replace.rs`): only the macros that are a part of the syntax,
   or that make names with `##`. The others stay, with their arguments marked with their role.
 - **Which definition** (`lookup.rs`, `headers.rs`): the one of the file at this place, then those of
-  the headers it includes, and when there are none, all those of the project. When there are
+  the headers it includes, and when there are none, all those of the project. These last ones are
+  only a guess, forgotten first when the code can't be read with them. When there are
   several, all of them are read, as the sides of an `#if`. Most files of a big project see the
   same thousands of headers: `headers.rs` finds this common part once, not again for each file.
 - **Back to the file** (`restore.rs`): everything found gets back its place in the original file.
@@ -121,12 +124,25 @@ ones.
   gives the functions of all the architectures. The condition of the definition is not kept.
 - The folders where the compiler looks for headers are not known: `<asm/page.h>` is the closest
   header with this name, or all of them.
-- A macro defined in a `.c` file is not known in the lists that this file includes.
-- A header that changes a macro, then includes the same file again, is only partly followed: some
-  functions that the trace events of Linux make for `perf` are missing.
+- A macro defined in a `.c` file is not known in the files that this file includes, unless it
+  includes itself: `LZO_SAFE(name)` stays as it is written in a `.c` file made to be included.
+- A macro that only the build gives, such as `KBUILD_MODNAME` in Linux, stays as it is written in
+  the names that it is a part of.
+- An `#if` inside the arguments of a macro gives only its first side to the macro. What the other
+  sides use is still read, but not what they would declare.
 - A definition that needs C++ or assembly is ignored.
 - One file is not enough to know what a name is: `f(a)` can be a function, a macro, or a pointer
   defined in another file. The kind of a use only says how the name is written.
 - Without the definition of a macro, what it does with its arguments is not known: in
   `list_entry(a, struct b, c)`, `c` is given as a value, not as the name of a field.
+- A name that a macro only writes in the text of some assembly is not given as a use: `f` in
+  `BTF_ID(func, f)`, in Linux.
+- The uses follow the first side of each `#if`. When the `{` is in the `#else` and its `}` is under
+  the opposite `#if`, the end of the function is not read well, and "unexpected closing" is
+  reported.
 - C++ is not read, even in a `.h` file.
+- Old C and the extensions of GNU are read without any option. C23 is not, except its
+  `[[attributes]]`, nor are the extensions of other compilers, such as IAR, Keil or MSVC.
+- `int a[] { #include "values.c"`: when the closing brace is in another file, the rest of the file
+  can't be read.
+- A name with letters written `\u00E9` is kept as it is written: it isn't the same name as `é`.

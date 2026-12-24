@@ -14,7 +14,7 @@ use std::rc::Rc;
 use super::definition::{Arguments, Definition};
 use super::lookup::{Known, Lookup};
 use super::shape::Shape;
-use super::summary::{Role, Summary};
+use super::summary::{ARGUMENT, Role, Summary};
 use super::text::{Item, Origin, Piece};
 use crate::mark::Mark;
 use crate::token::TokenKind;
@@ -131,7 +131,12 @@ impl<'l> Run<'_, 'l> {
             // is already inside others.
             let is_useless = || brackets > 0 && !piece.is_original() && !has_original(&input);
             let known = self.known(&piece);
-            let known = known.filter(|_| !is_field && !is_useless());
+            let known = known.filter(|known| {
+                let mut definitions = known.definitions.iter();
+                // `#define END } }`
+                let mut changes_brackets = || definitions.any(|(one, _)| one.changes_brackets());
+                !is_field && (!is_useless() || changes_brackets())
+            });
             let has_arguments = input.last().is_some_and(Piece::is_open);
             let mut sides = match known {
                 Some(known)
@@ -324,7 +329,18 @@ impl<'l> Run<'_, 'l> {
         input: &mut Vec<Piece<'l>>,
         depth: usize,
     ) -> Result<Vec<Side<'l>>, TooLong> {
+        self.open_argument(piece, input);
         let Some(call) = self.call(known, input, depth)? else {
+            // `UNPACK x`, where the argument `x` can be `(a, b)`, or `NAME(x)`, where it can be a
+            // macro that gives several arguments.
+            let is_argument = |piece: &Piece| piece.text.starts_with(ARGUMENT.as_bytes());
+            let is_alone =
+                |argument: &Vec<Piece>| matches!(&argument[..], [piece] if is_argument(piece));
+            if input.last().is_some_and(is_argument)
+                || arguments(input).is_some_and(|(found, _)| found.iter().any(is_alone))
+            {
+                self.needs_arguments.set(true);
+            }
             return Ok(Vec::new());
         };
         let meaning = self.meaning(&call);
@@ -370,6 +386,32 @@ impl<'l> Run<'_, 'l> {
             sides.push(Side::Items(items));
         }
         Ok(sides)
+    }
+
+    /// `UNPACK x`, where the argument `x` is `PAIR(a, b)`, a macro that gives `(a, b)`. In C, it
+    /// is replaced before it takes the place of `x`.
+    fn open_argument(&self, piece: &Piece<'l>, input: &mut Vec<Piece<'l>>) {
+        let next = input.last().filter(|_| !piece.is_original());
+        let Some(known) = next.and_then(|next| self.known(next)) else {
+            return;
+        };
+        let [(definition, _)] = known.definitions[..] else {
+            return;
+        };
+        let Some((found, length)) = arguments(&input[..input.len() - 1]) else {
+            return;
+        };
+        let Some(found) = definition.fit(&found) else {
+            return;
+        };
+        let name = &input[input.len() - 1];
+        let hidden = self.hide(name);
+        let pieces = self.substitute(definition, &found, &Names::default(), hidden);
+        if pieces.first().is_some_and(Piece::is_open) {
+            self.is_replaced(name, UseKind::Call);
+            input.truncate(input.len() - 1 - length);
+            input.extend(pieces.into_iter().rev());
+        }
     }
 
     /// The arguments at the end of the input, which is in reverse order. `None` when no
@@ -533,7 +575,7 @@ impl<'l> Run<'_, 'l> {
                 simple: None,
             };
         }
-        let from_function = if is_function {
+        let from_function = if is_function || call.known.can_miss_uses() {
             Role::Value
         } else {
             Role::Nothing
@@ -732,11 +774,12 @@ fn arguments<'t>(input: &[Piece<'t>]) -> Option<(Arguments<'t>, usize)> {
     None
 }
 
-/// Whether the parentheses that follow a name, if any, contain something from the file. The input
-/// is in reverse order.
+/// Whether the parentheses that follow a name, if any, contain something from the file. A macro
+/// can also give them: `NAME PAIR(a, b)`. The input is in reverse order.
 fn has_original(input: &[Piece]) -> bool {
     let mut depth = 0usize;
-    for piece in input.iter().rev() {
+    let is_macro = input.last().is_some_and(Piece::is_word);
+    for piece in input.iter().rev().skip(usize::from(is_macro)) {
         if piece.is_open() {
             depth += 1;
         } else if piece.is_close() {

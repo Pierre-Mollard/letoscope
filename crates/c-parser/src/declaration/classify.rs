@@ -74,6 +74,9 @@ impl Classifier<'_, '_> {
             }
             Some(first) if code.node_mark(first) == Mark::Statement => return Verdict::Statement,
             Some(Node::Word(_)) => {}
+            // `*a;` and `(*a)();`: without a type, it is `int`.
+            Some(first) if code.node_is_star(first) => {}
+            Some(Node::Round(_, inside, _)) if self.is_pointer(inside, nodes.get(1)) => {}
             Some(_) => return Verdict::NotUnderstood,
         }
 
@@ -83,23 +86,28 @@ impl Classifier<'_, '_> {
             nodes.pop();
         }
         // The types of the arguments of an old function say nothing more.
+        let mut has_old_arguments = false;
         if nodes.iter().any(|node| code.node_is(node, ";"))
             && let Some(at) = nodes.iter().position(Node::is_round)
         {
-            nodes.truncate(at + 1);
+            // `int (f)(a) int a; { }`
+            let is_after_name = nodes.get(at + 1).is_some_and(Node::is_round);
+            nodes.truncate(at + 1 + usize::from(is_after_name));
+            has_old_arguments = true;
         }
         self.skip_leading_macros(&mut nodes, body.is_some());
 
         let mut found = Vec::new();
         self.types(&nodes, &mut found);
-        if self.declarators(&nodes, body, &mut found) {
+        let specifiers = Specifiers::read(code, &nodes, body.is_some(), has_old_arguments);
+        if self.declarators(&nodes, &specifiers, body, &mut found) {
             Verdict::Found(found)
         } else {
             Verdict::NotUnderstood
         }
     }
 
-    fn without_attributes(&self, nodes: Vec<Node>) -> Vec<Node> {
+    pub(super) fn without_attributes(&self, nodes: Vec<Node>) -> Vec<Node> {
         let mut kept = Vec::with_capacity(nodes.len());
         let mut nodes = nodes.into_iter().peekable();
         while let Some(node) = nodes.next() {
@@ -149,9 +157,11 @@ impl Classifier<'_, '_> {
             };
             let head = self.type_head(nodes, at);
             // `struct a;`, maybe after a macro.
-            let is_first = nodes[..at]
-                .iter()
-                .all(|node| matches!(node, Node::Word(word) if self.code.is_upper(*word)));
+            let is_first = nodes[..at].iter().all(|node| {
+                matches!(self.code.node_mark(node), Mark::Qualifier | Mark::Storage)
+                    && !self.code.node_is(node, "typedef")
+                    || matches!(node, Node::Word(word) if self.code.is_upper(*word))
+            });
             let is_announced = is_first && head.end == nodes.len() && head.name.is_some();
             if head.body.is_some() || is_announced {
                 found.push(Found {
@@ -229,9 +239,15 @@ impl Classifier<'_, '_> {
             Node::Word(_) | Node::Square(..) => true,
             Node::Other(index) => self.code.is(*index, ":"),
             Node::Round(_, inside, _) => {
-                at > 0
-                    && matches!(nodes[at - 1], Node::Word(word) if self.code.is_macro_like(word))
-                    && !self.looks_like_arguments(inside)
+                let Some(Node::Word(word)) = at.checked_sub(1).map(|before| &nodes[before]) else {
+                    return false;
+                };
+                // `struct A B() {` is a function, but `struct foo ALIGNED() {` is a type.
+                let is_function = inside.is_empty()
+                    && at == 2
+                    && at + 1 == nodes.len()
+                    && matches!(nodes[0], Node::Word(name) if self.code.is_upper(name));
+                self.code.is_macro_like(*word) && !self.looks_like_arguments(inside) && !is_function
             }
             Node::Braces(..) => false,
         })
@@ -325,8 +341,9 @@ impl Classifier<'_, '_> {
                     is_expected = false;
                 }
                 Some(Bracket::Open(_)) => {
-                    // `NAME(a)`: the macro gives the name.
-                    if parentheses == 0 && was_lone_name {
+                    // `NAME(a)`: the macro gives the name, but not in `NAME [[attribute]]`.
+                    let is_call = self.code.bracket(index) == Some(Bracket::Open(Shape::Round));
+                    if parentheses == 0 && was_lone_name && is_call {
                         names.pop();
                         in_macro = true;
                     }
@@ -366,19 +383,20 @@ impl Classifier<'_, '_> {
     fn declarators(
         &self,
         nodes: &[Node],
+        specifiers: &Specifiers,
         body: Option<(usize, usize)>,
         found: &mut Vec<Found>,
     ) -> bool {
         use DeclarationKind::*;
         let code = self.code;
-        let specifiers = Specifiers::read(code, nodes, body.is_some());
         let mut type_end = 0;
         for (number, segment) in nodes.split(|node| code.node_is(node, ",")).enumerate() {
             let is_first = number == 0;
             let value = segment.iter().position(|node| code.node_is(node, "="));
+            let value = value.or_else(|| self.old_value(segment, is_first));
             let declared = &segment[..value.unwrap_or(segment.len())];
             let (declarator, start) =
-                self.declarator(declared, is_first, &specifiers, value.is_some());
+                self.declarator(declared, is_first, specifiers, value.is_some());
             if is_first {
                 type_end = start;
             }
@@ -432,10 +450,9 @@ impl Classifier<'_, '_> {
         let Some(nodes) = group(self.code, parts) else {
             return true;
         };
-        // `int f(a) int a; {`
-        if nodes.iter().any(|node| self.code.node_is(node, ";")) {
-            return true;
-        }
+        // `int f(a) int a; {`, but not `int f(a) int a; struct {`
+        let last = nodes.rsplit(|node| self.code.node_is(node, ";")).next();
+        let nodes = last.unwrap_or_default();
         if nodes.iter().any(|node| self.code.node_is(node, "=")) {
             return false;
         }
@@ -472,13 +489,69 @@ impl Classifier<'_, '_> {
         can_be_macro && !is_keyword && (before.is_empty() || is_after_macros)
     }
 
+    /// Whether braces contain values, and not the fields of a type: `class a { int b; };` is C++.
+    fn are_values(&self, open: usize, close: usize) -> bool {
+        let mut inside = self.code.significant(open + 1..close).peekable();
+        inside.peek().is_some() && !inside.any(|index| self.code.is(index, ";"))
+    }
+
+    /// Where the value starts in `int a 5` and `int a[] { 1, 2 }`: before 1978, there was no `=`.
+    fn old_value(&self, nodes: &[Node], is_first: bool) -> Option<usize> {
+        let code = self.code;
+        let is_value = |node: &Node| match node {
+            Node::Braces(open, close) => self.are_values(*open, *close),
+            Node::Other(index) => {
+                code.tokens[*index].kind != TokenKind::Symbol || code.is_in(*index, &["-", "&"])
+            }
+            _ => false,
+        };
+        // `struct a { ... }`
+        let is_content = |at: usize| {
+            let is_keyword = |node: &Node| code.node_mark(node) == Mark::Tag;
+            let keyword = nodes[..at].iter().rposition(is_keyword);
+            matches!(nodes[at], Node::Braces(..))
+                && keyword.is_some_and(|keyword| self.type_head(nodes, keyword).end == at + 1)
+        };
+        let value = (1..nodes.len()).find(|&at| {
+            let is_after_name = match &nodes[at - 1] {
+                Node::Word(word) => code.mark(*word) == Mark::None,
+                before => matches!(before, Node::Square(..)),
+            };
+            is_after_name && is_value(&nodes[at]) && !is_content(at)
+        })?;
+        // For `b` in `int a 1, b 2;`, the type is before `a`.
+        let has_type = !is_first || value > 1;
+        let is_simple = !nodes[..value].iter().any(Node::is_round);
+        (is_simple && has_type).then_some(value)
+    }
+
+    /// Whether these parts, then something in braces, are a variable and its value: `int a[] {`.
+    /// What comes after the braces is not known here.
+    pub fn is_old_value(&self, parts: &[Part], braces: Part) -> bool {
+        let all: Vec<_> = parts.iter().copied().chain([braces]).collect();
+        group(self.code, &all).is_some_and(|nodes| {
+            let nodes = self.without_attributes(nodes);
+            let last = nodes.rsplit(|node| self.code.node_is(node, ",")).next();
+            last.is_some_and(|last| {
+                let is_first = last.len() == nodes.len();
+                self.old_value(last, is_first) == Some(last.len() - 1)
+            })
+        })
+    }
+
     pub fn old_style_head(&self, parts: &[Part]) -> Option<OldStyleHead> {
-        let nodes = group(self.code, parts)?;
-        let at = nodes.iter().position(Node::is_round)?;
+        let nodes = self.without_attributes(group(self.code, parts)?);
+        let mut at = nodes.iter().position(Node::is_round)?;
+        // `int (f)(a) int a; { }`
+        let is_name_inside = matches!(&nodes[at], Node::Round(_, inside, _)
+            if self.without_attributes(inside.clone()).iter().all(Node::is_word));
+        if is_name_inside && nodes.get(at + 1).is_some_and(Node::is_round) {
+            at += 1;
+        }
         let Node::Round(_, inside, _) = &nodes[at] else {
             return None;
         };
-        if at == 0 || !nodes[at - 1].is_word() {
+        if at == 0 || !(nodes[at - 1].is_word() || is_name_inside) {
             return None;
         }
         let names = self.name_list(inside)?;
@@ -492,7 +565,9 @@ impl Classifier<'_, '_> {
         let names_are_typed = nodes.get(at + 1).is_some_and(Node::is_word)
             && words
                 .iter()
-                .any(|&word| names.contains(&self.code.string(word)));
+                .any(|&word| names.contains(&self.code.string(word)))
+            // `f(a)`, then `NAME;`
+            || matches!(nodes[last_semicolon + 1..], [Node::Word(word)] if self.code.is_upper(word));
         Some(OldStyleHead {
             names,
             names_are_typed,
@@ -521,7 +596,8 @@ impl Classifier<'_, '_> {
         match first {
             [Node::Word(index)] => self.code.mark(*index) == Mark::Type,
             [Node::Other(index)] => self.code.is(*index, "..."),
-            [Node::Word(_), Node::Round(..)] => false,
+            // `f(void (*const (g)(int)))`, but not `f(g(a))`.
+            [Node::Word(index), Node::Round(..)] => self.code.mark(*index) == Mark::Type,
             [Node::Word(_), rest @ ..] => rest.iter().all(|node| match node {
                 Node::Other(_) => self.code.node_is_star(node),
                 Node::Braces(..) => false,

@@ -165,6 +165,8 @@ pub enum Kind {
     /// `a->b`
     FieldUse,
     Call,
+    /// `a ? b : c`
+    Choice,
     MacroUse,
     MacroDefinition,
     File,
@@ -448,6 +450,7 @@ impl<'u> Cursor<'u> {
             101 => Kind::NameUse,
             102 => Kind::FieldUse,
             103 => Kind::Call,
+            116 => Kind::Choice,
             350 => Kind::File,
             501 => Kind::MacroDefinition,
             502 => Kind::MacroUse,

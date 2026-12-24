@@ -14,9 +14,14 @@ pub(crate) const ATTRIBUTES_WITH_VALUES: &[&str] = &[
     "cleanup",
     "constructor",
     "copy",
+    "deprecated",
     "destructor",
+    "error",
     "malloc",
+    "scalar_storage_order",
     "section",
+    "target",
+    "unavailable",
     "vector_size",
 ];
 
@@ -38,9 +43,12 @@ impl Code<'_, '_> {
         self.is_reserved(index) || self.is_upper(index)
     }
 
-    /// `__be16`, `u32`, `U32`...: always a type.
+    /// `__be16`, `u32`, `U32`..., and `__SIZE_TYPE__`, that the compiler gives: always a type.
     pub(crate) fn is_sized_type(&self, index: usize) -> bool {
         let text = self.text(index);
+        if text.starts_with(b"__") && text.ends_with(b"_TYPE__") {
+            return true;
+        }
         let sizes = [&b"8"[..], b"16", b"32", b"64", b"128"];
         let mut names = sizes.iter().filter_map(|size| text.strip_suffix(*size));
         names.any(|name| match name.strip_prefix(b"__") {

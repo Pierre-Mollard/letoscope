@@ -315,8 +315,12 @@ impl<'u> Collector<'u> {
         let text = file.text.get(place.offset..).unwrap_or_default();
         let length = text
             .iter()
-            .take_while(|&&byte| is_letter(byte.into()))
+            .take_while(|&&byte| is_letter(byte.into()) || !byte.is_ascii())
             .count();
+        // Clang gives the letter for `\u00E9`.
+        if text[length..].starts_with(b"\\") && !name.is_empty() {
+            return name.as_bytes().starts_with(&text[..length]);
+        }
         !name.is_empty() && text[..length] == *name.as_bytes()
     }
 }
@@ -344,6 +348,10 @@ fn arguments_end(text: &[u8], start: usize) -> usize {
 fn callee(call: Cursor) -> Option<Cursor> {
     let mut callee = call;
     for _ in 0..20 {
+        // `(a ? f : g)(b)`: the first name is not the one that is called.
+        if callee.kind() == Kind::Choice {
+            return None;
+        }
         callee = callee.first_child()?;
         if matches!(callee.kind(), Kind::NameUse | Kind::FieldUse) {
             return Some(callee);

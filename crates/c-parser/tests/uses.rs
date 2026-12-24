@@ -371,3 +371,247 @@ fn macro_that_defines_a_function() {
 fn assembly_outside_the_functions() {
     check("asm(\"a\" NAME \"b\");", &["value NAME"]);
 }
+
+#[test]
+fn variable_of_a_loop() {
+    let check = |body: &str, expected: &[&str]| {
+        check(&format!("int g; int f(void) {{ {body} }}"), expected);
+    };
+    check("for (int g = 0;;) h(g); return g;", &["call h", "value g"]);
+    check(
+        "for (int g = 0;;) { h(g); } return g;",
+        &["call h", "value g"],
+    );
+    check("for (int g = 0; g < 3; g++); return g;", &["value g"]);
+    check(
+        "for (int g = 0;;) if (g) h(g); else if (g) i(g); else { j(g); } return g;",
+        &["call h", "call i", "call j", "value g"],
+    );
+    check(
+        "for (int g = 0;;) if (g) h(g); g++;",
+        &["call h", "value g"],
+    );
+    check(
+        "for (int g = 0;;) do h(g); while (g); g++;",
+        &["call h", "value g"],
+    );
+    check(
+        "for (int g = 0;;) while (g) h(g); g++;",
+        &["call h", "value g"],
+    );
+    check(
+        "for (int g = 0;;) for (int i = 0;;) h(g, i); g = i;",
+        &["call h", "value g", "value i"],
+    );
+    check(
+        "for (int i = 0;;) if (i) for (int g = 0;;) h(g); else j(g, i);",
+        &["call h", "call j", "value g"],
+    );
+    // The variable of the function comes back.
+    check("int g; for (int g = 0;;) h(g); return g;", &["call h"]);
+}
+
+#[test]
+fn function_inside_a_function() {
+    check(
+        "int a; void f(void) { int g(int a) { return h(a); } return g(1) + a; }",
+        &["call h", "value a"],
+    );
+    check(
+        "void f(void) {\n#ifdef A\nint g(int a) { return a; }\n#endif\nint (*h)(int) = 0;\n\
+         #ifndef A\nint g(int a) { return a; }\n#endif\nh(1); g(2); }",
+        &["local pointercall h"],
+    );
+}
+
+#[test]
+fn gnu_types() {
+    for name in [
+        "__int128",
+        "_Float128",
+        "__float128",
+        "_Decimal64",
+        "_BitInt(12)",
+        "__complex__ double",
+        "__typeof_unqual__(a)",
+    ] {
+        check_body(
+            &format!("{name} c = X; c = ({name})Y;"),
+            &["value X", "value Y"],
+        );
+    }
+    check_body("a = __real__ X + __imag__ y;", &["value X", "value y"]);
+    check_body("__SIZE_TYPE__ c; c = 1;", &["type __SIZE_TYPE__"]);
+}
+
+#[test]
+fn gnu_labels() {
+    check_body(
+        "__label__ c, d; c: g(); goto d; d: h();",
+        &["call g", "call h"],
+    );
+    check_body("void *c = &&end; goto *c; end: ;", &[]);
+    check_body("goto *g; goto *h(a);", &["value g", "call h"]);
+    check_body(
+        "switch (a) { case X ... Y: g(); }",
+        &["value X", "value Y", "call g"],
+    );
+    check_body(
+        "asm goto(\"jmp %l1\" : : \"r\"(X) : \"cc\" : end); end: g();",
+        &["value X", "call g"],
+    );
+    check_body("a = ({ int c = X; g(c); c; });", &["value X", "call g"]);
+}
+
+#[test]
+fn attributes_everywhere() {
+    check_body(
+        "foo_t c __attribute__((aligned(X))) = Y;",
+        &["type foo_t", "value X", "value Y"],
+    );
+    check_body("__attribute__((vector_size(16))) int c = {1}; c = c;", &[]);
+    check_body("alignas(foo_t) char c[8]; c[0] = 1;", &["type foo_t"]);
+    check_body("foo_t alignas(8) c; c = 1;", &["type foo_t"]);
+    check(
+        "int f(int a) [[gnu::pure]]; [[nodiscard(\"g\")]] int h(void) { return X; }",
+        &["value X"],
+    );
+    check(
+        "int (__attribute__((const)) f)(a, b) int a; int b; { return a + b; }",
+        &[],
+    );
+    check(
+        "enum e { A [[deprecated]], B = X, C [[gnu::unused]] = 2 };",
+        &["value X"],
+    );
+    check(
+        "void f(void) { union { int a; } __b; __b.a = X; }",
+        &["value X in .a"],
+    );
+    // An attribute, or a variable.
+    check_body(
+        "struct s { int c; } __packed; struct s d;",
+        &["macro __packed"],
+    );
+    check_body("struct { int c; } __d; __d.c = 1;", &[]);
+    check_body("char alignas(16) c[4]; g(c);", &["call g"]);
+}
+
+#[test]
+fn called_values() {
+    check_body("(a ? g : h)(1);", &["value g", "value h"]);
+    check_body(
+        "((foo_t)g)(1); ((foo_t)a)(1);",
+        &["type foo_t", "value g", "type foo_t"],
+    );
+    // Not the ones inside brackets, nor a field of what is converted.
+    check_body(
+        "(*((struct s *)a)->g)(1); (*b[a ? 0 : 1].h)(2); (*i[a ? 0 : 1])(3);",
+        &["struct s", "fieldcall g", "fieldcall h", "pointercall i"],
+    );
+}
+
+#[test]
+fn parameters_without_a_name() {
+    check("int f(int a, foo_t) { return a; }", &["type foo_t"]);
+    check("int f(a, b) { return a + b; }", &[]);
+    check(
+        "typedef char *str; int f(str) char *str; { *str = 1; return g(str); }",
+        &["call g"],
+    );
+}
+
+#[test]
+fn old_values() {
+    check("int a[] { X, Y };", &["value X", "value Y"]);
+    check("int *a &b;", &["value b"]);
+    check(
+        "struct s { int c; } a[] { { X }, { g } };",
+        &["value X", "value g"],
+    );
+}
+
+#[test]
+fn types_that_are_not_written() {
+    check_body("register c; c = X;", &["value X"]);
+    check_body("register c, d; auto e[2]; c = d + e[1];", &[]);
+    check("*a; (*b)(); int f(void) { return X; }", &["value X"]);
+}
+
+#[test]
+fn words_added_to_c_later() {
+    check(
+        "int inline, bool; void f(void) { inline = bool + X; bool = 1; }",
+        &["value inline", "value bool", "value X", "value bool"],
+    );
+    check("inline() { } void f(void) { inline(); }", &["call inline"]);
+    check(
+        "const(a, b) int a; { return a; } void f(void) { const char *c; const(c, 1); }",
+        &["call const"],
+    );
+    check_body(
+        "struct { int restrict; } c; c.restrict = 1; b->typeof = X;",
+        &["value X in .typeof"],
+    );
+    // They keep their meaning everywhere else.
+    check("static inline bool f(bool a) { return a; }", &[]);
+    check_body("bool c = a; typeof(a) d = c; asm(\"nop\");", &[]);
+    check(
+        "int bool; void f(int a) { a = bool * 2; g(bool); a = (bool); }",
+        &["value bool", "call g", "value bool", "value bool"],
+    );
+}
+
+#[test]
+fn global_names_declared_in_a_function() {
+    check_body("int c = 1; { extern int c; a = c; } a = c;", &["value c"]);
+    check_body(
+        "int (*c(void))[3]; int *(*d)(void); g(c, d);",
+        &["call g", "value c"],
+    );
+}
+
+#[test]
+fn functions_from_a_typedef() {
+    check(
+        "typedef void g_t(int); typedef void (*h_t)(int); g_t g, i; extern g_t *j; h_t h;\n\
+         void f(void) { g(1); i(2); j(3); h(4); }",
+        &[
+            "type g_t",
+            "type g_t",
+            "type h_t",
+            "call g",
+            "call i",
+            "pointercall j",
+            "pointercall h",
+        ],
+    );
+}
+
+#[test]
+fn macros_in_attributes() {
+    check(
+        "struct __attribute__((scalar_storage_order(ORDER))) s { int a; };\n\
+         int f(int a __attribute__((deprecated(TEXT)))) { return a; }",
+        &["value ORDER", "value TEXT"],
+    );
+}
+
+/// A macro with a definition for each place gives statements to a structure too.
+#[test]
+fn statements_in_a_structure() {
+    check(
+        "struct s { b->c = X; d |= 1; g_t e; h_t *i; };\n\
+         void f(void) { b->c = 1; d = 2; g_t j; }",
+        &[
+            "value b",
+            "value X in .c",
+            "value d",
+            "type g_t",
+            "type h_t",
+            "value b",
+            "value d",
+            "type g_t",
+        ],
+    );
+}

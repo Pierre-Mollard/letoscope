@@ -131,6 +131,9 @@ fn extreme_files_stay_fast() {
         "(".repeat(50_000),
         ")".repeat(50_000)
     ));
+    let depth = 20_000;
+    let (open, close) = ("struct s {".repeat(depth), "} b;".repeat(depth));
+    files.push(format!("{open}int a;{close}"));
     for file in files {
         let start = Instant::now();
         CFile::read(&Source::new(file.as_bytes()));

@@ -179,6 +179,11 @@ fn assembly_parts() {
     assert!(read("#ifndef __ASSEMBLY__\nint x;\n#else\n.macro a\n#endif").has_assembly_part);
     assert!(!read("#ifndef __ASSEMBLER__\nint x;\n#endif").has_assembly_part);
     assert!(!read("#ifdef __ASSEMBLER__\n/* nothing */\n#endif").has_assembly_part);
+    let both = read("#if defined(__ASSEMBLER__) || defined(__ASSEMBLY__)\n.globl x\n#endif");
+    assert!(both.has_assembly_part);
+    assert_eq!(both.lines.skipped, 0);
+    let one = read("#if defined(__ASSEMBLER__) || defined(A)\nint x;\n#endif");
+    assert!(!one.has_assembly_part);
 }
 
 #[test]

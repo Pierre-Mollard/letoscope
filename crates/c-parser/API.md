@@ -248,7 +248,8 @@ or the `body` of a declaration.
 `in_macros` gives the uses inside the definitions of macros, and `within_macro(&range)` those of
 one `#define`, from the `start` and the `end` of its directive. The parameters are left out.
 
-The local variables and the parameters are left out, except to call a function through them. The
+The local variables and the parameters are left out, except to call a function through them. So are
+the calls to a function defined inside another one (an extension of GNU). The
 definition of a name is not searched: it can be in another file.
 
 ### `Use`
@@ -325,7 +326,7 @@ and `lines.coverage()` gives the share of the code that was understood, from 0 t
 
 ## What is not extracted
 
-- The local variables of a function.
+- The local variables of a function, and the functions defined inside it.
 - The parameters of a function and the fields of a struct, as data of their own. The parameters are
   only in `Declaration::text`, and the fields are inside `body`.
 - Which definition of a macro gave a declaration, and its condition.

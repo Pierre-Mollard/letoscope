@@ -92,6 +92,22 @@ impl Definition {
         }
     }
 
+    /// `.align 4`: a directive of the assembler. In C, `.a = 1` gives a value to a field.
+    pub fn is_assembly(code: Code, written: &Macro) -> bool {
+        let mut body = code.significant(written.body.clone());
+        let (Some(dot), Some(name), Some(after)) = (body.next(), body.next(), body.next()) else {
+            return false;
+        };
+        let is_operand = |index| {
+            code.is_word(index)
+                || matches!(
+                    code.tokens[index].kind,
+                    TokenKind::Number | TokenKind::String
+                )
+        };
+        code.is(dot, ".") && code.is_word(name) && is_operand(after)
+    }
+
     /// `b` in `#define a b`.
     pub fn other_name(&self) -> Option<&[u8]> {
         match &self.body[..] {
@@ -122,7 +138,8 @@ impl Definition {
             // `#define a a`: only there for `#ifdef a`.
             return match code.tokens[first].kind {
                 TokenKind::Word => code.text(first) != code.source.text(&written.name),
-                _ => code.is_in(first, &["##", "%:%:"]),
+                // `#define BEGIN {`
+                kind => kind == TokenKind::Symbol,
             };
         };
         let mut is_value = code.is(first, "(");
@@ -133,6 +150,23 @@ impl Definition {
             is_value |= is_literal(index);
         }
         !is_value
+    }
+
+    /// Whether it opens brackets without closing them, or the opposite.
+    pub fn changes_brackets(&self) -> bool {
+        let mut depth = 0;
+        for part in &self.body {
+            if let Part::Token(_, mark, _) = part {
+                match mark {
+                    Mark::Open(_) => depth += 1,
+                    // Before what it closes: `} else {`
+                    Mark::Close(_) if depth == 0 => return true,
+                    Mark::Close(_) => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        depth > 0
     }
 
     /// Whether a name is made with a parameter: `sys_##name`.

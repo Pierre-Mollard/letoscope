@@ -28,7 +28,7 @@ use crate::code::Code;
 use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::file::read_code;
-use crate::hash::{HashMap, HashSet};
+use crate::hash::HashMap;
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
 use crate::token::Token;
@@ -36,7 +36,7 @@ use crate::uses::Uses;
 use headers::{File, Graph, HeaderId};
 use local::Local;
 use lookup::{Lookup, Shared, View};
-use replace::Replacer;
+use replace::{Replacer, Wrong};
 use text::Context;
 
 /// The macros of a project that can be needed to read its files.
@@ -105,11 +105,17 @@ impl Macros {
                 if let Context::Header(id) = &mut shared.definition.context {
                     *id += first;
                 }
-                Shared::new(shared.definition, shared.scope)
+                Shared::new(shared.definition, shared.scope, shared.is_replacement)
             }));
         }
     }
 }
+
+/// How many times a file is read again, to find the macros that can't be replaced.
+const PASSES: usize = 10;
+
+/// After these ones, more macros are left as they are written each time.
+const PRECISE_PASSES: usize = 6;
 
 /// Everything known about a file before its macros are looked at.
 pub(crate) struct Read<'s, 'a> {
@@ -123,7 +129,7 @@ pub(crate) struct Read<'s, 'a> {
 /// Reads the file again with its macros replaced. When there is nothing to replace, the first
 /// reading is kept.
 pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declarations, Uses) {
-    let local = Local::read(&first);
+    let local = Local::read(&first, path);
     let file = File::read(path, first.source, first.directives);
     let seen = macros.headers.seen_from(&file);
     let view = View {
@@ -133,30 +139,50 @@ pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declaration
     };
     let lookup = Lookup::new(macros, Some(view));
     let replacer = Replacer::new(&first, lookup, &local);
-    let mut refused = HashSet::default();
+    let mut wrong = Wrong::default();
+    let mut has_looked_before = false;
     // A definition can make the code around it impossible to read: these macros are then left as
     // they are written. Usually once is enough.
-    for _ in 0..4 {
-        let Some(replaced) = replacer.replace(&refused) else {
+    for pass in 0..PASSES {
+        let Some(replaced) = replacer.replace(&wrong) else {
             break;
         };
         let source = Source::new(&replaced.text.bytes);
         let tokens = source.tokens();
         let directives = Directives::read(&source, &tokens);
         let (declarations, uses) = read_code(&source, &tokens, &directives);
-        let mut wrong = replaced.calls_with_problems(&declarations.problems, &first.declarations);
-        wrong.extend(replaced.calls_with_problems(&uses.problems, &first.declarations));
-        wrong.retain(|call| !refused.contains(call));
-        wrong.sort();
-        wrong.dedup();
-        if wrong.is_empty() {
+        let mut calls =
+            replaced.calls_with_problems(&declarations.problems, &first.declarations.problems);
+        calls.extend(replaced.calls_with_problems(&uses.problems, &first.uses.problems));
+        calls.retain(|call| !wrong.refused.contains(call));
+        if calls.is_empty() {
             restore::restore(&replaced, &tokens, declarations, uses, &mut first);
             break;
         }
-        refused.extend(wrong);
+        // One macro at a time is precise, but some functions have many of them.
+        if pass >= PRECISE_PASSES {
+            replaced.add_similar(&mut calls, &first);
+            wrong.refused.extend(calls);
+            continue;
+        }
+        // A bad guess is enough to make those around it look wrong.
+        let guesses = calls.iter().filter(|call| replaced.guesses.contains(call));
+        let before = wrong.guesses.len();
+        wrong.guesses.extend(guesses);
+        if wrong.guesses.len() > before {
+            continue;
+        }
+        // It can also be just before them.
+        if !std::mem::replace(&mut has_looked_before, true)
+            && let Some(guess) = replaced.guess_before(&calls)
+        {
+            wrong.guesses.insert(guess);
+            continue;
+        }
+        wrong.refused.extend(calls);
     }
     let has_project = !macros.headers.is_empty();
-    add_problems(&mut first, &replacer, refused, has_project);
+    add_problems(&mut first, &replacer, wrong, has_project);
     (first.declarations, first.uses)
 }
 
@@ -165,7 +191,7 @@ pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declaration
 fn add_problems<'l, 's, 'a: 'l>(
     first: &mut Read<'s, 'a>,
     replacer: &Replacer<'l, 's, 'a>,
-    mut refused: HashSet<usize>,
+    mut wrong: Wrong,
     has_project: bool,
 ) {
     let problem = |offset, kind| Problem {
@@ -178,18 +204,21 @@ fn add_problems<'l, 's, 'a: 'l>(
         if declaration.kind == DeclarationKind::MacroUse
             && let Some(name) = declaration.name
         {
-            let is_refused = refused.remove(&name.start()) || replacer.is_too_long(name.start());
+            let is_known = !has_project || replacer.is_known(&name, &wrong);
+            let is_refused = wrong.refused.remove(&name.start())
+                || replacer.is_too_long(name.start())
+                || (!is_known && wrong.guesses.contains(&name.start()));
             if is_refused {
                 let kind = ProblemKind::MacroNotUnderstood;
                 declarations.problems.push(problem(name.start(), kind));
-            } else if has_project && !replacer.is_known(&name) {
+            } else if !is_known {
                 let kind = ProblemKind::UnknownMacro;
                 declarations.problems.push(problem(name.start(), kind));
             }
         }
     }
     declarations.problems.sort_by_key(|problem| problem.offset);
-    let refused = refused.into_iter();
+    let refused = wrong.refused.into_iter();
     let refused = refused.map(|offset| problem(offset, ProblemKind::MacroNotUnderstood));
     first.uses.problems.extend(refused);
     first.uses.problems.sort_by_key(|problem| problem.offset);

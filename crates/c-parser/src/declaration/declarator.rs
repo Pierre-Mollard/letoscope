@@ -28,6 +28,8 @@ pub(super) struct Specifiers {
     pub is_extern: bool,
     /// The declaration ends with the code of a function.
     pub has_code: bool,
+    /// `f(a) int a; { }`
+    pub has_old_arguments: bool,
 }
 
 /// What was read before the name.
@@ -38,6 +40,8 @@ struct Before {
     is_typedef: bool,
     /// `static`, `extern`, `inline`...
     has_storage: bool,
+    /// `const`, `volatile`...
+    has_qualifier: bool,
     /// After `struct { ... }`, nothing else has to be declared.
     is_complete: bool,
     first_star: Option<usize>,
@@ -48,7 +52,7 @@ struct Before {
 }
 
 impl Specifiers {
-    pub fn read(code: Code, nodes: &[Node], has_code: bool) -> Self {
+    pub fn read(code: Code, nodes: &[Node], has_code: bool, has_old_arguments: bool) -> Self {
         let has = |word| {
             nodes
                 .iter()
@@ -60,6 +64,7 @@ impl Specifiers {
             is_static: has("static"),
             is_extern: has("extern"),
             has_code,
+            has_old_arguments,
         }
     }
 }
@@ -100,7 +105,9 @@ impl Classifier<'_, '_> {
                     at += 1;
                     before.found_type();
                 }
-                Node::Word(word) if code.mark(*word) == Mark::Qualifier => {}
+                Node::Word(word) if code.mark(*word) == Mark::Qualifier => {
+                    before.has_qualifier = true;
+                }
                 Node::Word(word) if code.mark(*word) == Mark::Type => before.found_type(),
                 Node::Word(word) if code.mark(*word) == Mark::Tag => {
                     let head = self.type_head(nodes, at);
@@ -164,12 +171,12 @@ impl Classifier<'_, '_> {
             }
     }
 
-    fn are_arguments(&self, inside: &[Node]) -> bool {
+    pub(super) fn are_arguments(&self, inside: &[Node]) -> bool {
         inside.is_empty() || self.looks_like_arguments(inside)
     }
 
     /// Whether the parentheses are those of `(*name)(int)` or `(MACRO *name)(int)`.
-    fn is_pointer(&self, inside: &[Node], next: Option<&Node>) -> bool {
+    pub(super) fn is_pointer(&self, inside: &[Node], next: Option<&Node>) -> bool {
         let macros = inside
             .iter()
             .take_while(|node| matches!(node, Node::Word(word) if self.code.is_macro_like(*word)))
@@ -198,6 +205,7 @@ impl Classifier<'_, '_> {
         if let [name] = words[..]
             && !before.has_type
             && !before.has_storage
+            && !before.has_qualifier
             && !has_value
             && end == nodes.len()
         {
@@ -257,9 +265,10 @@ impl Classifier<'_, '_> {
                 return (self.name_inside(inside, next, at), start);
             }
         };
-        // `struct a { ... } __aligned(4);`
+        // `struct a { ... } __aligned(4);`, but not `enum { ... } __name();`
         if before.is_complete
             && !before.has_storage
+            && !inside.is_empty()
             && !self.looks_like_arguments(inside)
             && before
                 .words
@@ -269,7 +278,7 @@ impl Classifier<'_, '_> {
             return (Declarator::Nothing, at);
         }
         let start = before.first_star.unwrap_or(at - 1);
-        let declarator = self.called(name, inside, next, at, before, specifiers.has_code);
+        let declarator = self.called(name, inside, next, at, before, specifiers);
         (declarator, start)
     }
 
@@ -277,6 +286,15 @@ impl Classifier<'_, '_> {
     fn name_inside(&self, inside: &[Node], next: Option<&Node>, at: usize) -> Declarator {
         let mut name = None;
         let mut has_star = false;
+        let cleaned;
+        let is_attribute = |node: &Node| self.code.node_mark(node).is_attribute();
+        // `int (__attribute__((const)) name)(int)`
+        let inside = if inside.iter().any(is_attribute) {
+            cleaned = self.without_attributes(inside.to_vec());
+            &cleaned
+        } else {
+            inside
+        };
         for node in inside {
             match node {
                 star if self.code.node_is_star(star) => {
@@ -316,9 +334,10 @@ impl Classifier<'_, '_> {
         next: Option<&Node>,
         at: usize,
         before: &Before,
-        has_code: bool,
+        specifiers: &Specifiers,
     ) -> Declarator {
         let code = self.code;
+        let has_code = specifiers.has_code;
         let others = &before.words[..before.words.len() - 1];
         let has_type = before.has_type;
         let are_arguments = |nodes: &[Node]| self.are_arguments(nodes);
@@ -357,7 +376,8 @@ impl Classifier<'_, '_> {
             // `main() { }`, `f(a, b) { }`
             let is_function =
                 are_arguments(inside) || (has_code && self.name_list(inside).is_some());
-            return if is_function && !code.is_upper(name) && !has_values {
+            let can_be_macro = code.is_upper(name) && !specifiers.has_old_arguments;
+            return if is_function && !can_be_macro && !has_values {
                 function
             } else {
                 Declarator::Macro(name)

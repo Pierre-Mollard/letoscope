@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::assumptions::Assumptions;
 use super::classify::{Classifier, Found, Verdict};
@@ -15,6 +16,7 @@ use super::{Declaration, DeclarationKind, Declarations};
 use crate::code::{Bracket, Code, Shape};
 use crate::condition::Condition;
 use crate::directive::Directives;
+use crate::hash::HashMap;
 use crate::mark::Mark;
 use crate::problem::{Problem, ProblemKind};
 use crate::token::TokenKind;
@@ -333,8 +335,15 @@ impl<'s> Reader<'s, '_> {
         if !close.is_sure {
             self.problem(offset, ProblemKind::BraceNeverClosed, None);
         }
-        let is_last = now.depth == 0 && self.classifier.is_last_brace(&now.parts);
-        now.parts.push(Part::Braces(index, close.index));
+        let braces = Part::Braces(index, close.index);
+        let mut after = self.flow.first_path(close.after);
+        // `int a[] { 1, 2 };`
+        let is_old_value = after
+            .next()
+            .is_some_and(|next| self.code.is_in(next, &[";", ","]))
+            && self.classifier.is_old_value(&now.parts, braces);
+        let is_last = now.depth == 0 && !is_old_value && self.classifier.is_last_brace(&now.parts);
+        now.parts.push(braces);
         now.place = close.after;
         is_last.then(|| self.finish(now, Some(close.after)))
     }
@@ -444,19 +453,38 @@ impl<'s> Reader<'s, '_> {
     fn old_style_code_follows(&self, place: Place, names: &[String]) -> bool {
         // Since the last semicolon.
         let mut has_name = false;
+        let mut last = None;
         let mut is_empty = true;
+        let is_upper = |word: Option<usize>| word.is_some_and(|word| self.code.is_upper(word));
+        // `struct { int a; } *b;`
+        let mut after_tag = false;
+        let mut braces = 0usize;
         for index in self.flow.first_path(place).take(1000) {
             let text = self.code.text(index);
+            if braces > 0 {
+                match &*text {
+                    b"{" => braces += 1,
+                    b"}" => braces -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            after_tag |= self.code.mark(index) == Mark::Tag;
             match &*text {
+                b"{" if after_tag => braces = 1,
                 b"{" => return is_empty,
                 b"}" | b"=" => return false,
-                b";" if !has_name => return false,
+                // `NAME;`: a macro for some of the arguments.
+                b";" if !has_name && !is_upper(last) => return false,
                 b";" => {
                     has_name = false;
                     is_empty = true;
+                    after_tag = false;
+                    last = None;
                 }
                 _ => {
                     has_name |= names.iter().any(|name| *name.as_bytes() == *text);
+                    last = is_empty.then_some(index);
                     is_empty = false;
                 }
             }
@@ -649,10 +677,15 @@ impl<'s> Reader<'s, '_> {
     /// In C, a type with a name defined inside a struct is visible everywhere.
     fn inner_types(&mut self, open: usize, close: usize, around: &Condition) {
         let tokens = self.code.tokens;
-        for inner in self.classifier.named_types(open + 1..close) {
+        let types = self.classifier.named_types(open + 1..close);
+        if types.is_empty() {
+            return;
+        }
+        let closings = self.closings(open + 1..close);
+        for inner in types {
             let start = tokens[inner.keyword].start();
             let condition = self.inner_condition(start, open, around);
-            let end = tokens[self.closing(inner.open, close)].end();
+            let end = tokens[*closings.get(&inner.open).unwrap_or(&close)].end();
             self.found.list.push(Declaration {
                 full_name: None,
                 kind: self
@@ -695,21 +728,23 @@ impl<'s> Reader<'s, '_> {
         }
     }
 
-    /// The brace that closes the one at `open`, or `limit`. The sides of each `#if` are not
+    /// The brace that closes each one in a part of the file. The sides of each `#if` are not
     /// separated.
-    fn closing(&self, open: usize, limit: usize) -> usize {
-        let mut depth = 0;
-        for index in open..limit {
+    fn closings(&self, range: Range<usize>) -> HashMap<usize, usize> {
+        let mut open = Vec::new();
+        let mut closings = HashMap::default();
+        for index in range {
             match self.code.bracket(index) {
-                Some(Bracket::Open(Shape::Curly)) => depth += 1,
-                Some(Bracket::Close(Shape::Curly)) => depth -= 1,
-                _ => continue,
-            }
-            if depth == 0 {
-                return index;
+                Some(Bracket::Open(Shape::Curly)) => open.push(index),
+                Some(Bracket::Close(Shape::Curly)) => {
+                    if let Some(open) = open.pop() {
+                        closings.insert(open, index);
+                    }
+                }
+                _ => {}
             }
         }
-        limit
+        closings
     }
 }
 

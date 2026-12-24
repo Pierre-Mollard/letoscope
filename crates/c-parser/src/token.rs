@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::mark::Mark;
+use crate::names;
 use crate::source::Source;
 
 /// One piece of a file.
@@ -41,6 +42,11 @@ impl Token {
     pub(crate) fn mark(&self) -> Mark {
         self.mark
     }
+
+    /// The word is an ordinary name here.
+    pub(crate) fn forget_mark(&mut self) {
+        self.mark = Mark::None;
+    }
 }
 
 impl fmt::Debug for Token {
@@ -74,6 +80,11 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// What can continue a word.
+    pub(crate) fn is_word_part(self) -> bool {
+        matches!(self, Self::Word | Self::Number)
+    }
+
     /// Neither a space, an end of line nor a comment.
     #[inline]
     pub fn is_significant(self) -> bool {
@@ -177,6 +188,7 @@ pub(crate) fn tokenize(source: &Source) -> Vec<Token> {
     let mut line = Line::Start;
     // Close to the usual size of a token, spaces included.
     let mut tokens = Vec::with_capacity(length / 3);
+    let mut newer = Vec::new();
     while lexer.at < length {
         let start = lexer.at;
         lexer.has_backslash = false;
@@ -192,7 +204,13 @@ pub(crate) fn tokenize(source: &Source) -> Vec<Token> {
             false => &source.bytes()[start..lexer.at],
         };
         let mark = match kind {
-            TokenKind::Word => Mark::of_word(text),
+            TokenKind::Word => {
+                let mark = Mark::of_word(text);
+                if mark != Mark::None && names::looks_newer(text) {
+                    newer.push(tokens.len());
+                }
+                mark
+            }
             TokenKind::Symbol => Mark::of_symbol(text),
             _ => Mark::None,
         };
@@ -209,6 +227,7 @@ pub(crate) fn tokenize(source: &Source) -> Vec<Token> {
             mark,
         });
     }
+    names::restore(source, &mut tokens, &newer);
     tokens
 }
 
@@ -341,6 +360,10 @@ impl Lexer<'_, '_> {
             }
             _ => {}
         }
+        if self.written_letter().is_some() {
+            self.word();
+            return (TokenKind::Word, true);
+        }
         self.bump();
         (TokenKind::Unknown, true)
     }
@@ -394,12 +417,32 @@ impl Lexer<'_, '_> {
         while bytes.get(self.at).is_some_and(|&byte| is_word_byte(byte)) {
             self.at += 1;
         }
-        // It can continue on the next line.
-        if bytes.get(self.at) == Some(&b'\\') {
+        // It can continue on the next line, or with a letter outside ASCII written `\u00E9`.
+        while bytes.get(self.at) == Some(&b'\\') {
+            if let Some(end) = self.written_letter() {
+                self.at = end;
+            } else if !self.peek().is_some_and(is_word_byte) {
+                break;
+            }
             while self.peek().is_some_and(is_word_byte) {
                 self.bump();
             }
         }
+    }
+
+    /// The end of a letter written `\u00E9` or `\U000000E9`.
+    fn written_letter(&self) -> Option<usize> {
+        let length = match self.source.bytes()[self.at..] {
+            [b'\\', b'u', ..] => 4,
+            [b'\\', b'U', ..] => 8,
+            _ => return None,
+        };
+        let start = self.at + 2;
+        let digits = self.source.bytes().get(start..start + length)?;
+        digits
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+            .then_some(start + length)
     }
 
     fn at_line_end(&self) -> bool {

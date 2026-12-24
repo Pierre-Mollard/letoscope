@@ -56,6 +56,16 @@ pub(super) fn shape(items: &[Item]) -> Shape {
     let Some(units) = units(items) else {
         return Shape::Syntax;
     };
+    // `#define ALIGNED(a) a __attribute__((aligned(4)))`: also anything.
+    if let [Unit::Word(word)] = without_attributes(&units)[..]
+        && items.iter().any(|item| {
+            matches!(item, Item::Piece(piece) if piece.is_original() && *piece.text == *word)
+        })
+    {
+        return Shape::Syntax;
+    }
+    // `__attribute__((aligned(4))) name` is a type, and not a value, even if `name` is not known.
+    let has_attribute = units.iter().any(is_attribute);
     let mut units = without_attributes(&units);
     // `f(a);` is still like a call, even with a semicolon after it.
     if units.len() > 2 && matches!(units.last(), Some(Unit::Symbol(b";"))) {
@@ -99,9 +109,10 @@ pub(super) fn shape(items: &[Item]) -> Shape {
         }
         _ => {}
     }
-    if is_type(&units) {
+    let is_attributed_name = has_attribute && matches!(units[..], [Unit::Word(_)]);
+    if is_type(&units) || is_attributed_name {
         Shape::Type
-    } else if is_expression(&units) || is_text(&units) {
+    } else if !has_attribute && (is_expression(&units) || is_text(&units)) {
         Shape::Value
     } else {
         Shape::Syntax
@@ -165,16 +176,18 @@ fn units<'i>(items: &'i [Item]) -> Option<Vec<Unit<'i>>> {
     open.is_empty().then_some(units)
 }
 
+fn is_attribute(unit: &Unit) -> bool {
+    matches!(unit, Unit::Word(word) if Mark::of_word(word).is_attribute()
+        && !is_in(word, &["asm", "__asm__", "__asm"]))
+}
+
 fn without_attributes<'i>(units: &[Unit<'i>]) -> Vec<Unit<'i>> {
     let mut kept = Vec::with_capacity(units.len());
     let mut units = units.iter().copied().peekable();
     while let Some(unit) = units.next() {
         match unit {
             Unit::Word(word) if Mark::of_word(word) == Mark::LoneAttribute => {}
-            Unit::Word(word)
-                if Mark::of_word(word).is_attribute()
-                    && !is_in(word, &["asm", "__asm__", "__asm"]) =>
-            {
+            _ if is_attribute(&unit) => {
                 units.next_if(|next| matches!(next, Unit::Group(_)));
             }
             _ => kept.push(unit),

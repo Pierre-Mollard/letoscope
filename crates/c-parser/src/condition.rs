@@ -97,10 +97,11 @@ impl Condition {
     }
 
     /// Whether it can only be true when one of these macros is defined.
-    pub(crate) fn needs_defined(&self, names: &[&str]) -> bool {
+    fn needs_defined(&self, names: &[&str]) -> bool {
         match self {
             Self::Defined(name) | Self::Test(name) => names.contains(&name.as_str()),
             Self::All(parts) => parts.iter().any(|part| part.needs_defined(names)),
+            Self::Any(parts) => parts.iter().all(|part| part.needs_defined(names)),
             _ => false,
         }
     }
@@ -111,8 +112,9 @@ impl Condition {
         self.needs_defined(&["__ASSEMBLER__", "__ASSEMBLY__"])
     }
 
-    pub(crate) fn needs_cplusplus(&self) -> bool {
-        self.needs_defined(&["__cplusplus"])
+    /// Whether a C compiler never reads what depends on it: it is assembly or C++.
+    pub(crate) fn needs_other_language(&self) -> bool {
+        self.needs_defined(&["__ASSEMBLER__", "__ASSEMBLY__", "__cplusplus"])
     }
 
     /// Reads the expression of an `#if`, given as the text of its tokens without the spaces.

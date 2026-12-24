@@ -11,6 +11,7 @@ mod guard;
 mod hash;
 mod macros;
 mod mark;
+mod names;
 mod problem;
 mod source;
 mod token;

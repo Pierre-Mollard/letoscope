@@ -12,6 +12,8 @@ pub(super) struct State {
     pub frames: Vec<Frame>,
     /// By increasing depth.
     pub locals: Vec<Local>,
+    /// The statements that are not finished, when the end of one of them matters.
+    pub unfinished: Vec<Unfinished>,
     /// The last token.
     pub previous: Option<usize>,
     /// The last token ends a value: a `*` or a `(` after it doesn't start another one.
@@ -39,6 +41,8 @@ pub(super) enum Expected {
     Nothing,
     Parentheses(Kind),
     Label,
+    /// After `__label__`, until the semicolon.
+    Labels,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +62,44 @@ pub(super) struct Local {
     pub name: NameId,
     /// It disappears when there are fewer open brackets than this.
     pub depth: u32,
-    pub is_type: bool,
+    /// How many statements are not finished where it is declared, itself included, when it
+    /// disappears at the end of one of them. 0 for the others.
+    pub scope: u32,
+    pub kind: LocalKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum LocalKind {
+    Variable,
+    Type,
+    /// A function inside another one: a GNU extension.
+    Function,
+    /// `extern int a;`: the name is not local anymore.
+    Global,
+}
+
+/// A statement that is not finished.
+#[derive(Clone, Copy)]
+pub(super) struct Unfinished {
+    /// The number of open brackets around it.
+    pub depth: usize,
+    pub kind: UnfinishedKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum UnfinishedKind {
+    /// A `for`, or a function inside another one: it has its own names.
+    Scope,
+    /// `else` can follow.
+    If,
+    /// `while` follows.
+    Do,
+}
+
+impl Local {
+    pub fn is_type(&self) -> bool {
+        self.kind == LocalKind::Type
+    }
 }
 
 /// An open bracket.
@@ -73,6 +114,9 @@ pub(super) struct Frame {
     /// In a declaration.
     pub is_extern: bool,
     pub is_typedef: bool,
+    /// The number of brackets around the content of the innermost block: that of a function, or
+    /// one inside it.
+    pub block: Option<usize>,
     /// For an attribute, what was known before it.
     pub before: Option<Before>,
 }
@@ -186,6 +230,7 @@ impl Frame {
             questions: 0,
             is_extern: false,
             is_typedef: false,
+            block: None,
             before: None,
         }
     }
@@ -197,6 +242,7 @@ impl State {
             region,
             frames: vec![Frame::new(Kind::File)],
             locals: Vec::new(),
+            unfinished: Vec::new(),
             previous: None,
             after_value: false,
             expected: Expected::Nothing,
@@ -220,6 +266,10 @@ impl State {
         self.frames[self.frames.len() - 1].kind
     }
 
+    pub fn kind_at(&self, at: usize) -> Kind {
+        self.frames[at].kind
+    }
+
     pub fn mode(&self) -> Mode {
         self.frames[self.frames.len() - 1].mode
     }
@@ -228,15 +278,29 @@ impl State {
         self.top().mode = mode;
     }
 
-    pub fn open_attribute(&mut self) {
-        let mut frame = Frame::new(Kind::Ignored(Shape::Round));
+    pub fn open_attribute(&mut self, shape: Shape) {
+        let mut frame = Frame::new(Kind::Ignored(shape));
         frame.before = Some(Before {
             previous: self.previous,
             after_value: self.after_value,
             after_declared_name: self.after_declared_name,
             tag: self.tag,
         });
+        self.push(frame);
+    }
+
+    /// Opens a bracket.
+    pub fn push(&mut self, mut frame: Frame) {
+        frame.block = if frame.kind == Kind::Block {
+            Some(self.frames.len() + 1)
+        } else {
+            self.block()
+        };
         self.frames.push(frame);
+    }
+
+    pub fn block(&self) -> Option<usize> {
+        self.frames.last().and_then(|frame| frame.block)
     }
 
     /// Closes the last bracket of an attribute.
@@ -250,10 +314,12 @@ impl State {
     }
 
     pub fn local(&self, name: NameId) -> Option<&Local> {
-        self.locals.iter().rev().find(|local| local.name == name)
+        let mut locals = self.locals.iter().rev();
+        let local = locals.find(|local| local.name == name);
+        local.filter(|local| local.kind != LocalKind::Global)
     }
 
-    pub fn declare(&mut self, name: NameId, depth: usize) {
+    pub fn declare(&mut self, name: NameId, depth: usize, scope: u32) {
         let depth = depth as u32;
         // `typedef` is before the parentheses in `typedef int (*a)(int);`.
         let mut around = self.frames.iter().rev();
@@ -265,11 +331,16 @@ impl State {
             .iter()
             .rev()
             .take_while(|local| local.depth == depth);
-        if !same_depth.any(|local| local.name == name) {
+        if !same_depth.any(|local| local.name == name && local.scope == scope) {
             self.locals.push(Local {
                 name,
                 depth,
-                is_type,
+                scope,
+                kind: if is_type {
+                    LocalKind::Type
+                } else {
+                    LocalKind::Variable
+                },
             });
             // The parameters are declared when a deeper bracket is still open.
             if let [.., before, _] = &self.locals[..]
@@ -289,6 +360,48 @@ impl State {
             .is_some_and(|local| local.depth as usize > length)
         {
             self.locals.pop();
+        }
+        let is_closed = |statement: &Unfinished| statement.depth > length;
+        while self.unfinished.last().is_some_and(is_closed) {
+            self.unfinished.pop();
+        }
+    }
+
+    pub fn start_scope(&mut self) {
+        self.unfinished.push(Unfinished {
+            depth: self.frames.len(),
+            kind: UnfinishedKind::Scope,
+        });
+    }
+
+    /// An `if` or a `do` only matters when it is alone in a scope: `for (...) if (a) b;`
+    pub fn start_in_scope(&mut self, kind: UnfinishedKind) {
+        let depth = self.frames.len();
+        if self.is_in_statement() {
+            self.unfinished.push(Unfinished { depth, kind });
+        }
+    }
+
+    /// Whether another statement contains the one being read, without brackets around it.
+    pub fn is_in_statement(&self) -> bool {
+        let last = self.unfinished.last();
+        last.is_some_and(|last| last.depth == self.frames.len())
+    }
+
+    /// At the end of a statement, ends those that contain it.
+    pub fn end_statement(&mut self, before_else: bool, before_while: bool) {
+        while self.is_in_statement()
+            && let Some(last) = self.unfinished.pop()
+        {
+            match last.kind {
+                UnfinishedKind::If if before_else => return,
+                UnfinishedKind::Do if before_while => return,
+                UnfinishedKind::If | UnfinishedKind::Do => {}
+                UnfinishedKind::Scope => {
+                    let scope = self.unfinished.len() as u32;
+                    self.locals.retain(|local| local.scope <= scope);
+                }
+            }
         }
     }
 
@@ -317,14 +430,15 @@ impl State {
         }
         let mut merged = self;
         let length = merged.locals.len();
-        let is_same =
-            |(one, two): &(&Local, &Local)| one.name == two.name && one.depth == two.depth;
+        let is_same = |(one, two): &(&Local, &Local)| {
+            one.name == two.name && one.depth == two.depth && one.scope == two.scope
+        };
         let common = merged.locals.iter().zip(&other.locals);
         let common = common.take_while(is_same).count();
         for local in other.locals.into_iter().skip(common) {
-            let is_known = merged.locals[common..length]
-                .iter()
-                .any(|known| known.depth == local.depth && known.name == local.name);
+            let is_known = merged.locals[common..length].iter().any(|known| {
+                known.depth == local.depth && known.name == local.name && known.scope == local.scope
+            });
             if !is_known && local.depth as usize <= merged.frames.len() {
                 merged.locals.push(local);
             }

@@ -320,7 +320,5 @@ impl Builder<'_> {
 
 /// False for the code that a C compiler never reads.
 fn is_c(condition: &Condition) -> bool {
-    *condition != Condition::Never
-        && !condition.needs_assembler()
-        && !condition.needs_defined(&["__cplusplus"])
+    *condition != Condition::Never && !condition.needs_other_language()
 }

@@ -19,7 +19,7 @@ use flow::Flow;
 use crate::code::Code;
 use crate::condition::Condition;
 use crate::directive::Directives;
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::mark::Mark;
 use crate::problem::Problem;
 use crate::source::Source;
@@ -93,8 +93,38 @@ impl Declarations {
 
     pub(crate) fn read_flow(code: Code, directives: &Directives, flow: &Flow) -> Self {
         let mut declarations = reader::read(code, directives, flow);
+        declarations.follow_typedefs(code);
         declarations.follow_typeof(code);
         declarations
+    }
+
+    /// After `typedef int foo_t(int);`, `foo_t f;` declares a function.
+    fn follow_typedefs(&mut self, code: Code) {
+        let mut functions = HashSet::default();
+        for declaration in &mut self.list {
+            let Some(name) = declaration.name else {
+                continue;
+            };
+            match (declaration.kind, &declaration.text[..]) {
+                (DeclarationKind::Typedef, text) => {
+                    let start = |index: usize| code.tokens[index].start();
+                    let place = text.iter().position(|&index| start(index) == name.start());
+                    let after = place.and_then(|place| text.get(place + 1));
+                    if after.is_some_and(|&after| code.is(after, "(")) {
+                        functions.insert(code.source.text(&name));
+                    }
+                }
+                (DeclarationKind::Variable, &[.., model, last])
+                    if !functions.is_empty()
+                        && code.tokens[last].start() == name.start()
+                        && functions.contains(&code.text(model)) =>
+                {
+                    declaration.kind = DeclarationKind::Function;
+                    declaration.defined = false;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `extern typeof(a) b;` declares a function when `a` is one. When nothing in the file says
