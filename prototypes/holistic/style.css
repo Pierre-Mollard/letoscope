@@ -1,0 +1,9 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: #05060a; }
+#graph { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+#panel {
+  position: fixed; top: 12px; left: 12px; padding: 10px 14px; pointer-events: none;
+  color: #e6e8ef; background: rgb(5 6 10 / 75%); border-radius: 6px;
+  font: 14px/1.5 ui-monospace, Consolas, monospace;
+}
+#info { margin: 0 0 8px; font: inherit; white-space: pre-wrap; }
+#panel label { pointer-events: auto; cursor: pointer; }

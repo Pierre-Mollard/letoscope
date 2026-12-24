@@ -38,6 +38,8 @@ This project is fully vibe coded.
 - There is a holistic view: the whole project with no filter, so that large-scale patterns
   emerge. One point is a function or a struct.
 - Two layouts for it: pure force (the default), and height = layer.
+- Drawing only some of the links while the camera moves is an optimization the user can turn
+  on and off. A still picture always shows all the links.
 - Architecture rules are set per project in a config file, with opinionated defaults.
 
 ## Architecture (approved)
