@@ -78,7 +78,9 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 - The type of `a` in `a->read()` is not known: a call through a field gives all the functions that
   are stored in a field with this name.
 - Without the programs of the project, two functions with the same name are often "can't tell".
-- A header made by the build is not there, so what it defines isn't either. When another folder has
+- A header made by the build is not there, so what it defines isn't either, unless the project has
+  its template: `config.h.in` for `config.h`. What `./configure` puts in it is then an option of the
+  project, whose result is not known. When another folder has
   a header with the same name, this one is taken instead, except in a folder of tests or examples:
   it is then "can't tell".
 - `#pragma weak` is not read, and `#include NAME` is never followed.
@@ -87,4 +89,4 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 - After a change, a macro whose name is only made with `##`, and written nowhere, is not seen as
   changed by the files that use it.
 - When a file is added, or when something else than a `.h` file starts to be included, or stops,
-  the whole project has to be read again.
+  the whole project has to be read again. A header that is only there as a template is in this case.

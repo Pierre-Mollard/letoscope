@@ -34,6 +34,7 @@ All the offsets are in bytes from the start of a file. `c_parser::Source::positi
 | `alias_of(place)`, `aliases(name)` | the function that a definition is only another name for, or all the other names of a function |
 | `used_in(name)` | the files that use a name, whatever it means there |
 | `headers()`, `macros()` | those of `c-parser` |
+| `add_unused_templates(paths)` | the templates such as `config.h.in` that are not read, given by `c_parser::IncludedFiles::unused_templates`: `change` then knows that a new `#include` needs one of them |
 | `add_others(includes)` | adds what the files in other languages include, read with `c_parser::Includes::find`: a header that they need is not useless |
 
 A `Place` is a declaration or a definition: a file, and a number in it.
@@ -53,7 +54,7 @@ can't be read any more, read the whole project again. The answers would stay wro
 | Function | Gives |
 |---|---|
 | `path()` | from the folder of the project |
-| `declared()` | the `Declared`: name, `kind`, `range()`, `word()`, `is_defined()`, `is_static()`, `is_weak()`, `is_alias()` |
+| `declared()` | the `Declared`: name, `kind`, `range()`, `word()`, `is_defined()`, `is_static()`, `is_weak()`, `is_alias()`, `is_from_build()` for a macro that `./configure` decides |
 | `uses()` | the `Used`: name, `kind` (the one of `c-parser`), `word()`, `is_local()`, `is_in_macro()`, `is_test()` for a name tested by an `#if` |
 | `includes()` | its `#include` lines |
 | `computed_includes()` | the lines such as `#include NAME`, where a macro gives the header: they are not followed |

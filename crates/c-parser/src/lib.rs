@@ -16,6 +16,7 @@ mod names;
 mod problem;
 mod source;
 mod system;
+mod template;
 mod token;
 mod uses;
 
@@ -31,6 +32,7 @@ pub use headers::{
 pub use macros::Macros;
 pub use problem::{Problem, ProblemKind};
 pub use source::{Position, Source};
+pub use template::{is_header, is_template};
 pub use token::{Token, TokenKind};
 pub use uses::{Use, UseKind, Uses};
 

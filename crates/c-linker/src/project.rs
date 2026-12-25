@@ -3,7 +3,7 @@
 mod update;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -12,7 +12,7 @@ use c_parser::{Condition, HeaderId, Headers, Includes, Macros, Seen};
 use crate::condition::{ConditionId, Conditions};
 use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
 use crate::lists::Lists;
-use crate::logic::{tests, words};
+use crate::logic::{BUILD, CHOICE, MARK, any_text, tests, words};
 use crate::names::{NameId, Names};
 
 /// The number of a file in a [`Project`].
@@ -80,6 +80,8 @@ pub struct Project {
     system_headers: OnceLock<Vec<(FileId, Vec<FileId>)>>,
     /// What the files in other languages include.
     others: Vec<Includes>,
+    /// The names of the headers that have a template, when nothing includes them.
+    unused_templates: HashSet<Box<str>>,
     /// The headers that they see.
     seen_by_others: OnceLock<Files>,
 }
@@ -225,6 +227,7 @@ impl Project {
             missing: OnceLock::new(),
             system_headers: OnceLock::new(),
             others: Vec::new(),
+            unused_templates: HashSet::new(),
             seen_by_others: OnceLock::new(),
         };
         project.index();
@@ -294,6 +297,19 @@ impl Project {
     pub fn add_others(&mut self, others: impl IntoIterator<Item = Includes>) {
         self.others.extend(others);
         self.seen_by_others = OnceLock::new();
+    }
+
+    /// Adds the paths of the templates, such as `config.h.in`, that are not read because nothing
+    /// includes them. [`IncludedFiles::unused_templates`] gives them. Without it,
+    /// [`Project::change`] doesn't know that a new `#include` needs one of them.
+    ///
+    /// [`IncludedFiles::unused_templates`]: c_parser::IncludedFiles::unused_templates
+    pub fn add_unused_templates(&mut self, paths: impl IntoIterator<Item = String>) {
+        let names = paths.into_iter().filter_map(|path| {
+            let name = path.rsplit('/').next()?;
+            Some(name.trim_end_matches(".in").into())
+        });
+        self.unused_templates.extend(names);
     }
 
     /// Whether a file in another language includes this one, directly or not.
@@ -406,8 +422,14 @@ impl Project {
     }
 
     /// When a definition is compiled.
-    pub fn condition(&self, place: Place) -> &Condition {
-        self.conditions.get(self.declared(place).condition)
+    pub fn condition(&self, place: Place) -> Cow<'_, Condition> {
+        let declared = self.declared(place);
+        let condition = self.conditions.get(declared.condition);
+        if declared.is_from_build() {
+            Cow::Owned(Self::without_marks(condition))
+        } else {
+            Cow::Borrowed(condition)
+        }
     }
 
     /// The condition of the code at an offset of a file.
@@ -501,7 +523,8 @@ impl Project {
     /// Whether a condition contains a macro that is not the same everywhere.
     fn has_changes(&self, id: ConditionId) -> bool {
         let known = self.have_changes.get_or_init(|| {
-            let changes = |text: &str| words(text).any(|word| self.changes(word));
+            let changes =
+                |text: &str| text.starts_with(BUILD) || words(text).any(|word| self.changes(word));
             let conditions = self.conditions.iter();
             conditions.map(|one| any_text(one, &changes)).collect()
         });
@@ -514,11 +537,25 @@ impl Project {
         count.is_some_and(|&count| count > 0)
     }
 
+    /// How to show what the build decides, when several templates decide the same name:
+    /// `SIZE in a/config.h.in`.
+    pub(crate) fn with_template(&self, option: &str) -> Condition {
+        let (name, file) = option.split_once(MARK).unwrap_or((option, ""));
+        let name = name.trim_start_matches(BUILD);
+        let path = file
+            .parse()
+            .map_or("", |file| self.file(FileId(file)).path());
+        Condition::Defined(format!("{name} in {path}"))
+    }
+
     /// The same condition, as it is written.
     pub(crate) fn without_marks(condition: &Condition) -> Condition {
         let is_digit = |one: char| one.is_ascii_digit();
         let clean = |text: &String| {
-            let mut parts = text.split('@');
+            if text.starts_with(CHOICE) {
+                return String::new();
+            }
+            let mut parts = text.trim_start_matches(BUILD).split(MARK);
             let first = parts.next().unwrap_or_default().to_owned();
             parts.fold(first, |text, part| text + part.trim_start_matches(is_digit))
         };
@@ -546,12 +583,15 @@ impl Project {
         {
             text.into()
         } else {
-            format!("{text}@{}", file.0).into()
+            format!("{text}{MARK}{}", file.0).into()
         }
     }
 
     fn mark_changes(&self, condition: &Condition, file: FileId) -> Condition {
         let mark = |text: &String| {
+            if text.starts_with(BUILD) {
+                return format!("{text}{MARK}{}", file.0);
+            }
             if !words(text).any(|word| self.changes(word)) {
                 return text.clone();
             }
@@ -562,7 +602,7 @@ impl Project {
                 let word = part.trim_end_matches(is_end);
                 marked += word;
                 if self.changes(word) {
-                    marked += &format!("@{}", file.0);
+                    marked += &format!("{MARK}{}", file.0);
                 }
                 marked += &part[word.len()..];
             }
@@ -831,16 +871,4 @@ fn find_folders(files: &[File]) -> (Vec<Folder>, Vec<u32>) {
     });
     let folder_of = folder_of.collect();
     (folders, folder_of)
-}
-
-/// Whether one of the tests of a condition is accepted.
-fn any_text(condition: &Condition, accepts: &impl Fn(&str) -> bool) -> bool {
-    match condition {
-        Condition::Always | Condition::Never => false,
-        Condition::Defined(text) | Condition::Test(text) => accepts(text),
-        Condition::Not(inner) => any_text(inner, accepts),
-        Condition::All(parts) | Condition::Any(parts) => {
-            parts.iter().any(|part| any_text(part, accepts))
-        }
-    }
 }

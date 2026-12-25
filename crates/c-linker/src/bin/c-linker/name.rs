@@ -116,7 +116,12 @@ pub fn find(asked: &Asked, about: &str) -> io::Result<String> {
             let name = project.name(subject.name);
             let _ = writeln!(out, "{name} is {title} at {}", count(places.len(), "place"));
             let places = places.into_iter();
-            let places = places.map(|place| (place, project.condition(place)));
+            let places: Vec<_> = places
+                .map(|place| (place, project.condition(place)))
+                .collect();
+            let places = places
+                .iter()
+                .map(|(place, condition)| (*place, &**condition));
             asked.definitions(&mut out, places)?;
         }
         let uses = asked.uses_of(&asked.targets(&subject))?;

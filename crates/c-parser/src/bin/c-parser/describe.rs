@@ -330,6 +330,9 @@ fn directive(source: &Source, file: &CFile, directive: &Directive) -> String {
             out
         }
         DirectiveKind::Undef(name) => format!("undef {}", text(source, name)),
+        DirectiveKind::BuildDefine(name) => {
+            format!("define {}, if the build does", text(source, name))
+        }
         DirectiveKind::Branch(id) => {
             let branch = file.directives.branch(*id);
             if let Some(guard) = &branch.guard {

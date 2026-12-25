@@ -3,7 +3,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use c_parser::{Condition, HeaderId, Includes, Seen, UseKind};
+use c_parser::{Condition, HeaderId, Includes, Seen, UseKind, is_header};
 
 use crate::file::{Declared, Kind};
 use crate::logic;
@@ -301,7 +301,7 @@ impl<'p> View<'p> {
     /// Whether the content of what is included is a part of the code of this file: it is in the
     /// middle of something, or it is not a real header.
     fn is_code(&self, line: &Line) -> bool {
-        let is_code = |&file: &FileId| !self.project().file(file).path().ends_with(".h");
+        let is_code = |&file: &FileId| !is_header(self.project().file(file).path());
         let mut declared = self.file().declared().iter();
         line.headers.iter().any(is_code)
             || declared.any(|one| one.kind != Kind::Macro && one.range().contains(&line.start))

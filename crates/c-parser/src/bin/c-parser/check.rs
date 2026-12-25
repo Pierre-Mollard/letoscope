@@ -10,7 +10,7 @@ use std::thread;
 
 use c_parser::{
     CFile, DirectiveKind, Directives, Headers, Include, IncludedFiles, LineCounts, Macros, Problem,
-    ProblemKind, Source, TokenKind,
+    ProblemKind, Source, TokenKind, is_template,
 };
 
 use crate::{describe, with_path};
@@ -91,6 +91,7 @@ pub fn directives(_: &Path, source: &Source, _: &Project) -> Report {
                 DirectiveKind::Include(_) => "include",
                 DirectiveKind::Define(_) => "define",
                 DirectiveKind::Undef(_) => "undef",
+                DirectiveKind::BuildDefine(_) => "define by the build",
                 DirectiveKind::Branch(id) if directives.branch(*id).guard.is_some() => "guard",
                 DirectiveKind::Branch(_) => "condition",
                 DirectiveKind::Endif => "end",
@@ -245,7 +246,8 @@ impl Project {
     pub fn new(folder: &Path) -> io::Result<Self> {
         let folder = fs::canonicalize(folder)?;
         let files = find_files(&folder)?;
-        let code: Vec<_> = files.iter().filter(|path| is_c_file(path)).collect();
+        let is_code = |path: &&PathBuf| is_c_file(path) || is_template(&path.to_string_lossy());
+        let code: Vec<_> = files.iter().filter(is_code).collect();
         let found = in_parallel(&code, |path| {
             let mut included = IncludedFiles::default();
             let bytes = with_path(path, fs::read(path))?;
@@ -261,7 +263,7 @@ impl Project {
             let path = folder.join(header);
             let bytes = with_path(&path, fs::read(&path))?;
             let mut macros = Macros::default();
-            macros.add(header, &Source::new(&bytes));
+            macros.add(header, &Source::of_file(header, &bytes));
             Ok(macros)
         })?;
         let mut macros = Macros::default();

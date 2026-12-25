@@ -60,6 +60,21 @@ In this order, stopping at the first step that finds something:
 - A `__weak` function gives way to a normal one, when both are in the same program.
 - An `#include` whose file is missing is reported. A name that could come from it is linked to the
   headers of the project that define it, as "can't tell".
+- When `X.h` is missing and the project has its template `X.h.in` at the same place, the template is
+  read instead. `./configure` makes the real file from it, before the build. The real one always
+  comes first when it is there.
+  - `#undef HAVE_EPOLL` in a template doesn't remove the macro: it means that `./configure` decides
+    whether it exists, and its value. The macro is an option of the project, as `CONFIG_SMP` in Linux:
+    a link to it "depends on the build", and is never certain. Every `#undef` of a template is read
+    this way.
+  - `@NAME@` is replaced by a text that is not known here. A name or an `#include` that contains it
+    is linked to nothing, but keeps its name: `"names@SUFFIX@.h"`. What is under `#if @NAME@` depends
+    on the build.
+  - Only the templates whose header is included by something are read.
+  - (+) Two projects can have their own `./configure`, which decides the same name. They are two
+    options, and the condition says which one it is: `defined(SIZE in a/config.h.in)`.
+  - Later: the `#cmakedefine` of CMake. And the readers of build files will be able to say what
+    `./configure` decided, since each unknown has a name.
 - (+) When the missing header comes with the system, such as `<stdio.h>`, a name that nothing in the
   project declares for this file is "outside the project". A project often has its own `<stdint.h>`
   for some files: it is only used for the files near it.
@@ -139,13 +154,13 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 
 | | Redis | ESP-IDF | Linux |
 | --- | --- | --- | --- |
-| Files | 850 | 12,330 | 65,558 |
-| Calls | 73 / 4 / 12 / 11 | 49 / 16 / 30 / 5 | 83 / 9 / 7 / 1 |
-| Types | 60 / 3 / 19 / 18 | 38 / 4 / 21 / 36 | 91 / 4 / 4 / 1 |
-| Macros | 35 / 25 / 23 / 16 | 78 / 14 / 5 / 3 | 56 / 34 / 5 / 4 |
-| Values | 63 / 1 / 5 / 31 | 78 / 4 / 13 / 5 | 92 / 1 / 3 / 4 |
-| Tests in `#if` | 11 / 4 / 35 / 51 | 12 / 22 / 24 / 42 | 13 / 3 / 14 / 70 |
-| `#include` | 54 / 0 / 0 / 46 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
+| Files | 855 | 12,330 | 65,558 |
+| Calls | 78 / 6 / 5 / 11 | 49 / 16 / 30 / 5 | 83 / 9 / 7 / 1 |
+| Types | 61 / 3 / 18 / 18 | 38 / 4 / 21 / 36 | 91 / 4 / 4 / 1 |
+| Macros | 49 / 37 / 9 / 5 | 78 / 14 / 5 / 3 | 56 / 34 / 5 / 4 |
+| Values | 64 / 2 / 4 / 30 | 78 / 4 / 13 / 5 | 92 / 1 / 3 / 4 |
+| Tests in `#if` | 10 / 10 / 35 / 45 | 12 / 22 / 24 / 42 | 13 / 3 / 14 / 70 |
+| `#include` | 59 / 0 / 0 / 41 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
 
 ## Questions it answers
 

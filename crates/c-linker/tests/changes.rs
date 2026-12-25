@@ -71,11 +71,11 @@ fn read(files: &Files) -> Project {
 /// Changes a file. Gives the files that were read again, or `None` when all of them have to be.
 fn change(project: &mut Project, files: &mut Files, path: &str, code: &str) -> Option<Vec<String>> {
     files.insert(path.into(), code.into());
-    let changed = project.change(path, &Source::new(code.as_bytes()))?;
+    let changed = project.change(path, &Source::of_file(path, code.as_bytes()))?;
     let paths = changed.iter().map(|&id| project.file(id).path().to_owned());
     let paths: Vec<_> = paths.collect();
     let contents = paths.iter().map(|path| {
-        let source = Source::new(files[path].as_bytes());
+        let source = Source::of_file(path, files[path].as_bytes());
         FileContent::read(path, &source, project.macros())
     });
     let contents = contents.collect();
@@ -193,6 +193,46 @@ fn many_changes() {
             assert_eq!(describe(&project), describe(&read(&files)), "{path} {part}");
         }
     }
+}
+
+#[test]
+fn change_in_a_template() {
+    let template = "#undef HAVE_A\n#define DECLARE(name) int name##_get(void)";
+    let files = [
+        ("config.h.in", template),
+        (
+            "a.c",
+            "#include \"config.h\"\nDECLARE(one);\nint a = HAVE_A;",
+        ),
+        ("b.c", "int b = HAVE_A;"),
+    ];
+    let files = files.iter();
+    let mut files: Files = files
+        .map(|&(path, code)| (path.into(), code.into()))
+        .collect();
+    let mut project = read(&files);
+    project.add_unused_templates(["sub/version.h.in".to_owned()]);
+    for code in [
+        &template.replace("_get", "_take"),
+        &template.replace("HAVE_A", "HAVE_B"),
+        &format!("{template}\n#define HAVE_A @A@"),
+        template,
+    ] {
+        change(&mut project, &mut files, "config.h.in", code).unwrap();
+        assert_eq!(describe(&project), describe(&read(&files)), "{code}");
+    }
+    let code = "#include \"config.h\"\nint b = HAVE_A;";
+    change(&mut project, &mut files, "b.c", code).unwrap();
+    assert_eq!(describe(&project), describe(&read(&files)));
+    // Another file still includes it.
+    change(&mut project, &mut files, "b.c", "int b;").unwrap();
+    // Now nothing does: it is not read any more.
+    assert!(change(&mut project, &mut files, "a.c", "int a;").is_none());
+    // This one was not read before.
+    let mut project = read(&files);
+    project.add_unused_templates(["sub/version.h.in".to_owned()]);
+    let code = "#include \"version.h\"";
+    assert!(change(&mut project, &mut files, "b.c", code).is_none());
 }
 
 #[test]

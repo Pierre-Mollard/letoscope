@@ -82,7 +82,7 @@ fn print_file(
 ) -> io::Result<ExitCode> {
     let project = project.map(Project::new).transpose()?.unwrap_or_default();
     let bytes = with_path(path, fs::read(path))?;
-    let source = Source::new(&bytes);
+    let source = Source::of_file(&path.to_string_lossy(), &bytes);
     let text = describe(&source, &project.read(path, &source), project.headers());
     io::stdout().write_all(text.as_bytes())?;
     Ok(ExitCode::SUCCESS)

@@ -143,6 +143,8 @@ ones.
   the opposite `#if`, the end of the function is not read well, and "unexpected closing" is
   reported.
 - C++ is not read, even in a `.h` file.
+- The only templates that are read are those of `./configure`, `config.h.in`. The `#cmakedefine` of
+  CMake is an unknown directive.
 - Old C and the extensions of GNU are read without any option. C23 is not, except its
   `[[attributes]]`, nor are the extensions of other compilers, such as IAR, Keil or MSVC.
 - `int a[] { #include "values.c"`: when the closing brace is in another file, the rest of the file

@@ -71,7 +71,8 @@ pub(crate) fn read(mut first: Read, includes: &Includes, macros: &Macros) -> (De
         let Some(replaced) = replacer.replace(&wrong) else {
             break;
         };
-        let source = Source::new(&replaced.text.bytes);
+        let can_have_unknowns = macros.has_templates || first.source.is_template();
+        let source = Source::made(&replaced.text.bytes, can_have_unknowns);
         let tokens = source.tokens();
         let directives = Directives::read(&source, &tokens);
         let (declarations, uses) = read_code(&source, &tokens, &directives);

@@ -7,7 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{OnceLock, RwLock};
 
-use c_parser::{Directives, IncludedPath, Includes, Macros, Source};
+use c_parser::{Candidates, Directives, IncludedPath, Includes, Macros, Source, is_template};
 
 use super::{FileId, PerFile, Place, Project};
 use crate::file::{File, FileContent};
@@ -72,14 +72,28 @@ impl Project {
             let mut list = includes.list.iter();
             list.any(|other| other.path == one.path && other.is_local == one.is_local)
         };
-        let is_special = |one: &&IncludedPath| !one.path.ends_with(".h");
-        let old = &self.file(id).includes;
-        let mut added = new.list.iter().filter(is_special);
-        if added.any(|one| !is_in(old, one)) {
+        let is_special = |one: &IncludedPath| !one.path.ends_with(".h");
+        // `config.h.in` is only read when something includes `config.h`.
+        let needs_template = |one: &IncludedPath| {
+            let name = one.path.rsplit('/').next();
+            name.is_some_and(|name| self.unused_templates.contains(name))
+        };
+        let is_last_use = |possible: &Candidates| {
+            let headers = possible.headers.iter();
+            let mut files = headers.filter_map(|&header| self.file_of(header));
+            files.any(|file| {
+                let mut users = self.included_by(file).iter();
+                is_template(self.file(file).path()) && users.all(|&(from, _)| from == id)
+            })
+        };
+        let old = self.file(id);
+        let mut added = new.list.iter().filter(|one| !is_in(&old.includes, one));
+        if added.any(|one| is_special(one) || needs_template(one)) {
             return true;
         }
-        let mut removed = old.list.iter().filter(is_special);
-        removed.any(|one| !is_in(new, one))
+        let removed = old.includes.list.iter().zip(&old.included);
+        let mut removed = removed.filter(|(one, _)| !is_in(new, one));
+        removed.any(|(one, included)| is_special(one) || is_last_use(&included.possible))
     }
 
     /// The files that include this one, directly or not.

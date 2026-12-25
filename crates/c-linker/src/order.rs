@@ -10,7 +10,7 @@ use std::rc::Rc;
 use c_parser::{Condition, HeaderId, Seen};
 
 use crate::condition::ConditionId;
-use crate::logic::{are_opposite, can_be_true, cover, replace_test, tests};
+use crate::logic::{CHOICE, MARK, are_opposite, can_be_true, cover, replace_test, tests};
 use crate::names::NameId;
 use crate::project::{FileId, Files, Place, Project};
 
@@ -23,9 +23,6 @@ const MAX_PARTS: usize = 40;
 
 /// Beyond this, a header can be read again for nothing: it is faster than a long condition.
 const MAX_KNOWN_PARTS: usize = 12;
-
-/// The start of a test, in a condition, whose result is which header an `#include` is.
-pub(crate) const CHOICE: char = '@';
 
 /// What is known at a place.
 #[derive(Debug, Default)]
@@ -507,7 +504,7 @@ impl<'p> Reading<'p> {
             return condition;
         }
         // The mark says that it is before everything: the code can test the macro after it.
-        let outside = Condition::Defined(format!("{}@", self.text));
+        let outside = Condition::Defined(format!("{}{MARK}", self.text));
         let outside = self.can_be_outside.then_some(outside);
         let known = self.macros.iter().map(|(_, when)| (**when).clone());
         let mut is_defined = Condition::any(outside.into_iter().chain(known));

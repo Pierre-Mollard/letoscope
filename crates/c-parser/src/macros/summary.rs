@@ -148,7 +148,7 @@ impl Summary {
             summary.effects = Effects::of(&items);
         }
         if summary.shape != Shape::Syntax && count > 0 {
-            summary.roles = roles(&items, summary.shape, count);
+            summary.roles = roles(&items, summary.shape, count, lookup.has_templates());
         }
         summary
     }
@@ -169,7 +169,7 @@ impl Summary {
 pub(super) const ARGUMENT: &str = "c_parser_argument_";
 
 /// Reads a definition where each argument is a name, to know how it is used.
-fn roles(items: &[Item], shape: Shape, count: usize) -> Vec<Role> {
+fn roles(items: &[Item], shape: Shape, count: usize, can_have_unknowns: bool) -> Vec<Role> {
     let first = items.iter().find_map(|item| match item {
         Item::Piece(piece) => Some(&*piece.text),
         Item::Choice(..) => None,
@@ -186,7 +186,7 @@ fn roles(items: &[Item], shape: Shape, count: usize) -> Vec<Role> {
     text.items(items, 0);
     text.added(after, 0);
 
-    let source = Source::new(&text.bytes);
+    let source = Source::made(&text.bytes, can_have_unknowns);
     let tokens = source.tokens();
     let directives = Directives::read(&source, &tokens);
     let (_, uses) = read_code(&source, &tokens, &directives);

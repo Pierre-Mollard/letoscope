@@ -8,11 +8,11 @@ pub fn project(files: &[(&str, &str)]) -> Project {
     let mut macros = Macros::default();
     for (path, code) in files {
         if !path.ends_with(".c") {
-            macros.add(path, &Source::new(code.as_bytes()));
+            macros.add(path, &Source::of_file(path, code.as_bytes()));
         }
     }
     let contents = files.iter().map(|(path, code)| {
-        let source = Source::new(code.as_bytes());
+        let source = Source::of_file(path, code.as_bytes());
         FileContent::read(path, &source, &macros)
     });
     let contents = contents.collect();

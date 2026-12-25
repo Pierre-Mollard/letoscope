@@ -23,10 +23,11 @@ use c_parser::{Always, Condition, HeaderId, Includes, Seen, UseKind};
 use crate::condition::ConditionId;
 use crate::file::{Declared, File, Kind, Missing, Used};
 use crate::logic::{
-    are_opposite, can_be_true, cover, has_test, replace_test, replace_tests, tests, without_test,
+    BUILD, CHOICE, MARK, any_text, are_opposite, build_options, can_be_true, cover, has_test,
+    replace_test, replace_tests, tests, without_test,
 };
 use crate::names::NameId;
-use crate::order::{Active, CHOICE, Changing, active_at, is_default};
+use crate::order::{Active, Changing, active_at, is_default};
 use crate::project::{FileId, Files, Place, Project};
 
 /// How sure a link is.
@@ -1047,7 +1048,7 @@ impl<'p> Search<'_, 'p> {
             if self.is_around {
                 // `#ifndef A`: nothing says which of the files is read first.
                 let name = project.name(self.name);
-                let mark = Condition::Defined(format!("{name}@{}", place.file.index()));
+                let mark = Condition::Defined(format!("{name}{MARK}{}", place.file.index()));
                 condition = replace_tests(&condition, &|text| self.is_name(text), &mark);
             }
             let mut parts = vec![condition];
@@ -1197,7 +1198,7 @@ impl<'p> Search<'_, 'p> {
         let before = before.into_iter().map(|place| self.condition_of(place));
         // The mark says that it is before this file: the code can test the macro after it.
         let is_defined = Condition::any(
-            [Condition::Defined(format!("{name}@"))]
+            [Condition::Defined(format!("{name}{MARK}"))]
                 .into_iter()
                 .chain(before),
         );
@@ -1436,7 +1437,29 @@ impl<'p> Search<'_, 'p> {
     /// Whether this is the name, maybe with the mark of a file.
     fn is_name(&self, text: &str) -> bool {
         let rest = text.strip_prefix(self.view.project.name(self.name));
-        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(MARK))
+    }
+
+    /// Two projects can have their own `./configure`, that decide the same name: the conditions then
+    /// say which one it is.
+    fn name_templates(&self, list: &mut [Link]) {
+        let mut options = Vec::new();
+        for link in &*list {
+            build_options(&link.condition, &mut options);
+        }
+        let name = |option: &str| option.split(MARK).next().map(str::to_owned);
+        let is_repeated = |option: &&str| {
+            let mut same = options.iter().filter(|other| name(other) == name(option));
+            same.nth(1).is_some()
+        };
+        let repeated = options.iter().copied().filter(is_repeated);
+        let repeated: Vec<_> = repeated.map(str::to_owned).collect();
+        for option in repeated {
+            let shown = self.view.project.with_template(&option);
+            for link in &mut *list {
+                link.condition = replace_test(&link.condition, &option, &shown);
+            }
+        }
     }
 
     fn links(&mut self, declared: Vec<Place>, is_sure: bool) -> Links {
@@ -1478,11 +1501,18 @@ impl<'p> Search<'_, 'p> {
             list if have_opposite_conditions(list) => LinkKind::DependsOnBuild,
             _ => LinkKind::CantTell,
         };
-        if kind == LinkKind::Certain && self.is_declared_without(&list[0], &declared) {
-            kind = LinkKind::DependsOnBuild;
+        if kind == LinkKind::Certain {
+            // `./configure` decides: `#undef A` or `#if @A@` in a template.
+            let is_from_build = |text: &str| text.starts_with(BUILD) || text.contains('@');
+            if any_text(&list[0].condition, &is_from_build)
+                || self.is_declared_without(&list[0], &declared)
+            {
+                kind = LinkKind::DependsOnBuild;
+            }
         }
         self.view.sort(&mut list);
         let are_in_one_file = are_in_one_file(&list);
+        self.name_templates(&mut list);
         for link in &mut list {
             link.condition = Project::without_marks(&link.condition);
             // `#ifndef A` around `#define A` says nothing when no other file defines it.

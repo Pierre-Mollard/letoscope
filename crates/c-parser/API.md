@@ -58,6 +58,8 @@ The end of a range is always excluded.
 | Function | Gives |
 |---|---|
 | `Source::new(&[u8])` | the source. Bytes, because old files are not always in UTF-8 |
+| `Source::of_file(path, &[u8])` | the same for a file of a project: `config.h.in` is read as a template, from its path |
+| `is_template()` | whether it is one: `./configure` makes the real file from it |
 | `bytes()` | the whole file |
 | `tokens()` | the tokens alone, without the other steps |
 | `position(offset)` | `Position { line, column }`, both from 1, the column in bytes |
@@ -85,8 +87,9 @@ Each step can also be called alone, with the results of the previous ones: `Dire
 | `replace(path, &source, users)` | reads a header again after a change. Gives the names that can now mean something else: only the files that contain one of them have to be read again. `users` are the paths of the files that include the header, directly or not |
 
 Give it all the headers, once. Some projects also include `.c`, `.def` or `.inc` files:
-`IncludedFiles` finds them. Give it every `.c` and `.h` file with `add(path, bytes)`, then
-`headers(paths)` keeps the headers among the paths of all the files. The paths are only used to follow the `#include`s: they must all
+`IncludedFiles` finds them. Give it every `.c`, `.h` and `.h.in` file with `add(path, bytes)`, then
+`headers(paths)` keeps the headers among the paths of all the files. `config.h.in` is a header when
+something includes `config.h`, and this one is not at the same place. The paths are only used to follow the `#include`s: they must all
 start from the same folder, as the one given to `read_with`. Nothing is read from the disk.
 
 A macro can make several declarations and uses, all placed where it is written in the file. For
@@ -200,6 +203,7 @@ Token { kind: Symbol, start: 5, end: 6, closed: true }    ;
 | `Include(Include)` | `#include` | `System(Token)` for `<a.h>`, `Local(Token)` for `"a.h"`, `Computed(indexes)` when the name comes from a macro |
 | `Define(Macro)` | `#define` | see below |
 | `Undef(Token)` | `#undef` | the name |
+| `BuildDefine(Token)` | `#undef` in a template: the build defines the macro, or doesn't | the name |
 | `Branch(BranchId)` | `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else` | the branch it starts |
 | `Endif` | `#endif` | |
 | `Error` | `#error` | |

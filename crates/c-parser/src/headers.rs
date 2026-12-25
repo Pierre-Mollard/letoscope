@@ -12,6 +12,7 @@ use crate::directive::{self, DirectiveKind, Directives};
 use crate::hash::{HashMap, HashSet};
 use crate::source::Source;
 use crate::system::is_system_header;
+use crate::template::{header_name, is_template};
 
 /// The number of a header in [`Headers`].
 pub type HeaderId = u32;
@@ -60,14 +61,26 @@ pub struct Candidates {
 }
 
 /// The files that something includes. Usually, they are all `.h` files, but some projects also
-/// include `.c`, `.def` or `.inc` files.
+/// include `.c`, `.def` or `.inc` files. And `config.h` can only be there as `config.h.in`, a
+/// template that `./configure` reads to make it.
 ///
-/// It says which files are headers before anything is really read: give it every `.c` and `.h`
-/// file.
+/// It says which files are headers before anything is really read: give it every `.c`, `.h` and
+/// `.h.in` file.
 #[derive(Debug, Default)]
 pub struct IncludedFiles {
     /// Only those that are not `.h` files.
     others: HashSet<OtherFile>,
+    /// The names of the `.h` files, without their folders.
+    names: HashSet<Box<str>>,
+    templates: Vec<Template>,
+}
+
+/// A file such as `config.h.in`.
+#[derive(Debug)]
+struct Template {
+    path: Box<str>,
+    /// The names of the `.h` files that it includes.
+    names: Vec<Box<str>>,
 }
 
 /// A file named by an `#include`.
@@ -462,11 +475,22 @@ fn folders_in(path: &str) -> impl Iterator<Item = &str> {
 impl IncludedFiles {
     /// Looks for the `#include` lines of a file.
     pub fn add(&mut self, path: &str, code: &[u8]) {
+        let mut template = is_template(path).then(|| Template {
+            path: path.into(),
+            names: Vec::new(),
+        });
         for line in code.split(|&byte| byte == b'\n') {
             let Some((included, is_local)) = included_path(line) else {
                 continue;
             };
             if included.ends_with(b".h") {
+                let name = included.rsplit(|&byte| byte == b'/').next();
+                let name = String::from_utf8_lossy(name.unwrap_or_default());
+                if let Some(template) = &mut template {
+                    template.names.push(name.into());
+                } else if !self.names.contains(&*name) {
+                    self.names.insert(name.into());
+                }
                 continue;
             }
             let included = String::from_utf8_lossy(included);
@@ -479,14 +503,18 @@ impl IncludedFiles {
                 end: end.join("/").into(),
             });
         }
+        self.templates.extend(template);
     }
 
     /// Adds those that another one contains.
     pub fn join(&mut self, other: Self) {
         self.others.extend(other.others);
+        self.names.extend(other.names);
+        self.templates.extend(other.templates);
     }
 
-    /// Among all the files of a project, those that can be included.
+    /// Among all the files of a project, those that can be included. `config.h.in` is there when
+    /// something includes a `config.h`, and the project doesn't have it at the same place.
     pub fn headers(&self, paths: impl IntoIterator<Item = String>) -> Vec<String> {
         let mut headers = Vec::new();
         let mut others = HashMap::default();
@@ -512,8 +540,50 @@ impl IncludedFiles {
         }
         let others = others.into_iter();
         headers.extend(others.filter_map(|(path, is_header)| is_header.then_some(path)));
+        headers.extend(self.templates_among(&headers));
         headers.sort();
+        headers.dedup();
         headers
+    }
+
+    /// The templates that nothing includes, or whose header is there. `headers` are the ones that
+    /// [`IncludedFiles::headers`] gives. An `#include` that is added later can need them.
+    pub fn unused_templates(&self, headers: &[String]) -> Vec<String> {
+        let templates = self
+            .templates
+            .iter()
+            .map(|template| template.path.to_string());
+        let is_unused = |path: &String| headers.binary_search(path).is_err();
+        templates.filter(is_unused).collect()
+    }
+
+    /// The templates to read: those that a file includes, or another one of these templates.
+    fn templates_among(&self, headers: &[String]) -> Vec<String> {
+        if self.templates.is_empty() {
+            return Vec::new();
+        }
+        let headers: HashSet<&str> = headers.iter().map(String::as_str).collect();
+        let templates = self.templates.iter();
+        let mut left: Vec<_> = templates
+            .filter(|template| !headers.contains(header_name(&template.path)))
+            .collect();
+        let mut names: HashSet<&str> = self.names.iter().map(|name| &**name).collect();
+        let mut found = Vec::new();
+        loop {
+            let is_included = |template: &&Template| {
+                let name = header_name(&template.path).rsplit('/').next();
+                name.is_some_and(|name| names.contains(name))
+            };
+            let (included, others): (Vec<_>, Vec<_>) = left.into_iter().partition(is_included);
+            if included.is_empty() {
+                return found;
+            }
+            for template in included {
+                names.extend(template.names.iter().map(|name| &**name));
+                found.push(template.path.to_string());
+            }
+            left = others;
+        }
     }
 }
 
@@ -807,7 +877,9 @@ impl Headers {
 
     /// The number of a header, from its path.
     pub fn find(&self, path: &str) -> Option<HeaderId> {
-        self.links().find(path)
+        // `config.h` is not `config.h.in`, even when the `#include`s find this one.
+        let found = self.links().find(path);
+        found.filter(|&id| is_template(self.path(id)) == is_template(path))
     }
 
     /// Whether one of these includes of a header can be another header.
@@ -833,7 +905,7 @@ impl Links {
             depth: 0,
         });
         for (id, file) in files.iter().enumerate() {
-            let mut names = names(&file.path);
+            let mut names = names(header_name(&file.path));
             let name = names.next_back().unwrap_or_default();
             let name = links.name(name);
             let mut folder = ROOT;
@@ -866,6 +938,7 @@ impl Links {
 
     /// The number of a header, from its path.
     fn find(&self, path: &str) -> Option<HeaderId> {
+        let path = header_name(path);
         let name = names(path).next_back().unwrap_or_default();
         let folders = names(path).rev().skip(1);
         let folders: Vec<_> = folders.map(|name| self.names.get(name).copied()).collect();
@@ -891,7 +964,8 @@ impl Links {
             }
         };
         let kind = TargetKind::new(include);
-        let has_same_name = names(&include.path).next_back() == names(&file.path).next_back();
+        let own_name = names(header_name(&file.path)).next_back();
+        let has_same_name = names(&include.path).next_back() == own_name;
         if has_same_name && let Some(own) = self.find(&file.path) {
             let mut others = candidates.to_vec();
             others.retain(|&header| header != own);

@@ -5,6 +5,7 @@ use crate::condition::Condition;
 use crate::guard::{BrokenGuard, GuardSearch};
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
+use crate::template::is_unknown;
 use crate::token::{Token, TokenKind};
 
 /// The lines of a file that start with `#`, and the conditions they put on the rest of it.
@@ -36,6 +37,9 @@ pub enum DirectiveKind {
     Include(Include),
     Define(Macro),
     Undef(Token),
+    /// `#undef NAME` in a template such as `config.h.in`: the build defines the macro, or doesn't,
+    /// and gives its value.
+    BuildDefine(Token),
     /// `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`: the start of a branch.
     Branch(BranchId),
     Endif,
@@ -256,7 +260,13 @@ impl Reader<'_, '_> {
             "include" | "include_next" | "import" => self.include(rest),
             "define" => self.define(rest, line),
             "undef" => match rest.first() {
-                Some(&at) if self.code.is_word(at) => DirectiveKind::Undef(tokens[at]),
+                Some(&at) if self.code.is_word(at) => {
+                    if self.code.source.is_template() {
+                        DirectiveKind::BuildDefine(tokens[at])
+                    } else {
+                        DirectiveKind::Undef(tokens[at])
+                    }
+                }
                 _ => self.invalid(ProblemKind::MissingName),
             },
             "error" => DirectiveKind::Error,
@@ -264,6 +274,8 @@ impl Reader<'_, '_> {
             | "embed" => DirectiveKind::Other,
             // `# 12 "file.c"`, left by a preprocessor.
             _ if tokens[line[0]].kind == TokenKind::Number => DirectiveKind::Other,
+            // `#@INCLUDE_NEXT@ <stdio.h>`
+            _ if self.code.source.is_template() && is_unknown(&name) => DirectiveKind::Other,
             _ => self.invalid(ProblemKind::UnknownDirective),
         };
         let branch = match kind {

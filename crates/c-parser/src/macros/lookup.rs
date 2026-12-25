@@ -14,6 +14,7 @@ use super::summary::Summary;
 use super::text::Context;
 use crate::hash::{HashMap, HashSet};
 use crate::headers::{HeaderId, Seen};
+use crate::template::is_header;
 
 /// Beyond this number of definitions, the name is too common to say something.
 const MAX_DEFINITIONS: usize = 64;
@@ -228,6 +229,11 @@ impl<'l> Lookup<'l> {
         }
     }
 
+    /// Whether some headers are templates, such as `config.h.in`.
+    pub fn has_templates(&self) -> bool {
+        self.macros.has_templates
+    }
+
     /// Before each macro of the file: whether the definitions that are only a guess can be used.
     pub fn start(&self, can_guess: bool) {
         self.can_guess.set(can_guess);
@@ -414,7 +420,7 @@ impl<'l> Lookup<'l> {
         // A `.c` file that another one includes usually defines its macros for itself.
         let clearest = |mut found: Vec<&'l Shared>| {
             let is_from_header = |shared: &&Shared| match shared.definition.context {
-                Context::Header(id) => headers.path(id).ends_with(".h"),
+                Context::Header(id) => is_header(headers.path(id)),
                 Context::File => true,
             };
             if found.len() > 1 && found.iter().any(is_from_header) {

@@ -6,6 +6,19 @@
 
 use c_parser::Condition;
 
+// The linker adds its own tests to the conditions. C has none of these characters there.
+
+/// `A`, this mark and the number of a file: whether the macro `A` is defined before this file.
+pub(crate) const MARK: char = '`';
+
+/// The start of a test whose result is which header an `#include` is.
+pub(crate) const CHOICE: char = '?';
+
+/// The start of a test whose result is what the build decides: this mark, then `HAVE_A`, for the
+/// `#undef HAVE_A` of a template such as `config.h.in`. With the number of the template, since each
+/// one has its own `./configure`.
+pub(crate) const BUILD: char = '%';
+
 /// `defined(A)`, or a test such as `A` or `A >= 3`.
 #[derive(Clone, Copy, PartialEq)]
 struct Test<'c> {
@@ -387,8 +400,8 @@ impl<'c> Test<'c> {
 }
 
 fn is_name(text: &str) -> bool {
-    // The number after `@` is the one of a file.
-    let is_part = |one: char| one.is_alphanumeric() || one == '_' || one == '@';
+    // `@HAVE_A@` is what `./configure` writes in a template.
+    let is_part = |one: char| one.is_alphanumeric() || matches!(one, '_' | '@' | MARK);
     text.chars().all(is_part) && !text.starts_with(|first: char| first.is_ascii_digit())
 }
 
@@ -422,6 +435,18 @@ fn comparison(text: &str) -> Option<(&str, &'static str, &str)> {
     let operators = ["==", "!=", "<", "<=", ">", ">="];
     let operator = operators.into_iter().find(|known| *known == operator)?;
     (parts.next().is_none() && is_name(left)).then_some((left, operator, right))
+}
+
+/// Whether one of the tests of a condition is accepted.
+pub(crate) fn any_text(condition: &Condition, accepts: &impl Fn(&str) -> bool) -> bool {
+    match condition {
+        Condition::Always | Condition::Never => false,
+        Condition::Defined(text) | Condition::Test(text) => accepts(text),
+        Condition::Not(inner) => any_text(inner, accepts),
+        Condition::All(parts) | Condition::Any(parts) => {
+            parts.iter().any(|part| any_text(part, accepts))
+        }
+    }
 }
 
 /// Whether a condition contains `defined(name)`.
@@ -459,6 +484,20 @@ pub(crate) fn replace_tests(
         Condition::All(parts) => Condition::all(parts.iter().map(replace)),
         Condition::Any(parts) => Condition::any(parts.iter().map(replace)),
         other => other.clone(),
+    }
+}
+
+/// Adds to `found` the tests of what the build decides, without repeating one.
+pub(crate) fn build_options<'c>(condition: &'c Condition, found: &mut Vec<&'c str>) {
+    match condition {
+        Condition::Defined(text) if text.starts_with(BUILD) && !found.contains(&&**text) => {
+            found.push(text);
+        }
+        Condition::Not(inner) => build_options(inner, found),
+        Condition::All(parts) | Condition::Any(parts) => {
+            parts.iter().for_each(|part| build_options(part, found));
+        }
+        _ => {}
     }
 }
 

@@ -48,7 +48,7 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
     glue(code, written, &mut text[shift..]);
     text.extend_from_slice(b"\n;}");
 
-    let source = Source::new(&text);
+    let source = Source::made(&text, code.source.is_template());
     let tokens = source.tokens();
     let directives = Directives::default();
     let (_, uses) = read_code(&source, &tokens, &directives);

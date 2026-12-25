@@ -4,12 +4,13 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use c_parser::{
-    CFile, Candidates, DeclarationKind, Directive, DirectiveKind, Include, IncludedPath, Includes,
-    Macro, Macros, Source, Token, TokenKind, UseKind,
+    CFile, Candidates, Condition, DeclarationKind, Directive, DirectiveKind, Include, IncludedPath,
+    Includes, Macro, Macros, Source, Token, TokenKind, UseKind,
 };
 
 use crate::condition::{ConditionId, Conditions};
 use crate::fields;
+use crate::logic::BUILD;
 use crate::names::{NameId, Names};
 
 /// Something that has a name. `struct a` and a function `a` don't have the same one.
@@ -116,6 +117,7 @@ const STATIC: u8 = 2;
 const WEAK: u8 = 4;
 const WITH_PARAMETERS: u8 = 8;
 const SAME_NAME: u8 = 16;
+const FROM_BUILD: u8 = 32;
 const LOCAL: u8 = 1;
 const IN_MACRO: u8 = 2;
 const TEST: u8 = 4;
@@ -136,6 +138,12 @@ impl Declared {
 
     pub fn is_weak(&self) -> bool {
         self.has(WEAK)
+    }
+
+    /// A macro that `./configure` defines or not, from a template such as `config.h.in`: its value
+    /// is not known.
+    pub fn is_from_build(&self) -> bool {
+        self.has(FROM_BUILD)
     }
 
     /// Whether it is only another name for a function or a variable.
@@ -441,6 +449,9 @@ impl Reader<'_, '_> {
             let Some(word) = &one.name else {
                 continue;
             };
+            if self.is_unknown(word, one.full_name.as_deref()) {
+                continue;
+            }
             declared.push(Declared {
                 name: self.name(word, one.full_name.as_deref()),
                 kind,
@@ -463,9 +474,17 @@ impl Reader<'_, '_> {
     fn macros(&mut self) -> Vec<Declared> {
         let mut declared = Vec::new();
         for directive in &self.found.directives.list {
-            let DirectiveKind::Define(written) = &directive.kind else {
-                continue;
+            let written = match &directive.kind {
+                DirectiveKind::Define(written) => written,
+                DirectiveKind::BuildDefine(name) => {
+                    declared.extend(self.build_define(directive, name));
+                    continue;
+                }
+                _ => continue,
             };
+            if self.is_unknown(&written.name, None) {
+                continue;
+            }
             let condition = self.found.directives.full_condition(directive.branch);
             declared.push(Declared {
                 name: self.name(&written.name, None),
@@ -484,6 +503,38 @@ impl Reader<'_, '_> {
             });
         }
         declared
+    }
+
+    /// `#undef HAVE_A` in a template: the build defines the macro, or doesn't. It is an option of
+    /// the project, so the definition is there when this option is.
+    fn build_define(&mut self, directive: &Directive, name: &Token) -> Option<Declared> {
+        if self.is_unknown(name, None) {
+            return None;
+        }
+        let around = self.found.directives.full_condition(directive.branch);
+        let text = self.source.text(name);
+        let option = format!("{BUILD}{}", String::from_utf8_lossy(&text));
+        let condition = Condition::all([around, Condition::Defined(option)]);
+        Some(Declared {
+            name: self.name(name, None),
+            kind: Kind::Macro,
+            flags: DEFINED | FROM_BUILD,
+            length: length(name),
+            start: offset(name.start()),
+            range: (offset(directive.start), offset(directive.end)),
+            condition: self.conditions.add(&condition),
+            alias: None,
+            value: 0,
+        })
+    }
+
+    /// Whether `./configure` gives a part of the name: `@prefix@malloc` in a template, or what a
+    /// macro makes from it.
+    fn is_unknown(&self, token: &Token, full: Option<&str>) -> bool {
+        match full {
+            Some(full) => full.contains('@'),
+            None => self.source.is_template() && self.source.text(token).contains(&b'@'),
+        }
     }
 
     fn value(&self, written: &Macro) -> u32 {
@@ -519,12 +570,18 @@ impl Reader<'_, '_> {
         let in_macros = uses.in_macros.iter().map(|used| (used, true));
         let mut all = Vec::with_capacity(uses.list.len() + uses.in_macros.len());
         for (used, is_in_macro) in list.chain(in_macros) {
+            if self.is_unknown(&used.name, used.full_name.as_deref()) {
+                continue;
+            }
             let field = used.field.as_ref().map(|field| self.name(field, None));
             let name = self.name(&used.name, used.full_name.as_deref());
             let flags = flags(&[(LOCAL, used.is_local), (IN_MACRO, is_in_macro)]);
             all.push((Used::new(name, used.kind, flags, &used.name), field));
         }
         for token in self.tests() {
+            if self.is_unknown(&token, None) {
+                continue;
+            }
             let name = self.name(&token, None);
             all.push((Used::new(name, UseKind::Macro, TEST, &token), None));
         }

@@ -1012,6 +1012,77 @@ fn the_same_default_in_a_header_that_is_not_seen() {
 }
 
 #[test]
+fn a_macro_that_configure_decides() {
+    let template = (
+        "config.h.in",
+        "#undef HAVE_A\n#undef SIZE\n#define VERSION @VERSION@",
+    );
+    let main = "#include \"config.h\"\nint a = HAVE_A;";
+    let expected = "depends: config.h.in macro when defined(HAVE_A)";
+    check(&[("main.c", main), template], "HAVE_A", expected);
+    let main = "#include \"config.h\"\n#ifdef HAVE_A\nint a;\n#endif";
+    check(&[("main.c", main), template], "HAVE_A", expected);
+    // Each one is for the builds without the other.
+    let default = ("default.h", "#ifndef SIZE\n#define SIZE 3\n#endif");
+    let main = "#include \"config.h\"\n#include \"default.h\"\nint a = SIZE;";
+    let files = [("main.c", main), template, default];
+    let expected =
+        "depends: config.h.in macro when defined(SIZE), default.h macro when !defined(SIZE)";
+    check(&files, "SIZE", expected);
+    // Only its value is not known.
+    let main = "#include \"config.h\"\nint a = VERSION;";
+    check(
+        &[("main.c", main), template],
+        "VERSION",
+        "certain: config.h.in macro",
+    );
+    let project = project(&[("main.c", main), template]);
+    let name = project.find_name("HAVE_A").unwrap();
+    let condition = project.condition(project.declared_as(name)[0]);
+    assert_eq!(condition.to_string(), "defined(HAVE_A)");
+    // The real header, when it is there.
+    let real = ("config.h", "#define VERSION 2");
+    let files = [("main.c", main), real];
+    check(&files, "VERSION", "certain: config.h macro");
+}
+
+#[test]
+fn two_projects_with_their_own_configure() {
+    let main = "#include \"config.h\"\n#include \"b/b.h\"\nint a = SIZE;";
+    let files = [
+        ("a/main.c", main),
+        ("a/config.h.in", "#undef SIZE"),
+        ("b/b.h", "#include \"config.h\""),
+        ("b/config.h.in", "#undef SIZE"),
+    ];
+    // The last one that is read stays.
+    let expected = "depends: a/config.h.in macro when defined(SIZE in a/config.h.in) && \
+                    !defined(SIZE in b/config.h.in), \
+                    b/config.h.in macro when defined(SIZE in b/config.h.in)";
+    check(&files, "SIZE", expected);
+}
+
+#[test]
+fn a_text_that_only_configure_knows() {
+    let code = "void @prefix@alloc(int size);\n#if @THREADS@\n#define LOCK 1\n#endif\n\
+                #define NAME(name) @prefix@##name";
+    let template = ("config.h.in", code);
+    let other = ("other.c", "void alloc(int size) { }\nvoid prefix(void) { }");
+    let main = "#include \"config.h\"\nint a = LOCK;";
+    let expected = "depends: config.h.in macro when @THREADS@";
+    check(&[("main.c", main), template, other], "LOCK", expected);
+    // Nothing is linked to the names that it is a part of.
+    let main = "#include \"config.h\"\nvoid f(void) { NAME(alloc)(1); }";
+    let project = project(&[("main.c", main), template, other]);
+    let mut names = project.files().flat_map(|file| {
+        let file = project.file(file);
+        let declared = file.declared().iter().map(|one| one.name());
+        declared.chain(file.uses().iter().map(|used| used.name()))
+    });
+    assert!(names.all(|name| !project.name(name).contains('@')));
+}
+
+#[test]
 fn a_macro_replaced_by_an_enum() {
     let a = ("a.h", "#define SIZE 1");
     let b = ("b.h", "#include \"a.h\"\n#undef SIZE\nenum { SIZE = 1 };");

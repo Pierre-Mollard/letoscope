@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use c_linker::{FileContent, Project};
-use c_parser::{IncludedFiles, Includes, Macros, Source};
+use c_parser::{IncludedFiles, Includes, Macros, Source, is_template};
 
 /// Files in other languages that can include a C header.
 const OTHERS: [&str; 10] = [
@@ -30,7 +30,7 @@ pub fn project(folder: &Path) -> io::Result<Project> {
     };
     let code: Vec<_> = paths
         .iter()
-        .filter(|path| is_c_file(path) || is_other(path))
+        .filter(|path| is_c_file(path) || is_template(path) || is_other(path))
         .collect();
     let found = in_parallel(&code, |path| {
         let bytes = match read(path) {
@@ -63,7 +63,7 @@ pub fn project(folder: &Path) -> io::Result<Project> {
     let headers = included.headers(paths.iter().cloned());
     let found = in_parallel(&headers, |path| {
         let mut macros = Macros::default();
-        macros.add(path, &Source::new(&read(path)?));
+        macros.add(path, &Source::of_file(path, &read(path)?));
         Ok(macros)
     })?;
     let mut macros = Macros::default();
@@ -73,10 +73,15 @@ pub fn project(folder: &Path) -> io::Result<Project> {
     paths.retain(|path| is_c_file(path) || headers.binary_search(path).is_ok());
     let contents = in_parallel(&paths, |path| {
         let bytes = read(path)?;
-        Ok(FileContent::read(path, &Source::new(&bytes), &macros))
+        Ok(FileContent::read(
+            path,
+            &Source::of_file(path, &bytes),
+            &macros,
+        ))
     })?;
     let mut project = Project::new(macros, contents);
     project.add_others(others);
+    project.add_unused_templates(included.unused_templates(&headers));
     Ok(project)
 }
 
@@ -91,13 +96,13 @@ pub fn update(project: &mut Project, folder: &Path, path: &str) -> io::Result<Op
         Err(_) if project.find_file(path).is_some() => return Ok(None),
         code => code?,
     };
-    let Some(changed) = project.change(path, &Source::new(&code)) else {
+    let Some(changed) = project.change(path, &Source::of_file(path, &code)) else {
         return Ok(None);
     };
     let contents = in_parallel(&changed, |&file| {
         let path = project.file(file).path();
         let bytes = read(path)?;
-        let source = Source::new(&bytes);
+        let source = Source::of_file(path, &bytes);
         Ok(FileContent::read(path, &source, project.macros()))
     });
     // From here, the project isn't right until all of them are replaced.

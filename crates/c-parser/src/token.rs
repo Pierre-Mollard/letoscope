@@ -4,6 +4,7 @@ use std::fmt;
 use crate::mark::Mark;
 use crate::names;
 use crate::source::Source;
+use crate::template::join_unknowns;
 
 /// One piece of a file.
 ///
@@ -41,6 +42,22 @@ impl Token {
     #[inline]
     pub(crate) fn mark(&self) -> Mark {
         self.mark
+    }
+
+    pub(crate) fn is_number(&self) -> bool {
+        self.kind == TokenKind::Number
+    }
+
+    /// Only one word for all these tokens.
+    pub(crate) fn word(parts: &[Self]) -> Self {
+        Self {
+            kind: TokenKind::Word,
+            start: parts[0].start,
+            end: parts[parts.len() - 1].end,
+            closed: true,
+            has_backslash: parts.iter().any(|part| part.has_backslash),
+            mark: Mark::None,
+        }
     }
 
     /// The word is an ordinary name here.
@@ -228,6 +245,9 @@ pub(crate) fn tokenize(source: &Source) -> Vec<Token> {
         });
     }
     names::restore(source, &mut tokens, &newer);
+    if source.is_template() {
+        tokens = join_unknowns(source, &tokens);
+    }
     tokens
 }
 

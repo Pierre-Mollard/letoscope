@@ -21,6 +21,8 @@ pub struct Macros {
     /// The functions that the headers declare, and where. The same name can be a macro under some
     /// conditions and a function under others.
     pub(super) functions: HashMap<Box<[u8]>, Vec<HeaderId>>,
+    /// Whether some headers are templates, such as `config.h.in`: their macros can contain `@A@`.
+    pub(super) has_templates: bool,
 }
 
 /// What one header gives to the other files.
@@ -64,6 +66,7 @@ impl Macros {
     pub fn add(&mut self, path: &str, header: &Source) {
         let id = self.headers.len();
         let given = Given::read(id, path, header);
+        self.has_templates |= header.is_template();
         self.headers.push(given.includes);
         for (name, definitions) in given.definitions {
             self.definitions
@@ -84,6 +87,7 @@ impl Macros {
     /// Adds everything that another one contains.
     pub fn join(&mut self, other: Self) {
         let first = self.headers.len();
+        self.has_templates |= other.has_templates;
         self.headers.join(other.headers);
         for (name, ids) in other.functions {
             let known = self.functions.entry(name).or_default();

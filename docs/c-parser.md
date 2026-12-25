@@ -38,6 +38,8 @@ silently.
 
 1. **Tokens**: cut the text into words and symbols, with exact positions.
 2. **Directives**: `#include`, `#define`, `#undef`, and `#if` with its conditions.
+   - In a template such as `config.h.in`, which `./configure` fills in, `#undef NAME` means that the
+     build decides, and `@NAME@` is a text that is not known: a word, with what touches it.
 3. **Declarations**: functions (declared or defined, `static` or not), structs, unions, enums
    with their values, typedefs and global variables.
 4. **Function bodies**: calls, and uses of types, macros, global variables and functions passed

@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use c_parser::{IncludedFiles, Macros, Source};
+use c_parser::{IncludedFiles, Macros, Source, is_header};
 
 use clang::{Clang, Command};
 use compare::Why;
@@ -156,7 +156,10 @@ fn macros(project: &Path) -> Result<Macros, String> {
         let path = path.strip_prefix(project).unwrap_or(path);
         path.to_string_lossy().into_owned()
     };
-    let is_code = |path: &&PathBuf| path.extension().is_some_and(|ext| ext == "c" || ext == "h");
+    let is_code = |path: &&PathBuf| {
+        let path = path.to_string_lossy();
+        path.ends_with(".c") || is_header(&path)
+    };
     let code: Vec<_> = files.iter().filter(is_code).collect();
     let found = in_parallel(&code, |path| {
         let mut included = IncludedFiles::default();
@@ -171,7 +174,7 @@ fn macros(project: &Path) -> Result<Macros, String> {
     let found = in_parallel(&headers, |header| {
         let text = fs::read(project.join(header)).unwrap_or_default();
         let mut macros = Macros::default();
-        macros.add(header, &Source::new(&text));
+        macros.add(header, &Source::of_file(header, &text));
         macros
     });
     let mut macros = Macros::default();

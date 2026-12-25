@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+use crate::template::is_template;
 use crate::token::{Token, find, tokenize};
 
 /// The content of one file.
@@ -14,6 +15,7 @@ pub struct Source<'a> {
     /// Lines end with a lone `\r`, as on old Macs. Only when the file has no `\n` at all:
     /// elsewhere a lone `\r` is a stray character, and editors don't count a line for it.
     cr_lines: bool,
+    is_template: bool,
 }
 
 /// A place in a file, as editors show it.
@@ -31,7 +33,31 @@ impl<'a> Source<'a> {
             bytes,
             line_starts: OnceLock::new(),
             cr_lines: !bytes.contains(&b'\n'),
+            is_template: false,
         }
+    }
+
+    /// The same for a file of a project: its path says whether it is a template, such as
+    /// `config.h.in`.
+    pub fn of_file(path: &str, bytes: &'a [u8]) -> Self {
+        Self {
+            is_template: is_template(path),
+            ..Self::new(bytes)
+        }
+    }
+
+    /// A text made from some code: `can_have_unknowns` when a part of it comes from a template.
+    pub(crate) fn made(bytes: &'a [u8], can_have_unknowns: bool) -> Self {
+        Self {
+            is_template: can_have_unknowns,
+            ..Self::new(bytes)
+        }
+    }
+
+    /// Whether `./configure` makes the real file from this one: `@NAME@` and `#undef NAME` are then
+    /// what it decides.
+    pub fn is_template(&self) -> bool {
+        self.is_template
     }
 
     pub fn bytes(&self) -> &'a [u8] {
