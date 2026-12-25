@@ -10,6 +10,7 @@ use super::lookup::Lookup;
 use super::shape::{STATEMENTS, Shape, is_in, shape};
 use super::text::{Item, Origin, Piece, Text};
 use crate::code::Code;
+use crate::declaration::words::{ALIAS, WEAK};
 use crate::directive::Directives;
 use crate::file::read_code;
 use crate::mark::Mark;
@@ -45,8 +46,65 @@ pub(super) struct Summary {
     /// For each parameter.
     roles: Vec<Role>,
     is_variadic: bool,
-    /// The words such as `static`, for an attribute.
+    /// For an attribute.
+    pub effects: Effects,
+}
+
+/// What an attribute says about what is declared.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Effects {
+    /// The words such as `static`.
     pub storage: Vec<Box<[u8]>>,
+    pub is_weak: bool,
+    pub alias: Option<Alias>,
+}
+
+/// The name in `alias("name")`.
+#[derive(Clone, Debug)]
+pub(super) enum Alias {
+    Name(Box<[u8]>),
+    /// The number of a parameter.
+    Parameter(usize),
+}
+
+impl Effects {
+    fn of(items: &[Item]) -> Self {
+        let mut effects = Self::default();
+        let mut pieces = items.iter().filter_map(|item| match item {
+            Item::Piece(piece) => Some(piece),
+            Item::Choice(..) => None,
+        });
+        while let Some(piece) = pieces.next() {
+            if piece.mark == Mark::Storage {
+                effects.storage.push((*piece.text).into());
+            } else if is_in(&piece.text, WEAK) {
+                effects.is_weak = true;
+            } else if is_in(&piece.text, ALIAS)
+                && let Some(name) = pieces.nth(1)
+            {
+                effects.alias = Some(match name.origin {
+                    Origin::Original(number) => Alias::Parameter(number as usize),
+                    _ => Alias::Name((*name.text).into()),
+                });
+            }
+        }
+        effects
+    }
+
+    /// Those of all the definitions of a macro.
+    pub fn all<'s>(summaries: impl Iterator<Item = &'s Summary>) -> Self {
+        let mut all = Self::default();
+        for Summary { effects, .. } in summaries {
+            if all.storage.is_empty() {
+                all.storage.clone_from(&effects.storage);
+            }
+            all.is_weak |= effects.is_weak;
+            if all.alias.is_none() {
+                all.alias.clone_from(&effects.alias);
+            }
+        }
+        all
+    }
 }
 
 impl Summary {
@@ -56,7 +114,7 @@ impl Summary {
             shape: Shape::Syntax,
             roles: Vec::new(),
             is_variadic: definition.is_variadic,
-            storage: Vec::new(),
+            effects: Effects::default(),
         };
         if definition.pastes_parameter() {
             return summary;
@@ -87,11 +145,7 @@ impl Summary {
         }
         summary.shape = shape(&items);
         if summary.shape == Shape::Attribute {
-            let storage = items.iter().filter_map(|item| match item {
-                Item::Piece(piece) if piece.mark == Mark::Storage => Some((*piece.text).into()),
-                _ => None,
-            });
-            summary.storage = storage.collect();
+            summary.effects = Effects::of(&items);
         }
         if summary.shape != Shape::Syntax && count > 0 {
             summary.roles = roles(&items, summary.shape, count);

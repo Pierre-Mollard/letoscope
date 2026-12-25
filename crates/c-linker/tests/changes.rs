@@ -1,0 +1,220 @@
+//! After a change in one file, everything is the same as after a complete reading.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use c_linker::{FileContent, Project, View};
+use c_parser::Source;
+use common::{path, project};
+
+type Files = BTreeMap<String, String>;
+
+/// Everything that the linker says about a project.
+fn describe(project: &Project) -> Vec<String> {
+    let mut found = Vec::new();
+    for id in project.files() {
+        let view = View::new(project, id);
+        let file = path(project, id);
+        let condition = |offset| project.condition_at(id, offset);
+        for one in project.file(id).declared() {
+            let (name, links) = (project.name(one.name()), view.links_of(one));
+            let list = links.list.iter().map(|link| {
+                let to = project.declared(link.place).start();
+                format!("{}:{to}", path(project, link.place.file))
+            });
+            let list = list.collect::<Vec<_>>().join(" ");
+            let start = one.start();
+            found.push(format!(
+                "{file}:{start} {:?} {name} when {} -> {:?} {list}",
+                one.kind,
+                condition(start),
+                links.kind
+            ));
+        }
+        for used in project.file(id).uses() {
+            let Some(links) = view.links(used) else {
+                continue;
+            };
+            let list = links.list.iter().map(|link| {
+                let to = project.declared(link.place).start();
+                let file = path(project, link.place.file);
+                format!("{file}:{to} when {}", link.condition)
+            });
+            let list = list.collect::<Vec<_>>().join(" ");
+            let (start, name) = (used.start(), project.name(used.name()));
+            found.push(format!(
+                "{file}:{start} uses {name} {:?} -> {:?} {list}",
+                used.kind, links.kind
+            ));
+        }
+        for one in view.include_uses() {
+            let mut names: Vec<_> = one.names.iter().map(|&name| project.name(name)).collect();
+            names.sort();
+            found.push(format!(
+                "{file}:{} include {:?} {names:?}",
+                one.start, one.usefulness
+            ));
+        }
+    }
+    found
+}
+
+fn read(files: &Files) -> Project {
+    let files = files.iter();
+    let files: Vec<_> = files
+        .map(|(path, code)| (path.as_str(), code.as_str()))
+        .collect();
+    project(&files)
+}
+
+/// Changes a file. Gives the files that were read again, or `None` when all of them have to be.
+fn change(project: &mut Project, files: &mut Files, path: &str, code: &str) -> Option<Vec<String>> {
+    files.insert(path.into(), code.into());
+    let changed = project.change(path, &Source::new(code.as_bytes()))?;
+    let paths = changed.iter().map(|&id| project.file(id).path().to_owned());
+    let paths: Vec<_> = paths.collect();
+    let contents = paths.iter().map(|path| {
+        let source = Source::new(files[path].as_bytes());
+        FileContent::read(path, &source, project.macros())
+    });
+    let contents = contents.collect();
+    project.replace(contents);
+    Some(paths)
+}
+
+fn files() -> Files {
+    let files = [
+        (
+            "queue.h",
+            "#ifndef QUEUE_H\n#define QUEUE_H\n#include \"types.h\"\n\
+             #define DECLARE(name) int name##_push(int a)\n#define MAX 8\n\
+             struct queue { u32 size; };\nDECLARE(queue);\n#endif",
+        ),
+        ("types.h", "typedef unsigned u32;\n#define PAIR(a, b) a##b"),
+        (
+            "other.h",
+            "#define LOOP(a) for (a = 0; a < 3; a++)\nvoid other(void);",
+        ),
+        (
+            "queue.c",
+            "#include \"queue.h\"\nDECLARE(queue) { return a < MAX; }",
+        ),
+        (
+            "main.c",
+            "#include \"queue.h\"\nint PAIR(ma, in)(void) { u32 i; queue_push(1); return i; }",
+        ),
+        (
+            "loop.c",
+            "#include \"other.h\"\nvoid other(void) { int i; LOOP(i) { helper(i); } }",
+        ),
+        ("helper.c", "void helper(int count) { count++; }"),
+    ];
+    let files = files.iter();
+    files
+        .map(|&(path, code)| (path.into(), code.into()))
+        .collect()
+}
+
+#[track_caller]
+fn check(path: &str, code: &str, expected: &[&str]) {
+    let mut files = files();
+    let mut project = read(&files);
+    describe(&project);
+    let changed = change(&mut project, &mut files, path, code).unwrap();
+    assert_eq!(changed, expected);
+    assert_eq!(describe(&project), describe(&read(&files)));
+}
+
+#[test]
+fn change_in_a_c_file() {
+    let code = "#include \"queue.h\"\nint added(void) { return 1; }\nDECLARE(queue) { added(); }";
+    check("queue.c", code, &["queue.c"]);
+    check("queue.c", "", &["queue.c"]);
+    check(
+        "helper.c",
+        "static void helper(int a) { new_name(); }",
+        &["helper.c"],
+    );
+}
+
+#[test]
+fn change_in_a_header() {
+    let code = &files()["queue.h"];
+    // Nothing that changes how the other files are read.
+    let same = code
+        .replace("MAX 8", "MAX 9")
+        .replace("u32 size", "u32 count, size");
+    check("queue.h", &same, &["queue.h"]);
+    // The files that use the macro.
+    let macros = code.replace("int name##_push", "void name##_pop");
+    check("queue.h", &macros, &["queue.c", "queue.h"]);
+}
+
+#[test]
+fn new_macro() {
+    // It has the name of a parameter.
+    let code = "#define count number_of\nvoid other(void);";
+    check("other.h", code, &["helper.c", "loop.c", "other.h"]);
+}
+
+#[test]
+fn change_of_the_includes() {
+    let code = files()["queue.h"].replace("#include \"types.h\"\n", "");
+    check("queue.h", &code, &["main.c", "queue.h", "types.h"]);
+    let code = files()["queue.h"].replace("types.h", "other.h");
+    check(
+        "queue.h",
+        &code,
+        &["loop.c", "main.c", "other.h", "queue.h", "types.h"],
+    );
+    let code = "#include \"other.h\"\nvoid helper(int i) { LOOP(i) { } }";
+    check("helper.c", code, &["helper.c"]);
+}
+
+#[test]
+fn everything_has_to_be_read() {
+    let mut files = files();
+    let mut project = read(&files);
+    assert!(change(&mut project, &mut files, "new.c", "int a;").is_none());
+    let code = "#include \"helper.c\"";
+    assert!(change(&mut project, &mut files, "main.c", code).is_none());
+}
+
+#[test]
+fn many_changes() {
+    let mut files = files();
+    let mut project = read(&files);
+    let first = files.clone();
+    for path in ["other.h", "queue.h", "types.h", "main.c", "queue.c"] {
+        for part in ["", "\n#define helper(a) other()", "\n#undef MAX\nint push;"] {
+            let code = format!("{}{part}", first[path]);
+            change(&mut project, &mut files, path, &code).unwrap();
+            assert_eq!(describe(&project), describe(&read(&files)), "{path} {part}");
+        }
+    }
+}
+
+#[test]
+fn macro_in_a_macro_that_glues() {
+    // What is in `MAKE` is only read with its arguments.
+    let files = [
+        ("a.h", "#define BODY { }"),
+        (
+            "b.h",
+            "#include \"a.h\"\n#define MAKE(name) int name##_get(void) BODY",
+        ),
+        ("c.h", "#include \"b.h\"\n#define ALL MAKE(all) MAKE(one)"),
+        ("main.c", "#include \"c.h\"\nALL"),
+        ("make.c", "#include \"b.h\"\nMAKE(b)"),
+        ("other.c", "#include \"b.h\"\nint other;"),
+    ];
+    let mut files: Files = files
+        .iter()
+        .map(|&(path, code)| (path.into(), code.into()))
+        .collect();
+    let mut project = read(&files);
+    let changed = change(&mut project, &mut files, "a.h", "#define BODY ;").unwrap();
+    assert_eq!(changed, ["a.h", "b.h", "c.h", "main.c", "make.c"]);
+    assert_eq!(describe(&project), describe(&read(&files)));
+}

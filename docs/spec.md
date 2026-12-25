@@ -58,8 +58,9 @@ covers all of them at once: the user sees the impact of a function across every 
 path, not only the one they happen to build.
 
 - Every branch of an `#ifdef` is kept, with its condition.
-- When several files define the same function (one per target, for example) and we can't tell
-  which one a call reaches, all of them are linked, as "possible" links.
+- When several files define the same function (one per target, for example), all of them are
+  linked. The link says whether it "depends on the build" or whether we "can't tell". The kinds of
+  links are in [c-linker.md](c-linker.md).
 - The first version doesn't separate the targets: it shows all the paths together, with their
   `#ifdef` conditions. Later, the user can describe the targets in the config file.
 
@@ -70,12 +71,56 @@ project that builds. Ours covers all the paths, and makes broken builds and perf
 to handle.
 
 Known difficulties: macros that define functions (`SYSCALL_DEFINE3` in Linux), calls through
-function pointers (shown as "possible" links), and the types that data flow will need.
+function pointers (shown as "can't tell" links), and the types that data flow will need.
 
 It is isolated cleanly, so that it could become its own project. Its features are listed in
 [c-parser.md](c-parser.md). It is the first thing to build.
 
 Clang, and other tools if needed, are used in the tests only, to compare results. Nobody reviews the code, so a wrong map could otherwise go unnoticed.
+
+## C linker
+
+Decided: its own crate, isolated like the parser. It uses the parser, and finds which definition
+each name refers to in the whole project. The map and the LSP server both use it. Its features are
+listed in [c-linker.md](c-linker.md). It is being written.
+
+## Build files
+
+They say what the project produces (programs, libraries, images to flash), from which files and
+under which conditions. This settles some of the links that the linker can't choose alone.
+
+Decided, the order: plain Makefiles, then Kbuild, then CMake, and Yocto last.
+
+- U-Boot uses Kbuild with Kconfig, as Linux does, so Kbuild stays second.
+
+Proposed:
+
+- One crate, `build-files`, with one part for each tool. It gives plain lists of programs, files
+  and conditions, so that nothing else has to know a build tool.
+- The files are read, never run. Makefiles and CMake are real programming languages: the common
+  forms are read, and the rest is reported.
+- Kconfig is read with Kbuild: it says which options exist and what they need.
+- Later: use what a real build says, when there is one, such as `compile_commands.json`.
+- For a BSP, linker scripts, device trees and assembly say more about the links than the shell
+  scripts, so they come before them.
+
+## LSP server
+
+An editor can use the links directly, through the Language Server Protocol. Neovim can run it
+beside clangd, so it is useful before it does everything.
+
+Decided: it uses the linker, as the map does. For now, it is a part of letoscope. Whether it
+becomes its own project is decided later.
+
+Proposed: a complete server is the goal, in three steps that each give something usable.
+
+| Step | Gives | Needs |
+| --- | --- | --- |
+| 1. Navigation | definition, declaration, uses, callers, search of a name, outline of a file, signature under the cursor | the linker |
+| 2. Types | completion, fields (`a->b`), better links for the calls through pointers | the types of expressions, in the parser |
+| 3. Diagnostics and changes | what we are sure of (useless include, broken guard, function defined nowhere), renaming | step 2 |
+
+The errors of a compiler are not in this list: finding all of them means writing a compiler.
 
 ## Public and private APIs
 

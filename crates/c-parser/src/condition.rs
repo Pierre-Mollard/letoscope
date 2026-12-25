@@ -18,6 +18,9 @@ pub enum Condition {
     Any(Vec<Condition>),
 }
 
+/// The macros that are only defined for assembly or C++.
+const OTHER_LANGUAGES: [&str; 3] = ["__ASSEMBLER__", "__ASSEMBLY__", "__cplusplus"];
+
 impl Condition {
     pub fn negated(self) -> Self {
         match self {
@@ -114,7 +117,31 @@ impl Condition {
 
     /// Whether a C compiler never reads what depends on it: it is assembly or C++.
     pub(crate) fn needs_other_language(&self) -> bool {
-        self.needs_defined(&["__ASSEMBLER__", "__ASSEMBLY__", "__cplusplus"])
+        self.needs_defined(&OTHER_LANGUAGES)
+    }
+
+    /// The same condition for a C compiler, which never defines `__cplusplus` nor `__ASSEMBLER__`.
+    /// `Never` when only another language reads what depends on it.
+    pub fn for_c(&self) -> Self {
+        match self {
+            Self::Defined(name) if OTHER_LANGUAGES.contains(&name.as_str()) => Self::Never,
+            Self::Test(text) => {
+                let mut words = text.split(' ');
+                if !OTHER_LANGUAGES.contains(&words.next().unwrap_or_default()) {
+                    return self.clone();
+                }
+                // A macro that is not defined is 0.
+                match (words.next(), words.next(), words.next()) {
+                    (None | Some("==" | ">" | ">="), _, None) => Self::Never,
+                    (Some("!=" | "<" | "<="), _, None) => Self::Always,
+                    _ => self.clone(),
+                }
+            }
+            Self::Not(inner) => inner.for_c().negated(),
+            Self::All(parts) => Self::all(parts.iter().map(Self::for_c)),
+            Self::Any(parts) => Self::any(parts.iter().map(Self::for_c)),
+            other => other.clone(),
+        }
     }
 
     /// Reads the expression of an `#if`, given as the text of its tokens without the spaces.

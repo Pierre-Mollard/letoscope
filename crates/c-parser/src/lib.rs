@@ -9,11 +9,13 @@ mod file;
 mod file_info;
 mod guard;
 mod hash;
+mod headers;
 mod macros;
 mod mark;
 mod names;
 mod problem;
 mod source;
+mod system;
 mod token;
 mod uses;
 
@@ -23,6 +25,9 @@ pub use directive::{Branch, BranchId, Directive, DirectiveKind, Directives, Incl
 pub use file::CFile;
 pub use file_info::{FileInfo, LineCounts, Skipped};
 pub use guard::{BrokenGuard, BrokenGuardReason};
+pub use headers::{
+    Always, Candidates, HeaderId, Headers, IncludedFiles, IncludedPath, Includes, Seen,
+};
 pub use macros::Macros;
 pub use problem::{Problem, ProblemKind};
 pub use source::{Position, Source};

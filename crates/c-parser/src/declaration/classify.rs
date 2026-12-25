@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::DeclarationKind;
 use super::declarator::{Declarator, Specifiers};
 use super::node::{Node, Part, collect_words, flatten, group};
+use super::words::{ALIAS, WEAK};
 use crate::code::{Bracket, Code, Shape};
 use crate::mark::Mark;
 use crate::token::TokenKind;
@@ -16,9 +17,17 @@ pub(super) struct Found {
     pub name: Option<usize>,
     pub defined: bool,
     pub is_static: bool,
+    pub attributes: Attributes,
     /// The braces.
     pub body: Option<(usize, usize)>,
     pub text: Vec<usize>,
+}
+
+/// What the attributes say about the name of a function or a variable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Attributes {
+    pub is_weak: bool,
+    pub alias: Option<Box<str>>,
 }
 
 pub(super) enum Verdict {
@@ -63,6 +72,12 @@ impl Classifier<'_, '_> {
         };
         let has_body = matches!(parts.last(), Some(Part::Braces(..)))
             && self.is_last_brace(&parts[..parts.len() - 1]);
+        let attributes = self.attributes(&nodes);
+        let commas = nodes.iter().filter_map(|node| match node {
+            Node::Other(index) if !attributes.is_empty() && code.is(*index, ",") => Some(*index),
+            _ => None,
+        });
+        let commas: Vec<_> = commas.collect();
         let mut nodes = self.without_attributes(nodes);
         if nodes.last().is_some_and(|node| code.node_is(node, ";")) {
             nodes.pop();
@@ -101,9 +116,105 @@ impl Classifier<'_, '_> {
         self.types(&nodes, &mut found);
         let specifiers = Specifiers::read(code, &nodes, body.is_some(), has_old_arguments);
         if self.declarators(&nodes, &specifiers, body, &mut found) {
+            if !attributes.is_empty() {
+                self.add_attributes(&attributes, &commas, &mut found);
+            }
             Verdict::Found(found)
         } else {
             Verdict::NotUnderstood
+        }
+    }
+
+    /// `weak` and `alias`, in `__attribute__((weak, alias("name")))` or `[[gnu::weak]]`, and the
+    /// token where each one is.
+    fn attributes(&self, nodes: &[Node]) -> Vec<(usize, Attributes)> {
+        let code = self.code;
+        let mut found = Vec::new();
+        for (at, node) in nodes.iter().enumerate() {
+            let (open, close) = match (node, nodes.get(at + 1)) {
+                (Node::Word(word), Some(Node::Round(open, _, close)))
+                    if code.mark(*word) == Mark::Attribute =>
+                {
+                    (*open, *close)
+                }
+                (Node::Square(open, inside, close), _)
+                    if matches!(inside[..], [Node::Square(..)]) =>
+                {
+                    (*open, *close)
+                }
+                // For some compilers, it is a word of the language.
+                (Node::Word(word), _) if code.is(*word, "__weak") => {
+                    let attributes = Attributes {
+                        is_weak: true,
+                        alias: None,
+                    };
+                    found.push((*word, attributes));
+                    continue;
+                }
+                _ => continue,
+            };
+            let mut attributes = Attributes::default();
+            let mut inside = code.significant(open + 1..close);
+            while let Some(index) = inside.next() {
+                if code.is_in(index, WEAK) {
+                    attributes.is_weak = true;
+                } else if code.is_in(index, ALIAS) {
+                    let open = inside.by_ref().next();
+                    let is_open = open.is_some_and(|open| code.is(open, "("));
+                    let inside = inside.by_ref().take_while(|&index| !code.is(index, ")"));
+                    attributes.alias = self.alias(inside).filter(|_| is_open);
+                }
+            }
+            if attributes != Attributes::default() {
+                found.push((open, attributes));
+            }
+        }
+        found
+    }
+
+    /// The name in `"name"`, or in `TEXT(name)`, where the macro makes a string.
+    fn alias(&self, inside: impl Iterator<Item = usize>) -> Option<Box<str>> {
+        let mut strings = String::new();
+        let mut name = None;
+        for index in inside {
+            match self.code.tokens[index].kind {
+                TokenKind::String => strings += self.code.string(index).trim_matches('"'),
+                TokenKind::Word => name = Some(index),
+                // What comes next is the name, if it is known.
+                _ => name = None,
+            }
+        }
+        if strings.is_empty() {
+            name.map(|name| self.code.string(name).into())
+        } else {
+            Some(strings.into())
+        }
+    }
+
+    /// Before the first name, an attribute is for all of them. In `int a, b __attribute__((weak));`
+    /// it is only for `b`. `commas` are those between the names.
+    fn add_attributes(&self, all: &[(usize, Attributes)], commas: &[usize], found: &mut [Found]) {
+        use DeclarationKind::{Function, Variable};
+        let number_at = |index: usize| commas.partition_point(|&comma| comma < index);
+        let names = found
+            .iter()
+            .filter(|one| matches!(one.kind, Function | Variable));
+        let first = names.filter_map(|one| one.name).min();
+        for found in found {
+            let Some(name) = found
+                .name
+                .filter(|_| matches!(found.kind, Function | Variable))
+            else {
+                continue;
+            };
+            for (index, attributes) in all {
+                let is_for_all = first.is_some_and(|first| *index < first);
+                if is_for_all || number_at(*index) == number_at(name) {
+                    found.attributes.is_weak |= attributes.is_weak;
+                    let alias = found.attributes.alias.take();
+                    found.attributes.alias = alias.or_else(|| attributes.alias.clone());
+                }
+            }
         }
     }
 
@@ -169,6 +280,7 @@ impl Classifier<'_, '_> {
                     name: head.name,
                     defined: head.body.is_some(),
                     is_static: false,
+                    attributes: Attributes::default(),
                     body: head.body,
                     text: std::iter::once(*keyword).chain(head.name).collect(),
                 });
@@ -433,6 +545,7 @@ impl Classifier<'_, '_> {
                     _ => true,
                 },
                 is_static: specifiers.is_static,
+                attributes: Attributes::default(),
                 body: body.filter(|_| can_have_body),
                 text,
             });

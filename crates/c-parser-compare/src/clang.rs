@@ -117,6 +117,7 @@ functions! {
     File_tryGetRealPathName: fn(Handle) -> RawString;
     getCursorSpelling: fn(RawCursor) -> RawString;
     getCursorReferenced: fn(RawCursor) -> RawCursor;
+    getCursorDefinition: fn(RawCursor) -> RawCursor;
     getCursorLexicalParent: fn(RawCursor) -> RawCursor;
     getCursorLinkage: fn(RawCursor) -> c_int;
     Cursor_getStorageClass: fn(RawCursor) -> c_int;
@@ -370,6 +371,37 @@ impl Unit<'_> {
         files
     }
 
+    /// The files that are included, each with the `#include`s that lead to it, the closest first.
+    /// `None` for an option of the compiler. For `c-linker-compare`.
+    #[allow(dead_code)]
+    pub fn inclusions(&self) -> Vec<Inclusion<'_>> {
+        struct Found<'u> {
+            clang: &'u Clang,
+            list: Vec<Inclusion<'u>>,
+        }
+        extern "C" fn add(file: Handle, stack: *const RawLocation, depth: c_uint, data: Handle) {
+            if depth == 0 {
+                return;
+            }
+            // SAFETY: the pointer is the one given below, and the stack has this length.
+            let (found, stack) = unsafe {
+                let stack = std::slice::from_raw_parts(stack, depth as usize);
+                (&mut *data.cast::<Found>(), stack)
+            };
+            let clang = found.clang;
+            let places = stack.iter().map(|&location| clang.place(location));
+            let inclusion = (FileId(file, PhantomData), places.collect());
+            found.list.push(inclusion);
+        }
+        let mut found = Found {
+            clang: self.clang,
+            list: Vec::new(),
+        };
+        // SAFETY: `found` outlives the call.
+        unsafe { (self.clang.0.getInclusions)(self.unit, add, (&raw mut found).cast()) };
+        found.list
+    }
+
     /// The parts of a file that are not compiled, because of an `#if`.
     pub fn skipped(&self, file: FileId) -> Vec<(usize, usize)> {
         let api = &self.clang.0;
@@ -395,6 +427,9 @@ impl Unit<'_> {
         }
     }
 }
+
+/// A file, and the `#include`s that lead to it.
+pub type Inclusion<'u> = (FileId<'u>, Vec<Option<Place<'u>>>);
 
 struct Visit<'v, 'u> {
     clang: &'u Clang,
@@ -488,6 +523,14 @@ impl<'u> Cursor<'u> {
     pub fn referenced(self) -> Self {
         // SAFETY: the cursor is valid.
         self.with(unsafe { (self.clang.0.getCursorReferenced)(self.raw) })
+    }
+
+    /// The definition of what is declared here, when clang sees it. For `c-linker-compare`.
+    #[allow(dead_code)]
+    pub fn definition(self) -> Option<Self> {
+        // SAFETY: the cursor is valid. The result can be a null cursor, which has no place.
+        let definition = self.with(unsafe { (self.clang.0.getCursorDefinition)(self.raw) });
+        definition.place().map(|_| definition)
     }
 
     /// Declared inside a function.

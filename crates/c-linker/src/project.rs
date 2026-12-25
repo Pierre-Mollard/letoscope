@@ -1,0 +1,646 @@
+//! All the files of a project, and how to find what declares a name.
+
+mod update;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use c_parser::{Condition, HeaderId, Headers, Includes, Macros, Seen};
+
+use crate::condition::{ConditionId, Conditions};
+use crate::file::{Declared, File, FileContent, Kind, distinct};
+use crate::lists::Lists;
+use crate::logic::{tests, words};
+use crate::names::{NameId, Names};
+
+/// The number of a file in a [`Project`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(pub(crate) u32);
+
+/// A definition or a declaration in a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Place {
+    pub file: FileId,
+    /// Its number in [`File::declared`].
+    pub(crate) number: u32,
+}
+
+/// The files of a project, and the links between them.
+///
+/// The links themselves are not kept: each one is found when it is asked.
+#[derive(Debug)]
+pub struct Project {
+    pub(crate) macros: Macros,
+    pub(crate) names: Names,
+    conditions: Conditions,
+    files: Vec<File>,
+    by_path: HashMap<Box<str>, FileId>,
+    /// The file of each header.
+    file_of: Vec<Option<FileId>>,
+    header_of: Vec<Option<HeaderId>>,
+    /// For each name, what declares it, in the order of the files.
+    declared: Lists<Place>,
+    /// For each name, the files that use it.
+    used_in: Lists<FileId>,
+    /// For each name, the files with a structure that has this field.
+    with_field: Lists<FileId>,
+    /// For each file, the `#include`s that can be this file, with the file that contains them.
+    included_by: Lists<(FileId, u32)>,
+    /// For each field, the functions and values stored in it: a file, and the number of the use.
+    stored: Lists<(FileId, u32)>,
+    /// For each name, how many times a file that nothing includes defines or removes a macro with
+    /// this name. When there is one, the macro is not the same in all the files.
+    changes: Vec<u32>,
+    /// The files that lead to a file with their `#include`s, itself included.
+    includers: RwLock<HashMap<FileId, Arc<Files>>>,
+    /// The files that lead to a file in all the builds, itself included.
+    always_includers: RwLock<HashMap<FileId, Arc<Files>>>,
+    /// What the files that share something can see.
+    seen: RwLock<HashMap<FileId, Arc<Seen>>>,
+    /// For each macro that some `#undef` removes, the files that contain one, in order.
+    undefined_in: OnceLock<HashMap<NameId, Vec<FileId>>>,
+    /// Whether some names can also come from outside the project.
+    are_outside: RwLock<HashMap<NameId, bool>>,
+    /// What some headers need from the files that include them.
+    needs: RwLock<HashMap<FileId, Arc<Needs>>>,
+    /// The files where one of the headers can be the wrong one, in order.
+    doubtful: Vec<FileId>,
+    /// What the files in other languages include.
+    others: Vec<Includes>,
+    /// The headers that they see.
+    seen_by_others: OnceLock<Files>,
+}
+
+/// What a file needs before it.
+#[derive(Debug, Default)]
+pub(crate) struct Needs {
+    /// The names that it uses, and that only other files than those it includes declare.
+    pub names: Vec<NameId>,
+    /// The macros that it only defines when nothing did it before: `#ifndef SIZE`, then
+    /// `#define SIZE 64`.
+    pub defaults: Vec<NameId>,
+}
+
+const NO_CRASH: &str = "no thread stops here";
+
+/// A set of files.
+#[derive(Clone, Debug)]
+pub(crate) struct Files(Vec<u64>);
+
+impl Files {
+    fn new(count: usize) -> Self {
+        Self(vec![0; count.div_ceil(64)])
+    }
+
+    /// `false` when it was already there.
+    fn insert(&mut self, file: FileId) -> bool {
+        let word = &mut self.0[file.index() / 64];
+        let bit = 1 << (file.0 % 64);
+        let is_new = *word & bit == 0;
+        *word |= bit;
+        is_new
+    }
+
+    pub fn contains(&self, file: FileId) -> bool {
+        self.0[file.index() / 64] >> (file.0 % 64) & 1 == 1
+    }
+
+    fn has_common(&self, other: &Self) -> bool {
+        let mut words = self.0.iter().zip(&other.0);
+        words.any(|(one, other)| one & other != 0)
+    }
+}
+
+impl FileId {
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Project {
+    /// `macros` are those that were given to [`FileContent::read`] for all the files.
+    pub fn new(macros: Macros, contents: Vec<FileContent>) -> Self {
+        let mut names = Names::default();
+        let mut conditions = Conditions::default();
+        let contents = contents.into_iter();
+        let files: Vec<_> = contents
+            .map(|content| content.join(&mut names, &mut conditions))
+            .collect();
+        let ids = (0..files.len() as u32).map(FileId);
+        let by_path: HashMap<_, _> = files
+            .iter()
+            .map(|file| file.path().into())
+            .zip(ids)
+            .collect();
+        let headers = macros.headers();
+        let file_of: Vec<_> = (0..headers.len())
+            .map(|id| by_path.get(headers.path(id)).copied())
+            .collect();
+        let mut header_of = vec![None; files.len()];
+        for (header, file) in file_of.iter().enumerate() {
+            if let Some(file) = file {
+                header_of[file.index()] = Some(header as HeaderId);
+            }
+        }
+        let mut project = Self {
+            macros,
+            names,
+            conditions,
+            files,
+            by_path,
+            file_of,
+            header_of,
+            declared: Lists::default(),
+            used_in: Lists::default(),
+            with_field: Lists::default(),
+            included_by: Lists::default(),
+            stored: Lists::default(),
+            changes: Vec::new(),
+            includers: RwLock::default(),
+            always_includers: RwLock::default(),
+            undefined_in: OnceLock::new(),
+            seen: RwLock::default(),
+            are_outside: RwLock::default(),
+            needs: RwLock::default(),
+            doubtful: Vec::new(),
+            others: Vec::new(),
+            seen_by_others: OnceLock::new(),
+        };
+        project.index();
+        project
+    }
+
+    fn index(&mut self) {
+        for file in &mut self.files {
+            if file.used_names.is_empty() {
+                file.used_names = distinct(file.uses.iter().map(|used| used.name));
+            }
+        }
+        let project = &*self;
+        let files = || project.files().zip(&project.files);
+        let declared = files().flat_map(|(file, content)| {
+            let list = content.declared.iter().zip(0..);
+            list.map(move |(one, number)| (one.name.index(), Place { file, number }))
+        });
+        let declared = Lists::new(self.names.len(), declared);
+        let used_in = files().flat_map(|(file, content)| {
+            let names = content.used_names.iter();
+            names.map(move |name| (name.index(), file))
+        });
+        let used_in = Lists::new(self.names.len(), used_in);
+        let with_field = files().flat_map(|(file, content)| {
+            let names = content.own_fields.iter();
+            names.map(move |name| (name.index(), file))
+        });
+        let with_field = Lists::new(self.names.len(), with_field);
+        let stored = files().flat_map(|(file, content)| {
+            let list = content.stored.iter();
+            list.map(move |&(field, used)| (field.index(), (file, used)))
+        });
+        let stored = Lists::new(self.names.len(), stored);
+        let included_by = files().flat_map(|(file, content)| {
+            let list = content.included.iter().zip(0..);
+            list.flat_map(move |(one, number)| {
+                let headers = one.possible.headers.iter();
+                let possible = headers.filter_map(|&header| project.file_of(header));
+                possible.map(move |included| (included.index(), (file, number)))
+            })
+        });
+        let included_by = Lists::new(self.files.len(), included_by);
+        let mut changes = vec![0; self.names.len()];
+        for (file, content) in files() {
+            if self.header_of[file.index()].is_none() {
+                for name in content.changed_macros() {
+                    changes[name.index()] += 1;
+                }
+            }
+        }
+        self.declared = declared;
+        self.used_in = used_in;
+        self.with_field = with_field;
+        for file in &mut self.files {
+            file.used_names = Vec::new();
+        }
+        self.stored = stored;
+        self.included_by = included_by;
+        self.changes = changes;
+        let doubtful = self.files().filter(|&file| self.file(file).has_doubt());
+        self.doubtful = doubtful.collect();
+    }
+
+    /// Adds what the files in other languages include, such as C++ or assembly: a header can be
+    /// useful to them. [`Includes::find`] reads it.
+    pub fn add_others(&mut self, others: impl IntoIterator<Item = Includes>) {
+        self.others.extend(others);
+        self.seen_by_others = OnceLock::new();
+    }
+
+    /// Whether a file in another language includes this one, directly or not.
+    pub(crate) fn is_seen_by_others(&self, file: FileId) -> bool {
+        let seen = self.seen_by_others.get_or_init(|| {
+            let mut found = Files::new(self.files.len());
+            let mut left = Vec::new();
+            let possible = self
+                .others
+                .iter()
+                .flat_map(|one| self.headers().possible(one));
+            let headers = possible.flat_map(|possible| possible.headers);
+            left.extend(headers.filter_map(|header| self.file_of(header)));
+            while let Some(file) = left.pop() {
+                if found.insert(file) {
+                    left.extend(self.included_in(file).flat_map(|(_, files)| files));
+                }
+            }
+            found
+        });
+        seen.contains(file)
+    }
+
+    /// The files where one of the headers can be the wrong one.
+    pub(crate) fn doubtful(&self) -> &[FileId] {
+        &self.doubtful
+    }
+
+    pub fn headers(&self) -> &Headers {
+        self.macros.headers()
+    }
+
+    /// The numbers of all the files.
+    pub fn files(&self) -> impl Iterator<Item = FileId> + Clone + use<> {
+        (0..self.files.len() as u32).map(FileId)
+    }
+
+    pub fn file(&self, id: FileId) -> &File {
+        &self.files[id.index()]
+    }
+
+    pub fn find_file(&self, path: &str) -> Option<FileId> {
+        self.by_path.get(path).copied()
+    }
+
+    pub fn name(&self, id: NameId) -> &str {
+        self.names.text(id)
+    }
+
+    pub fn find_name(&self, name: &str) -> Option<NameId> {
+        self.names.find(name)
+    }
+
+    pub fn declared(&self, place: Place) -> &Declared {
+        &self.file(place.file).declared[place.number as usize]
+    }
+
+    pub fn name_of(&self, place: Place) -> &str {
+        self.name(self.declared(place).name)
+    }
+
+    /// The function or variable that is defined, when a definition is only another name for it.
+    pub fn alias_of(&self, place: Place) -> Option<&str> {
+        self.declared(place).alias().map(|name| self.name(name))
+    }
+
+    /// The functions and variables that are only another name for this one.
+    pub fn aliases(&self, name: NameId) -> Vec<Place> {
+        let places = self.files().flat_map(|file| {
+            let declared = self.file(file).declared.iter().zip(0..);
+            let aliases = declared.filter(|(one, _)| one.alias == Some(name));
+            aliases.map(move |(_, number)| Place { file, number })
+        });
+        places.collect()
+    }
+
+    /// When a definition is compiled.
+    pub fn condition(&self, place: Place) -> &Condition {
+        self.conditions.get(self.declared(place).condition)
+    }
+
+    /// The condition of the code at an offset of a file.
+    pub fn condition_at(&self, file: FileId, offset: usize) -> &Condition {
+        self.conditions.get(self.file(file).condition_at(offset))
+    }
+
+    /// The files that use a name, whatever it means there.
+    pub fn used_in(&self, name: NameId) -> &[FileId] {
+        self.used_in.get(name.index())
+    }
+
+    /// The files with a structure that has this field.
+    pub(crate) fn with_field(&self, field: NameId) -> &[FileId] {
+        self.with_field.get(field.index())
+    }
+
+    /// Everything that declares or defines something in a file.
+    pub fn places(&self, file: FileId) -> impl Iterator<Item = Place> + use<> {
+        let count = self.file(file).declared.len() as u32;
+        (0..count).map(move |number| Place { file, number })
+    }
+
+    /// Everything that declares or defines a name, in the order of the files.
+    pub fn declared_as(&self, name: NameId) -> &[Place] {
+        self.declared.get(name.index())
+    }
+
+    pub(crate) fn stored_in(&self, field: NameId) -> &[(FileId, u32)] {
+        self.stored.get(field.index())
+    }
+
+    pub(crate) fn header_of(&self, file: FileId) -> Option<HeaderId> {
+        self.header_of[file.index()]
+    }
+
+    pub(crate) fn file_of(&self, header: HeaderId) -> Option<FileId> {
+        self.file_of[header as usize]
+    }
+
+    pub(crate) fn included_by(&self, file: FileId) -> &[(FileId, u32)] {
+        self.included_by.get(file.index())
+    }
+
+    /// What each `#include` of a file can be, and its condition.
+    pub(crate) fn included_in(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = (&Condition, Vec<FileId>)> {
+        let content = self.file(file);
+        let includes = content.includes.list.iter().zip(&content.included);
+        includes.map(move |(include, included)| {
+            let headers = included.possible.headers.iter();
+            let headers = headers.filter_map(|&header| self.file_of(header));
+            (self.condition_at(file, include.start), headers.collect())
+        })
+    }
+
+    pub(crate) fn get_condition(&self, id: ConditionId) -> &Condition {
+        self.conditions.get(id)
+    }
+
+    pub(crate) fn is_for_c(&self, id: ConditionId) -> bool {
+        self.conditions.is_for_c(id)
+    }
+
+    /// The condition of something in a file, to compare it with those of other files. A macro that
+    /// is not the same everywhere gets the number of the file.
+    pub(crate) fn global_condition(&self, id: ConditionId, file: FileId) -> Condition {
+        self.mark_changes(self.get_condition(id), file)
+    }
+
+    /// The same condition, as it is written.
+    pub(crate) fn without_marks(condition: &Condition) -> Condition {
+        let is_digit = |one: char| one.is_ascii_digit();
+        let clean = |text: &String| {
+            let mut parts = text.split('@');
+            let first = parts.next().unwrap_or_default().to_owned();
+            parts.fold(first, |text, part| text + part.trim_start_matches(is_digit))
+        };
+        let list = |parts: &[Condition]| {
+            let parts = parts.iter().map(Self::without_marks);
+            parts.collect::<Vec<_>>()
+        };
+        match condition {
+            Condition::Always | Condition::Never => condition.clone(),
+            Condition::Defined(name) => Condition::Defined(clean(name)),
+            Condition::Test(text) => Condition::Test(clean(text)),
+            Condition::Not(inner) => Self::without_marks(inner).negated(),
+            Condition::All(parts) => Condition::all(list(parts)),
+            Condition::Any(parts) => Condition::any(list(parts)),
+        }
+    }
+
+    /// How a macro is written in the conditions of [`Self::global_condition`].
+    pub(crate) fn marked(&self, name: NameId, file: FileId) -> Cow<'_, str> {
+        let text = self.name(name);
+        if self
+            .changes
+            .get(name.index())
+            .is_none_or(|&count| count == 0)
+        {
+            text.into()
+        } else {
+            format!("{text}@{}", file.0).into()
+        }
+    }
+
+    fn mark_changes(&self, condition: &Condition, file: FileId) -> Condition {
+        let mark = |text: &String| {
+            let changes = |word| {
+                let name = self.names.find(word);
+                let count = name.and_then(|name| self.changes.get(name.index()));
+                count.is_some_and(|&count| count > 0)
+            };
+            if !words(text).any(changes) {
+                return text.clone();
+            }
+            // The number is on the macro: `A@5 == 1` and `A@6 == 2` say nothing about each other.
+            let is_end = |one: char| !one.is_alphanumeric() && one != '_';
+            let mut marked = String::new();
+            for part in text.split_inclusive(is_end) {
+                let word = part.trim_end_matches(is_end);
+                marked += word;
+                if changes(word) {
+                    marked += &format!("@{}", file.0);
+                }
+                marked += &part[word.len()..];
+            }
+            marked
+        };
+        let list = |parts: &[Condition]| {
+            let parts = parts.iter().map(|part| self.mark_changes(part, file));
+            parts.collect::<Vec<_>>()
+        };
+        match condition {
+            Condition::Always | Condition::Never => condition.clone(),
+            Condition::Defined(name) => Condition::Defined(mark(name)),
+            Condition::Test(text) => Condition::Test(mark(text)),
+            Condition::Not(inner) => self.mark_changes(inner, file).negated(),
+            Condition::All(parts) => Condition::All(list(parts)),
+            Condition::Any(parts) => Condition::Any(list(parts)),
+        }
+    }
+
+    /// Whether a compiler can read two files together: one includes the other, or a third one
+    /// includes both.
+    pub(crate) fn are_together(&self, one: FileId, other: FileId) -> bool {
+        self.includers(one).has_common(&self.includers(other))
+    }
+
+    /// The files with an `#undef` of this name.
+    pub(crate) fn undefined_in(&self, name: NameId) -> &[FileId] {
+        let known = self.undefined_in.get_or_init(|| {
+            let mut found: HashMap<_, Vec<_>> = HashMap::new();
+            for (file, content) in self.files().zip(&self.files) {
+                for &(name, _) in &content.undefined {
+                    let files = found.entry(name).or_default();
+                    if files.last() != Some(&file) {
+                        files.push(file);
+                    }
+                }
+            }
+            found
+        });
+        known.get(&name).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn includers(&self, file: FileId) -> Arc<Files> {
+        if let Some(known) = self.includers.read().expect(NO_CRASH).get(&file) {
+            return known.clone();
+        }
+        let mut found = Files::new(self.files.len());
+        found.insert(file);
+        let mut left = vec![file];
+        while let Some(file) = left.pop() {
+            for &(includer, _) in self.included_by(file) {
+                if found.insert(includer) {
+                    left.push(includer);
+                }
+            }
+        }
+        let found = Arc::new(found);
+        let mut known = self.includers.write().expect(NO_CRASH);
+        known.insert(file, found.clone());
+        found
+    }
+
+    /// The files that include another one in all the builds, directly or not: no `#if` on the way
+    /// decides it, and when an `#include` can be several headers, they all lead there.
+    pub(crate) fn always_includers(&self, file: FileId) -> Arc<Files> {
+        if let Some(known) = self.always_includers.read().expect(NO_CRASH).get(&file) {
+            return known.clone();
+        }
+        let mut found = Files::new(self.files.len());
+        found.insert(file);
+        let mut left = vec![file];
+        while let Some(file) = left.pop() {
+            for &(includer, number) in self.included_by(file) {
+                let include = &self.file(includer).included[number as usize];
+                let leads = |&header: &HeaderId| {
+                    let file = self.file_of(header);
+                    file.is_some_and(|file| found.contains(file))
+                };
+                let is_always = include.condition == ConditionId::ALWAYS;
+                if is_always && include.possible.headers.iter().all(leads) && found.insert(includer)
+                {
+                    left.push(includer);
+                }
+            }
+        }
+        let found = Arc::new(found);
+        let mut known = self.always_includers.write().expect(NO_CRASH);
+        known.insert(file, found.clone());
+        found
+    }
+
+    /// The headers that a file sees.
+    pub(crate) fn seen_from(&self, file: FileId) -> Arc<Seen> {
+        if let Some(header) = self.header_of(file) {
+            return self.headers().seen_from_header(header);
+        }
+        if let Some(known) = self.seen.read().expect(NO_CRASH).get(&file) {
+            return known.clone();
+        }
+        let found = Arc::new(self.headers().seen_from(&self.file(file).includes));
+        let mut known = self.seen.write().expect(NO_CRASH);
+        known.insert(file, found.clone());
+        found
+    }
+
+    /// Whether a name can also come from outside the project, such as `snprintf`: some files use it
+    /// without seeing anything that declares it.
+    pub(crate) fn is_outside(&self, name: NameId) -> bool {
+        const TRIED: usize = 32;
+        if let Some(known) = self.are_outside.read().expect(NO_CRASH).get(&name) {
+            return *known;
+        }
+        let declared = self.declared_as(name);
+        let mut users = self.used_in(name).iter().take(TRIED);
+        let is_outside = users.any(|&user| {
+            let seen = self.seen_from(user);
+            !declared.iter().any(|place| {
+                let header = self.header_of(place.file);
+                place.file == user || header.is_some_and(|header| seen.contains(header))
+            })
+        });
+        let mut known = self.are_outside.write().expect(NO_CRASH);
+        known.insert(name, is_outside);
+        is_outside
+    }
+
+    /// What a file needs from those that come before it.
+    pub(crate) fn needs(&self, file: FileId) -> Arc<Needs> {
+        if let Some(known) = self.needs.read().expect(NO_CRASH).get(&file) {
+            return known.clone();
+        }
+        let seen = self.seen_from(file);
+        let used = self.file(file).uses.iter().filter(|used| !used.is_local());
+        let mut names: Vec<_> = used.map(|used| used.name).collect();
+        names.sort();
+        names.dedup();
+        names.retain(|&name| {
+            let declared = self.declared_as(name);
+            let mut declared = declared.iter().map(|place| place.file);
+            let is_there = |place: FileId| {
+                let header = self.header_of(place);
+                place == file || header.is_some_and(|header| seen.contains(header))
+            };
+            declared.len() > 0 && !declared.any(is_there)
+        });
+        let found = Arc::new(Needs {
+            names,
+            defaults: self.defaults(file),
+        });
+        let mut known = self.needs.write().expect(NO_CRASH);
+        known.insert(file, found.clone());
+        found
+    }
+
+    /// Whether a name is used in a part of a file.
+    pub(crate) fn uses_inside(&self, file: FileId, range: Range<usize>, name: NameId) -> bool {
+        let uses = &self.file(file).uses;
+        let first = uses.partition_point(|used| used.start() < range.start);
+        let mut inside = uses[first..]
+            .iter()
+            .take_while(|used| used.start() < range.end);
+        inside.any(|used| used.name == name)
+    }
+
+    fn defaults(&self, file: FileId) -> Vec<NameId> {
+        let macros = self.file(file).declared.iter();
+        let macros = macros.filter(|one| one.kind == Kind::Macro);
+        let is_default = |one: &&Declared| {
+            let condition = self.get_condition(one.condition);
+            *condition != Condition::Always && tests(condition, self.name(one.name))
+        };
+        distinct(macros.filter(is_default).map(|one| one.name))
+    }
+
+    /// Whether a header can change what the headers of the system give: `#define _GNU_SOURCE`.
+    pub(crate) fn sets_the_system(&self, file: FileId) -> bool {
+        let is_for_system = |name: &str| {
+            let mut letters = name.chars();
+            let is_reserved = letters.next() == Some('_')
+                && letters
+                    .next()
+                    .is_some_and(|one| one == '_' || one.is_ascii_uppercase());
+            is_reserved && !name.ends_with("_H") && !name.ends_with("_H_")
+        };
+        let seen = self.seen_from(file);
+        let seen = seen.iter().filter_map(|header| self.file_of(header));
+        let mut files = seen.chain([file]);
+        files.any(|file| {
+            let mut declared = self.file(file).declared.iter();
+            declared.any(|one| one.kind == Kind::Macro && is_for_system(self.name(one.name)))
+        })
+    }
+
+    /// The number of folders that contain both files.
+    pub(crate) fn closeness(&self, one: FileId, other: FileId) -> usize {
+        let folders = |file: FileId| {
+            let path = self.file(file).path();
+            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            folder.split('/')
+        };
+        let common = folders(one).zip(folders(other));
+        common.take_while(|(one, other)| one == other).count()
+    }
+}

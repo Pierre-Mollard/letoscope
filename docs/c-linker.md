@@ -1,0 +1,188 @@
+# C linker: features
+
+**Status: approved by Pierre on 2026-12-25 and written, to be tested. The precisions added while
+writing it are to be reviewed: they are marked with (+).**
+
+The parser reads one file at a time: it says that `main.c` calls `push` at line 12. The linker
+reads what it found in all the files, and says that this `push` is the one of `queue.c`.
+
+## Decided
+
+- It is its own crate, `c-linker`, isolated from letoscope like the parser.
+- It uses the parser. The map and the LSP server both use the linker, not the parser.
+- When several definitions are possible and what the build says is not enough to choose, the
+  link is "can't tell".
+- It works without a build, and covers all the compilation paths, as the parser does.
+- When a header is missing, usually because the build makes it, the names that could come from it
+  are "can't tell", and the missing header is reported.
+- Two programs of the same project often have functions with the same name, `main` for a start.
+  Until the build files are read, "can't tell" is enough: there is no list of programs to write by
+  hand.
+
+## Boundary
+
+- It knows C, but no graph, no page, no editor and no build tool.
+- Input: the files with their paths. The caller reads them, the linker never reads the disk.
+- Later input: the programs of the project, as plain lists of files with their conditions. The
+  readers of Makefiles give them (see [spec.md](spec.md)), so the linker never sees a Makefile.
+- No thread inside. The caller can read the files with several threads, then join the results.
+- It keeps the names, places and conditions, not the text: Linux has about 16 million uses and
+  2.5 million declarations, which must fit in memory.
+- No dependency outside the Rust standard library and `c-parser`.
+
+## What is linked
+
+| Used | Linked to |
+| --- | --- |
+| Function | its definitions, and its declarations |
+| Global variable | the same |
+| Macro | its `#define`s |
+| Type, struct, union, enum | its definitions |
+| Value of an enum | the enum that contains it |
+| `#include` | the headers it can be |
+| Call through a field, `ops->read(a)` | the functions stored in a field with this name, as "can't tell" |
+
+Not in the first version: the fields themselves (`a->size`). The type of `a` is needed first.
+
+## How a name is found
+
+In this order, stopping at the first step that finds something:
+
+1. **The same file**: a definition in it, `static` or not.
+2. **The headers that the file includes**, directly or not: macros, types, `static inline`
+   functions.
+3. **The other files**: a definition that is not `static`.
+4. **Nowhere**: the name is outside the project, such as `printf`. The header that declares it is
+   kept when it is known.
+
+- A `static` definition is never linked from another file, except when a `.c` file includes it.
+- `struct a` and a function `a` are two different names.
+- A `__weak` function gives way to a normal one, when both are in the same program.
+- An `#include` whose file is missing is reported. A name that could come from it is linked to the
+  headers of the project that define it, as "can't tell".
+- (+) When the missing header comes with the system, such as `<stdio.h>`, a name that nothing in the
+  project declares for this file is "outside the project". A project often has its own `<stdint.h>`
+  for some files: it is only used for the files near it.
+- (+) A name that the project only defines under a condition, and that the system can also give,
+  "depends on the build": `strlcpy` under `!defined(HAVE_STRLCPY)`.
+- (+) The code is read as C: `__cplusplus` and `__ASSEMBLER__` are never defined.
+- (+) What is found first hides the rest, when its condition covers the use: a macro of a header hides
+  a function with the same name in another file.
+- (+) What a file includes for sure comes before what it only may include. `<asm/page.h>` can be the
+  one of 20 architectures: what all of them include is there for sure.
+- (+) When several files define the same function, the one that includes the same declaration comes
+  first: the others are for other programs.
+- (+) Some headers don't include what they need. The names are then looked for in what the files that
+  include them see.
+- (+) A folder that repeats the layout of the project, such as `tools/include/linux` in Linux, is a
+  copy: its headers are only for its own files.
+- (+) Files with another extension are read too, when something includes them: `.def`, `.inc`... The
+  macros of an included `.c` file are only used when no header defines them.
+- (+) A macro tested by an `#if` is a use of this macro. In a header, when only some of the files that
+  include it define this macro, it is "can't tell".
+- (+) The order of the `#define`, `#undef` and `#include` lines decides which macro is there, also
+  inside the headers. When the order can't be known, or takes too long to find, it is "can't tell".
+- (+) Two headers that each give a default value, with `#ifndef SIZE`: the first one that is read
+  gives the value. In a header alone, nothing says which one it is: "can't tell".
+- (+) `#include NAME`, where a macro gives the name of the header, is a missing header.
+- (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
+
+### Decisions to confirm
+
+They come from the audit of 2026-12-25 (LETO-39). What is written now:
+
+- (+) **A header found only in a folder of tests or examples** that doesn't contain the file, such as
+  the `sdkconfig.h` of a unit test in ESP-IDF: "can't tell", and it can also be missing. A header
+  found only in another normal folder is taken as the right one: with a stricter rule, real headers
+  such as `esp_http_server.h` were "can't tell" too.
+- (+) **`"string.h"` between quotes** is the one of the system when there is none next to the file.
+  `<time.h>` can be the one next to the file, or the one of the system.
+- (+) **A weak function and a normal one** with the same name stay "can't tell" until the programs are
+  known, and the weak one is shown as `weak`.
+
+## Kinds of links
+
+| Kind | Meaning |
+| --- | --- |
+| Certain | only one definition is possible |
+| Depends on the build | each definition is right in some build, and its condition is known |
+| Can't tell | several are possible, and nothing says which one |
+| Outside the project | no definition in the project |
+
+For example, Linux has two `mutex_unlock`. The one of `mutex.c` is under
+`!defined(CONFIG_PREEMPT_RT)`, the one of `rtmutex_api.c` under `defined(CONFIG_PREEMPT_RT)`.
+Both links are kept, each with its condition: they depend on the build.
+
+"Depends on the build" is only given when the conditions exclude each other. Otherwise
+it stays "can't tell". Then the closest files come first in the list, but the linker never
+presents this order as an answer.
+
+Measured on 2026-12-25: certain / depends on the build / can't tell / outside the project, in %.
+
+| | Redis | ESP-IDF | Linux, before the fixes of LETO-39 |
+| --- | --- | --- | --- |
+| Files | 850 | 12,330 | 65,558 |
+| Calls | 73 / 4 / 12 / 11 | 49 / 16 / 30 / 5 | 84 / 10 / 6 / 1 |
+| Types | 60 / 3 / 19 / 18 | 38 / 4 / 21 / 36 | 93 / 4 / 2 / 1 |
+| Macros | 35 / 25 / 23 / 16 | 78 / 12 / 7 / 3 | 50 / 33 / 13 / 4 |
+| Values | 63 / 1 / 5 / 31 | 78 / 4 / 14 / 5 | 92 / 1 / 4 / 4 |
+| Tests in `#if` | 11 / 4 / 35 / 51 | 12 / 22 / 24 / 42 | 18 / 3 / 8 / 70 |
+| `#include` | 54 / 0 / 0 / 46 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
+
+## Questions it answers
+
+- What is this name, at this place of this file?
+- Where is it declared, defined and used?
+- Who calls this function, and what does it call? With a depth, for the callers of the callers.
+- Which files does this file really use, and which ones use it?
+- Which of its includes are used, useless, or only used for what they include themselves?
+
+Each answer comes with its kind of link and its `#ifdef` condition.
+
+- (+) The callers of the callers don't go further from a "can't tell" link: the answers would be
+  mostly wrong. The places where the address of the function is taken are given apart.
+
+### What an `#include` is good for
+
+| | Meaning |
+| --- | --- |
+| Used | the file uses something that the header declares, or defines it |
+| Only for what it includes | the file only uses headers that this one includes, and no other `#include` gives them: without it, the build breaks |
+| (+) Only for the files that include this one | the file is a header that doesn't need it, but other files rely on it |
+| Useless | everything works without it |
+| (+) Can't tell | it could be needed: for a field that several structures have, to change the headers of the system, for a `#pragma` or an `#undef`, or because a file in C++ or assembly includes this header |
+| Outside the project | nothing is known about it |
+
+Each `#include` is looked at alone. (+) When two of them give the same thing, the answer says which one
+has to stay: "useless, if line 16 stays".
+
+## When a file changes
+
+Only this file is read again, and the links of the others are corrected. An editor needs it. A
+change in the macros of a header can change how other files are read: these are read again too.
+
+- (+) The whole project is read again when a file is added, or when something else than a `.h` file
+  starts to be included, or stops.
+
+## What the parser must give in addition
+
+- Whether a function is `weak`, or another name for a function (`alias`).
+- The headers that each `#include` can be. The parser already finds them for the macros, so the
+  linker must not do it a second time in its own way.
+
+## Checking it
+
+- **Against clang**, as for the parser: for each use, the same declaration as clang.
+- **Against the real linker**: for a project that is built, its symbol tables say which file
+  defines each function of each program. Nothing that the build uses can be missing from our links.
+- **Measured**: the share of each kind of link, for each project.
+- **By hand**: a small command, `c-linker`, answers the questions above for a folder.
+
+Projects: Redis first, then ESP-IDF, which has the most doubtful names, then Linux.
+
+## Later
+
+- The programs, from the build files
+- Fields, and calls through pointers chosen by their type
+- Functions defined in assembly. Until then, they are "outside the project"
+- The headers and libraries of the system, or of a cross compiler

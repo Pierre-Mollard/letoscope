@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use c_parser::{Macros, Source};
+use c_parser::{IncludedFiles, Macros, Source};
 
 use clang::{Clang, Command};
 use compare::Why;
@@ -148,16 +148,30 @@ fn run(project: &Path, build: &Path) -> Result<(String, bool), String> {
     Ok((out, unexplained.is_empty()))
 }
 
-/// The macros of all the headers of a project.
+/// The macros of all the headers of a project, and of the other files that something includes.
 fn macros(project: &Path) -> Result<Macros, String> {
-    let mut headers = Vec::new();
-    find_headers(project, &mut headers).map_err(|error| format!("{error}"))?;
-    headers.sort();
-    let found = in_parallel(&headers, |path| {
-        let from_project = path.strip_prefix(project).unwrap_or(path);
-        let text = fs::read(path).unwrap_or_default();
+    let mut files = Vec::new();
+    find_files(project, &mut files).map_err(|error| format!("{error}"))?;
+    let from_project = |path: &Path| {
+        let path = path.strip_prefix(project).unwrap_or(path);
+        path.to_string_lossy().into_owned()
+    };
+    let is_code = |path: &&PathBuf| path.extension().is_some_and(|ext| ext == "c" || ext == "h");
+    let code: Vec<_> = files.iter().filter(is_code).collect();
+    let found = in_parallel(&code, |path| {
+        let mut included = IncludedFiles::default();
+        included.add(&from_project(path), &fs::read(path).unwrap_or_default());
+        included
+    });
+    let mut included = IncludedFiles::default();
+    for found in found {
+        included.join(found);
+    }
+    let headers = included.headers(files.iter().map(|path| from_project(path)));
+    let found = in_parallel(&headers, |header| {
+        let text = fs::read(project.join(header)).unwrap_or_default();
         let mut macros = Macros::default();
-        macros.add(&from_project.to_string_lossy(), &Source::new(&text));
+        macros.add(header, &Source::new(&text));
         macros
     });
     let mut macros = Macros::default();
@@ -167,15 +181,15 @@ fn macros(project: &Path) -> Result<Macros, String> {
     Ok(macros)
 }
 
-fn find_headers(folder: &Path, headers: &mut Vec<PathBuf>) -> io::Result<()> {
+fn find_files(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            find_headers(&path, headers)?;
-        } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "h") {
-            headers.push(path);
+            find_files(&path, files)?;
+        } else if kind.is_file() {
+            files.push(path);
         }
     }
     Ok(())

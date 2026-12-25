@@ -8,13 +8,14 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use c_parser::{CFile, Source};
+use c_parser::{CFile, Headers, Source};
 use check::Project;
 
 const USAGE: &str = "\
 Usage:
   c-parser tokens <file>               print the tokens of a C file
-  c-parser directives <file>           print its includes, macros and conditions
+  c-parser directives <file>           print its includes, macros and conditions. With the folder of
+                                       the project, also the headers that each include can be
   c-parser declarations <file>         print its functions, types and global variables
   c-parser uses <file>                 print what each function, type and variable uses
   c-parser info <file>                 print what is known about the file as a whole
@@ -39,15 +40,14 @@ fn main() -> ExitCode {
         }
     };
     let path = Path::new(path);
-    let print_file = |path, describe| print_file(path, project, describe);
     let check_folder =
         |path, check| check::folder(path, &Project::new(project.unwrap_or(path))?, check);
     let result = match command.to_str() {
-        Some("tokens") => print_file(path, describe::tokens),
-        Some("directives") => print_file(path, describe::directives),
-        Some("declarations") => print_file(path, describe::declarations),
-        Some("uses") => print_file(path, describe::uses),
-        Some("info") => print_file(path, describe::info),
+        Some("tokens") => print_file(path, project, describe::tokens),
+        Some("directives") => print_file(path, project, describe::directives),
+        Some("declarations") => print_file(path, project, describe::declarations),
+        Some("uses") => print_file(path, project, describe::uses),
+        Some("info") => print_file(path, project, describe::info),
         Some("check-tokens") => check::folder(path, &Project::default(), check::tokens),
         Some("check-directives") => check::folder(path, &Project::default(), check::directives),
         Some("check-declarations") => check_folder(path, check::declarations),
@@ -78,12 +78,12 @@ fn with_path<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
 fn print_file(
     path: &Path,
     project: Option<&Path>,
-    describe: fn(&Source, &CFile) -> String,
+    describe: fn(&Source, &CFile, &Headers) -> String,
 ) -> io::Result<ExitCode> {
     let project = project.map(Project::new).transpose()?.unwrap_or_default();
     let bytes = with_path(path, fs::read(path))?;
     let source = Source::new(&bytes);
-    let text = describe(&source, &project.read(path, &source));
+    let text = describe(&source, &project.read(path, &source), project.headers());
     io::stdout().write_all(text.as_bytes())?;
     Ok(ExitCode::SUCCESS)
 }

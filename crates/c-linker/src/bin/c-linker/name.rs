@@ -1,0 +1,147 @@
+//! What a name refers to at a place, and where it is used.
+
+use std::fmt::Write as _;
+use std::io;
+
+use c_linker::{Kind, LinkKind, Links, Place, Used, View};
+use c_parser::UseKind;
+
+use crate::ask::{Asked, SHOWN, add_condition, add_rest, count, declared_name, kind_name};
+
+fn use_name(used: &Used) -> &'static str {
+    match used.kind {
+        UseKind::Call => "call",
+        UseKind::PointerCall => "call through a pointer",
+        UseKind::FieldCall => "call through a field",
+        UseKind::Value => "value",
+        UseKind::Type => "type",
+        UseKind::Struct => "struct",
+        UseKind::Union => "union",
+        UseKind::Enum => "enum",
+        UseKind::Macro if used.is_test() => "test",
+        UseKind::Macro => "macro",
+        UseKind::ValueOrType => "value or type",
+    }
+}
+
+/// `src/a.c:12` or `src/a.c:12:4`: what the names at this place refer to.
+pub fn name(asked: &Asked, place: &str) -> io::Result<String> {
+    let (id, line, column) = match asked.read_place(place) {
+        Ok(place) => place,
+        Err(error) => return Ok(error),
+    };
+    let project = asked.project();
+    let text = asked.text(id)?;
+    let view = View::new(project, id);
+    let mut answers = Vec::new();
+    // `12:4  push, call`, when it is asked.
+    let title = |word: std::ops::Range<usize>, name, what| {
+        let (own_line, start) = text.position(word.start);
+        let is_asked = own_line == line
+            && column.is_none_or(|column| (start..start + word.len()).contains(&column));
+        is_asked.then(|| format!("{line}:{start}  {}, {what}", project.name(name)))
+    };
+    for used in view.file().uses() {
+        if let Some(mut out) = title(used.word(), used.name(), use_name(used)) {
+            match view.links(used) {
+                Some(links) => add_links(asked, &mut out, &links)?,
+                None => out += ": a local variable\n",
+            }
+            answers.push((used.start(), out));
+        }
+    }
+    for declared in view.file().declared() {
+        if let Some(mut out) = title(declared.word(), declared.name(), declared_name(declared)) {
+            if declared.is_defined() {
+                out += " defined here\n";
+            } else {
+                out += " declared here";
+                add_links(asked, &mut out, &view.links_of(declared))?;
+            }
+            answers.push((declared.start(), out));
+        }
+    }
+    for include in view.file().includes() {
+        if text.position(include.start).0 == line
+            && let Some((kind, files)) = view.include_at(include.start)
+        {
+            let mut out = format!("{line}  #include {}: {}\n", include.path, kind_name(kind));
+            for file in files.iter().take(SHOWN) {
+                let _ = writeln!(out, "    {}", asked.path(*file));
+            }
+            add_rest(&mut out, files.len());
+            answers.push((include.start, out));
+        }
+    }
+    answers.sort();
+    answers.dedup();
+    if answers.is_empty() {
+        return Ok("no name of the project here\n".into());
+    }
+    Ok(answers.into_iter().map(|(_, answer)| answer).collect())
+}
+
+fn add_links(asked: &Asked, out: &mut String, links: &Links) -> io::Result<()> {
+    let _ = writeln!(out, ": {}", kind_name(links.kind));
+    let list = links.list.iter();
+    asked.definitions(out, list.map(|link| (link.place, &link.condition)))?;
+    if links.kind == LinkKind::Outside {
+        for place in links.declared.iter().take(SHOWN) {
+            let _ = writeln!(out, "    declared in {}", asked.place(*place)?);
+        }
+        add_rest(out, links.declared.len());
+    }
+    Ok(())
+}
+
+/// Where something is defined, declared and used.
+pub fn find(asked: &Asked, about: &str) -> io::Result<String> {
+    let subjects = match asked.subjects(about)? {
+        Ok(subjects) => subjects,
+        Err(error) => return Ok(error),
+    };
+    let project = asked.project();
+    let mut out = String::new();
+    for subject in subjects {
+        let is_defined = |place| project.declared(place).is_defined();
+        let places = subject.places.iter().copied();
+        let (defined, declared): (Vec<Place>, Vec<Place>) =
+            places.partition(|&place| is_defined(place));
+        for (mut places, title) in [(defined, "defined"), (declared, "declared")] {
+            // A macro can make it `static` or not: this is still one place.
+            places.dedup_by_key(|place| (place.file, project.declared(*place).start()));
+            let name = project.name(subject.name);
+            let _ = writeln!(out, "{name} is {title} at {}", count(places.len(), "place"));
+            let places = places.into_iter();
+            let places = places.map(|place| (place, project.condition(place)));
+            asked.definitions(&mut out, places)?;
+        }
+        let uses = asked.uses_of(&asked.targets(&subject))?;
+        let mut files: Vec<_> = uses.iter().map(|one| one.file).collect();
+        files.dedup();
+        let name = project.name(subject.name);
+        let (places, files) = (count(uses.len(), "place"), count(files.len(), "file"));
+        let _ = writeln!(out, "{name} is used at {places} of {files}");
+        for one in uses {
+            let (line, column) = asked.text(one.file)?.position(one.used.start());
+            let path = asked.path(one.file);
+            let _ = write!(out, "    {path}:{line}:{column}  {}", use_name(&one.used));
+            if let Some(place) = one.inside {
+                let what = match project.declared(place).kind {
+                    Kind::Function => "",
+                    _ => declared_name(project.declared(place)),
+                };
+                let space = if what.is_empty() { "" } else { " " };
+                let _ = write!(out, " in {what}{space}{}", project.name_of(place));
+            }
+            // Nothing to say when all of them are outside.
+            let is_known = one.kind == LinkKind::Outside && subject.places.is_empty();
+            if one.kind != LinkKind::Certain && !is_known {
+                let _ = write!(out, "   {}", kind_name(one.kind));
+            }
+            add_condition(&mut out, project.condition_at(one.file, one.used.start()));
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}

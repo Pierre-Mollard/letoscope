@@ -1,0 +1,10 @@
+[package]
+name = "c-linker"
+description = "Finds which definition each name of a C project refers to, across all its files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+c-parser = { path = "../c-parser" }

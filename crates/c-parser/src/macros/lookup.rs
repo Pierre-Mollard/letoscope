@@ -9,11 +9,11 @@ use std::sync::{Arc, OnceLock};
 
 use super::Macros;
 use super::definition::Definition;
-use super::headers::{HeaderId, Headers};
 use super::local::{Local, hash};
 use super::summary::Summary;
 use super::text::Context;
 use crate::hash::{HashMap, HashSet};
+use crate::headers::{HeaderId, Seen};
 
 /// Beyond this number of definitions, the name is too common to say something.
 const MAX_DEFINITIONS: usize = 64;
@@ -36,7 +36,7 @@ pub(super) struct Shared {
 /// #include "colors.h"
 /// #undef COLOR
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Scope {
     /// Those that include the header: the definition is still there at its end.
     pub is_everywhere: bool,
@@ -120,7 +120,7 @@ type MaybeKnown<'l> = Option<Rc<Known<'l>>>;
 pub(super) struct View<'l> {
     pub local: &'l Local<'l>,
     /// The headers it can see.
-    pub seen: &'l Headers,
+    pub seen: &'l Seen,
     /// When it is itself a header.
     pub id: Option<HeaderId>,
 }
@@ -146,6 +146,32 @@ impl Shared {
             is_replacement,
             meaning: OnceLock::new(),
         }
+    }
+
+    /// Whether nothing changes for the files that use one instead of the other.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.is_replacement == other.is_replacement
+            && self.definition == other.definition
+    }
+
+    /// What it does is only known with its arguments, so its names were not looked at.
+    pub fn is_read_later(&self) -> bool {
+        self.definition.pastes_parameter()
+    }
+
+    /// Forgets what it does when it depends on one of these names. `false` when nothing was
+    /// forgotten.
+    pub fn forget(&mut self, words: &HashSet<u64>) -> bool {
+        let meaning = self.meaning.get();
+        let is_changed = meaning.is_some_and(|meaning| {
+            !meaning.words.is_disjoint(words)
+                || self.is_read_later() && self.definition.words().any(|word| words.contains(&word))
+        });
+        if is_changed {
+            self.meaning = OnceLock::new();
+        }
+        is_changed
     }
 }
 
@@ -364,7 +390,7 @@ impl<'l> Lookup<'l> {
                 return sure(candidates, is_function);
             }
         }
-        let headers = &self.macros.headers;
+        let headers = self.macros.headers();
         let from_header;
         let (seen, user) = match (context, self.file) {
             (Context::Header(id), _) => {
@@ -385,11 +411,22 @@ impl<'l> Lookup<'l> {
         };
         let is_function = info.functions.iter().any(|&id| is_seen(id));
         let before = candidates.len();
-        candidates.extend(shared().filter(can_use).map(Candidate::from));
+        // A `.c` file that another one includes usually defines its macros for itself.
+        let clearest = |mut found: Vec<&'l Shared>| {
+            let is_from_header = |shared: &&Shared| match shared.definition.context {
+                Context::Header(id) => headers.path(id).ends_with(".h"),
+                Context::File => true,
+            };
+            if found.len() > 1 && found.iter().any(is_from_header) {
+                found.retain(is_from_header);
+            }
+            found.into_iter().map(Candidate::from)
+        };
+        candidates.extend(clearest(shared().filter(can_use).collect()));
         // Some headers are included by the file that includes this one, or by the build.
         if candidates.len() == before && !is_function && !has_own {
             let everywhere = shared().filter(|shared| shared.scope.is_everywhere);
-            candidates.extend(everywhere.map(Candidate::from));
+            candidates.extend(clearest(everywhere.collect()));
             return Candidates {
                 list: distinct(candidates),
                 is_function: !info.functions.is_empty(),

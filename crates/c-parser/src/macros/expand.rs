@@ -14,7 +14,7 @@ use std::rc::Rc;
 use super::definition::{Arguments, Definition};
 use super::lookup::{Known, Lookup};
 use super::shape::Shape;
-use super::summary::{ARGUMENT, Role, Summary};
+use super::summary::{ARGUMENT, Alias, Effects, Role, Summary};
 use super::text::{Item, Origin, Piece};
 use crate::mark::Mark;
 use crate::token::TokenKind;
@@ -72,7 +72,7 @@ struct Simple {
     shape: Shape,
     /// One for each argument.
     roles: Vec<Role>,
-    storage: Vec<Box<[u8]>>,
+    effects: Effects,
 }
 
 /// What replaces a macro.
@@ -293,9 +293,10 @@ impl<'l> Run<'_, 'l> {
             .all(|shape| matches!(shape, Shape::Nothing | Shape::Attribute));
         if is_attribute {
             self.is_replaced(piece, UseKind::Macro);
-            let mut items = storage(known.definitions.iter().map(|(_, summary)| &**summary));
-            if piece.is_original() {
-                items.extend(attribute(Vec::new()));
+            let summaries = known.definitions.iter().map(|(_, summary)| &**summary);
+            let (mut items, content) = effects(&Effects::all(summaries), &Vec::new());
+            if piece.is_original() || !content.is_empty() {
+                items.extend(attribute(content));
             }
             return vec![Side::Items(items)];
         }
@@ -589,7 +590,7 @@ impl<'l> Run<'_, 'l> {
             simple: Some(Simple {
                 shape,
                 roles: (0..call.arguments.len()).map(role).collect(),
-                storage: storage_words(simple.iter().map(|&(_, summary)| summary)),
+                effects: Effects::all(simple.iter().map(|&(_, summary)| summary)),
             }),
         }
     }
@@ -641,11 +642,10 @@ impl<'l> Run<'_, 'l> {
         let mut out = Vec::new();
         if simple.shape == Shape::Attribute {
             self.is_replaced(name, UseKind::Call);
-            for word in &simple.storage {
-                out.push(owned_word(word));
-            }
+            let (storage, mut content) = effects(&simple.effects, arguments);
+            out.extend(storage);
             // An attribute that contains values.
-            let mut content = vec![Item::Piece(Piece::word("aligned")), symbol("(")];
+            content.extend([Item::Piece(Piece::word("aligned")), symbol("(")]);
             content.extend(inside);
             content.push(symbol(")"));
             out.extend(attribute(content));
@@ -865,14 +865,27 @@ fn attribute<'l>(content: Vec<Item<'l>>) -> Vec<Item<'l>> {
     out
 }
 
-/// The words such as `static`, from the first definition that has some.
-fn storage_words<'s>(summaries: impl Iterator<Item = &'s Summary>) -> Vec<Box<[u8]>> {
-    let mut storage = summaries.map(|summary| &summary.storage);
-    let words = storage.find(|words| !words.is_empty());
-    words.cloned().unwrap_or_default()
-}
-
-fn storage<'s, 'l>(summaries: impl Iterator<Item = &'s Summary>) -> Vec<Item<'l>> {
-    let words = storage_words(summaries);
-    words.iter().map(|word| owned_word(word)).collect()
+/// What has to be written so that the effects of an attribute are read: the words such as
+/// `static`, then the start of the content of `__attribute__((...))`.
+fn effects<'l>(effects: &Effects, arguments: &Arguments<'l>) -> (Vec<Item<'l>>, Vec<Item<'l>>) {
+    let storage = effects.storage.iter().map(|word| owned_word(word));
+    let symbol = |text| Item::Piece(Piece::symbol(text));
+    let mut content = Vec::new();
+    if effects.is_weak {
+        content.extend([Item::Piece(Piece::word("weak")), symbol(",")]);
+    }
+    let name = match &effects.alias {
+        Some(Alias::Name(name)) => vec![owned_word(name)],
+        Some(Alias::Parameter(number)) => {
+            let argument = arguments.get(*number).into_iter().flatten();
+            argument.cloned().map(Item::Piece).collect()
+        }
+        None => Vec::new(),
+    };
+    if !name.is_empty() {
+        content.extend([Item::Piece(Piece::word("alias")), symbol("(")]);
+        content.extend(name);
+        content.extend([symbol(")"), symbol(",")]);
+    }
+    (storage.collect(), content)
 }

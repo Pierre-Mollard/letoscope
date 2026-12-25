@@ -1,7 +1,6 @@
 //! Reads the code that is hidden by macros, from the definitions of these macros.
 //!
 //! - `definition` is what is written after `#define`.
-//! - `headers` says which headers a file can see.
 //! - `local` has the macros of one file, and their places.
 //! - `lookup` finds the definitions that apply at a place.
 //! - `summary` says what a definition does: its `shape`, and how it uses each argument.
@@ -13,103 +12,29 @@
 mod definition;
 mod definition_uses;
 mod expand;
-mod headers;
 mod local;
 mod lookup;
 mod replace;
 mod restore;
 mod shape;
+mod shared;
 mod summary;
 mod text;
 
 pub(crate) use definition_uses::read as definition_uses;
+pub use shared::Macros;
 
-use crate::code::Code;
 use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::file::read_code;
-use crate::hash::HashMap;
+use crate::headers::Includes;
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
 use crate::token::Token;
 use crate::uses::Uses;
-use headers::{File, Graph, HeaderId};
 use local::Local;
-use lookup::{Lookup, Shared, View};
+use lookup::{Lookup, View};
 use replace::{Replacer, Wrong};
-use text::Context;
-
-/// The macros of a project that can be needed to read its files.
-///
-/// Give it all the headers. The macros of a `.c` file are only known in this file, and the parser
-/// finds them alone.
-#[derive(Debug, Default)]
-pub struct Macros {
-    headers: Graph,
-    definitions: HashMap<Box<[u8]>, Vec<Shared>>,
-    /// The functions that the headers declare, and where. The same name can be a macro under some
-    /// conditions and a function under others.
-    functions: HashMap<Box<[u8]>, Vec<HeaderId>>,
-}
-
-impl Macros {
-    /// Adds the macros of a header. Those that it removes with `#undef` are only used for the
-    /// files that it includes before.
-    ///
-    /// The path is only used to find which files include it. It has to start from the same folder
-    /// for all the files.
-    pub fn add(&mut self, path: &str, header: &Source) {
-        let tokens = header.tokens();
-        let directives = Directives::read(header, &tokens);
-        let declarations = Declarations::read(header, &tokens, &directives);
-        let code = Code {
-            source: header,
-            tokens: &tokens,
-        };
-        let id = self.headers.len();
-        let file = File::read(path, header, &directives);
-        self.headers.push(file);
-        for (name, definitions) in Local::shared(code, &directives, Context::Header(id)) {
-            if definitions.is_empty() {
-                continue;
-            }
-            match self.definitions.get_mut(&*name) {
-                Some(known) => known.extend(definitions),
-                None => _ = self.definitions.insert(name.into(), definitions),
-            }
-        }
-        for declaration in &declarations.list {
-            if let Some(name) = &declaration.name
-                && declaration.kind == DeclarationKind::Function
-                && !declaration.can_be_macro(code)
-            {
-                let known = self.functions.entry(header.text(name).into()).or_default();
-                if known.last() != Some(&id) {
-                    known.push(id);
-                }
-            }
-        }
-    }
-
-    /// Adds everything that another one contains.
-    pub fn join(&mut self, other: Self) {
-        let first = self.headers.len();
-        self.headers.join(other.headers);
-        for (name, ids) in other.functions {
-            let known = self.functions.entry(name).or_default();
-            known.extend(ids.into_iter().map(|id| first + id));
-        }
-        for (name, definitions) in other.definitions {
-            let known = self.definitions.entry(name).or_default();
-            known.extend(definitions.into_iter().map(|mut shared| {
-                if let Context::Header(id) = &mut shared.definition.context {
-                    *id += first;
-                }
-                Shared::new(shared.definition, shared.scope, shared.is_replacement)
-            }));
-        }
-    }
-}
 
 /// How many times a file is read again, to find the macros that can't be replaced.
 const PASSES: usize = 10;
@@ -128,14 +53,13 @@ pub(crate) struct Read<'s, 'a> {
 
 /// Reads the file again with its macros replaced. When there is nothing to replace, the first
 /// reading is kept.
-pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declarations, Uses) {
-    let local = Local::read(&first, path);
-    let file = File::read(path, first.source, first.directives);
-    let seen = macros.headers.seen_from(&file);
+pub(crate) fn read(mut first: Read, includes: &Includes, macros: &Macros) -> (Declarations, Uses) {
+    let local = Local::read(&first, &includes.path);
+    let seen = macros.headers().seen_from(includes);
     let view = View {
         local: &local,
         seen: &seen,
-        id: macros.headers.find_path(path),
+        id: macros.headers().find(&includes.path),
     };
     let lookup = Lookup::new(macros, Some(view));
     let replacer = Replacer::new(&first, lookup, &local);
@@ -181,7 +105,7 @@ pub(crate) fn read(mut first: Read, path: &str, macros: &Macros) -> (Declaration
         }
         wrong.refused.extend(calls);
     }
-    let has_project = !macros.headers.is_empty();
+    let has_project = !macros.headers().is_empty();
     add_problems(&mut first, &replacer, wrong, has_project);
     (first.declarations, first.uses)
 }

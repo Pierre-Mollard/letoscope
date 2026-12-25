@@ -368,8 +368,15 @@ fn distinct(list: Vec<Declaration>) -> Vec<Declaration> {
                 && known.name.is_some()
                 && (known.defined || !declaration.defined)
         };
-        if !kept[first..].iter().any(is_same) {
-            kept.push(declaration);
+        match kept[first..].iter_mut().find(|known| is_same(known)) {
+            Some(known) => {
+                // It is only weak if all the definitions of the macro say it.
+                known.is_weak &= declaration.is_weak;
+                if !known.defined && known.alias.is_none() {
+                    known.alias = declaration.alias;
+                }
+            }
+            None => kept.push(declaration),
         }
     }
     kept

@@ -3,9 +3,9 @@
 A tool to understand, see and navigate huge codebases: it maps a codebase (C first, other
 languages later) to an interactive graph in a web page.
 
-**Status: the C parser is being built, the rest is still being specified.** The parser's spec is
-in `docs/c-parser.md`, and Pierre approved starting it. The rest is in `docs/spec.md`: don't
-implement it until Pierre says it is ready.
+**Status: the C parser and the C linker are written, and Pierre is testing them. What is left on the
+linker is in LETO-58: start there. The rest is still being specified.** The specs are `docs/c-parser.md`, `docs/c-linker.md`
+and, for the rest, `docs/spec.md`. Don't implement the rest until Pierre says it is ready.
 
 ## Who does what
 
@@ -55,10 +55,12 @@ This project is fully vibe coded.
 Hexagonal: a pure core with adapters around it. The core knows nothing about C, SQLite, the
 web or Neovim. One Rust crate per box, so the compiler enforces the separation:
 
-- `model`: nodes, links, "certain" or "possible" links (core)
+- `model`: nodes, links and their kind (core)
 - `analysis`: layouts, architecture rules, flows (core)
 - `c-parser`: our own C parser, which knows nothing about letoscope
-- `lang-c`: C code to graph, with `c-parser`
+- `c-linker`: finds which definition each name refers to across files, with `c-parser`. It knows
+  nothing about letoscope either. The map and the LSP server both use it
+- `lang-c`: C code to graph, with `c-linker`
 - `store`: saves and loads the index, in SQLite
 - `editor`: opens code, Neovim first
 - `protocol`: messages between the server and the page

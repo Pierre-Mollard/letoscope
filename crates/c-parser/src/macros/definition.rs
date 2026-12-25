@@ -2,13 +2,15 @@
 
 use std::borrow::Cow;
 
+use super::local::hash;
 use super::text::{Context, Origin, Piece};
 use crate::code::Code;
+use crate::declaration::words::ALIAS;
 use crate::directive::Macro;
 use crate::mark::Mark;
 use crate::token::{Token, TokenKind};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Definition {
     /// The header that contains it, or the file being read.
     pub context: Context,
@@ -58,7 +60,13 @@ impl Definition {
         if written.variadic && has_no_name {
             names.push(b"__VA_ARGS__".into());
         }
-        let indexes: Vec<_> = code.significant(written.body.clone()).collect();
+        let mut indexes: Vec<_> = code.significant(written.body.clone()).collect();
+        if indexes
+            .iter()
+            .any(|&index| code.mark(index) == Mark::Attribute)
+        {
+            open_aliases(code, &mut indexes);
+        }
         let mut body = Vec::with_capacity(indexes.len());
         let mut at = 0;
         while at < indexes.len() {
@@ -167,6 +175,14 @@ impl Definition {
             }
         }
         depth > 0
+    }
+
+    /// The hashes of the names in it.
+    pub fn words(&self) -> impl Iterator<Item = u64> {
+        self.body.iter().filter_map(|part| match part {
+            Part::Token(TokenKind::Word, _, text) => Some(hash(text)),
+            _ => None,
+        })
     }
 
     /// Whether a name is made with a parameter: `sys_##name`.
@@ -312,6 +328,36 @@ impl Definition {
         at >= 2
             && matches!(&self.body[at - 2],
                 Part::Parameter(number) if arguments[*number].is_empty())
+    }
+}
+
+/// Removes what makes a string in `alias(#name)` and `alias(TEXT(PREFIX##name))`, so that the
+/// name can be read.
+fn open_aliases(code: Code, indexes: &mut Vec<usize>) {
+    let mut from = 0;
+    while let Some(at) = indexes[from..]
+        .iter()
+        .position(|&index| code.is_in(index, ALIAS))
+    {
+        let open = from + at + 1;
+        from = open;
+        let is = |at: usize, text: &str| indexes.get(at).is_some_and(|&index| code.is(index, text));
+        if !is(open, "(") {
+            continue;
+        }
+        if is(open + 1, "#") || is(open + 1, "%:") {
+            indexes.remove(open + 1);
+        } else if is(open + 2, "(") {
+            let mut depth = 0;
+            let close = (open + 2..indexes.len()).find(|&at| {
+                depth += isize::from(is(at, "(")) - isize::from(is(at, ")"));
+                depth == 0
+            });
+            if let Some(close) = close {
+                indexes.remove(close);
+                indexes.drain(open + 1..open + 3);
+            }
+        }
     }
 }
 

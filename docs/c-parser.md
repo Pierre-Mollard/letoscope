@@ -20,8 +20,8 @@
 - Output: what each file contains, with the exact position and the `#ifdef` condition of
   everything.
 - No dependency outside the Rust standard library.
-- `lang-c` uses it, and does the rest: finding which definition a name refers to across files,
-  and turning the result into letoscope's graph.
+- `c-linker` uses it, and finds which definition a name refers to across files (see
+  [c-linker.md](c-linker.md)). `lang-c` then turns the result into letoscope's graph.
 
 ## Read the code as it is written
 
@@ -68,6 +68,13 @@ silently.
    The generated mark and the description come from free text, so they can be wrong. What comes
    from git, such as authors and dates, is not the parser's job.
 
+10. **What the linker needs**:
+   - Whether a function is `weak`, or another name for a function (`alias`).
+   - The headers that each `#include` can be, and all those that a file sees. A folder that repeats
+     the layout of the project, such as `tools` in Linux, is a copy: its headers are only for its
+     own files. The headers of the system, such as `<stdint.h>`, are known by their names.
+   - After a change in a header, which names can mean something else in the other files.
+
 ## Checking it
 
 - **Against clang**: same functions, calls and types as clang, on projects that build, for the
@@ -81,7 +88,6 @@ silently.
 
 - Types of expressions, for data flow and for calls through function pointers
 - Conditions and loops, for control flow
-- Reading again only the files that changed
 - C23
 
 ## Open questions

@@ -15,6 +15,7 @@ Source ── CFile::read ──► CFile
                           │   ├─ branches (by BranchId)      each side of each #if
                           │   ├─ broken_guard
                           │   └─ problems: Vec<Problem>
+                          ├─ includes: Includes           what the file includes
                           ├─ declarations: Declarations   what is outside the functions
                           │   ├─ list: Vec<Declaration>      functions, types, variables...
                           │   └─ problems: Vec<Problem>
@@ -80,8 +81,12 @@ Each step can also be called alone, with the results of the previous ones: `Dire
 | `Macros::default()` | none |
 | `add(path, &source)` | adds those of a header |
 | `join(other)` | adds those of another `Macros`, to read the headers with several threads |
+| `headers()` | the `Headers` that were added |
+| `replace(path, &source, users)` | reads a header again after a change. Gives the names that can now mean something else: only the files that contain one of them have to be read again. `users` are the paths of the files that include the header, directly or not |
 
-Give it all the headers, once. The paths are only used to follow the `#include`s: they must all
+Give it all the headers, once. Some projects also include `.c`, `.def` or `.inc` files:
+`IncludedFiles` finds them. Give it every `.c` and `.h` file with `add(path, bytes)`, then
+`headers(paths)` keeps the headers among the paths of all the files. The paths are only used to follow the `#include`s: they must all
 start from the same folder, as the one given to `read_with`. Nothing is read from the disk.
 
 A macro can make several declarations and uses, all placed where it is written in the file. For
@@ -97,6 +102,44 @@ Call       drop
 
 What comes only from the definition, with no name from the file, is not given: it is the same each
 time, and the uses inside the definition are in `Uses::in_macros` of the header.
+
+## `Headers`: which headers a file can see
+
+They come from `Macros::headers`. Each header has a number, a `HeaderId`.
+
+| Function | Gives |
+|---|---|
+| `possible(&includes)` | for each `#include` of a file, its `Candidates` (below) |
+| `seen_from(&includes)` | the headers that a file includes, directly or not: a `Seen`, with `contains(id)` and `iter()` |
+| `seen_from_header(id)` | the same for a header, kept for the next time |
+| `seen_without(&includes, id)` | the same, if this header was empty |
+| `always(&includes)` | what the file includes for sure, whatever each `#include` really is: an `Always`, with `includes(id)` |
+| `with_same_name(&include)` | all the headers whose path ends like the one of an `#include` |
+| `path(id)`, `find(path)` | the path of a header, or its number |
+| `len()`, `is_empty()` | the number of headers |
+
+`Candidates` says what an `#include` can be:
+
+| Field | |
+|---|---|
+| `headers` | several when nothing says which one, such as `<asm/page.h>` in Linux. None when it is not in the project |
+| `is_exact` | the path leads to this header from the folder of the file |
+| `can_be_missing` | it can also be another header, which is not in the project: the only one that was found is in a folder of tests or examples, or has the name of a header of the system |
+
+`Includes::find(path, bytes)` only looks for the `#include` lines, in a file that the parser can't
+read, such as C++ or assembly.
+
+`CFile::includes` is what they need: the path of the file, and the `list` of its `#include`s, with
+their `start`, their `path` without the quotes, and `is_local` for `"name"`. An `#include` whose
+name comes from a macro is not in it. `is_from_system()` says whether an `#include` usually comes
+with the compiler or the system, such as `<stdio.h>` or `"stdio.h"`.
+
+The closest header is chosen:
+
+- When a folder repeats the layout of the project, such as `tools/include/linux/list.h` for
+  `include/linux/list.h`, it is a copy: its headers are only for the files that are in it.
+- A `<stdint.h>` of the project is only for the files near it. For the others, it is the one of
+  the system.
 
 ## `Token`: a piece of the text
 
@@ -194,7 +237,8 @@ An `#include` gives the name as written: finding the file is not the work of the
 | `Not(condition)` | `!defined(A)` |
 | `All(conditions)`, `Any(conditions)` | `defined(A) && defined(B)`, `defined(A) \|\| defined(B)` |
 
-`Condition::all`, `Condition::any` and `negated` combine them. A condition holds where the `#if`
+`Condition::all`, `Condition::any` and `negated` combine them. `for_c` gives what is left for a C
+compiler: `__cplusplus` and `__ASSEMBLER__` are never defined. A condition holds where the `#if`
 is written: a macro can be defined or removed later in the file.
 
 ## `Declarations`: what is outside the functions
@@ -210,6 +254,8 @@ is written: a macro can be defined or removed later in the file.
 | `full_name` | `Option<Box<str>>` | when a macro makes the name: `sys_close`, where `name` is `close`. Several declarations can then have the same `name` |
 | `defined` | `bool` | false when it only announces something: `int f(void);`, `extern int a;`, `struct a;`. Always false for a `MacroUse` |
 | `is_static` | `bool` | private to the file |
+| `is_weak` | `bool` | `__attribute__((weak))` or `[[gnu::weak]]`: another definition with the same name takes its place |
+| `alias` | `Option<Box<str>>` | `b` in `int a(void) __attribute__((alias("b")));`: `a` is only another name for it. `defined` is then false |
 | `condition` | `Condition` | when it is compiled |
 | `range` | `Range<usize>` | the whole declaration, from its first word |
 | `body` | `Option<Range<usize>>` | the braces of a function or of a type, included |

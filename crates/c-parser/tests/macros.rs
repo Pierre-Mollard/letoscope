@@ -248,6 +248,62 @@ fn macro_or_function() {
     );
 }
 
+/// The weak functions, and those that are another name, such as `a weak = b`.
+fn attributes(files: &[(&str, &str)]) -> Vec<String> {
+    with_file(files, |source, file| {
+        let describe = |declaration: &c_parser::Declaration| {
+            let name = name(source, &declaration.name?, declaration.full_name.as_deref());
+            let weak = if declaration.is_weak { " weak" } else { "" };
+            let alias = declaration.alias.as_ref();
+            let alias = alias.map_or(String::new(), |alias| format!(" = {alias}"));
+            Some(format!("{name}{weak}{alias}"))
+        };
+        file.declarations.list.iter().filter_map(describe).collect()
+    })
+}
+
+#[test]
+fn weak_functions_and_aliases() {
+    let macros = (
+        "attributes.h",
+        r#"
+        #define __weak __attribute__((__weak__))
+        #define API __attribute__((visibility("default")))
+        #define API_WEAK API __weak
+        #define ALIAS(name) __attribute__((used, alias(#name)))
+        #define DEFAULT __attribute__((weak, alias("handler")))
+        #define TEXT(a) #a
+        #define CALL(name) long sys_##name(void) __attribute__((alias(TEXT(__se_##name))))
+        "#,
+    );
+    let check = |code: &str, expected: &str| {
+        let code = format!("#include \"attributes.h\"\n{code}");
+        assert_eq!(attributes(&[("a.c", &code), macros]), [expected], "{code}");
+    };
+    check("void a(void) { }", "a");
+    check("__weak void a(void) { }", "a weak");
+    check("int __weak a(void);", "a weak");
+    check("API_WEAK int a(void) { return 0; }", "a weak");
+    check("int a(void) ALIAS(b);", "a = b");
+    check("int a(void) __weak ALIAS(b);", "a weak = b");
+    check("void a(void) DEFAULT;", "a weak = handler");
+    check("extern int a ALIAS(b);", "a = b");
+    check("CALL(read);", "sys_read = __se_read");
+    check("int a(void) { return weak + alias; }", "a");
+}
+
+#[test]
+fn weak_in_only_one_definition() {
+    let code = "
+        #ifdef A
+        #define DEFINE(name) __attribute__((weak)) int name = 1
+        #else
+        #define DEFINE(name) int name = 1
+        #endif
+        DEFINE(a);";
+    assert_eq!(attributes(&[("a.c", code)]), ["a"]);
+}
+
 #[test]
 fn definition_at_this_place() {
     check(
@@ -361,6 +417,7 @@ fn parameters_inside_definitions() {
     check_inside("#define NEW(t) (t *)g(sizeof(t))\n", &["Call g"]);
     check_inside("#define F(n) BANK_##n * SIZE", &["Value SIZE"]);
     check_inside("#define F(n) foo_##n *a = b", &["Value b"]);
+    check_inside("#define FAST inline\n#define FULL const\n", &[]);
     check_inside(
         "#define F(n) n##32##_get(a) + SIZE",
         &["Value a", "Value SIZE"],
@@ -680,4 +737,28 @@ fn macro_or_function_of_the_same_file() {
             ["function CHECK"]
         );
     }
+}
+
+#[test]
+fn macro_of_an_included_c_file() {
+    let list = ("features.h", "FEATURE(one, true)\n");
+    let header = (
+        "sched.h",
+        "#define FEATURE(name, on) static int has_##name(void) { return on; }\n\
+         #include \"features.h\"\n#undef FEATURE",
+    );
+    let debug = (
+        "debug.c",
+        "#define FEATURE(name, on) #name,\nchar *names[] = {\n#include \"features.h\"\n};",
+    );
+    // `debug.c` defines the macro for itself.
+    let expected = ["function has_one"];
+    assert_eq!(declarations(&[list, list, header, debug]), expected);
+    // But it is better than nothing.
+    let call = ("features.h", "int FEATURE(one, true)\n");
+    let debug = (
+        "debug.c",
+        "#define FEATURE(name, on) name;\n#include \"features.h\"",
+    );
+    assert_eq!(declarations(&[call, call, debug]), ["variable one"]);
 }

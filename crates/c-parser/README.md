@@ -56,7 +56,10 @@ Each step uses the result of the previous ones:
    inside and outside the functions. It reads each token once, with what is known at that place:
    the open brackets, the local names... Every side of an `#if` starts from the same point.
 5. **Macros** (`macros/`): see below.
-6. **File information** (`file_info.rs`, `comment.rs`): guard, lines, license, `main`...
+6. **Headers** (`headers.rs`): follows the `#include`s, to know which headers a file can see. Most
+   files of a big project see the same thousands of headers: this common part is found once, not
+   again for each file.
+7. **File information** (`file_info.rs`, `comment.rs`): guard, lines, license, `main`...
 
 ### Macros
 
@@ -69,11 +72,10 @@ something, it is read a second time without them.
   the name of a field...
 - **What is replaced** (`expand.rs`, `replace.rs`): only the macros that are a part of the syntax,
   or that make names with `##`. The others stay, with their arguments marked with their role.
-- **Which definition** (`lookup.rs`, `headers.rs`): the one of the file at this place, then those of
+- **Which definition** (`lookup.rs`): the one of the file at this place, then those of
   the headers it includes, and when there are none, all those of the project. These last ones are
   only a guess, forgotten first when the code can't be read with them. When there are
-  several, all of them are read, as the sides of an `#if`. Most files of a big project see the
-  same thousands of headers: `headers.rs` finds this common part once, not again for each file.
+  several, all of them are read, as the sides of an `#if`.
 - **Back to the file** (`restore.rs`): everything found gets back its place in the original file.
 - When the code can't be read with a definition, the macro is left as it is written, and reported.
 
@@ -95,7 +97,7 @@ the line and the column.
 | `info` | `check-info` | what is known about the file as a whole |
 
 The folder of the project can be added at the end, to know the macros of its headers:
-`declarations fs/open.c .`. For a folder, those of its own headers are always known.
+`declarations fs/open.c .`. `directives` then shows the headers that each `#include` can be. For a folder, those of its own headers are always known.
 
 For a folder, they print the problems and the totals. `check-coverage <folder>` prints the share
 of the code that was understood, each part that was skipped, and each macro that hides something

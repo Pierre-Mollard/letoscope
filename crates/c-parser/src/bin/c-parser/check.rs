@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use c_parser::{
-    CFile, DirectiveKind, Directives, Include, LineCounts, Macros, Problem, ProblemKind, Source,
-    TokenKind,
+    CFile, DirectiveKind, Directives, Headers, Include, IncludedFiles, LineCounts, Macros, Problem,
+    ProblemKind, Source, TokenKind,
 };
 
 use crate::{describe, with_path};
@@ -110,6 +110,8 @@ pub fn declarations(path: &Path, source: &Source, project: &Project) -> Report {
     let file = project.read(path, source);
     for declaration in &file.declarations.list {
         report.count(describe::kind(declaration), 1);
+        report.count("weak", declaration.is_weak.into());
+        report.count("another name (alias)", declaration.alias.is_some().into());
     }
     report.problems(source, &file.declarations.problems);
     report
@@ -199,8 +201,8 @@ pub fn folder(
     project: &Project,
     check: fn(&Path, &Source, &Project) -> Report,
 ) -> io::Result<ExitCode> {
-    let mut files = Vec::new();
-    find_c_files(folder, &mut files)?;
+    let mut files = find_files(folder)?;
+    files.retain(|path| is_c_file(path));
     files.sort();
 
     let reports = in_parallel(&files, |path| {
@@ -238,17 +240,28 @@ pub fn folder(
 }
 
 impl Project {
-    /// Reads the macros of all the headers of a folder.
+    /// Reads the macros of all the headers of a folder, and of the other files that something
+    /// includes.
     pub fn new(folder: &Path) -> io::Result<Self> {
         let folder = fs::canonicalize(folder)?;
-        let mut files = Vec::new();
-        find_c_files(&folder, &mut files)?;
-        files.retain(|path| path.extension().is_some_and(|extension| extension == "h"));
-        files.sort();
-        let found = in_parallel(&files, |path| {
+        let files = find_files(&folder)?;
+        let code: Vec<_> = files.iter().filter(|path| is_c_file(path)).collect();
+        let found = in_parallel(&code, |path| {
+            let mut included = IncludedFiles::default();
             let bytes = with_path(path, fs::read(path))?;
+            included.add(&relative(&folder, path), &bytes);
+            Ok(included)
+        })?;
+        let mut included = IncludedFiles::default();
+        for found in found {
+            included.join(found);
+        }
+        let headers = included.headers(files.iter().map(|path| relative(&folder, path)));
+        let found = in_parallel(&headers, |header| {
+            let path = folder.join(header);
+            let bytes = with_path(&path, fs::read(&path))?;
             let mut macros = Macros::default();
-            macros.add(&relative(&folder, path), &Source::new(&bytes));
+            macros.add(header, &Source::new(&bytes));
             Ok(macros)
         })?;
         let mut macros = Macros::default();
@@ -256,6 +269,10 @@ impl Project {
             macros.join(found);
         }
         Ok(Self { folder, macros })
+    }
+
+    pub fn headers(&self) -> &Headers {
+        self.macros.headers()
     }
 
     pub fn read(&self, path: &Path, source: &Source) -> CFile {
@@ -300,17 +317,25 @@ fn in_parallel<T: Sync, R: Send>(
     Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
-/// Symbolic links are not followed: they could loop, or count a file twice.
-fn find_c_files(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in with_path(folder, fs::read_dir(folder))? {
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            find_c_files(&path, files)?;
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "c" || ext == "h") {
-            files.push(path);
+fn is_c_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "c" || ext == "h")
+}
+
+/// All the files of a folder. Symbolic links are not followed: they could loop, or count a file
+/// twice.
+fn find_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in with_path(&folder, fs::read_dir(&folder))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
         }
     }
-    Ok(())
+    Ok(files)
 }

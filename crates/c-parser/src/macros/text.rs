@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use super::headers::HeaderId;
 use crate::code::Shape;
+use crate::headers::HeaderId;
 use crate::mark::Mark;
 use crate::token::TokenKind;
 

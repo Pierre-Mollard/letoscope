@@ -1,4 +1,4 @@
-use c_parser::{Condition, DeclarationKind, Declarations, Directives, ProblemKind, Source};
+use c_parser::{CFile, Condition, DeclarationKind, Declarations, Directives, ProblemKind, Source};
 
 fn read<T>(code: &str, look: impl Fn(&Source, &Declarations) -> T) -> T {
     let source = Source::new(code.as_bytes());
@@ -26,6 +26,49 @@ fn list(code: &str) -> Vec<String> {
         };
         found.list.iter().map(describe).collect()
     })
+}
+
+#[test]
+fn attributes_of_one_name() {
+    let weak = |code: &str| -> Vec<bool> {
+        let file = CFile::read(&Source::new(code.as_bytes()));
+        let list = file.declarations.list.iter();
+        list.map(|declaration| declaration.is_weak).collect()
+    };
+    let code = "void a(void) __attribute__((weak)), b(void);";
+    assert_eq!(weak(code), [true, false]);
+    let code = "int a = 1, b __attribute__((weak)) = 2, c;";
+    assert_eq!(weak(code), [false, true, false]);
+    let code = "__attribute__((weak)) int a, b;";
+    assert_eq!(weak(code), [true, true]);
+    assert_eq!(weak("[[gnu::weak]] void a(void) { }"), [true]);
+}
+
+#[test]
+fn weak_and_alias() {
+    let attributes = |code: &str| {
+        read(code, |_, found| {
+            let declaration = &found.list[0];
+            (declaration.is_weak, declaration.alias.clone())
+        })
+    };
+    let alias = |name: &str| Some(name.into());
+    assert_eq!(attributes("void a(void) { }"), (false, None));
+    assert_eq!(
+        attributes("void __attribute__((weak)) a(void) { }"),
+        (true, None)
+    );
+    assert_eq!(
+        attributes("void a(void) __attribute__((__weak__, __alias__(\"b\")));"),
+        (true, alias("b"))
+    );
+    assert_eq!(
+        attributes("extern int a __attribute__((alias(\"b\" \"_c\"), used));"),
+        (false, alias("b_c"))
+    );
+    // For some compilers, `__weak` is a word of the language.
+    assert_eq!(attributes("__weak void a(void) { }"), (true, None));
+    assert_eq!(attributes("void weak(int alias);"), (false, None));
 }
 
 fn problems(code: &str) -> Vec<ProblemKind> {

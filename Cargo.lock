@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "c-linker"
+version = "0.0.0"
+dependencies = [
+ "c-parser",
+]
+
+[[package]]
+name = "c-linker-compare"
+version = "0.0.0"
+dependencies = [
+ "c-linker",
+ "c-parser",
+]
+
+[[package]]
 name = "c-parser"
 version = "0.0.0"
 

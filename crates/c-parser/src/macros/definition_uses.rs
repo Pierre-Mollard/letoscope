@@ -5,7 +5,7 @@ use crate::directive::{DirectiveKind, Directives, Macro};
 use crate::file::read_code;
 use crate::source::Source;
 use crate::token::Token;
-use crate::uses::Use;
+use crate::uses::{Use, UseKind};
 
 pub(crate) fn read(source: &Source, tokens: &[Token], directives: &Directives) -> Vec<Use> {
     let code = Code { source, tokens };
@@ -68,7 +68,9 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
         let next = code.significant(index + 1..written.body.end).next();
         let previous = code.significant(written.body.start..index).next_back();
         let is_part = [previous, next].into_iter().flatten().any(is_paste);
-        if is_part || is_parameter(&code.tokens[index]) {
+        // In `#define FAST inline`, the end of the line makes it look like a name.
+        let is_keyword = used.kind == UseKind::Value && code.mark(index).is_keyword();
+        if is_part || is_keyword || is_parameter(&code.tokens[index]) {
             continue;
         }
         found.push(Use {

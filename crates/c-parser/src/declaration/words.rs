@@ -5,9 +5,11 @@
 
 use crate::code::Code;
 
+pub(crate) const WEAK: &[&str] = &["weak", "__weak__"];
+pub(crate) const ALIAS: &[&str] = &["alias", "__alias__"];
+
 /// The attributes whose arguments are values of the code, without their underscores.
 pub(crate) const ATTRIBUTES_WITH_VALUES: &[&str] = &[
-    "alias",
     "align",
     "aligned",
     "assume_aligned",

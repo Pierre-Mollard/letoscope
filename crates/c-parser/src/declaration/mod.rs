@@ -43,6 +43,12 @@ pub struct Declaration {
     /// False when it only announces something defined elsewhere.
     pub defined: bool,
     pub is_static: bool,
+    /// `__attribute__((weak))`: another definition with the same name takes its place, if there is
+    /// one in the program.
+    pub is_weak: bool,
+    /// `__attribute__((alias("name")))`: this is only another name for `name`, which is defined in
+    /// the same file.
+    pub alias: Option<Box<str>>,
     /// When the code is compiled. The same name can be there several times, when the `#if` around
     /// or inside it give different declarations.
     pub condition: Condition,

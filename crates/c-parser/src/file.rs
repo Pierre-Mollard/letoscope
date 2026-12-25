@@ -3,6 +3,7 @@ use crate::declaration::Declarations;
 use crate::declaration::flow::Flow;
 use crate::directive::Directives;
 use crate::file_info::FileInfo;
+use crate::headers::Includes;
 use crate::macros::{self, Macros};
 use crate::source::Source;
 use crate::token::Token;
@@ -26,6 +27,7 @@ pub(crate) fn read_code(
 pub struct CFile {
     pub tokens: Vec<Token>,
     pub directives: Directives,
+    pub includes: Includes,
     pub declarations: Declarations,
     pub uses: Uses,
     pub info: FileInfo,
@@ -50,12 +52,14 @@ impl CFile {
             declarations,
             uses,
         };
-        let (declarations, mut uses) = macros::read(first, path, macros);
+        let includes = Includes::read(path, source, &directives);
+        let (declarations, mut uses) = macros::read(first, &includes, macros);
         uses.in_macros = macros::definition_uses(source, &tokens, &directives);
         let info = FileInfo::read(source, &tokens, &directives, &declarations);
         Self {
             tokens,
             directives,
+            includes,
             declarations,
             uses,
             info,

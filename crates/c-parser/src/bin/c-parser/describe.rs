@@ -4,12 +4,12 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use c_parser::{
-    BrokenGuard, BrokenGuardReason, CFile, Condition, Declaration, DeclarationKind, Directive,
-    DirectiveKind, Directives, Include, LineCounts, Problem, Source, Token, TokenKind, Use,
-    UseKind,
+    BrokenGuard, BrokenGuardReason, CFile, Candidates, Condition, Declaration, DeclarationKind,
+    Directive, DirectiveKind, Directives, Headers, Include, LineCounts, Problem, Source, Token,
+    TokenKind, Use, UseKind,
 };
 
-pub fn tokens(source: &Source, file: &CFile) -> String {
+pub fn tokens(source: &Source, file: &CFile, _: &Headers) -> String {
     let mut out = String::new();
     for token in &file.tokens {
         if !matches!(token.kind, TokenKind::Space | TokenKind::Newline) {
@@ -37,7 +37,7 @@ fn text(source: &Source, token: &Token) -> String {
     String::from_utf8_lossy(&source.text(token)).into_owned()
 }
 
-pub fn declarations(source: &Source, file: &CFile) -> String {
+pub fn declarations(source: &Source, file: &CFile, _: &Headers) -> String {
     let mut out = String::new();
     for declaration in &file.declarations.list {
         let line = source.position(declaration.offset()).line;
@@ -50,6 +50,12 @@ pub fn declarations(source: &Source, file: &CFile) -> String {
             let first = source.position(body.start).line;
             let last = source.position(body.end - 1).line;
             let _ = write!(out, "   (lines {first}-{last})");
+        }
+        if declaration.is_weak {
+            out += "   weak";
+        }
+        if let Some(name) = &declaration.alias {
+            let _ = write!(out, "   another name for {name}");
         }
         if declaration.condition != Condition::Always {
             let _ = write!(out, "   when {}", declaration.condition);
@@ -82,7 +88,7 @@ pub fn kind(declaration: &Declaration) -> &'static str {
 
 /// What each function, type and variable uses. Only the outermost declarations are printed: what
 /// is inside them is in their list.
-pub fn uses(source: &Source, file: &CFile) -> String {
+pub fn uses(source: &Source, file: &CFile, _: &Headers) -> String {
     let mut out = String::new();
     let mut end = 0;
     for declaration in &file.declarations.list {
@@ -191,7 +197,7 @@ fn declaration_text(source: &Source, tokens: &[Token], declaration: &Declaration
     out
 }
 
-pub fn info(_: &Source, file: &CFile) -> String {
+pub fn info(_: &Source, file: &CFile, _: &Headers) -> String {
     let info = &file.info;
     let yes_no = |value| if value { "yes" } else { "no" };
     let mut out = String::new();
@@ -254,8 +260,9 @@ pub fn percentage(lines: usize, skipped: usize) -> String {
 
 /// One line per directive, moved to the right inside each `#if`. A condition is written in full,
 /// with the lines it applies to.
-pub fn directives(source: &Source, file: &CFile) -> String {
+pub fn directives(source: &Source, file: &CFile, headers: &Headers) -> String {
     let directives = &file.directives;
+    let mut possible = headers.possible(&file.includes).into_iter();
     let mut out = String::new();
     for directive in &directives.list {
         let mut depth = 0;
@@ -265,11 +272,36 @@ pub fn directives(source: &Source, file: &CFile) -> String {
             around = directives.branch(id).parent;
         }
         let line = source.position(directive.start).line;
-        let what = self::directive(source, file, directive);
+        let mut what = self::directive(source, file, directive);
+        if matches!(
+            directive.kind,
+            DirectiveKind::Include(Include::System(_) | Include::Local(_))
+        ) && !headers.is_empty()
+        {
+            what += &self::possible(headers, &possible.next().unwrap_or_default());
+        }
         let _ = writeln!(out, "{line:<7}{}{what}", "  ".repeat(depth));
     }
     add_problems(&mut out, source, &file.directives.problems);
     out
+}
+
+/// The headers that an `#include` can be.
+fn possible(headers: &Headers, possible: &Candidates) -> String {
+    const SHOWN: usize = 3;
+    let doubt = if possible.can_be_missing {
+        ", or one that is not in the project"
+    } else {
+        ""
+    };
+    let possible = &possible.headers;
+    let paths = possible.iter().take(SHOWN).map(|&id| headers.path(id));
+    let paths = paths.collect::<Vec<_>>().join(" or ");
+    match possible.len() {
+        0 => "   not in the project".into(),
+        1..=SHOWN => format!("   {paths}{doubt}"),
+        count => format!("   {paths} or {} others{doubt}", count - SHOWN),
+    }
 }
 
 fn directive(source: &Source, file: &CFile, directive: &Directive) -> String {
