@@ -1,0 +1,784 @@
+//! The conditions under which something is there, for all the configurations at once.
+//!
+//! A configuration gives a value to each unknown: an option of the project such as `BUILD_TLS`,
+//! what `$(shell uname -s)` prints, or what `./configure` writes in place of `@CC@`.
+//!
+//! A condition is a decision tree: it looks at one unknown, and each of its values leads to another
+//! tree, the last case being "any other value". The same tree is only stored once, and the unknowns
+//! are always looked at in the same order, so two equal conditions have the same number.
+
+use std::fmt;
+
+use crate::hash::HashMap;
+
+/// Only the start of a long command is shown.
+const MOST_SHOWN: usize = 80;
+
+/// The number of a condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct When(u32);
+
+impl When {
+    pub const NEVER: Self = Self(0);
+    pub const ALWAYS: Self = Self(1);
+}
+
+/// The number of an unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct UnknownId(pub u32);
+
+/// The number of a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ValueId(u32);
+
+/// An option that nobody gives. `$(A)` is then empty, but `A ?= b` can tell the difference.
+const UNSET: ValueId = ValueId(0);
+const EMPTY: ValueId = ValueId(1);
+/// For a test.
+const TRUE: ValueId = ValueId(2);
+
+/// Something whose value is not in the project.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unknown {
+    /// An option of the project, such as `BUILD_TLS`: the user can choose its value.
+    Option(Box<str>),
+    /// What a command prints: `uname -s`.
+    Shell(Box<str>),
+    /// What `./configure` writes: `CC` for `@CC@`.
+    Configure(Box<str>),
+    /// Something that is true or false.
+    Test(Box<Test>),
+    /// Any other text, such as the result of a function on an unknown.
+    Text(Box<str>),
+}
+
+/// A question about something that is not known.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Test {
+    /// The first text contains the second one.
+    Contains(Partial, Partial),
+    /// The first text has the form of the second one, where `%` is any text.
+    Like(Partial, Partial),
+    Same(Partial, Partial),
+    /// A line that is not understood.
+    Other(Box<str>),
+}
+
+/// A text that is only known in part: `lib$(NAME).a`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Partial(pub Vec<PartialPart>);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PartialPart {
+    Known(Box<str>),
+    Unknown(Unknown),
+}
+
+/// Gives the text of an unknown in one configuration.
+pub trait Configuration {
+    /// `None` when nobody gives this option.
+    fn option(&self, name: &str) -> Option<String>;
+    /// What a command prints.
+    fn shell(&self, command: &str) -> String;
+    /// What `./configure` writes for `@NAME@`.
+    fn configure(&self, name: &str) -> String;
+    /// The variables of the command line, `make NAME=value`: they replace those of the Makefiles.
+    fn command_line(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+impl fmt::Display for Unknown {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Option(name) => write!(f, "$({name})"),
+            Self::Shell(command) => write!(f, "$(shell {command})"),
+            Self::Configure(name) => write!(f, "@{name}@"),
+            Self::Test(test) => write!(f, "{test}"),
+            Self::Text(text) => f.write_str(text),
+        }
+    }
+}
+
+impl Unknown {
+    /// The same in a condition: `BUILD_TLS = yes`.
+    fn name(&self) -> String {
+        match self {
+            Self::Option(name) => name.to_string(),
+            Self::Shell(command) => match command.char_indices().nth(MOST_SHOWN) {
+                Some((end, _)) => format!("`{}...`", &command[..end]),
+                None => format!("`{command}`"),
+            },
+            other => other.to_string(),
+        }
+    }
+
+    /// Its text in one configuration. An option that nobody gives has no text. An error when even a
+    /// configuration doesn't say it.
+    fn value(&self, configuration: &dyn Configuration) -> Result<Option<String>, Unclear> {
+        Ok(match self {
+            Self::Option(name) => configuration.option(name),
+            Self::Shell(command) => Some(configuration.shell(command)),
+            Self::Configure(name) => Some(configuration.configure(name)),
+            Self::Test(test) => {
+                let is_true = match &**test {
+                    Test::Contains(text, part) => text
+                        .value(configuration)?
+                        .contains(&part.value(configuration)?),
+                    Test::Like(text, form) => {
+                        let (text, form) = (text.value(configuration)?, form.value(configuration)?);
+                        let (start, end) = form.split_once('%').unwrap_or((&form, ""));
+                        let rest = text.strip_prefix(start);
+                        rest.is_some_and(|rest| rest.ends_with(end))
+                    }
+                    Test::Same(one, other) => {
+                        one.value(configuration)?.trim() == other.value(configuration)?.trim()
+                    }
+                    Test::Other(_) => return Err(Unclear),
+                };
+                is_true.then(String::new)
+            }
+            Self::Text(_) => return Err(Unclear),
+        })
+    }
+}
+
+/// Even a configuration doesn't say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unclear;
+
+impl Partial {
+    fn value(&self, configuration: &dyn Configuration) -> Result<String, Unclear> {
+        let mut found = String::new();
+        for part in &self.0 {
+            match part {
+                PartialPart::Known(text) => found += text,
+                PartialPart::Unknown(one) => {
+                    found += &one.value(configuration)?.unwrap_or_default();
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl fmt::Display for Partial {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for part in &self.0 {
+            match part {
+                PartialPart::Known(text) => f.write_str(text)?,
+                PartialPart::Unknown(one) => write!(f, "{one}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Test {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // `CC contains gcc`
+        let name = |text: &Partial| match &text.0[..] {
+            [PartialPart::Unknown(one)] => one.name(),
+            _ => text.to_string(),
+        };
+        match self {
+            Self::Contains(text, part) => write!(f, "{} contains {part}", name(text)),
+            Self::Like(text, form) => write!(f, "{} is like {form}", name(text)),
+            Self::Same(one, other) => write!(f, "{} = {}", name(one), name(other)),
+            Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+/// When something is there. This is the readable form of a condition.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Condition {
+    Always,
+    Never,
+    /// The unknown has this value. An empty value is also the one of an option that nobody gives.
+    Is(Unknown, Box<str>),
+    /// Somebody gives a value to this option, even an empty one.
+    IsSet(Unknown),
+    /// For [`Unknown::Test`].
+    True(Unknown),
+    Not(Box<Condition>),
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Node {
+    unknown: UnknownId,
+    /// In order, without those that are like `other`.
+    cases: Box<[(ValueId, When)]>,
+    other: When,
+}
+
+/// All the conditions.
+pub(crate) struct Conditions<'c> {
+    /// When only one configuration is read, nothing is unknown.
+    configuration: Option<&'c dyn Configuration>,
+    nodes: Vec<Node>,
+    numbers: HashMap<Node, When>,
+    unknowns: Vec<Unknown>,
+    unknown_ids: HashMap<Unknown, UnknownId>,
+    values: Vec<Box<str>>,
+    value_ids: HashMap<Box<str>, ValueId>,
+    both: HashMap<(When, When), When>,
+    opposites: HashMap<When, When>,
+    simplified: HashMap<(When, When), When>,
+}
+
+impl<'c> Conditions<'c> {
+    pub fn new(configuration: Option<&'c dyn Configuration>) -> Self {
+        // The first two are never read: they are the end of the trees.
+        let end = |other| Node {
+            unknown: UnknownId(u32::MAX),
+            cases: Box::default(),
+            other,
+        };
+        let mut conditions = Self {
+            configuration,
+            nodes: vec![end(When::NEVER), end(When::ALWAYS)],
+            numbers: HashMap::default(),
+            unknowns: Vec::new(),
+            unknown_ids: HashMap::default(),
+            // Neither can be the text of a value: it never has a zero byte.
+            values: vec!["\0unset".into()],
+            value_ids: HashMap::default(),
+            both: HashMap::default(),
+            opposites: HashMap::default(),
+            simplified: HashMap::default(),
+        };
+        assert_eq!(conditions.value(""), EMPTY);
+        assert_eq!(conditions.value("\0true"), TRUE);
+        conditions
+    }
+
+    pub fn unknown(&mut self, unknown: Unknown) -> UnknownId {
+        if let Some(&known) = self.unknown_ids.get(&unknown) {
+            return known;
+        }
+        let id = UnknownId(self.unknowns.len() as u32);
+        self.unknowns.push(unknown.clone());
+        self.unknown_ids.insert(unknown, id);
+        id
+    }
+
+    pub fn get(&self, id: UnknownId) -> &Unknown {
+        &self.unknowns[id.0 as usize]
+    }
+
+    fn value(&mut self, text: &str) -> ValueId {
+        if let Some(&known) = self.value_ids.get(text) {
+            return known;
+        }
+        let id = ValueId(self.values.len() as u32);
+        self.values.push(text.into());
+        self.value_ids.insert(text.into(), id);
+        id
+    }
+
+    pub fn configuration(&self) -> Option<&'c dyn Configuration> {
+        self.configuration
+    }
+
+    /// The value of an unknown, when only one configuration is read.
+    pub fn fixed(&self, id: UnknownId) -> Option<String> {
+        let value = self.get(id).value(self.configuration?).ok()?;
+        Some(value.unwrap_or_default())
+    }
+
+    /// Whether the text of an unknown is exactly this one.
+    pub fn is(&mut self, unknown: UnknownId, text: &str) -> When {
+        if text.is_empty() {
+            return self.is_empty(unknown);
+        }
+        let value = self.value(text);
+        self.node(unknown, vec![(value, When::ALWAYS)], When::NEVER)
+    }
+
+    pub fn is_empty(&mut self, unknown: UnknownId) -> When {
+        let cases = vec![(UNSET, When::ALWAYS), (EMPTY, When::ALWAYS)];
+        self.node(unknown, cases, When::NEVER)
+    }
+
+    /// Whether somebody gives this option.
+    pub fn is_set(&mut self, option: UnknownId) -> When {
+        if let Some(configuration) = self.configuration
+            && let Ok(value) = self.get(option).value(configuration)
+        {
+            return if value.is_some() {
+                When::ALWAYS
+            } else {
+                When::NEVER
+            };
+        }
+        self.node(option, vec![(UNSET, When::NEVER)], When::ALWAYS)
+    }
+
+    pub fn test(&mut self, test: Test) -> When {
+        let id = self.unknown(Unknown::Test(test.into()));
+        self.node(id, vec![(TRUE, When::ALWAYS)], When::NEVER)
+    }
+
+    fn node(&mut self, unknown: UnknownId, mut cases: Vec<(ValueId, When)>, other: When) -> When {
+        cases.retain(|(_, then)| *then != other);
+        if cases.is_empty() {
+            return other;
+        }
+        cases.sort_by_key(|(value, _)| *value);
+        let node = Node {
+            unknown,
+            cases: cases.into(),
+            other,
+        };
+        if let Some(&known) = self.numbers.get(&node) {
+            return known;
+        }
+        let number = When(self.nodes.len() as u32);
+        self.nodes.push(node.clone());
+        self.numbers.insert(node, number);
+        number
+    }
+
+    fn at(&self, when: When) -> &Node {
+        &self.nodes[when.0 as usize]
+    }
+
+    /// What is left of a condition when an unknown has a value, or another one than those of the
+    /// cases. The unknown must not be after the first one of the condition.
+    fn then(&self, when: When, unknown: UnknownId, value: Option<ValueId>) -> When {
+        let node = self.at(when);
+        if node.unknown != unknown {
+            return when;
+        }
+        let Some(value) = value else {
+            return node.other;
+        };
+        let found = node.cases.binary_search_by_key(&value, |(value, _)| *value);
+        found.map_or(node.other, |at| node.cases[at].1)
+    }
+
+    /// The first unknown that one of two conditions looks at, and its values.
+    fn first(&self, one: When, other: When) -> (UnknownId, Vec<ValueId>) {
+        let (one, other) = (self.at(one), self.at(other));
+        let unknown = one.unknown.min(other.unknown);
+        let nodes = [one, other].into_iter();
+        let cases = nodes.filter(|node| node.unknown == unknown);
+        let values = cases.flat_map(|node| node.cases.iter().map(|(value, _)| *value));
+        let mut values: Vec<_> = values.collect();
+        values.sort();
+        values.dedup();
+        (unknown, values)
+    }
+
+    pub fn and(&mut self, one: When, other: When) -> When {
+        match (one, other) {
+            (When::NEVER, _) | (_, When::NEVER) => return When::NEVER,
+            (When::ALWAYS, when) | (when, When::ALWAYS) => return when,
+            _ if one == other => return one,
+            _ => {}
+        }
+        let key = (one.min(other), one.max(other));
+        if let Some(&known) = self.both.get(&key) {
+            return known;
+        }
+        let (unknown, values) = self.first(one, other);
+        let mut then = |value| {
+            let one = self.then(one, unknown, value);
+            let other = self.then(other, unknown, value);
+            self.and(one, other)
+        };
+        let cases = values.into_iter().map(|value| (value, then(Some(value))));
+        let cases = cases.collect();
+        let other = then(None);
+        let found = self.node(unknown, cases, other);
+        self.both.insert(key, found);
+        found
+    }
+
+    pub fn not(&mut self, when: When) -> When {
+        match when {
+            When::NEVER => return When::ALWAYS,
+            When::ALWAYS => return When::NEVER,
+            _ => {}
+        }
+        if let Some(&known) = self.opposites.get(&when) {
+            return known;
+        }
+        let node = self.at(when).clone();
+        let cases = node.cases.iter();
+        let cases = cases.map(|&(value, then)| (value, self.not(then)));
+        let cases = cases.collect();
+        let other = self.not(node.other);
+        let found = self.node(node.unknown, cases, other);
+        self.opposites.insert(when, found);
+        self.opposites.insert(found, when);
+        found
+    }
+
+    pub fn or(&mut self, one: When, other: When) -> When {
+        match (one, other) {
+            (When::ALWAYS, _) | (_, When::ALWAYS) => return When::ALWAYS,
+            (When::NEVER, when) | (when, When::NEVER) => return when,
+            _ if one == other => return one,
+            _ => {}
+        }
+        let (one, other) = (self.not(one), self.not(other));
+        let neither = self.and(one, other);
+        self.not(neither)
+    }
+
+    /// `one`, but not `other`.
+    pub fn without(&mut self, one: When, other: When) -> When {
+        let other = self.not(other);
+        self.and(one, other)
+    }
+
+    /// The simplest condition that is the same as `when` in the configurations of `known`: what it
+    /// says of the others doesn't matter.
+    pub fn simplify(&mut self, when: When, known: When) -> When {
+        if matches!(when, When::ALWAYS | When::NEVER) || matches!(known, When::ALWAYS | When::NEVER)
+        {
+            return when;
+        }
+        if self.without(known, when) == When::NEVER {
+            return When::ALWAYS;
+        }
+        if self.and(when, known) == When::NEVER {
+            return When::NEVER;
+        }
+        if let Some(&found) = self.simplified.get(&(when, known)) {
+            return found;
+        }
+        let node = self.at(when).clone();
+        let around = self.at(known).clone();
+        let found = if around.unknown < node.unknown {
+            // The condition says nothing of this unknown: any of its values will do.
+            let cases = around.cases.iter().map(|(_, then)| *then);
+            let any = cases.fold(around.other, |any, then| self.or(any, then));
+            self.simplify(when, any)
+        } else {
+            let (unknown, values) = self.first(when, known);
+            // What is known and what is wanted for each value, the others at the end.
+            let values = values.into_iter().map(Some).chain([None]);
+            let parts = values.map(|value| {
+                let known = self.then(known, unknown, value);
+                (value, known, self.then(when, unknown, value))
+            });
+            // The cases that never happen say nothing.
+            let parts: Vec<_> = parts
+                .filter(|(_, known, _)| *known != When::NEVER)
+                .collect();
+            let simple = |all: &mut Self| -> Vec<_> {
+                let simple = parts
+                    .iter()
+                    .map(|&(_, known, when)| all.simplify(when, known));
+                simple.collect()
+            };
+            let simple = simple(self);
+            // Maybe one of them is also right for the others: the unknown then doesn't matter.
+            let is_right = |all: &mut Self, found: When, known: When, when: When| {
+                all.and(found, known) == all.and(when, known)
+            };
+            let mut same = simple.iter().chain(parts.iter().map(|(_, _, when)| when));
+            let same = same.find(|found| {
+                let mut parts = parts.iter();
+                parts.all(|&(_, known, when)| is_right(self, **found, known, when))
+            });
+            if let Some(&same) = same {
+                same
+            } else {
+                let other = simple[simple.len() - 1];
+                let mut cases = Vec::with_capacity(parts.len());
+                for (&(value, known, when), simple) in parts.iter().zip(simple) {
+                    if let Some(value) = value
+                        && !is_right(self, other, known, when)
+                    {
+                        cases.push((value, simple));
+                    }
+                }
+                self.node(unknown, cases, other)
+            }
+        };
+        self.simplified.insert((when, known), found);
+        found
+    }
+
+    /// The readable form of a condition.
+    pub fn describe(&self, when: When) -> Condition {
+        match when {
+            When::ALWAYS => return Condition::Always,
+            When::NEVER => return Condition::Never,
+            _ => {}
+        }
+        let node = self.at(when);
+        // `A = 1 or A = 2` lead to the same.
+        let mut thens: Vec<When> = Vec::new();
+        for (_, then) in &node.cases {
+            if !thens.contains(then) {
+                thens.push(*then);
+            }
+        }
+        let has_value = |then: When| {
+            let same = node.cases.iter().filter(|(_, other)| *other == then);
+            self.describe_values(node.unknown, same.map(|(value, _)| *value).collect())
+        };
+        let all = node.cases.iter().map(|(value, _)| *value).collect();
+        let is_other = self.describe_values(node.unknown, all).negated();
+        // `A = 1 or (A != 1 and A != 2 and b)`: `A != 1` says nothing.
+        let left = node.cases.iter().filter(|(_, then)| *then != When::ALWAYS);
+        let left = left.map(|(value, _)| *value).collect();
+        let is_left = self.describe_values(node.unknown, left).negated();
+        let other = self.describe(node.other);
+        // `A = 1 or b` says the same as `A = 1 or (A != 1 and b)`.
+        let is_simple = |then: &When| matches!(*then, When::ALWAYS | When::NEVER);
+        if let [then] = thens[..]
+            && (is_simple(&then) || is_simple(&node.other))
+        {
+            return match (then, node.other) {
+                (When::ALWAYS, _) => Condition::any(vec![has_value(then), other]),
+                (When::NEVER, _) => Condition::all(vec![is_other, other]),
+                (_, When::ALWAYS) => Condition::any(vec![is_other, self.describe(then)]),
+                _ => Condition::all(vec![has_value(then), self.describe(then)]),
+            };
+        }
+        let cases = thens.into_iter();
+        let cases = cases.map(|then| Condition::all(vec![has_value(then), self.describe(then)]));
+        let mut parts: Vec<_> = cases.collect();
+        parts.push(Condition::all(vec![is_left, other]));
+        Condition::any(parts)
+    }
+
+    fn describe_values(&self, unknown: UnknownId, mut values: Vec<ValueId>) -> Condition {
+        let name = self.get(unknown);
+        if matches!(name, Unknown::Test(_)) {
+            return Condition::True(name.clone());
+        }
+        let mut parts = Vec::new();
+        if !(values.contains(&UNSET) && values.contains(&EMPTY)) && values.contains(&UNSET) {
+            parts.push(Condition::IsSet(name.clone()).negated());
+        }
+        values.retain(|value| *value != UNSET);
+        let texts = values.iter().map(|value| &self.values[value.0 as usize]);
+        parts.extend(texts.map(|text| Condition::Is(name.clone(), text.clone())));
+        Condition::any(parts)
+    }
+}
+
+impl Condition {
+    /// Whether it is true in one configuration.
+    pub fn holds(&self, configuration: &dyn Configuration) -> Result<bool, Unclear> {
+        Ok(match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Is(unknown, wanted) => {
+                *unknown.value(configuration)?.unwrap_or_default() == **wanted
+            }
+            Self::IsSet(unknown) | Self::True(unknown) => unknown.value(configuration)?.is_some(),
+            Self::Not(inner) => !inner.holds(configuration)?,
+            Self::All(parts) => {
+                let mut all = Ok(true);
+                for part in parts {
+                    match part.holds(configuration) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(false),
+                        Err(unclear) => all = Err(unclear),
+                    }
+                }
+                return all;
+            }
+            Self::Any(parts) => {
+                let mut any = Ok(false);
+                for part in parts {
+                    match part.holds(configuration) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {}
+                        Err(unclear) => any = Err(unclear),
+                    }
+                }
+                return any;
+            }
+        })
+    }
+
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Always => Self::Never,
+            Self::Never => Self::Always,
+            Self::Not(inner) => *inner,
+            Self::All(parts) => Self::Any(parts.into_iter().map(Self::negated).collect()),
+            Self::Any(parts) => Self::All(parts.into_iter().map(Self::negated).collect()),
+            other => Self::Not(Box::new(other)),
+        }
+    }
+
+    pub fn all(parts: Vec<Self>) -> Self {
+        let mut all = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                Self::Always => {}
+                Self::Never => return Self::Never,
+                Self::All(inner) => all.extend(inner),
+                other => all.push(other),
+            }
+        }
+        match all.len() {
+            0 => Self::Always,
+            1 => all.remove(0),
+            _ => Self::All(all),
+        }
+    }
+
+    pub fn any(parts: Vec<Self>) -> Self {
+        let mut any = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                Self::Never => {}
+                Self::Always => return Self::Always,
+                Self::Any(inner) => any.extend(inner),
+                other => any.push(other),
+            }
+        }
+        match any.len() {
+            0 => Self::Never,
+            1 => any.remove(0),
+            _ => Self::Any(any),
+        }
+    }
+}
+
+impl fmt::Display for Condition {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let list = |f: &mut fmt::Formatter, parts: &[Self], between: &str| {
+            for (at, part) in parts.iter().enumerate() {
+                if at > 0 {
+                    f.write_str(between)?;
+                }
+                match part {
+                    Self::All(_) | Self::Any(_) => write!(f, "({part})")?,
+                    _ => write!(f, "{part}")?,
+                }
+            }
+            Ok(())
+        };
+        match self {
+            Self::Always => f.write_str("always"),
+            Self::Never => f.write_str("never"),
+            Self::Is(unknown, value) if value.is_empty() => {
+                write!(f, "{} is empty", unknown.name())
+            }
+            Self::Is(unknown, value) => write!(f, "{} = {value}", unknown.name()),
+            Self::IsSet(unknown) => write!(f, "{} is given", unknown.name()),
+            Self::True(test) => write!(f, "{test}"),
+            Self::Not(inner) => match &**inner {
+                Self::Is(unknown, value) if value.is_empty() => {
+                    write!(f, "{} is not empty", unknown.name())
+                }
+                Self::Is(unknown, value) => write!(f, "{} != {value}", unknown.name()),
+                Self::IsSet(unknown) => write!(f, "{} is not given", unknown.name()),
+                inner => write!(f, "not ({inner})"),
+            },
+            Self::All(parts) => list(f, parts, " and "),
+            Self::Any(parts) => list(f, parts, " or "),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All the options have the same value.
+    struct One(Option<String>);
+
+    impl Configuration for One {
+        fn option(&self, _: &str) -> Option<String> {
+            self.0.clone()
+        }
+
+        fn shell(&self, _: &str) -> String {
+            String::new()
+        }
+
+        fn configure(&self, _: &str) -> String {
+            String::new()
+        }
+    }
+
+    fn option(conditions: &mut Conditions, name: &str) -> UnknownId {
+        conditions.unknown(Unknown::Option(name.into()))
+    }
+
+    #[test]
+    fn equal_conditions_have_the_same_number() {
+        let mut all = Conditions::new(None);
+        let (a, b) = (option(&mut all, "A"), option(&mut all, "B"));
+        let (yes, no, one) = (all.is(a, "yes"), all.is(a, "no"), all.is(b, "1"));
+        assert_eq!(all.and(yes, no), When::NEVER);
+        let either = all.or(yes, no);
+        assert_eq!(all.without(either, no), yes);
+        let left = all.and(either, one);
+        let (first, second) = (all.and(yes, one), all.and(no, one));
+        assert_eq!(all.or(first, second), left);
+        let opposite = all.not(left);
+        assert_eq!(all.or(left, opposite), When::ALWAYS);
+        assert_eq!(all.not(opposite), left);
+    }
+
+    #[test]
+    fn an_option_that_nobody_gives_is_empty() {
+        let mut all = Conditions::new(None);
+        let a = option(&mut all, "A");
+        let (empty, set) = (all.is_empty(a), all.is_set(a));
+        let given_empty = all.and(empty, set);
+        assert_ne!(given_empty, When::NEVER);
+        let other = all.is(a, "x");
+        let holds = |when, value: Option<&str>| {
+            let value = One(value.map(str::to_owned));
+            all.describe(when).holds(&value).unwrap()
+        };
+        assert!(holds(empty, None) && !holds(set, None));
+        assert!(holds(empty, Some("")) && holds(set, Some("")) && holds(given_empty, Some("")));
+        assert!(holds(other, Some("x")) && !holds(other, Some("y")) && !holds(other, None));
+    }
+
+    #[test]
+    fn simplified_when_something_is_known() {
+        let mut all = Conditions::new(None);
+        let (a, b) = (option(&mut all, "A"), option(&mut all, "B"));
+        let (yes, one) = (all.is(a, "yes"), all.is(b, "1"));
+        let both = all.and(yes, one);
+        assert_eq!(all.simplify(both, yes), one);
+        assert_eq!(all.simplify(both, one), yes);
+        let not_yes = all.not(yes);
+        assert_eq!(all.simplify(both, not_yes), When::NEVER);
+        assert_eq!(all.simplify(yes, both), When::ALWAYS);
+    }
+
+    #[test]
+    fn readable() {
+        let mut all = Conditions::new(None);
+        let (a, b) = (option(&mut all, "A"), option(&mut all, "B"));
+        let (yes, no, one) = (all.is(a, "yes"), all.is(a, "no"), all.is(b, "1"));
+        let text = |all: &Conditions, when| all.describe(when).to_string();
+        let either = all.or(yes, no);
+        assert_eq!(text(&all, either), "A = yes or A = no");
+        let neither = all.not(either);
+        assert_eq!(text(&all, neither), "A != yes and A != no");
+        let left = all.or(yes, one);
+        assert_eq!(text(&all, left), "A = yes or B = 1");
+        let left = all.without(one, yes);
+        assert_eq!(text(&all, left), "A != yes and B = 1");
+        let empty = all.is_empty(a);
+        assert_eq!(text(&all, empty), "A is empty");
+        let set = all.is_set(a);
+        assert_eq!(text(&all, set), "A is given");
+        let text = Partial(vec![PartialPart::Unknown(Unknown::Option("CC".into()))]);
+        let test = Test::Contains(text, Partial(vec![PartialPart::Known("gcc".into())]));
+        let test = all.test(test);
+        let not = all.not(test);
+        assert_eq!(all.describe(not).to_string(), "not (CC contains gcc)");
+    }
+}

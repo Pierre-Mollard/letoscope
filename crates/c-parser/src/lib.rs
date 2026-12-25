@@ -14,6 +14,7 @@ mod macros;
 mod mark;
 mod names;
 mod problem;
+mod search_path;
 mod source;
 mod system;
 mod template;
@@ -31,6 +32,7 @@ pub use headers::{
 };
 pub use macros::Macros;
 pub use problem::{Problem, ProblemKind};
+pub use search_path::{SearchFolder, SearchPath};
 pub use source::{Position, Source};
 pub use template::{is_header, is_template};
 pub use token::{Token, TokenKind};

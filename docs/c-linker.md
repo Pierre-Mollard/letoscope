@@ -23,8 +23,9 @@ reads what it found in all the files, and says that this `push` is the one of `q
 
 - It knows C, but no graph, no page, no editor and no build tool.
 - Input: the files with their paths. The caller reads them, the linker never reads the disk.
-- Later input: the programs of the project, as plain lists of files with their conditions. The
-  readers of Makefiles give them (see [spec.md](spec.md)), so the linker never sees a Makefile.
+- Input from the build files, when they can be read (see [spec.md](spec.md)): for each compiled
+  file, its include folders and its macros, as plain lists. The linker never sees a Makefile. Later:
+  the programs of the project, to choose between two functions with the same name.
 - No thread inside. The caller can read the files with several threads, then join the results.
 - It keeps the names, places and conditions, not the text: Linux has about 16 million uses and
   2.5 million declarations, which must fit in memory.
@@ -116,6 +117,24 @@ In this order, stopping at the first step that finds something:
 - When a header only includes another one in some builds, the files that include it can read this
   other one before, in the other builds: its definitions are given too.
 - (+) `#include NAME`, where a macro gives the name of the header, is a missing header.
+- **The build files** (LETO-34). Without them, nothing changes.
+  - When the include folders of a file are known, an `#include` is the first header with this name in
+    them, as for the compiler.
+  - (+) A header gets the folders of all the files that include it, since each one can give it other
+    headers. For the files that only another tool compiles, such as CMake, the closest header is still
+    taken, as well.
+  - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
+    compiles a file without its headers. `<a.h>` can also be the one of the system: jemalloc in Redis.
+  - (+) When a file gets `<stdint.h>` from the system, the names of the project's own `stdint.h` are
+    "outside the project" for this file.
+  - (+) A macro that the build gives, `-DUSE_JEMALLOC`, "depends on the build", and is never certain,
+    as those of `./configure`. The answer says "given by the build files". A `#define` that is always
+    there still wins.
+  - (+) A macro that a file gets in all the builds decides its `#ifdef`s. Not when another file
+    includes this one, or when something in the project changes the macro.
+  - (+) The options that the user can give, `CFLAGS=-Iextra`, are supposed to add no folder of the
+    project.
+  - Later: the headers of `-include`, and the macros that are only given in some builds.
 - (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
 - (+) In `(push)(1)`, the parentheses prevent a macro `push` from being used. The linker doesn't know
   it, and answers with the macro.
@@ -154,13 +173,16 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 
 | | Redis | ESP-IDF | Linux |
 | --- | --- | --- | --- |
-| Files | 855 | 12,330 | 65,558 |
-| Calls | 78 / 6 / 5 / 11 | 49 / 16 / 30 / 5 | 83 / 9 / 7 / 1 |
-| Types | 61 / 3 / 18 / 18 | 38 / 4 / 21 / 36 | 91 / 4 / 4 / 1 |
-| Macros | 49 / 37 / 9 / 5 | 78 / 14 / 5 / 3 | 56 / 34 / 5 / 4 |
-| Values | 64 / 2 / 4 / 30 | 78 / 4 / 13 / 5 | 92 / 1 / 3 / 4 |
-| Tests in `#if` | 10 / 10 / 35 / 45 | 12 / 22 / 24 / 42 | 13 / 3 / 14 / 70 |
+| Files | 854 | 12,330 | 65,558 |
+| Calls | 80 / 4 / 5 / 11 | 49 / 16 / 30 / 5 | 83 / 9 / 7 / 1 |
+| Types | 61 / 3 / 4 / 32 | 38 / 4 / 21 / 36 | 91 / 4 / 4 / 1 |
+| Macros | 49 / 38 / 9 / 5 | 78 / 14 / 5 / 3 | 56 / 34 / 5 / 4 |
+| Values | 65 / 2 / 3 / 31 | 78 / 4 / 13 / 5 | 92 / 1 / 3 / 4 |
+| Tests in `#if` | 10 / 13 / 34 / 44 | 12 / 20 / 26 / 42 | 13 / 3 / 14 / 70 |
 | `#include` | 59 / 0 / 0 / 41 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
+
+Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake and
+Linux uses Kbuild, which are not read yet.
 
 ## Questions it answers
 

@@ -1,0 +1,430 @@
+//! Reads Makefiles. What is only true for a tool built on Make, such as Kbuild, has no place here.
+
+mod commands;
+mod evaluator;
+mod functions;
+mod lines;
+mod products;
+mod rules;
+mod shell;
+mod template;
+mod variables;
+mod walk;
+
+use std::rc::Rc;
+
+pub(crate) use commands::Compile;
+use commands::{Done, SubMake};
+use evaluator::{Evaluator, Given};
+pub(crate) use products::Product;
+use products::{Step, Steps};
+use variables::Variable;
+use walk::Walk;
+
+use crate::conditions::{Condition, Conditions, Configuration, Unknown, UnknownId, When};
+use crate::files::Files;
+use crate::hash::{HashMap, HashSet};
+use crate::text::{Text, Word, are_same, has_unknown};
+use crate::{NotRead, Place};
+
+/// The names of a Makefile in a folder, the first one that Make reads first.
+const NAMES: [&str; 4] = ["GNUmakefile", "makefile", "Makefile", "Makefile.in"];
+
+/// Beyond this, the Makefiles start each other in too many different ways.
+const MAX_STARTS: usize = 4000;
+
+/// A Makefile, and how Make is started on it.
+#[derive(Debug, Default)]
+struct Start {
+    folder: Rc<str>,
+    file: Rc<str>,
+    /// Those of the command line.
+    variables: Vec<Given>,
+    /// Those that another Makefile exports.
+    environment: Vec<Given>,
+    /// The targets to make. `None` for all of them.
+    targets: Option<Vec<Word>>,
+    /// The Makefiles that start it, and when.
+    from: Vec<(usize, When)>,
+    compiled: Vec<Compile>,
+    steps: Vec<Step>,
+    /// The configurations that it refuses.
+    refused: Option<When>,
+}
+
+/// What the Makefiles of a project compile.
+#[derive(Default)]
+pub(crate) struct Found {
+    /// Each one has only one file.
+    pub compiled: Vec<Compile>,
+    pub products: Vec<Product>,
+    /// The configurations that each Makefile refuses.
+    pub refused: Vec<(Rc<str>, Condition)>,
+    pub not_read: Vec<NotRead>,
+}
+
+pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
+    let root = conditions.unknown(Unknown::Text("the folder of the project".into()));
+    let mut all = Makefiles {
+        conditions,
+        files,
+        root,
+        starts: Vec::new(),
+        not_read: Vec::new(),
+    };
+    all.find();
+    let mut next = 0;
+    while next < all.starts.len() {
+        all.read(next);
+        next += 1;
+    }
+    all.finish()
+}
+
+struct Makefiles<'p, 'c> {
+    conditions: &'p mut Conditions<'c>,
+    files: &'p Files<'p>,
+    root: UnknownId,
+    starts: Vec<Start>,
+    not_read: Vec<NotRead>,
+}
+
+impl Makefiles<'_, '_> {
+    /// Each Makefile is read from its own folder: the first one can start the others from a script.
+    fn find(&mut self) {
+        let mut known = HashSet::default();
+        for name in NAMES {
+            for path in self.files.paths() {
+                let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
+                if file == name && known.insert(folder) {
+                    self.starts.push(Start {
+                        folder: folder.into(),
+                        file: path.into(),
+                        ..Start::default()
+                    });
+                }
+            }
+        }
+        self.starts.sort_by(|one, other| one.file.cmp(&other.file));
+        self.leave_kbuild();
+        let given = self
+            .conditions
+            .configuration()
+            .map(Configuration::command_line);
+        for (name, value) in given.into_iter().flatten() {
+            for start in &mut self.starts {
+                start.variables.push(Given {
+                    name: name.as_str().into(),
+                    when: When::ALWAYS,
+                    value: Text::literal(value.as_str()),
+                });
+            }
+        }
+    }
+
+    /// Linux, U-Boot and others have their own tool, written with Make: Kbuild. It isn't read yet.
+    fn leave_kbuild(&mut self) {
+        let scripts = self.files.paths().filter_map(|path| {
+            let folder = path.strip_suffix("scripts/Makefile.build")?;
+            (folder.is_empty() || folder.ends_with('/')).then_some(folder)
+        });
+        for folder in scripts {
+            let count = self.starts.len();
+            self.starts.retain(|start| !start.file.starts_with(folder));
+            let count = count - self.starts.len();
+            self.not_read.push(NotRead {
+                place: Place {
+                    file: format!("{folder}scripts/Makefile.build").into(),
+                    line: 0,
+                },
+                reason: format!("{count} Makefiles of Kbuild, which is not read yet"),
+            });
+        }
+    }
+
+    fn read(&mut self, number: usize) {
+        let start = &self.starts[number];
+        let (folder, file) = (start.folder.clone(), start.file.clone());
+        let mut all = Evaluator::new(self.conditions, self.files, &folder, &file, self.root);
+        all.read(include_str!("usual.mk"), 1, When::ALWAYS);
+        all.rules.end_of_usual();
+        let current = Text::literal(all.absolute(&folder));
+        all.variables
+            .insert("CURDIR".into(), Variable::done(current));
+        for given in &start.environment {
+            all.give(given, false);
+        }
+        for given in &start.variables {
+            all.give(given, true);
+        }
+        all.read_file(&file, When::ALWAYS);
+        let targets = wanted(&mut all, start.targets.as_deref());
+        let mut exported = Vec::new();
+        let names: Vec<_> = all
+            .exported
+            .iter()
+            .map(|(name, when)| (name.clone(), *when))
+            .collect();
+        for (name, when) in names {
+            let value = all.value(&name, when);
+            let value = value.when(all.conditions, when);
+            exported.push(Given { name, when, value });
+        }
+        exported.sort_by(|one, other| one.name.cmp(&other.name));
+        let mut walk = Walk::new(&mut all);
+        for target in targets {
+            walk.target(&target.text, target.when, 0);
+        }
+        let ran = std::mem::take(&mut walk.found);
+        let mut done = Done::default();
+        for ran in ran {
+            commands::read(&mut all, ran, &mut done);
+        }
+        let refused = all.refused;
+        self.not_read.append(&mut all.not_read);
+        for found in &mut done.makes {
+            // The variables of the command line are also given to the Makefiles started from this one.
+            for given in &self.starts[number].variables {
+                if !found.variables.iter().any(|other| other.name == given.name) {
+                    found.variables.push(given.clone());
+                }
+            }
+        }
+        for found in done.makes {
+            self.start(number, found, &exported);
+        }
+        self.starts[number].compiled = done.compiled;
+        self.starts[number].steps = done.steps;
+        self.starts[number].refused = Some(refused);
+    }
+
+    /// Adds a Makefile that another one starts.
+    fn start(&mut self, from: usize, found: SubMake, environment: &[Given]) {
+        let folder = &*found.folder;
+        let inside = |name: &str| match folder {
+            "" => name.to_owned(),
+            _ => format!("{folder}/{name}"),
+        };
+        let usual = || {
+            NAMES
+                .iter()
+                .map(|name| inside(name))
+                .find(|path| self.files.has(path))
+        };
+        let file = found.file.clone().filter(|file| self.files.has(file));
+        let Some(file) = file.or_else(usual) else {
+            return;
+        };
+        let around = &self.starts[from];
+        // `$(MAKE) CFLAGS=-g` in its own folder: another way to start the same thing.
+        if *around.file == *file && *around.folder == *folder {
+            return;
+        }
+        let mut variables: Vec<Given> = Vec::new();
+        for given in found.variables {
+            match variables.iter_mut().find(|other| other.name == given.name) {
+                Some(known) => {
+                    known.when = self.conditions.or(known.when, given.when);
+                    known.value.append(given.value);
+                }
+                None => variables.push(given),
+            }
+        }
+        variables.sort_by(|one, other| one.name.cmp(&other.name));
+        let environment: Vec<_> = environment.to_vec();
+        let same = self.starts.iter().position(|start| {
+            *start.folder == *folder
+                && *start.file == *file
+                && start.targets.as_ref() == Some(&found.targets)
+                && start.variables == variables
+                && start.environment == environment
+        });
+        let number = same.unwrap_or_else(|| {
+            self.starts.push(Start {
+                folder: folder.into(),
+                file: file.as_str().into(),
+                variables,
+                environment,
+                targets: Some(found.targets),
+                ..Start::default()
+            });
+            self.starts.len() - 1
+        });
+        if self.starts.len() <= MAX_STARTS {
+            self.starts[number].from.push((from, found.when));
+        } else {
+            self.starts.truncate(MAX_STARTS);
+        }
+    }
+
+    /// Puts together what all of them compile.
+    fn finish(self) -> Found {
+        let conditions = self.conditions;
+        // When each one is started. They can start each other in a circle.
+        let mut whens: Vec<_> = self
+            .starts
+            .iter()
+            .map(|start| start.targets.is_none())
+            .collect();
+        let mut whens: Vec<_> = whens
+            .drain(..)
+            .map(|is_first| if is_first { When::ALWAYS } else { When::NEVER })
+            .collect();
+        let mut has_changed = true;
+        while has_changed {
+            has_changed = false;
+            for (number, start) in self.starts.iter().enumerate() {
+                for &(from, when) in &start.from {
+                    let when = conditions.and(whens[from], when);
+                    let when = conditions.or(whens[number], when);
+                    has_changed |= when != whens[number];
+                    whens[number] = when;
+                }
+            }
+        }
+        // When a Makefile compiles each file because another one starts it: this one gives the right
+        // options, and reading the Makefile alone says nothing more.
+        let mut known: HashMap<(Rc<str>, Rc<str>), When> = HashMap::default();
+        for (start, &around) in self.starts.iter().zip(&whens) {
+            if start.targets.is_none() {
+                continue;
+            }
+            for one in &start.compiled {
+                let when = conditions.and(one.when, around);
+                for file in &one.files {
+                    let when = conditions.and(when, file.when);
+                    let place = (start.file.clone(), file.text.clone());
+                    let known = known.entry(place).or_insert(When::NEVER);
+                    *known = conditions.or(*known, when);
+                }
+            }
+            for step in &start.steps {
+                let when = conditions.and(step.when, around);
+                for output in &step.outputs {
+                    let when = conditions.and(when, output.when);
+                    let place = (start.file.clone(), output.text.clone());
+                    let known = known.entry(place).or_insert(When::NEVER);
+                    *known = conditions.or(*known, when);
+                }
+            }
+        }
+        let mut compiled = Ways::default();
+        let mut steps = Steps::default();
+        let mut refused = Vec::new();
+        for (start, around) in self.starts.into_iter().zip(whens) {
+            let is_first = start.targets.is_none();
+            let not_valid = start.refused.unwrap_or(When::NEVER);
+            if is_first && not_valid != When::NEVER {
+                refused.push((start.file.clone(), conditions.describe(not_valid)));
+            }
+            let valid = conditions.not(not_valid);
+            if valid == When::NEVER {
+                continue;
+            }
+            for step in &start.steps {
+                let inputs = step.inputs.clone().into();
+                let when = conditions.and(step.when, around);
+                for output in &step.outputs {
+                    let mut when = conditions.and(when, output.when);
+                    let place = (start.file.clone(), output.text.clone());
+                    if is_first && let Some(&known) = known.get(&place) {
+                        when = conditions.without(when, known);
+                    }
+                    when = conditions.simplify(when, valid);
+                    if when != When::NEVER {
+                        steps.add(conditions, &output.text, when, step, &inputs);
+                    }
+                }
+            }
+            for one in start.compiled {
+                for file in &one.files {
+                    let mut one = one.for_file(conditions, file, around);
+                    if is_first
+                        && let Some(&known) = known.get(&(start.file.clone(), file.text.clone()))
+                    {
+                        one.when = conditions.without(one.when, known);
+                    }
+                    one.simplify(conditions, valid);
+                    if one.when != When::NEVER {
+                        compiled.add(conditions, one);
+                    }
+                }
+            }
+        }
+        let products = steps.products(conditions, self.files);
+        let mut not_read = self.not_read;
+        not_read.sort();
+        not_read.dedup();
+        Found {
+            compiled: compiled.list,
+            products,
+            refused,
+            not_read,
+        }
+    }
+}
+
+/// The ways to compile each file, without repeating one.
+#[derive(Default)]
+struct Ways {
+    list: Vec<Compile>,
+    of_file: HashMap<Rc<str>, Vec<usize>>,
+}
+
+impl Ways {
+    fn add(&mut self, conditions: &mut Conditions, one: Compile) {
+        let known = self.of_file.entry(one.files[0].text.clone()).or_default();
+        for &at in known.iter() {
+            if self.list[at].join(conditions, &one) {
+                return;
+            }
+        }
+        known.push(self.list.len());
+        self.list.push(one);
+    }
+}
+
+/// The targets to make: all of them, those that are asked, or the first one of the Makefile.
+fn wanted(all: &mut Evaluator, asked: Option<&[Word]>) -> Vec<Word> {
+    let Some(asked) = asked else {
+        return all.rules.targets().cloned().collect();
+    };
+    if asked.is_empty() {
+        let mut left = When::ALWAYS;
+        let mut found = Vec::new();
+        for target in all.rules.first.clone() {
+            let when = all.conditions.and(left, target.when);
+            left = all.conditions.without(left, target.when);
+            if when != When::NEVER {
+                found.push(Word::new(when, target.text));
+            }
+        }
+        return found;
+    }
+    let mut found = Vec::new();
+    for target in asked {
+        let is_known = all.rules.is_target(&target.text);
+        let is_like = |all: &mut Evaluator, other: &Word| {
+            // `lib/lib$(NAME).a` can be `lib/liba.a`.
+            has_unknown(&other.text)
+                && are_same(all.conditions, &other.text, &target.text) != When::NEVER
+        };
+        if is_known {
+            found.push(target.clone());
+            continue;
+        }
+        let others: Vec<_> = all.rules.targets().cloned().collect();
+        let others: Vec<_> = others
+            .into_iter()
+            .filter(|other| is_like(all, other))
+            .collect();
+        if others.is_empty() {
+            found.push(target.clone());
+        }
+        for other in others {
+            let when = all.conditions.and(other.when, target.when);
+            found.push(Word::new(when, other.text));
+        }
+    }
+    found
+}

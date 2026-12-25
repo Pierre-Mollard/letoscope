@@ -5,7 +5,7 @@
 mod clang;
 mod facts;
 #[allow(dead_code)]
-#[path = "../../c-linker/src/bin/c-linker/load.rs"]
+#[path = "../../c-linker-program/src/load.rs"]
 mod load;
 mod symbols;
 mod texts;

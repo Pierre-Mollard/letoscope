@@ -1,0 +1,397 @@
+//! Goes from the targets to what they need, and finds the commands of each one. In one build, only
+//! some of them run: here, all of them are read, each with its condition.
+
+use std::rc::Rc;
+
+use super::evaluator::{Evaluator, Scope};
+use super::rules::{Match, Recipe};
+use super::shell::{self, Commands};
+use super::variables::Variable;
+use crate::Place;
+use crate::conditions::When;
+use crate::hash::{HashMap, HashSet};
+use crate::text::{Text, Word};
+
+/// The rules with a pattern can need each other: `%.so: %.xo`, then `%.xo: %.c`.
+const MAX_CHAIN: usize = 4;
+
+/// Beyond this, the targets need each other in a circle.
+const MAX_DEPTH: usize = 400;
+
+pub(crate) struct Walk<'e, 'p, 'c> {
+    pub all: &'e mut Evaluator<'p, 'c>,
+    /// When each target is already done, for the variables that come with it.
+    done: HashMap<(Rc<str>, usize), When>,
+    only_files: HashMap<Rc<str>, bool>,
+    /// The variables that some targets have, and that those they need also have.
+    scopes: Vec<Rc<Scope>>,
+    scope_numbers: HashMap<(usize, Vec<(usize, When)>), usize>,
+    /// The commands of all the targets.
+    pub found: Vec<Ran>,
+    depth: usize,
+}
+
+/// The commands of a line.
+pub(crate) struct Ran {
+    pub target: Rc<str>,
+    pub place: Place,
+    pub when: When,
+    pub commands: Commands,
+}
+
+/// What a recipe can use: `$@`, `$<`...
+struct Automatic<'a> {
+    target: &'a Rc<str>,
+    stem: &'a str,
+    /// Those of the rule come first.
+    prerequisites: &'a [(Word, bool)],
+}
+
+impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
+    pub fn new(all: &'e mut Evaluator<'p, 'c>) -> Self {
+        all.is_recipe = true;
+        Self {
+            all,
+            done: HashMap::default(),
+            only_files: HashMap::default(),
+            scopes: vec![Rc::default()],
+            scope_numbers: HashMap::default(),
+            found: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Finds the commands that make a target, and all that it needs.
+    pub fn target(&mut self, target: &Rc<str>, when: When, scope: usize) {
+        if self.is_only_file(target) {
+            return;
+        }
+        let known = self.done.get(&(target.clone(), scope)).copied();
+        let known = known.unwrap_or(When::NEVER);
+        let when = self.all.conditions.without(when, known);
+        if when == When::NEVER || self.depth > MAX_DEPTH {
+            return;
+        }
+        let known = self.all.conditions.or(known, when);
+        self.done.insert((target.clone(), scope), known);
+        self.depth += 1;
+        let scope = self.scope(target, scope);
+        let explicit = self.all.rules.explicit(self.all.conditions, target);
+        let mut needed: Vec<(Word, bool)> = Vec::new();
+        for found in &explicit {
+            for (mut word, is_order_only) in self.all.rules.prerequisites(found) {
+                word.when = self.all.conditions.and(word.when, found.when);
+                if word.when != When::NEVER {
+                    needed.push((word, is_order_only));
+                }
+            }
+        }
+        // The last recipe is the good one. With `::`, all of them are.
+        let mut left = when;
+        for found in explicit.iter().rev() {
+            let has_recipe = self.has_recipe(found);
+            let here = self.all.conditions.and(left, has_recipe);
+            if here == When::NEVER {
+                continue;
+            }
+            left = self.all.conditions.without(left, has_recipe);
+            let mut prerequisites = self.all.rules.prerequisites(found);
+            prerequisites.extend(needed.iter().cloned());
+            self.run(found, here, target, &prerequisites, scope);
+        }
+        let phony = self.all.rules.phony(target);
+        left = self.all.conditions.without(left, phony);
+        for (found, prerequisites) in self.implicit(target, left, &mut Vec::new()) {
+            for (word, _) in &prerequisites {
+                self.need(word, found.when, scope);
+            }
+            let mut prerequisites = prerequisites;
+            prerequisites.extend(needed.iter().cloned());
+            self.run(&found, found.when, target, &prerequisites, scope);
+        }
+        for (word, _) in &needed {
+            self.need(word, when, scope);
+        }
+        self.depth -= 1;
+    }
+
+    /// Whether a target is a file of the project that no rule makes.
+    fn is_only_file(&mut self, target: &Rc<str>) -> bool {
+        if let Some(&known) = self.only_files.get(target) {
+            return known;
+        }
+        let path = self.all.path(target);
+        let is_file = path.is_some_and(|path| self.all.files.has(&path));
+        let is_only_file = is_file && !self.all.rules.is_target(target);
+        self.only_files.insert(target.clone(), is_only_file);
+        is_only_file
+    }
+
+    fn need(&mut self, word: &Word, when: When, scope: usize) {
+        let when = self.all.conditions.and(word.when, when);
+        if when != When::NEVER {
+            self.target(&word.text, when, scope);
+        }
+    }
+
+    fn has_recipe(&mut self, found: &Match) -> When {
+        let mut has_recipe = When::NEVER;
+        for line in &self.all.rules.all[found.rule].recipe {
+            has_recipe = self.all.conditions.or(has_recipe, line.when);
+        }
+        self.all.conditions.and(has_recipe, found.when)
+    }
+
+    /// The rules with a pattern that make a target, with what each one needs. `used` are those that
+    /// are already looked at.
+    fn implicit(
+        &mut self,
+        target: &str,
+        when: When,
+        used: &mut Vec<usize>,
+    ) -> Vec<(Match, Vec<(Word, bool)>)> {
+        let mut found = Vec::new();
+        let mut left = when;
+        if left == When::NEVER {
+            return found;
+        }
+        let candidates = self.all.rules.implicit(target);
+        // First those whose files are there, then those that another rule can make.
+        for can_chain in [false, true] {
+            if can_chain && used.len() >= MAX_CHAIN {
+                break;
+            }
+            for candidate in &candidates {
+                if left == When::NEVER || used.contains(&candidate.rule) {
+                    continue;
+                }
+                let rule = &self.all.rules.all[candidate.rule];
+                let is_usual = rule.is_usual;
+                if can_chain && is_usual {
+                    continue;
+                }
+                let has_recipe = self.has_recipe(candidate);
+                let mut here = self.all.conditions.and(left, has_recipe);
+                if is_usual {
+                    let without = self.all.rules.without_usual.0;
+                    here = self.all.conditions.without(here, without);
+                }
+                let prerequisites = self.all.rules.prerequisites(candidate);
+                for (word, is_order_only) in &prerequisites {
+                    if here == When::NEVER || *is_order_only {
+                        continue;
+                    }
+                    let mut there = self.exists(&word.text);
+                    if can_chain && there != When::ALWAYS {
+                        used.push(candidate.rule);
+                        for (chained, _) in self.implicit(&word.text, here, used) {
+                            there = self.all.conditions.or(there, chained.when);
+                        }
+                        used.pop();
+                    }
+                    // Without the word, nothing is needed.
+                    let missing = self.all.conditions.without(word.when, there);
+                    here = self.all.conditions.without(here, missing);
+                }
+                if here != When::NEVER {
+                    left = self.all.conditions.without(left, here);
+                    let mut candidate = candidate.clone();
+                    candidate.when = here;
+                    found.push((candidate, prerequisites));
+                }
+            }
+        }
+        found
+    }
+
+    /// When a file is there, or can be made.
+    fn exists(&mut self, name: &str) -> When {
+        if self
+            .all
+            .path(name)
+            .is_some_and(|path| self.all.files.has(&path))
+        {
+            return When::ALWAYS;
+        }
+        let mut when = self.all.rules.target_when(self.all.conditions, name);
+        for place in self.elsewhere(name) {
+            when = self.all.conditions.or(when, place.when);
+        }
+        when
+    }
+
+    /// Where `vpath` finds a file.
+    fn elsewhere(&mut self, name: &str) -> Vec<Word> {
+        let mut found = Vec::new();
+        let mut folders = self.all.rules.folders.clone();
+        let searched = self.all.value("VPATH", When::ALWAYS);
+        for word in self.all.words(&searched) {
+            for folder in word.text.split(':').filter(|name| !name.is_empty()) {
+                folders.push(("%".into(), Word::new(word.when, folder)));
+            }
+        }
+        for (pattern, folder) in folders {
+            if super::functions::stem(&pattern, name).is_none() {
+                continue;
+            }
+            let path = format!("{}/{name}", folder.text.trim_end_matches('/'));
+            if self
+                .all
+                .path(&path)
+                .is_some_and(|path| self.all.files.has(&path))
+            {
+                found.push(Word::new(folder.when, path));
+            }
+        }
+        found
+    }
+
+    /// The path of a prerequisite, as the recipe sees it.
+    fn located(&mut self, word: &Word) -> Vec<Word> {
+        let is_here = self.all.path(&word.text);
+        let is_here = is_here.is_some_and(|path| self.all.files.has(&path));
+        if is_here || self.all.rules.is_target(&word.text) {
+            return vec![word.clone()];
+        }
+        let mut found = Vec::new();
+        let mut left = word.when;
+        for place in self.elsewhere(&word.text) {
+            let when = self.all.conditions.and(left, place.when);
+            if when != When::NEVER {
+                left = self.all.conditions.without(left, when);
+                found.push(Word::new(when, place.text));
+            }
+        }
+        if left != When::NEVER {
+            found.push(Word::new(left, word.text.clone()));
+        }
+        found
+    }
+
+    /// The variables of a target, with those of the target that needs it.
+    fn scope(&mut self, target: &str, around: usize) -> usize {
+        let own = self.all.rules.variables_of(target);
+        if own.is_empty() {
+            return around;
+        }
+        let key = own.iter().map(|&number| {
+            let variable = &self.all.rules.variables[number];
+            (variable.line, variable.target.when)
+        });
+        let key = (around, key.collect());
+        if let Some(&known) = self.scope_numbers.get(&key) {
+            return known;
+        }
+        self.all.scopes.push(self.scopes[around].clone());
+        for &number in &own {
+            let variable = &self.all.rules.variables[number];
+            let (name, value) = (variable.name.clone(), variable.value.clone());
+            let (how, when) = (variable.how, variable.target.when);
+            let when = self.all.not_given(&name, when, variable.is_override);
+            if when != When::NEVER {
+                self.all.assign(&name, how, &value, when, true);
+            }
+        }
+        let scope = self.all.scopes.pop().unwrap_or_default();
+        self.scopes.push(scope);
+        let number = self.scopes.len() - 1;
+        self.scope_numbers.insert(key, number);
+        number
+    }
+
+    /// Reads the recipe of a rule for a target.
+    fn run(
+        &mut self,
+        found: &Match,
+        when: When,
+        target: &Rc<str>,
+        prerequisites: &[(Word, bool)],
+        scope: usize,
+    ) {
+        let recipe = self.all.rules.all[found.rule].recipe.clone();
+        let stem = format!("{}{}", found.folder, found.stem);
+        let automatic = Automatic {
+            target,
+            stem: &stem,
+            prerequisites,
+        };
+        let automatic = self.automatic(&automatic);
+        self.all.scopes.push(self.scopes[scope].clone());
+        self.all.scopes.push(automatic.into());
+        for line in &recipe {
+            self.line(line, target, when);
+        }
+        self.all.scopes.pop();
+        self.all.scopes.pop();
+    }
+
+    fn line(&mut self, line: &Recipe, target: &Rc<str>, when: When) {
+        let when = self.all.conditions.and(line.when, when);
+        if when == When::NEVER {
+            return;
+        }
+        let around = std::mem::replace(&mut self.all.place, line.place.clone());
+        let text = self.all.expand(&line.text, when);
+        match shell::commands(self.all.conditions, &text) {
+            Some(commands) => self.found.push(Ran {
+                target: target.clone(),
+                place: if line.place.file.is_empty() {
+                    // Make knows this rule by itself.
+                    Place {
+                        file: self.all.file.clone(),
+                        line: 0,
+                    }
+                } else {
+                    line.place.clone()
+                },
+                when,
+                commands,
+            }),
+            None => self.all.report("a command with too many different values"),
+        }
+        self.all.place = around;
+    }
+
+    fn automatic(&mut self, given: &Automatic) -> Scope {
+        let mut usual = Vec::new();
+        let mut before = Vec::new();
+        for (word, is_order_only) in given.prerequisites {
+            let words = self.located(word);
+            if *is_order_only {
+                before.extend(words);
+            } else {
+                usual.extend(words);
+            }
+        }
+        // `$<`
+        let mut first = Text::default();
+        let mut left = When::ALWAYS;
+        for word in &usual {
+            let when = self.all.conditions.and(left, word.when);
+            first.push(when, word.text.clone());
+            left = self.all.conditions.without(left, word.when);
+            if left == When::NEVER {
+                break;
+            }
+        }
+        // `$^` has each one only once.
+        let mut known = HashSet::default();
+        let distinct = |word: &&Word| known.insert((word.text.clone(), word.when));
+        let distinct = Text::list(usual.iter().filter(distinct).cloned());
+        let target = Text::literal(given.target.clone());
+        let values = [
+            ("@", target.clone()),
+            ("%", Text::default()),
+            ("<", first),
+            ("^", distinct.clone()),
+            ("?", distinct),
+            ("+", Text::list(usual)),
+            ("|", Text::list(before)),
+            ("*", Text::literal(given.stem)),
+        ];
+        let values = values.into_iter();
+        values
+            .map(|(name, text)| (name.into(), Variable::done(text)))
+            .collect()
+    }
+}

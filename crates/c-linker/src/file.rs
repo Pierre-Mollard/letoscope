@@ -297,6 +297,16 @@ impl File {
             .filter(|include| include.is_from_system())
     }
 
+    /// The system headers that it includes in all the builds, also when the project has one with this
+    /// name.
+    pub(crate) fn always_from_system(&self) -> impl Iterator<Item = &IncludedPath> {
+        let includes = self.includes.list.iter().zip(&self.included);
+        let always = includes.filter(|(include, included)| {
+            included.condition == ConditionId::ALWAYS && include.is_from_system()
+        });
+        always.map(|(include, _)| include)
+    }
+
     pub(crate) fn missing(&self) -> Option<Missing> {
         let missing = self.all_missing().map(|include| {
             if include.is_from_system() {

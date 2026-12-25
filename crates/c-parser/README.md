@@ -58,7 +58,8 @@ Each step uses the result of the previous ones:
 5. **Macros** (`macros/`): see below.
 6. **Headers** (`headers.rs`): follows the `#include`s, to know which headers a file can see. Most
    files of a big project see the same thousands of headers: this common part is found once, not
-   again for each file.
+   again for each file. When the caller knows the folders where the compiler looks
+   (`search_path.rs`), the first one that has the header is the good one.
 7. **File information** (`file_info.rs`, `comment.rs`): guard, lines, license, `main`...
 
 ### Macros
@@ -124,8 +125,9 @@ ones.
   one.
 - All the definitions of a macro are read, whatever the `#if` around them: in Linux, a system call
   gives the functions of all the architectures. The condition of the definition is not kept.
-- The folders where the compiler looks for headers are not known: `<asm/page.h>` is the closest
-  header with this name, or all of them.
+- The folders where the compiler looks for headers are only known when the caller gives them, with
+  `Macros::set_search_paths`. Without them, `<asm/page.h>` is the closest header with this name, or
+  all of them.
 - A macro defined in a `.c` file is not known in the files that this file includes, unless it
   includes itself: `LZO_SAFE(name)` stays as it is written in a `.c` file made to be included.
 - A macro that only the build gives, such as `KBUILD_MODNAME` in Linux, stays as it is written in

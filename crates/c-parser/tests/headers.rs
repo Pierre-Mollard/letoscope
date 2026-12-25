@@ -1,4 +1,7 @@
-use c_parser::{Directives, Headers, IncludedFiles, Includes, Macros, Source};
+use c_parser::{
+    Candidates, Directives, Headers, IncludedFiles, Includes, Macros, SearchFolder, SearchPath,
+    Source,
+};
 
 fn includes(path: &str, code: &str) -> Includes {
     let source = Source::new(code.as_bytes());
@@ -223,4 +226,137 @@ fn header_with_the_name_of_what_it_includes() {
     };
     assert_eq!(seen("include/machine/endian.h"), ["include/endian.h"]);
     assert!(seen("glib/glib.h").is_empty());
+}
+
+fn way(folders: &[&str]) -> SearchPath {
+    let folders = folders.iter().map(|path| SearchFolder {
+        path: path.trim_end_matches('?').into(),
+        is_always: !path.ends_with('?'),
+        is_quoted: false,
+    });
+    SearchPath {
+        folders: folders.collect(),
+        ..SearchPath::default()
+    }
+}
+
+/// What each `#include` of a file can be, when these files are compiled in these ways. `?` when it
+/// can be missing.
+fn known(
+    headers: &[(&str, &str)],
+    files: &[(&str, &str, &[SearchPath])],
+    file: usize,
+) -> Vec<String> {
+    let mut macros = macros(headers);
+    let compiled = files
+        .iter()
+        .map(|(path, code, ways)| (includes(path, code), ways.to_vec()));
+    macros.set_search_paths(compiled);
+    let headers = macros.headers();
+    let (path, code, _) = files[file];
+    let possible = headers.possible(&includes(path, code)).into_iter();
+    let show = |found: Candidates| {
+        let doubt = if found.can_be_missing { "?" } else { "" };
+        paths(headers, found.headers).join(" ") + doubt
+    };
+    possible.map(show).collect()
+}
+
+#[test]
+fn folders_of_the_compiler() {
+    let headers = [
+        ("a/config.h", ""),
+        ("b/config.h", ""),
+        ("b/sub/config.h", ""),
+        ("compat/stdint.h", ""),
+        ("src/near.h", ""),
+    ];
+    let code =
+        "#include \"config.h\"\n#include <stdint.h>\n#include \"near.h\"\n#include <sub/config.h>";
+    let find = |ways: &[SearchPath]| known(&headers, &[("src/main.c", code, ways)], 0);
+    // The first folder that has it.
+    assert_eq!(
+        find(&[way(&["b", "a"])]),
+        ["b/config.h", "?", "src/near.h", "b/sub/config.h"]
+    );
+    assert_eq!(
+        find(&[way(&["a", "compat"])])[..2],
+        ["a/config.h", "compat/stdint.h"]
+    );
+    // A folder that depends on the configuration.
+    assert_eq!(find(&[way(&["a?", "b"])])[0], "a/config.h b/config.h");
+    assert_eq!(find(&[way(&["a?"])])[0], "a/config.h");
+    // Without this folder, `<a.h>` can be the one of the system.
+    assert_eq!(find(&[way(&["b?"])])[3], "b/sub/config.h?");
+    // The file is compiled in two ways.
+    assert_eq!(
+        find(&[way(&["a"]), way(&["b"])])[0],
+        "a/config.h b/config.h"
+    );
+    // Nobody compiles a file without its header: the first way is only not known well.
+    assert_eq!(find(&[way(&[]), way(&["b"])])[0], "b/config.h");
+    assert_eq!(find(&[way(&[])])[0], "?");
+}
+
+#[test]
+fn headers_have_the_folders_of_their_files() {
+    let headers = [
+        ("inc/common.h", "#include \"config.h\""),
+        ("a/config.h", "#include <only_a.h>"),
+        ("b/config.h", ""),
+        ("a/only_a.h", ""),
+    ];
+    let code = "#include <common.h>";
+    let mut macros = macros(&headers);
+    let a = (includes("a.c", code), vec![way(&["inc", "a"])]);
+    let b = (includes("b.c", code), vec![way(&["inc", "b"])]);
+    macros.set_search_paths([a, b]);
+    let found = macros.headers();
+    let seen = |path| paths(found, found.seen_from(&includes(path, code)).iter());
+    assert_eq!(seen("a.c"), ["inc/common.h", "a/config.h", "a/only_a.h"]);
+    assert_eq!(seen("b.c"), ["inc/common.h", "b/config.h"]);
+    // Alone, the header can be read by both files.
+    let common = found.possible(&includes("inc/common.h", headers[0].1));
+    assert_eq!(
+        paths(found, common[0].headers.iter().copied()),
+        ["a/config.h", "b/config.h"]
+    );
+    assert!(!common[0].can_be_missing);
+}
+
+#[test]
+fn compiled_file_that_another_one_includes() {
+    let headers = [("a/config.h", ""), ("b/config.h", ""), ("src/expr.c", "")];
+    let own = "#include \"config.h\"";
+    let files: [(&str, &str, &[SearchPath]); 2] = [
+        ("src/expr.c", own, &[way(&["a"])]),
+        ("src/vset.c", "#include \"expr.c\"", &[way(&["b"])]),
+    ];
+    assert_eq!(known(&headers, &files, 0), ["a/config.h b/config.h"]);
+    assert_eq!(known(&headers, &files[..1], 0), ["a/config.h"]);
+}
+
+/// Another tool also compiles `main.c`: the two copies of the library stay possible, each with its own
+/// headers.
+#[test]
+fn another_tool_that_is_not_read() {
+    let headers = [
+        ("one/lib/m/a.h", "#include \"m/b.h\""),
+        ("one/lib/m/b.h", ""),
+        ("two/lib/m/a.h", "#include \"m/b.h\""),
+        ("two/lib/m/b.h", ""),
+    ];
+    let code = "#include \"m/a.h\"";
+    let mut macros = macros(&headers);
+    let unknown = SearchPath {
+        is_unknown: true,
+        ..SearchPath::default()
+    };
+    macros.set_search_paths([(includes("app/main.c", code), vec![unknown, way(&[])])]);
+    let found = macros.headers();
+    let main = includes("app/main.c", code);
+    let seen: Vec<_> = found.seen_from(&main).iter().collect();
+    assert_eq!(seen.len(), 4);
+    let always = found.always(&main);
+    assert!(!seen.iter().any(|&id| always.includes(id)));
 }

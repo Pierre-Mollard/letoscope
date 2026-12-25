@@ -8,6 +8,7 @@ use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::hash::{HashMap, HashSet};
 use crate::headers::{HeaderId, Headers, Includes};
+use crate::search_path::SearchPath;
 use crate::source::Source;
 
 /// The macros of a project that can be needed to read its files.
@@ -79,6 +80,22 @@ impl Macros {
         }
     }
 
+    /// Says where the compiler looks for the headers of some files, and what these files include
+    /// ([`Includes::find`]). The build files say it. Once all the headers are added, and before the
+    /// files are read.
+    pub fn set_search_paths(
+        &mut self,
+        files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>,
+    ) {
+        self.headers.set_search_paths(files);
+    }
+
+    /// Replaces what a file of [`Macros::set_search_paths`] includes. `false` when some headers then
+    /// have other folders: the whole project has to be read again.
+    pub fn replace_file(&mut self, includes: &Includes) -> bool {
+        self.headers.replace_file(includes)
+    }
+
     /// The headers that were added, and which ones each file can see.
     pub fn headers(&self) -> &Headers {
         &self.headers
@@ -122,7 +139,7 @@ impl Macros {
             functions,
         } = Given::read(id, path, header);
         let mut changed: HashSet<Box<[u8]>> = HashSet::default();
-        for header in self.headers.replace(id, includes, users) {
+        for header in self.headers.replace(id, includes, users)? {
             self.add_names_of(header, &mut changed);
         }
         self.replace_definitions(id, definitions, &mut changed);

@@ -7,6 +7,10 @@ It works on the code as it is written, without a build: all the sides of every `
 linked, each link with its condition. When nothing says which definition is the right one, it
 gives all of them and says "can't tell".
 
+It works better when it knows what the build files say: `Macros::set_search_paths` for the folders
+where the compiler looks for headers, and `Project::set_given_macros` for the macros of `-D`. It
+doesn't read these files itself.
+
 It uses `c-parser` to read the files, never reads the disk itself, and has no other dependency.
 The specification is in `docs/c-linker.md`.
 
@@ -37,7 +41,10 @@ assert_eq!(project.file(place.file).path(), "queue.c");
 
 ## Commands
 
-`cargo run --release -p c-linker -- <command> <folder> <about>`
+They are in their own crate, `c-linker-program`, which also reads the disk and the Makefiles (with
+`build-files`): the linker doesn't depend on any build tool.
+
+`cargo run --release -p c-linker-program -- <command> <folder> <about>`
 
 | Command | Shows |
 |---|---|
@@ -68,6 +75,7 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
    together.
    When a header removes a macro, or when several headers define it, the `#define`, `#undef` and
    `#include` lines are read again in their order (`order.rs`).
+   The macros of the build (`given.rs`) decide the `#ifdef`s of the files that always get them.
 4. **Questions** (`uses.rs`, `includes.rs`): the links in the other direction, and the useful
    `#include`s.
 5. **Changes** (`project/update.rs`): the parser says which macros now mean something else, and only
@@ -83,6 +91,10 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
   project, whose result is not known. When another folder has
   a header with the same name, this one is taken instead, except in a folder of tests or examples:
   it is then "can't tell".
+- The folders and the macros only come from plain Makefiles. For the files that Kbuild or CMake
+  compile, the closest header is taken.
+- The headers of `-include` are not used, and a macro that is only given in some builds decides
+  nothing.
 - `#pragma weak` is not read, and `#include NAME` is never followed.
 - Only 8 of the `.c` files that include a header are looked at, to know what it can see.
 - The languages other than C are not read, except their `#include` lines: a function written in assembly is "outside the project".

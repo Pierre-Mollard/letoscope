@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "build-files"
+version = "0.0.0"
+
+[[package]]
 name = "c-linker"
 version = "0.0.0"
 dependencies = [
@@ -13,6 +17,16 @@ dependencies = [
 name = "c-linker-compare"
 version = "0.0.0"
 dependencies = [
+ "build-files",
+ "c-linker",
+ "c-parser",
+]
+
+[[package]]
+name = "c-linker-program"
+version = "0.0.0"
+dependencies = [
+ "build-files",
  "c-linker",
  "c-parser",
 ]

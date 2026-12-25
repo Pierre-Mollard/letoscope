@@ -3,6 +3,7 @@
 mod condition;
 mod fields;
 mod file;
+mod given;
 mod includes;
 mod lists;
 mod logic;
@@ -13,6 +14,7 @@ mod uses;
 mod view;
 
 pub use file::{Declared, File, FileContent, Kind, Used};
+pub use given::GivenMacro;
 pub use includes::{IncludeUse, Usefulness};
 pub use names::NameId;
 pub use project::{FileId, Place, Project};

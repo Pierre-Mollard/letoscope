@@ -84,7 +84,17 @@ Each step can also be called alone, with the results of the previous ones: `Dire
 | `add(path, &source)` | adds those of a header |
 | `join(other)` | adds those of another `Macros`, to read the headers with several threads |
 | `headers()` | the `Headers` that were added |
-| `replace(path, &source, users)` | reads a header again after a change. Gives the names that can now mean something else: only the files that contain one of them have to be read again. `users` are the paths of the files that include the header, directly or not |
+| `set_search_paths(files)` | says where the compiler looks for the headers of some files: for each one, its `Includes` and a `SearchPath` for each way to compile it. Before reading the files |
+| `replace_file(&includes)` | takes the new `#include`s of one of these files. `false` when some headers then have other folders: every file can change |
+| `replace(path, &source, users)` | reads a header again after a change. Gives the names that can now mean something else: only the files that contain one of them have to be read again. `None` when some headers then have other folders. `users` are the paths of the files that include the header, directly or not |
+
+A `SearchPath` has:
+
+| Field | |
+|---|---|
+| `folders` | in order. Each `SearchFolder` has a `path`, `is_always` when it is there in all the builds, and `is_quoted` when it is only for `#include "a.h"` |
+| `is_open` | some folders are not known: a header that isn't in the others can be any one with its name |
+| `is_unknown` | nothing is known: the headers are the closest ones, as for a file that isn't given |
 
 Give it all the headers, once. Some projects also include `.c`, `.def` or `.inc` files:
 `IncludedFiles` finds them. Give it every `.c`, `.h` and `.h.in` file with `add(path, bytes)`, then
@@ -117,6 +127,8 @@ They come from `Macros::headers`. Each header has a number, a `HeaderId`.
 | `seen_from_header(id)` | the same for a header, kept for the next time |
 | `seen_without(&includes, id)` | the same, if this header was empty |
 | `always(&includes)` | what the file includes for sure, whatever each `#include` really is: an `Always`, with `includes(id)` |
+| `has_search_path(&includes)` | whether all the folders of a file are known |
+| `is_outside(&compiled, &file, &include)` | whether they don't have a header that one of the files that it sees includes |
 | `with_same_name(&include)` | all the headers whose path ends like the one of an `#include` |
 | `path(id)`, `find(path)` | the path of a header, or its number |
 | `len()`, `is_empty()` | the number of headers |
@@ -126,7 +138,7 @@ They come from `Macros::headers`. Each header has a number, a `HeaderId`.
 | Field | |
 |---|---|
 | `headers` | several when nothing says which one, such as `<asm/page.h>` in Linux. None when it is not in the project |
-| `is_exact` | the path leads to this header from the folder of the file |
+| `is_exact` | the path leads to this header from the folder of the file, or it is the first one in the known folders |
 | `can_be_missing` | it can also be another header, which is not in the project: the only one that was found is in a folder of tests or examples, or has the name of a header of the system |
 
 `Includes::find(path, bytes)` only looks for the `#include` lines, in a file that the parser can't

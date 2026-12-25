@@ -7,10 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use c_parser::{Condition, HeaderId, Headers, Includes, Macros, Seen};
+use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, Seen};
 
 use crate::condition::{ConditionId, Conditions};
 use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
+use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
 use crate::logic::{BUILD, CHOICE, MARK, any_text, tests, words};
 use crate::names::{NameId, Names};
@@ -78,12 +79,24 @@ pub struct Project {
     missing: OnceLock<Vec<Option<Missing>>>,
     /// See [`Self::system_headers`].
     system_headers: OnceLock<Vec<(FileId, Vec<FileId>)>>,
+    /// See [`Self::replaced_headers`].
+    replaced_headers: OnceLock<Vec<Replaced>>,
     /// What the files in other languages include.
     others: Vec<Includes>,
     /// The names of the headers that have a template, when nothing includes them.
     unused_templates: HashSet<Box<str>>,
     /// The headers that they see.
     seen_by_others: OnceLock<Files>,
+    given: Given,
+}
+
+/// See [`Project::replaced_headers`].
+#[derive(Debug)]
+pub(crate) struct Replaced {
+    pub file: FileId,
+    pub include: IncludedPath,
+    /// The headers of the project, in order.
+    pub same_name: Vec<FileId>,
 }
 
 #[derive(Debug)]
@@ -226,9 +239,11 @@ impl Project {
             doubtful: Vec::new(),
             missing: OnceLock::new(),
             system_headers: OnceLock::new(),
+            replaced_headers: OnceLock::new(),
             others: Vec::new(),
             unused_templates: HashSet::new(),
             seen_by_others: OnceLock::new(),
+            given: Given::default(),
         };
         project.index();
         project
@@ -344,19 +359,54 @@ impl Project {
         self.missing.get_or_init(find)[file.index()]
     }
 
+    /// Says which macros the build gives to some files. The files that are not in the project are
+    /// ignored.
+    pub fn set_given_macros<'f>(
+        &mut self,
+        files: impl IntoIterator<Item = (&'f str, Vec<GivenMacro>)>,
+    ) {
+        let files = files.into_iter();
+        self.given =
+            Given::new(files.filter_map(|(path, macros)| Some((self.find_file(path)?, macros))));
+    }
+
+    /// Whether the build gives a macro to a file, or to one that includes it.
+    pub(crate) fn is_given(&self, name: NameId, file: FileId) -> bool {
+        let files = self.given.files(self.name(name));
+        files.binary_search(&file).is_ok()
+            || self.header_of(file).is_some_and(|header| {
+                let mut files = files.iter();
+                files.any(|&file| self.seen_from(file).contains(header))
+            })
+    }
+
+    /// The macros that a file always gets from the build, and that nothing in the project changes.
+    pub(crate) fn always_given(&self, file: FileId) -> Condition {
+        // `vset.c` includes `expr.c`, which is also a program with `-DTEST_MAIN`.
+        if !self.included_by(file).is_empty() {
+            return Condition::Always;
+        }
+        let known = self.given.always(file).filter(|text| {
+            let name = self.names.find(text);
+            name.is_some_and(|name| !self.changes(text) && self.undefined_in(name).is_empty())
+        });
+        let known = known.map(|name| Condition::Defined(name.to_owned()));
+        Condition::all(known.collect::<Vec<_>>())
+    }
+
     /// The files that include missing system headers, and the headers of the project that have
     /// the same name: `<stdint.h>` can be one of them, but usually isn't.
     pub(crate) fn system_headers(&self) -> &[(FileId, Vec<FileId>)] {
         self.system_headers.get_or_init(|| {
-            let mut known: HashMap<&str, Vec<FileId>> = HashMap::new();
+            let mut known = HashMap::new();
             let mut found = Vec::new();
             for (id, file) in self.files().zip(&self.files) {
+                if self.headers().has_search_path(&file.includes) {
+                    continue;
+                }
                 let mut same_name = Vec::new();
                 for include in file.missing_from_system() {
-                    same_name.extend_from_slice(known.entry(&include.path).or_insert_with(|| {
-                        let headers = self.headers().with_same_name(include).into_iter();
-                        headers.filter_map(|id| self.file_of(id)).collect()
-                    }));
+                    same_name.extend_from_slice(self.with_same_name(include, &mut known));
                 }
                 if !same_name.is_empty() {
                     same_name.sort();
@@ -365,6 +415,43 @@ impl Project {
                 }
             }
             found
+        })
+    }
+
+    /// The `#include`s of system headers that are there in all the builds, when the project also has
+    /// headers with this name. The project makes its own `stdint.h` for the systems without it: it
+    /// declares the same names.
+    pub(crate) fn replaced_headers(&self) -> &[Replaced] {
+        self.replaced_headers.get_or_init(|| {
+            let mut known = HashMap::new();
+            let mut found = Vec::new();
+            for (file, content) in self.files().zip(&self.files) {
+                for include in content.always_from_system() {
+                    let same_name = self.with_same_name(include, &mut known);
+                    if !same_name.is_empty() {
+                        found.push(Replaced {
+                            file,
+                            include: include.clone(),
+                            same_name: same_name.to_vec(),
+                        });
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    /// In order.
+    fn with_same_name<'k, 'i>(
+        &self,
+        include: &'i IncludedPath,
+        known: &'k mut HashMap<&'i str, Vec<FileId>>,
+    ) -> &'k [FileId] {
+        known.entry(&include.path).or_insert_with(|| {
+            let headers = self.headers().with_same_name(include).into_iter();
+            let mut files: Vec<_> = headers.filter_map(|id| self.file_of(id)).collect();
+            files.sort();
+            files
         })
     }
 

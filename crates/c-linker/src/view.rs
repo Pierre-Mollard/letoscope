@@ -59,6 +59,8 @@ pub struct Links {
     pub list: Vec<Link>,
     /// Where the file sees it announced, without its definition.
     pub declared: Vec<Place>,
+    /// In some builds, it is a macro that the build gives: `-DUSE_JEMALLOC`.
+    pub is_given: bool,
 }
 
 /// The project, as one file sees it.
@@ -88,6 +90,8 @@ pub struct View<'p> {
     around: OnceCell<Vec<View<'p>>>,
     /// The macros that the file defines or removes.
     own_macros: OnceCell<HashSet<NameId>>,
+    /// The macros that the build always gives to the file.
+    given: OnceCell<Condition>,
     known: RefCell<HashMap<Question, Rc<Links>>>,
 }
 
@@ -186,6 +190,7 @@ impl<'p> View<'p> {
             sure: OnceCell::new(),
             around: OnceCell::new(),
             own_macros: OnceCell::new(),
+            given: OnceCell::new(),
             known: RefCell::default(),
         }
     }
@@ -456,6 +461,21 @@ impl<'p> View<'p> {
         })
     }
 
+    /// Whether the file gets the header of the system instead of this one, which has the same name.
+    fn has_system_one(&self, header: FileId) -> bool {
+        let headers = self.project.headers();
+        if !headers.has_search_path(&self.file.includes) {
+            return false;
+        }
+        let mut all = self.project.replaced_headers().iter();
+        all.any(|one| {
+            let from = &self.project.file(one.file).includes;
+            one.same_name.binary_search(&header).is_ok()
+                && (one.file == self.id || self.sees_in_all_builds(one.file))
+                && headers.is_outside(&self.file.includes, from, &one.include)
+        })
+    }
+
     /// When the file really includes another one that it sees. Only the first and the last
     /// `#include` with a condition of each path to it are looked at: without one of each, nothing
     /// reaches it.
@@ -630,7 +650,12 @@ impl<'p> View<'p> {
         around: ConditionId,
     ) -> Links {
         let is_for_c = self.project.is_for_c(around);
-        let around = self.project.global_condition(around, self.id);
+        let mut around = self.project.global_condition(around, self.id);
+        let given = || self.project.always_given(self.id);
+        let given = self.given.get_or_init(given);
+        if *given != Condition::Always && can_be_true(&[&around, given], &[]) {
+            around = Condition::all([around, given.clone()]);
+        }
         let mut last = None;
         for &way in ways {
             let all = self.project.declared_as(name).iter().copied();
@@ -706,6 +731,7 @@ impl<'p> View<'p> {
             kind: LinkKind::CantTell,
             list,
             declared: Vec::new(),
+            is_given: false,
         }
     }
 
@@ -945,6 +971,17 @@ impl<'p> Search<'_, 'p> {
                 let is_sure = is_found_before || are_always_there || !can_be_missing();
                 return self.links(declared, is_sure);
             }
+        }
+        // The project has its own `stdint.h`, but the file gets `<stdint.h>` from the system: a name
+        // of the first one comes from the second one.
+        let is_from_system = |file: FileId| {
+            let mut around = view.around().iter();
+            view.has_system_one(file)
+                || is_included && around.len() > 0 && around.all(|view| view.has_system_one(file))
+        };
+        let mut defined = others.iter().filter(|place| get(place).is_defined());
+        if !self.has_found() && defined.any(|place| is_from_system(place.file)) {
+            return self.links(declared, true);
         }
         // 5. The rest of the project. A guess hides nothing.
         self.add(shared(), None);
@@ -1510,6 +1547,12 @@ impl<'p> Search<'_, 'p> {
                 kind = LinkKind::DependsOnBuild;
             }
         }
+        // Without `-DUSE_JEMALLOC`, it is what is found here, or nothing.
+        let is_given = self.view.project.is_given(self.name, self.view.id)
+            && !matches!(&list[..], [link] if self.is_always_defined(link));
+        if is_given && matches!(kind, LinkKind::Certain | LinkKind::Outside) {
+            kind = LinkKind::DependsOnBuild;
+        }
         self.view.sort(&mut list);
         let are_in_one_file = are_in_one_file(&list);
         self.name_templates(&mut list);
@@ -1519,7 +1562,7 @@ impl<'p> Search<'_, 'p> {
             if are_in_one_file && tests(&link.condition, name) {
                 let condition = replace_test(&link.condition, name, &Condition::Never);
                 // `#ifdef A` around it: something else defines it first.
-                if condition != Condition::Never {
+                if condition != Condition::Never && !is_given {
                     link.condition = condition;
                 }
             }
@@ -1528,7 +1571,14 @@ impl<'p> Search<'_, 'p> {
             kind,
             list,
             declared,
+            is_given,
         }
+    }
+
+    /// Whether this is a macro that replaces the one of the build, if there is one.
+    fn is_always_defined(&self, link: &Link) -> bool {
+        self.view.project.declared(link.place).kind == Kind::Macro
+            && link.condition == Condition::Always
     }
 }
 

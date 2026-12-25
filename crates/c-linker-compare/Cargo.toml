@@ -7,5 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+build-files = { path = "../build-files" }
 c-linker = { path = "../c-linker" }
 c-parser = { path = "../c-parser" }

@@ -1,0 +1,490 @@
+//! Texts that depend on the configuration, such as the value of a variable.
+//!
+//! A text is a list of pieces, each with its condition: in one configuration, it is the pieces that
+//! are there, one after the other. The spaces between the words stay out of the conditions, so a
+//! list is still easy to cut into its words.
+//!
+//! In a piece, an unknown is only one character, from those that Unicode leaves to the programs. So
+//! `lib$(NAME).a` is compared, cut and matched like any other word.
+
+use std::rc::Rc;
+
+use crate::conditions::{Conditions, Partial, PartialPart, Test, UnknownId, When};
+use crate::hash::HashMap;
+
+const FIRST_UNKNOWN: u32 = 0xF_0000;
+const LAST_UNKNOWN: u32 = 0x10_FFFD;
+
+/// With more different texts than this, a value is only an unknown.
+const MAX_CHOICES: usize = 64;
+
+/// The character of an unknown. After the last one, they all share the same: they are then never
+/// known, but nothing is wrong.
+pub(crate) fn mark(unknown: UnknownId) -> char {
+    let code = FIRST_UNKNOWN + unknown.0;
+    // Two characters at the end of the first range are not allowed.
+    let code = if code >= 0xF_FFFE { code + 2 } else { code };
+    char::from_u32(code.min(LAST_UNKNOWN)).expect("inside the range")
+}
+
+/// An unknown in a text: its character, or its value when only one configuration is read.
+pub(crate) fn text_of(conditions: &Conditions, unknown: UnknownId) -> String {
+    let fixed = conditions.fixed(unknown);
+    fixed.unwrap_or_else(|| mark(unknown).to_string())
+}
+
+/// The readable form of a text with unknowns.
+pub(crate) fn partial(conditions: &Conditions, text: &str) -> Partial {
+    let mut parts = Vec::new();
+    let mut known = String::new();
+    for letter in text.chars() {
+        let Some(unknown) = unknown_of(letter) else {
+            known.push(letter);
+            continue;
+        };
+        if !known.is_empty() {
+            parts.push(PartialPart::Known(std::mem::take(&mut known).into()));
+        }
+        parts.push(PartialPart::Unknown(conditions.get(unknown).clone()));
+    }
+    if !known.is_empty() {
+        parts.push(PartialPart::Known(known.into()));
+    }
+    Partial(parts)
+}
+
+/// The unknown that a character is.
+pub(crate) fn unknown_of(letter: char) -> Option<UnknownId> {
+    let code = u32::from(letter);
+    if code < FIRST_UNKNOWN {
+        return None;
+    }
+    let code = if code > 0xF_FFFF { code - 2 } else { code };
+    Some(UnknownId(code - FIRST_UNKNOWN))
+}
+
+pub(crate) fn has_unknown(text: &str) -> bool {
+    // They are the only ones that UTF-8 writes with these first bytes.
+    text.bytes().any(|byte| byte == 0xF3 || byte == 0xF4) && text.chars().any(is_unknown)
+}
+
+pub(crate) fn is_unknown(letter: char) -> bool {
+    unknown_of(letter).is_some()
+}
+
+/// The unknown, when the text is nothing else.
+pub(crate) fn only_unknown(text: &str) -> Option<UnknownId> {
+    let mut letters = text.chars();
+    let first = letters.next().and_then(unknown_of)?;
+    letters.next().is_none().then_some(first)
+}
+
+/// A word of a list, or a whole text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Word {
+    pub when: When,
+    pub text: Rc<str>,
+}
+
+impl Word {
+    pub fn new(when: When, text: impl Into<Rc<str>>) -> Self {
+        Self {
+            when,
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Text {
+    /// Without empty ones.
+    pub pieces: Vec<Word>,
+}
+
+impl Text {
+    pub fn literal(text: impl Into<Rc<str>>) -> Self {
+        let mut found = Self::default();
+        found.push(When::ALWAYS, text);
+        found
+    }
+
+    pub fn push(&mut self, when: When, text: impl Into<Rc<str>>) {
+        let text = text.into();
+        if when != When::NEVER && !text.is_empty() {
+            self.pieces.push(Word { when, text });
+        }
+    }
+
+    pub fn unknown(conditions: &Conditions, unknown: UnknownId) -> Self {
+        Self::literal(text_of(conditions, unknown))
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.pieces.extend(other.pieces);
+    }
+
+    /// The same without the spaces around it, to put it beside another text. In one configuration, a
+    /// list can have more of them than what Make gives.
+    pub fn tight(self, conditions: &mut Conditions) -> Self {
+        let is_end = |piece: Option<&Word>, at: fn(&str) -> Option<char>| {
+            let letter = piece.and_then(|piece| at(&piece.text));
+            letter.is_some_and(char::is_whitespace)
+        };
+        let has_space = is_end(self.pieces.first(), |text| text.chars().next())
+            || is_end(self.pieces.last(), |text| text.chars().next_back())
+            || self.pieces.len() > 1 && self.pieces.iter().any(|piece| is_space(&piece.text));
+        if !has_space {
+            return self;
+        }
+        // `$(space)` is only a space.
+        let Some(words) = self.words(conditions).filter(|words| !words.is_empty()) else {
+            return self;
+        };
+        let mut found = Self::default();
+        let mut before = When::NEVER;
+        for word in words {
+            if conditions.and(before, word.when) != When::NEVER {
+                found.push(When::ALWAYS, " ");
+            }
+            before = conditions.or(before, word.when);
+            found.push(word.when, word.text);
+        }
+        found
+    }
+
+    /// A list, with a space after each word.
+    pub fn list(words: impl IntoIterator<Item = Word>) -> Self {
+        let mut found = Self::default();
+        for word in words {
+            found.push(word.when, word.text);
+            found.push(When::ALWAYS, " ");
+        }
+        found
+    }
+
+    /// The text, when it is the same in all the configurations.
+    pub fn always(&self) -> Option<Rc<str>> {
+        if self.pieces.iter().any(|piece| piece.when != When::ALWAYS) {
+            return None;
+        }
+        Some(match &self.pieces[..] {
+            [] => "".into(),
+            [piece] => piece.text.clone(),
+            pieces => {
+                let texts = pieces.iter().map(|piece| &*piece.text);
+                texts.collect::<String>().into()
+            }
+        })
+    }
+
+    /// The same text, only when a condition is true.
+    pub fn when(mut self, conditions: &mut Conditions, when: When) -> Self {
+        if when != When::ALWAYS {
+            for piece in &mut self.pieces {
+                // A space can stay everywhere: it only separates words.
+                if !is_space(&piece.text) {
+                    piece.when = conditions.and(piece.when, when);
+                }
+            }
+            self.pieces.retain(|piece| piece.when != When::NEVER);
+        }
+        self
+    }
+
+    /// When it contains something else than spaces.
+    pub fn is_filled(&self, conditions: &mut Conditions) -> When {
+        let mut filled = When::NEVER;
+        for piece in &self.pieces {
+            let inside = is_filled(conditions, &piece.text);
+            let inside = conditions.and(inside, piece.when);
+            filled = conditions.or(filled, inside);
+        }
+        filled
+    }
+
+    /// The words of a list, in order. A word can be made of several pieces: it is then given once
+    /// for each different text. `None` when there are too many of them.
+    pub fn words(&self, conditions: &mut Conditions) -> Option<Vec<Word>> {
+        let mut words = Vec::new();
+        // The words that are not finished, for different configurations.
+        let mut open: Vec<(When, String)> = Vec::new();
+        for piece in &self.pieces {
+            let mut rest = &*piece.text;
+            while !rest.is_empty() {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                let (part, after) = rest.split_at(end);
+                if !part.is_empty() {
+                    // The usual case: the whole word is there.
+                    if open.is_empty() && !after.is_empty() {
+                        words.push(Word::new(piece.when, part));
+                    } else {
+                        open = extended(conditions, open, piece.when, part);
+                        if open.len() > MAX_CHOICES {
+                            return None;
+                        }
+                    }
+                }
+                rest = after.trim_start();
+                if after.is_empty() || open.is_empty() {
+                    continue;
+                }
+                let mut left = Vec::new();
+                for (when, text) in open {
+                    let ended = conditions.and(when, piece.when);
+                    if ended != When::NEVER {
+                        words.push(Word::new(ended, text.as_str()));
+                    }
+                    let when = conditions.without(when, piece.when);
+                    if when != When::NEVER {
+                        left.push((when, text));
+                    }
+                }
+                open = left;
+            }
+        }
+        let open = open.into_iter();
+        words.extend(open.map(|(when, text)| Word::new(when, text)));
+        Some(words)
+    }
+
+    /// The different texts that it can be, with only one space between the words and none around.
+    /// Their conditions cover all the configurations. `None` when there are too many of them.
+    pub fn choices(&self, conditions: &mut Conditions) -> Option<Vec<Word>> {
+        if let Some(text) = self.always() {
+            let words: Vec<_> = text.split_whitespace().collect();
+            return Some(vec![Word::new(When::ALWAYS, words.join(" "))]);
+        }
+        let mut open = vec![(When::ALWAYS, String::new())];
+        for word in self.words(conditions)? {
+            let mut next = Vec::with_capacity(open.len() * 2);
+            for (when, text) in open {
+                let with = conditions.and(when, word.when);
+                let without = conditions.without(when, word.when);
+                if without != When::NEVER {
+                    next.push((without, text.clone()));
+                }
+                if with != When::NEVER {
+                    let between = if text.is_empty() { "" } else { " " };
+                    next.push((with, text + between + &word.text));
+                }
+            }
+            open = merged(conditions, next);
+            if open.len() > MAX_CHOICES {
+                return None;
+            }
+        }
+        let open = open.into_iter();
+        Some(open.map(|(when, text)| Word::new(when, text)).collect())
+    }
+
+    /// The same with the spaces and the ends of lines as they are.
+    pub fn exact_choices(&self, conditions: &mut Conditions) -> Option<Vec<Word>> {
+        let mut open = vec![(When::ALWAYS, String::new())];
+        for piece in &self.pieces {
+            open = extended(conditions, open, piece.when, &piece.text);
+            if open.len() > MAX_CHOICES {
+                return None;
+            }
+        }
+        let open = open.into_iter();
+        Some(open.map(|(when, text)| Word::new(when, text)).collect())
+    }
+
+    /// To show it, or to give a name to what it makes.
+    pub fn describe(&self, conditions: &Conditions) -> String {
+        let mut shown = String::new();
+        for piece in &self.pieces {
+            shown += &describe(conditions, &piece.text);
+        }
+        let words: Vec<_> = shown.split_whitespace().collect();
+        words.join(" ")
+    }
+}
+
+fn is_space(text: &str) -> bool {
+    text.chars().all(char::is_whitespace)
+}
+
+/// Adds a text at the end of those of the configurations where it is there.
+fn extended(
+    conditions: &mut Conditions,
+    open: Vec<(When, String)>,
+    when: When,
+    part: &str,
+) -> Vec<(When, String)> {
+    let mut extended = Vec::with_capacity(open.len() + 1);
+    let mut left = when;
+    for (known, text) in open {
+        let with = conditions.and(known, when);
+        let without = conditions.without(known, when);
+        left = conditions.without(left, known);
+        if without != When::NEVER {
+            extended.push((without, text.clone()));
+        }
+        if with != When::NEVER {
+            extended.push((with, text + part));
+        }
+    }
+    if left != When::NEVER {
+        extended.push((left, part.to_owned()));
+    }
+    extended
+}
+
+/// Puts the same texts together.
+fn merged(conditions: &mut Conditions, list: Vec<(When, String)>) -> Vec<(When, String)> {
+    let mut places: HashMap<String, usize> = HashMap::default();
+    let mut merged: Vec<(When, String)> = Vec::with_capacity(list.len());
+    for (when, text) in list {
+        match places.get(&text) {
+            Some(&at) => merged[at].0 = conditions.or(merged[at].0, when),
+            None => {
+                places.insert(text.clone(), merged.len());
+                merged.push((when, text));
+            }
+        }
+    }
+    merged
+}
+
+/// When a text contains something else than spaces.
+pub(crate) fn is_filled(conditions: &mut Conditions, text: &str) -> When {
+    let mut filled = When::NEVER;
+    for letter in text.chars() {
+        match unknown_of(letter) {
+            Some(unknown) => {
+                let empty = conditions.is_empty(unknown);
+                let given = conditions.not(empty);
+                filled = conditions.or(filled, given);
+            }
+            None if letter.is_whitespace() => {}
+            None => return When::ALWAYS,
+        }
+    }
+    filled
+}
+
+/// When two texts are the same.
+pub(crate) fn are_same(conditions: &mut Conditions, one: &str, other: &str) -> When {
+    if one == other {
+        return When::ALWAYS;
+    }
+    match (has_unknown(one), has_unknown(other)) {
+        (false, false) => When::NEVER,
+        (true, false) => is(conditions, one, other),
+        (false, true) => is(conditions, other, one),
+        (true, true) => {
+            let one = partial(conditions, one);
+            let other = partial(conditions, other);
+            // The same test, whichever comes first.
+            let (one, other) = if one <= other {
+                (one, other)
+            } else {
+                (other, one)
+            };
+            conditions.test(Test::Same(one, other))
+        }
+    }
+}
+
+/// When a text with an unknown is the same as one without any.
+fn is(conditions: &mut Conditions, unknown: &str, known: &str) -> When {
+    if known.is_empty() {
+        let filled = is_filled(conditions, unknown);
+        return conditions.not(filled);
+    }
+    let first = unknown.find(is_unknown).expect("it has an unknown");
+    let last = unknown.rfind(is_unknown).expect("it has an unknown");
+    let letter = unknown[last..].chars().next().expect("it has an unknown");
+    let (before, after) = (&unknown[..first], &unknown[last + letter.len_utf8()..]);
+    let inside = known.strip_prefix(before);
+    let Some(inside) = inside.and_then(|rest| rest.strip_suffix(after)) else {
+        return When::NEVER;
+    };
+    match unknown_of(letter) {
+        Some(id) if first == last => conditions.is(id, inside),
+        _ => {
+            let one = partial(conditions, unknown);
+            let other = partial(conditions, known);
+            conditions.test(Test::Same(one, other))
+        }
+    }
+}
+
+/// A text with the names of its unknowns: `lib$(NAME).a`.
+pub(crate) fn describe(conditions: &Conditions, text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for letter in text.chars() {
+        match unknown_of(letter) {
+            Some(unknown) => shown += &conditions.get(unknown).to_string(),
+            None => shown.push(letter),
+        }
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conditions::Unknown;
+
+    fn show(conditions: &Conditions, words: Option<Vec<Word>>) -> Vec<String> {
+        let words = words.expect("not too many").into_iter();
+        let show = |word: Word| {
+            let text = describe(conditions, &word.text);
+            match word.when {
+                When::ALWAYS => text,
+                when => format!("{text} when {}", conditions.describe(when)),
+            }
+        };
+        words.map(show).collect()
+    }
+
+    #[test]
+    fn words_with_conditions() {
+        let mut all = Conditions::new(None);
+        let a = all.unknown(Unknown::Option("A".into()));
+        let yes = all.is(a, "yes");
+        let no = all.not(yes);
+        let mut text = Text::literal("a.o lib");
+        text.push(yes, "x");
+        text.push(no, "y z");
+        text.push(When::ALWAYS, ".o  ");
+        text.push(yes, "last");
+        let words = text.words(&mut all);
+        let expected = [
+            "a.o",
+            "liby when A != yes",
+            "libx.o when A = yes",
+            "z.o when A != yes",
+            "last when A = yes",
+        ];
+        let mut found = show(&all, words);
+        found.sort();
+        let mut expected: Vec<_> = expected.map(str::to_owned).into();
+        expected.sort();
+        assert_eq!(found, expected);
+        let choices = text.choices(&mut all);
+        let mut found = show(&all, choices);
+        found.sort();
+        let expected = ["a.o libx.o last when A = yes", "a.o liby z.o when A != yes"];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn unknown_words() {
+        let mut all = Conditions::new(None);
+        let a = all.unknown(Unknown::Option("A".into()));
+        let text = format!("lib{}.a", mark(a));
+        assert!(has_unknown(&text) && !has_unknown("libé.a"));
+        assert_eq!(describe(&all, &text), "lib$(A).a");
+        let same = are_same(&mut all, &text, "libz.a");
+        assert_eq!(all.describe(same).to_string(), "A = z");
+        assert_eq!(are_same(&mut all, &text, "libz.so"), When::NEVER);
+        let empty = are_same(&mut all, "", &mark(a).to_string());
+        assert_eq!(all.describe(empty).to_string(), "A is empty");
+        for id in [0, 65533, 65534, 65535, 100_000] {
+            assert_eq!(unknown_of(mark(UnknownId(id))), Some(UnknownId(id)));
+        }
+    }
+}

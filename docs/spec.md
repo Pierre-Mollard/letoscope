@@ -87,22 +87,66 @@ listed in [c-linker.md](c-linker.md). It is being written.
 ## Build files
 
 They say what the project produces (programs, libraries, images to flash), from which files and
-under which conditions. This settles some of the links that the linker can't choose alone.
+under which conditions. This settles some of the links that the linker can't choose alone, and says
+which headers and which `#ifdef`s each file really gets.
 
-Decided, the order: plain Makefiles, then Kbuild, then CMake, and Yocto last.
+Decided:
 
-- U-Boot uses Kbuild with Kconfig, as Linux does, so Kbuild stays second.
+- The order: plain Makefiles, then Kbuild, then CMake, and Yocto last. U-Boot uses Kbuild with
+  Kconfig, as Linux does, so Kbuild stays second.
+- The files are read, never run. Even `make -n` runs commands and writes files.
+- All the paths are covered at once, as in the C parser: each file and each program is given with
+  its condition.
+- Makefiles and Kbuild share one evaluator, since Kbuild is written in Makefiles. CMake is another
+  language, and has its own.
+- Each Makefile is read from its own folder, not only from the top of the project: the top Makefile
+  of Redis only calls a shell script. The results are then joined by the paths of the libraries.
+- `$(shell ...)` is never run. It becomes an unknown with a name, and what depends on it gets a
+  condition, such as "the system is Linux".
+- What a build left behind is ignored: a leftover `.make-settings` silently sets the options of
+  Redis. It is what git doesn't track. Without git, all the files are read.
+- The include folders (`-I`) and the macros (`-D`) of each file are given too.
+- The conditions are simplified before they are shown.
+- One crate, `build-files`, with one part for each tool and no dependency. Nothing else has to know
+  a build tool.
+- An option is a variable that no Makefile sets, or that is set with `?=`: the user can choose it.
+- For plain Makefiles, the include folders and the macros come first, connected to the linker, then
+  the programs.
+
+Plain Makefiles are written (LETO-34). The precisions added while writing it, to be reviewed:
+
+- (+) A file that git doesn't track is not seen, even when it isn't ignored: a new file appears after
+  `git add`.
+- (+) A Makefile started by another one gets its variables. What it compiles is then only given with
+  them, not also as if it was started alone.
+- (+) `$(MAKE)` in its own folder is not followed: it is another way to start the same thing.
+- (+) The configurations that a Makefile refuses, with `$(error)`, are given apart, and the other
+  conditions say nothing about them.
+- (+) A copy or a link of a program is also a program, with the same files: `redis-sentinel`.
+- (+) What a program contains and that isn't in the project, such as a file that the build writes,
+  is given apart.
+- (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 Proposed:
 
-- One crate, `build-files`, with one part for each tool. It gives plain lists of programs, files
-  and conditions, so that nothing else has to know a build tool.
-- The files are read, never run. Makefiles and CMake are real programming languages: the common
-  forms are read, and the rest is reported.
 - Kconfig is read with Kbuild: it says which options exist and what they need.
 - Later: use what a real build says, when there is one, such as `compile_commands.json`.
 - For a BSP, linker scripts, device trees and assembly say more about the links than the shell
   scripts, so they come before them.
+
+### What it gives
+
+| | Content |
+| --- | --- |
+| Product | its name, its kind (program, static library, shared library), its files and its libraries, each with its condition |
+| Compiled file | its condition, its include folders and its macros. The same file can be compiled several times, in different ways |
+| Not read | the file, the line and the reason |
+
+### Checking it
+
+- Against a real build, for the files and the programs: Redis, then Linux.
+- With several sets of options, not only the default one, since a wrong condition doesn't show with
+  a single build.
 
 ## LSP server
 

@@ -1,0 +1,1075 @@
+//! Reads the lines of a Makefile in order, as Make does, but for all the configurations at once: both
+//! sides of an `ifeq` are read, each with its condition.
+
+use std::rc::Rc;
+
+use super::lines::{Line, joined as joined_lines, lines};
+use super::rules::{Recipe, Rule, Rules, TargetVariable};
+use super::template::{Part, Template, find_outside};
+use super::variables::{Body, Raw, Variable};
+use crate::conditions::{Conditions, Test, Unknown, UnknownId, When};
+use crate::files::{Files, joined};
+use crate::hash::HashMap;
+use crate::text::{Text, Word, are_same, describe, has_unknown, mark, text_of, unknown_of};
+use crate::{NotRead, Place};
+
+/// Beyond this, something calls itself.
+const MAX_DEPTH: usize = 120;
+
+pub(crate) struct Evaluator<'p, 'c> {
+    pub conditions: &'p mut Conditions<'c>,
+    pub files: &'p Files<'p>,
+    /// Where Make runs, from the folder of the project.
+    pub folder: Rc<str>,
+    /// The Makefile that is read.
+    pub file: Box<str>,
+    /// The folder of the project: nobody knows where it is.
+    pub root: UnknownId,
+    pub variables: HashMap<Rc<str>, Variable>,
+    /// The arguments of the calls, the variables of `foreach`, and those of a target.
+    pub scopes: Vec<Rc<Scope>>,
+    /// When each variable comes from the command line, `make CFLAGS=-g`: the Makefile can't change it.
+    given: HashMap<Rc<str>, When>,
+    /// The variables that the other Makefiles started from this one can see.
+    pub exported: HashMap<Rc<str>, When>,
+    pub rules: Rules,
+    /// The configurations that `$(error)` refuses.
+    pub refused: When,
+    pub not_read: Vec<NotRead>,
+    /// The rules that receive the next lines that start with a tab.
+    open: Vec<(When, usize)>,
+    pub place: Place,
+    pub depth: usize,
+    /// In a recipe, `$(eval)` comes too late to change what is compiled.
+    pub is_recipe: bool,
+}
+
+/// A variable that comes from outside of the Makefile.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Given {
+    pub name: Rc<str>,
+    pub when: When,
+    pub value: Text,
+}
+
+/// Some variables that hide the others.
+pub(crate) type Scope = HashMap<Rc<str>, Variable>;
+
+/// An `ifeq` that is open.
+struct OpenIf {
+    around: When,
+    /// The configurations of the previous sides.
+    taken: When,
+    now: When,
+}
+
+/// How a variable gets its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Assign {
+    /// `=`
+    Later,
+    /// `:=`
+    Now,
+    /// `+=`
+    Append,
+    /// `?=`
+    Default,
+    /// `!=`
+    Shell,
+}
+
+/// `override CFLAGS += -g`
+#[derive(Clone, Debug)]
+pub(crate) struct Assignment<'t> {
+    pub name: &'t str,
+    pub how: Assign,
+    pub value: &'t str,
+    pub is_override: bool,
+    pub is_exported: bool,
+}
+
+impl<'p, 'c> Evaluator<'p, 'c> {
+    pub fn new(
+        conditions: &'p mut Conditions<'c>,
+        files: &'p Files<'p>,
+        folder: &str,
+        file: &str,
+        root: UnknownId,
+    ) -> Self {
+        Self {
+            conditions,
+            files,
+            folder: folder.into(),
+            file: file.into(),
+            root,
+            variables: HashMap::default(),
+            scopes: Vec::new(),
+            given: HashMap::default(),
+            exported: HashMap::default(),
+            rules: Rules::default(),
+            refused: When::NEVER,
+            not_read: Vec::new(),
+            open: Vec::new(),
+            place: Place::default(),
+            depth: 0,
+            is_recipe: false,
+        }
+    }
+
+    /// Reports something that can't be read without running it.
+    pub fn report(&mut self, reason: impl Into<String>) {
+        let found = NotRead {
+            place: self.place.clone(),
+            reason: reason.into(),
+        };
+        if !self.not_read.contains(&found) {
+            self.not_read.push(found);
+        }
+    }
+
+    /// The same for a path that is not known. When the user chooses it with an option, there is nothing
+    /// to say: what the Makefiles use without this option is read.
+    pub fn report_path(&mut self, reason: &str, path: &str) {
+        let first = path.chars().find_map(unknown_of);
+        let first = first.map(|unknown| self.conditions.get(unknown));
+        if !matches!(first, Some(Unknown::Option(_))) {
+            let shown = describe(self.conditions, path);
+            self.report(format!("{reason}: {shown}"));
+        }
+    }
+
+    /// Reads a file of the project.
+    pub fn read_file(&mut self, path: &str, when: When) -> bool {
+        let Some(text) = self.files.text(path) else {
+            return false;
+        };
+        let text = if path.ends_with(".in") {
+            with_configured(self.conditions, &text).into()
+        } else {
+            text
+        };
+        let list: Rc<str> = "MAKEFILE_LIST".into();
+        let shown = relative(&self.folder, path);
+        let known = self.variables.entry(list).or_default();
+        known.add_space();
+        known.add(when, Body::Done(shown.into()));
+        known.define(self.conditions, when, true);
+        let around = std::mem::replace(
+            &mut self.place,
+            Place {
+                file: path.into(),
+                line: 0,
+            },
+        );
+        self.close_rules(when);
+        self.read(&text, 1, when);
+        self.close_rules(when);
+        self.place = around;
+        true
+    }
+
+    /// Reads some lines. The first one has this number.
+    pub fn read(&mut self, text: &str, first: usize, when: When) {
+        if self.depth > MAX_DEPTH {
+            return self.report("too many files or calls inside each other");
+        }
+        self.depth += 1;
+        let is_eval = first == 0;
+        let mut ifs: Vec<OpenIf> = Vec::new();
+        let mut all = lines(text, first.max(1));
+        while let Some(line) = all.next() {
+            if !is_eval {
+                self.place.line = line.number;
+            }
+            let now = ifs.last().map_or(when, |last| last.now);
+            if line.raw.starts_with('\t') {
+                if now == When::NEVER && !self.open.is_empty() {
+                    continue;
+                }
+                if self.has_open_rule(now) {
+                    self.add_command(&line, now);
+                    continue;
+                }
+            }
+            let code = line.code();
+            let code = code.trim();
+            let (word, rest) = first_word(code);
+            match word {
+                "" => {}
+                "ifeq" | "ifneq" | "ifdef" | "ifndef" => {
+                    let is_true = self.condition(word, rest, now);
+                    ifs.push(OpenIf {
+                        around: now,
+                        taken: is_true,
+                        now: self.conditions.and(now, is_true),
+                    });
+                }
+                "else" => {
+                    let Some(mut last) = ifs.pop() else {
+                        self.report("`else` without its `ifeq`");
+                        continue;
+                    };
+                    let left = self.conditions.without(last.around, last.taken);
+                    let (word, rest) = first_word(rest);
+                    let is_true = match word {
+                        "ifeq" | "ifneq" | "ifdef" | "ifndef" => self.condition(word, rest, left),
+                        _ => When::ALWAYS,
+                    };
+                    last.now = self.conditions.and(left, is_true);
+                    last.taken = self.conditions.or(last.taken, is_true);
+                    ifs.push(last);
+                }
+                "endif" => {
+                    if ifs.pop().is_none() {
+                        self.report("`endif` without its `ifeq`");
+                    }
+                }
+                _ if is_define(code) => self.define(code, &mut all, now),
+                _ if now == When::NEVER => {}
+                _ => self.line(code, &line, now),
+            }
+        }
+        if !ifs.is_empty() {
+            self.report("an `ifeq` without its `endif`");
+        }
+        self.depth -= 1;
+    }
+
+    /// When a line such as `ifeq ($(A),b)` is true. `now` is the condition around it.
+    fn condition(&mut self, word: &str, rest: &str, now: When) -> When {
+        if now == When::NEVER {
+            return When::NEVER;
+        }
+        let is_true = match word {
+            "ifdef" | "ifndef" => {
+                let name = self.expand(&Template::read(rest), now);
+                let name = name.always().unwrap_or_default();
+                self.has_text(name.trim(), now)
+            }
+            _ => {
+                let Some((one, other)) = compared(rest) else {
+                    self.report(format!("a test that is not understood: {word} {rest}"));
+                    return self.conditions.test(Test::Other(rest.into()));
+                };
+                let one = self.expand(&Template::read(one), now);
+                let other = self.expand(&Template::read(other), now);
+                self.are_equal(&one, &other, now)
+            }
+        };
+        if matches!(word, "ifneq" | "ifndef") {
+            self.conditions.not(is_true)
+        } else {
+            is_true
+        }
+    }
+
+    /// When two texts are the same, in the configurations of `now`.
+    pub fn are_equal(&mut self, one: &Text, other: &Text, now: When) -> When {
+        for (one, other) in [(one, other), (other, one)] {
+            if one.pieces.iter().all(|piece| piece.text.trim().is_empty()) {
+                let filled = other.is_filled(self.conditions);
+                return self.conditions.not(filled);
+            }
+        }
+        let choices = one.choices(self.conditions);
+        let (Some(ones), Some(others)) = (choices, other.choices(self.conditions)) else {
+            let one = one.describe(self.conditions);
+            let other = other.describe(self.conditions);
+            return self
+                .conditions
+                .test(Test::Other(format!("{one} = {other}").into()));
+        };
+        let mut equal = When::NEVER;
+        for one in &ones {
+            let here = self.conditions.and(one.when, now);
+            for other in &others {
+                let both = self.conditions.and(here, other.when);
+                if both == When::NEVER {
+                    continue;
+                }
+                let is_same = are_same(self.conditions, &one.text, &other.text);
+                let both = self.conditions.and(both, is_same);
+                equal = self.conditions.or(equal, both);
+            }
+        }
+        equal
+    }
+
+    /// A line that is not a condition.
+    fn line(&mut self, code: &str, line: &Line, now: When) {
+        let (word, rest) = first_word(code);
+        match word {
+            "include" | "-include" | "sinclude" => {
+                self.close_rules(now);
+                return self.include(rest, word == "include", now);
+            }
+            "vpath" => return self.vpath(rest, now),
+            "undefine" => {
+                let name = self.expand(&Template::read(rest), now).always();
+                if let Some(name) = name
+                    && let Some(known) = self.variables.get_mut(name.trim())
+                {
+                    known.clear(self.conditions, now);
+                }
+                return;
+            }
+            "unexport" if assignment(code).is_none() => return,
+            "export" if assignment(code).is_none() => {
+                let names = self.expand(&Template::read(rest), now);
+                for name in self.words(&names) {
+                    let when = self.conditions.and(name.when, now);
+                    self.export(&name.text, when);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(found) = assignment(code) {
+            self.close_rules(now);
+            return self.assign_line(&found, now);
+        }
+        // The recipe can contain a `#`: it is only a comment for the shell.
+        let raw = joined_lines(line.raw);
+        if let Some(colon) = find_outside(code, ':') {
+            return self.rule(code, colon, raw.trim(), now);
+        }
+        // `$(call make_rule,a)` can give a whole line.
+        let text = self.expand(&Template::read(code), now);
+        let filled = text.is_filled(self.conditions);
+        if self.conditions.and(filled, now) == When::NEVER {
+            return;
+        }
+        for choice in self.exact_choices(&text) {
+            let when = self.conditions.and(choice.when, now);
+            if when != When::NEVER && choice.text.contains([':', '=']) {
+                self.read(&escaped(&choice.text), 0, when);
+            }
+        }
+    }
+
+    fn assign_line(&mut self, found: &Assignment, now: When) {
+        let name = self.expand(&Template::read(found.name), now);
+        for name in self.words(&name) {
+            let when = self.conditions.and(name.when, now);
+            if when == When::NEVER {
+                continue;
+            }
+            if found.is_exported {
+                self.export(&name.text, when);
+            }
+            let when = self.not_given(&name.text, when, found.is_override);
+            if when != When::NEVER {
+                self.assign(&name.text, found.how, found.value, when, false);
+            }
+        }
+    }
+
+    /// Gives a value to a variable from the command line, or from what another Makefile exports.
+    pub fn give(&mut self, given: &Given, is_command_line: bool) {
+        // Where it isn't given, the usual value of Make stays: `ld` for `LD`.
+        let mut variable = self.variables.remove(&given.name).unwrap_or_default();
+        variable.clear(self.conditions, given.when);
+        variable.add_text(self.conditions, given.when, given.value.clone());
+        variable.define(self.conditions, given.when, is_command_line);
+        self.variables.insert(given.name.clone(), variable);
+        if is_command_line {
+            self.given.insert(given.name.clone(), given.when);
+        }
+    }
+
+    /// When a Makefile can change a variable.
+    pub fn not_given(&mut self, name: &str, when: When, is_override: bool) -> When {
+        match self.given.get(name) {
+            Some(&given) if !is_override => self.conditions.without(when, given),
+            _ => when,
+        }
+    }
+
+    fn export(&mut self, name: &Rc<str>, when: When) {
+        let known = self.exported.entry(name.clone()).or_insert(When::NEVER);
+        *known = self.conditions.or(*known, when);
+    }
+
+    /// Gives a value to a variable. In a scope, only the innermost one is changed.
+    pub fn assign(&mut self, name: &Rc<str>, how: Assign, value: &str, when: When, in_scope: bool) {
+        let known = if in_scope {
+            self.find(name).cloned()
+        } else {
+            self.variables.remove(name)
+        };
+        let mut variable = known.unwrap_or_default();
+        match how {
+            Assign::Later => {
+                variable.clear(self.conditions, when);
+                variable.add(when, Body::Raw(Raw::new(value)));
+                variable.define(self.conditions, when, false);
+                variable.is_assigned |= !self.is_default(name, when);
+            }
+            Assign::Now | Assign::Shell => {
+                // The old value can be a part of the new one: `A := $(A) b`.
+                if !in_scope {
+                    self.variables.insert(name.clone(), variable.clone());
+                }
+                let mut text = self.expand(&Template::read(value), when);
+                if how == Assign::Shell {
+                    text = self.shell(&text, value);
+                }
+                variable.clear(self.conditions, when);
+                variable.add_text(self.conditions, when, text);
+                variable.define(self.conditions, when, true);
+                variable.is_assigned |= !self.is_default(name, when);
+            }
+            Assign::Append => {
+                let missing = self.conditions.without(when, variable.defined.0);
+                if missing != When::NEVER && !variable.is_assigned {
+                    let given = self.option(name);
+                    variable.add_text(self.conditions, missing, given);
+                }
+                variable.define(self.conditions, missing, false);
+                variable.add_space();
+                let now = self.conditions.and(when, variable.simple.0);
+                let later = self.conditions.without(when, variable.simple.0);
+                if now != When::NEVER {
+                    if !in_scope {
+                        self.variables.insert(name.clone(), variable.clone());
+                    }
+                    let text = self.expand(&Template::read(value), now);
+                    variable.add_text(self.conditions, now, text);
+                }
+                variable.add(later, Body::Raw(Raw::new(value)));
+            }
+            Assign::Default => {
+                let missing = self.conditions.without(when, variable.defined.0);
+                let option = self.option_id(name);
+                let given = self.conditions.is_set(option);
+                let without = self.conditions.without(missing, given);
+                let given = self.conditions.and(missing, given);
+                variable.add(without, Body::Raw(Raw::new(value)));
+                variable.add(given, Body::Done(text_of(self.conditions, option).into()));
+                variable.define(self.conditions, missing, false);
+            }
+        }
+        if in_scope && let Some(scope) = self.scopes.last_mut() {
+            Rc::make_mut(scope).insert(name.clone(), variable);
+        } else {
+            self.variables.insert(name.clone(), variable);
+        }
+    }
+
+    /// Whether a variable is only set when the user doesn't give it: `ifndef A`, then `A = 1`, is the
+    /// same as `A ?= 1`.
+    fn is_default(&mut self, name: &str, when: When) -> bool {
+        if when == When::ALWAYS {
+            return false;
+        }
+        let option = self.option_id(name);
+        let empty = self.conditions.is_empty(option);
+        self.conditions.without(when, empty) == When::NEVER
+    }
+
+    fn option_id(&mut self, name: &str) -> UnknownId {
+        self.conditions.unknown(Unknown::Option(name.into()))
+    }
+
+    /// The value of a variable that no Makefile gives.
+    fn option(&mut self, name: &str) -> Text {
+        let is_number = name.bytes().all(|byte| byte.is_ascii_digit());
+        // Those that Make gives itself.
+        let is_known = name.starts_with(['.', '@', '<', '^', '+', '?', '*', '%', '|'])
+            || matches!(name, "MAKEFLAGS" | "MAKECMDGOALS" | "MFLAGS" | "MAKELEVEL")
+            || name.contains(char::is_whitespace);
+        if is_number || is_known || has_unknown(name) {
+            return Text::default();
+        }
+        let option = self.option_id(name);
+        Text::unknown(self.conditions, option)
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Variable> {
+        let mut scopes = self.scopes.iter().rev();
+        let found = scopes.find_map(|scope| scope.get(name));
+        found.or_else(|| self.variables.get(name))
+    }
+
+    /// `define NAME`, until its `endef`.
+    fn define<'t>(&mut self, code: &str, all: &mut impl Iterator<Item = Line<'t>>, now: When) {
+        let mut body = String::new();
+        let mut depth = 1;
+        for line in all {
+            let code = line.code();
+            let (word, _) = first_word(code.trim());
+            if word == "define" {
+                depth += 1;
+            } else if word == "endef" {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body += line.raw;
+        }
+        if now == When::NEVER {
+            return;
+        }
+        self.close_rules(now);
+        let mut rest = code;
+        let mut is_override = false;
+        let mut is_exported = false;
+        loop {
+            let (word, after) = first_word(rest);
+            is_override |= word == "override";
+            is_exported |= word == "export";
+            rest = after;
+            if word == "define" {
+                break;
+            }
+        }
+        // `define NAME :=`
+        let (name, how) = match assignment(rest) {
+            Some(found) => (found.name, found.how),
+            None => (rest, Assign::Later),
+        };
+        let found = Assignment {
+            name,
+            how,
+            value: &body,
+            is_override,
+            is_exported,
+        };
+        self.assign_line(&found, now);
+    }
+
+    fn include(&mut self, names: &str, is_needed: bool, now: When) {
+        let names = self.expand(&Template::read(names), now);
+        for name in self.words(&names) {
+            let when = self.conditions.and(name.when, now);
+            if when == When::NEVER {
+                continue;
+            }
+            let path = self.path(&name.text);
+            let found = path.filter(|path| {
+                // `./configure` can make it.
+                self.read_file(path, when) || self.read_file(&format!("{path}.in"), when)
+            });
+            if found.is_none() && is_needed {
+                self.report_path("a file that is not in the project", &name.text);
+            }
+        }
+    }
+
+    /// `vpath %.c src lib`
+    fn vpath(&mut self, rest: &str, now: When) {
+        let text = self.expand(&Template::read(rest), now);
+        let mut words = self.words(&text).into_iter();
+        let Some(pattern) = words.next() else {
+            return self.rules.forget_folders(self.conditions, now, None);
+        };
+        let folders: Vec<_> = words.collect();
+        if folders.is_empty() {
+            let pattern = Some(&*pattern.text);
+            return self.rules.forget_folders(self.conditions, now, pattern);
+        }
+        for folder in folders {
+            for name in folder.text.split(':').filter(|name| !name.is_empty()) {
+                let when = self.conditions.and(folder.when, now);
+                let folder = Word::new(when, name);
+                self.rules.folders.push((pattern.text.clone(), folder));
+            }
+        }
+    }
+
+    fn has_open_rule(&mut self, now: When) -> bool {
+        let conditions = &mut *self.conditions;
+        let mut open = self.open.iter();
+        open.any(|(when, _)| conditions.and(*when, now) != When::NEVER)
+    }
+
+    fn close_rules(&mut self, now: When) {
+        for (when, _) in &mut self.open {
+            *when = self.conditions.without(*when, now);
+        }
+        self.open.retain(|(when, _)| *when != When::NEVER);
+    }
+
+    fn add_command(&mut self, line: &Line, now: When) {
+        let command = Rc::new(Template::read(&line.command()));
+        for (when, rule) in &self.open {
+            let when = self.conditions.and(*when, now);
+            if when != When::NEVER {
+                self.rules.all[*rule].recipe.push(Recipe {
+                    when,
+                    place: self.place.clone(),
+                    text: command.clone(),
+                });
+            }
+        }
+    }
+
+    /// `targets: prerequisites`, or `target: VARIABLE = value`
+    fn rule(&mut self, code: &str, colon: usize, raw: &str, now: When) {
+        self.close_rules(now);
+        let (targets, rest) = code.split_at(colon);
+        let rest = rest.trim_start_matches(':');
+        let targets = self.expand(&Template::read(targets.trim_end_matches('&')), now);
+        let targets = self.words(&targets);
+        let mut words = Vec::with_capacity(targets.len());
+        for mut target in targets {
+            target.when = self.conditions.and(target.when, now);
+            if target.when != When::NEVER {
+                target.text = simple_path(&target.text);
+                words.push(target);
+            }
+        }
+        let targets = words;
+        if let Some(found) = assignment(rest.trim()) {
+            let line = self.rules.variables.len();
+            for target in targets {
+                self.rules.add_variable(TargetVariable {
+                    target,
+                    line,
+                    name: found.name.into(),
+                    how: found.how,
+                    value: found.value.into(),
+                    is_override: found.is_override,
+                });
+            }
+            return;
+        }
+        // `target: prerequisites ; command`
+        let (rest, command) = match find_outside(rest, ';') {
+            Some(at) => (&rest[..at], find_outside(raw, ';').map(|at| &raw[at + 1..])),
+            None => (rest, None),
+        };
+        // `$(OBJECTS): %.o: %.c`
+        let (pattern, rest) = match find_outside(rest, ':') {
+            Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+            None => (None, rest),
+        };
+        let pattern = pattern.map(|pattern| self.expand(&Template::read(pattern), now));
+        let pattern = pattern.and_then(|pattern| self.words(&pattern).into_iter().next());
+        let prerequisites = self.expand(&Template::read(rest), now);
+        let mut usual = Vec::new();
+        let mut is_order_only = false;
+        for mut word in self.words(&prerequisites) {
+            word.when = self.conditions.and(word.when, now);
+            if *word.text == *"|" {
+                is_order_only = true;
+            } else if word.when != When::NEVER {
+                word.text = simple_path(&word.text);
+                usual.push((word, is_order_only));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut when = When::NEVER;
+        for target in &targets {
+            when = self.conditions.or(when, target.when);
+        }
+        let first = &targets[0].text;
+        let is_special = first.starts_with('.') && !first.contains('/') && targets.len() == 1;
+        if is_special && self.rules.add_special(self.conditions, first, &usual, now) {
+            return;
+        }
+        let mut recipe = Vec::new();
+        if let Some(command) = command {
+            recipe.push(Recipe {
+                when,
+                place: self.place.clone(),
+                text: Rc::new(Template::read(command.trim_start())),
+            });
+        }
+        let rule = Rule {
+            targets,
+            pattern: pattern.map(|pattern| simple_path(&pattern.text)),
+            prerequisites: usual,
+            recipe,
+            is_usual: false,
+        };
+        let number = self.rules.add(rule);
+        self.open.push((when, number));
+    }
+
+    /// The words of a list. When there are too many different ones, it is only one unknown.
+    pub fn words(&mut self, text: &Text) -> Vec<Word> {
+        text.words(self.conditions).unwrap_or_else(|| {
+            let shown = text.describe(self.conditions);
+            self.report(format!("too many different values: {}", shortened(&shown)));
+            vec![Word::new(When::ALWAYS, self.unknown_text(shown))]
+        })
+    }
+
+    /// The different values of a text, with all its spaces.
+    pub fn exact_choices(&mut self, text: &Text) -> Vec<Word> {
+        text.exact_choices(self.conditions).unwrap_or_else(|| {
+            let shown = text.describe(self.conditions);
+            self.report(format!("too many different values: {}", shortened(&shown)));
+            Vec::new()
+        })
+    }
+
+    pub fn unknown_text(&mut self, name: String) -> String {
+        let unknown = self.conditions.unknown(Unknown::Text(name.into()));
+        text_of(self.conditions, unknown)
+    }
+
+    /// A path from the folder of the project, when it is inside.
+    pub fn path(&self, path: &str) -> Option<String> {
+        self.path_from(&self.folder, path)
+    }
+
+    /// The same for a command that runs in a folder.
+    pub fn path_from(&self, folder: &str, path: &str) -> Option<String> {
+        let root = mark(self.root);
+        if let Some(inside) = path.strip_prefix(root) {
+            return joined("", inside.trim_start_matches('/'));
+        }
+        if !has_unknown(path) {
+            return joined(folder, path);
+        }
+        // `@srcdir@/a.c`: usually, the project is built in its own folder.
+        let first = path.chars().next()?;
+        let inside = path[first.len_utf8()..].trim_start_matches('/');
+        let is_folder = matches!(
+            self.conditions.get(unknown_of(first)?),
+            Unknown::Configure(name) if !is_installed(name)
+        );
+        if !is_folder || has_unknown(inside) {
+            return None;
+        }
+        let found = joined(folder, inside)?;
+        (self.files.has(&found) || self.files.has_folder(&found)).then_some(found)
+    }
+
+    /// The same for a file that the build makes, which is not there: `@objroot@lib/a.o`. Its name can
+    /// have a part that is not known, as in `redis-server$(PROG_SUFFIX)`.
+    pub fn made_path(&self, folder: &str, path: &str) -> Option<String> {
+        if let Some(known) = self.path_from(folder, path) {
+            return Some(known);
+        }
+        let first = path.chars().next()?;
+        let Some(unknown) = unknown_of(first) else {
+            return joined(folder, path);
+        };
+        let unknown = self.conditions.get(unknown);
+        let is_folder = matches!(unknown, Unknown::Configure(name) if !is_installed(name));
+        let inside = path[first.len_utf8()..].trim_start_matches('/');
+        is_folder.then(|| joined(folder, inside)).flatten()
+    }
+
+    /// When a variable has some text, for `ifdef`: `A = $(NOTHING)` has some.
+    fn has_text(&mut self, name: &str, now: When) -> When {
+        let known = self.find(name).cloned().unwrap_or_default();
+        let mut filled = When::NEVER;
+        for part in &known.parts {
+            let inside = match &part.body {
+                Body::Raw(raw) if raw.text.trim().is_empty() => When::NEVER,
+                Body::Raw(_) => When::ALWAYS,
+                Body::Done(text) => crate::text::is_filled(self.conditions, text),
+            };
+            let inside = self.conditions.and(inside, part.when);
+            filled = self.conditions.or(filled, inside);
+        }
+        let missing = self.conditions.without(now, known.defined.0);
+        if missing != When::NEVER && !known.is_assigned {
+            let given = self.option(name).is_filled(self.conditions);
+            let given = self.conditions.and(given, missing);
+            filled = self.conditions.or(filled, given);
+        }
+        filled
+    }
+
+    /// Replaces the variables of a text and calls its functions, in the configurations of `now`.
+    pub fn expand(&mut self, template: &Template, now: When) -> Text {
+        let mut found = Text::default();
+        if now == When::NEVER {
+            return found;
+        }
+        for (at, part) in template.parts.iter().enumerate() {
+            let text = match part {
+                Part::Literal(text) => {
+                    found.push(When::ALWAYS, text.clone());
+                    continue;
+                }
+                Part::Variable(name) => self.variable(name, now),
+                Part::Replaced { name, from, to } => {
+                    let value = self.variable(name, now);
+                    let from = self.expand(from, now);
+                    let to = self.expand(to, now);
+                    self.replaced_ends(&from, &to, &value)
+                }
+                Part::Call {
+                    function,
+                    arguments,
+                    text,
+                } => self.function(*function, arguments, text, now),
+            };
+            // `$(DIR)a.c`
+            let is_glued = |other: Option<&Part>, is_space: fn(&str) -> bool| match other {
+                Some(Part::Literal(text)) => !is_space(text),
+                other => other.is_some(),
+            };
+            let before = at.checked_sub(1).and_then(|at| template.parts.get(at));
+            let is_glued = is_glued(before, |text| text.ends_with(char::is_whitespace))
+                || is_glued(template.parts.get(at + 1), |text| {
+                    text.starts_with(char::is_whitespace)
+                });
+            found.append(if is_glued {
+                text.tight(self.conditions)
+            } else {
+                text
+            });
+        }
+        found
+    }
+
+    /// The value of a variable, whose name can also contain variables.
+    fn variable(&mut self, name: &Template, now: When) -> Text {
+        if let Some(name) = name.literal() {
+            return self.value(&name, now);
+        }
+        let name = self.expand(name, now);
+        let Some(names) = name.choices(self.conditions) else {
+            let shown = name.describe(self.conditions);
+            return Text::literal(self.unknown_text(format!("$({shown})")));
+        };
+        let mut found = Text::default();
+        for name in names {
+            let when = self.conditions.and(name.when, now);
+            if when == When::NEVER {
+                continue;
+            }
+            let value = if has_unknown(&name.text) {
+                let shown = describe(self.conditions, &name.text);
+                Text::literal(self.unknown_text(format!("$({shown})")))
+            } else {
+                self.value(&name.text, when)
+            };
+            let value = value.when(self.conditions, name.when);
+            found.append(value);
+        }
+        found
+    }
+
+    pub fn value(&mut self, name: &str, now: When) -> Text {
+        if self.depth > MAX_DEPTH {
+            return Text::literal(self.unknown_text(format!("$({name})")));
+        }
+        // `$(@D)` is the folder of `$@`.
+        if let Some(short) = name.strip_suffix(['D', 'F'])
+            && matches!(short, "@" | "<" | "^" | "+" | "*" | "?")
+        {
+            let text = self.value(short, now);
+            let words = self.words(&text);
+            let is_folder = name.ends_with('D');
+            let words = words.into_iter().map(|word| {
+                let (folder, file) = word.text.rsplit_once('/').unwrap_or((".", &word.text));
+                Word::new(word.when, if is_folder { folder } else { file })
+            });
+            return Text::list(words);
+        }
+        let Some(known) = self.find(name) else {
+            return self.option(name);
+        };
+        let (defined, is_assigned) = (known.defined.0, known.is_assigned);
+        let parts = known.parts.clone();
+        self.depth += 1;
+        let mut found = Text::default();
+        for part in parts {
+            let when = self.conditions.and(part.when, now);
+            if when == When::NEVER {
+                continue;
+            }
+            match part.body {
+                Body::Done(text) => found.push(part.when, text),
+                Body::Raw(raw) => {
+                    let text = self.expand(&raw.template, when);
+                    let text = text.when(self.conditions, part.when);
+                    found.append(text);
+                }
+            }
+        }
+        self.depth -= 1;
+        let missing = self.conditions.without(now, defined);
+        if missing != When::NEVER && !is_assigned {
+            let given = self.option(name).when(self.conditions, missing);
+            found.append(given);
+        }
+        found
+    }
+}
+
+/// The first word of a line, and what is after the spaces.
+fn first_word(code: &str) -> (&str, &str) {
+    let end = code.find(char::is_whitespace);
+    // `ifeq(a,b)` is accepted by nobody, but `ifeq ($(A),b)` can be written `ifeq "a" "b"`.
+    let end = end.unwrap_or(code.len());
+    (&code[..end], code[end..].trim())
+}
+
+/// Whether a line starts a `define`, maybe after `override` or `export`.
+fn is_define(code: &str) -> bool {
+    let mut rest = code;
+    loop {
+        let (word, after) = first_word(rest);
+        match word {
+            "define" => return true,
+            "override" | "export" | "private" => rest = after,
+            _ => return false,
+        }
+    }
+}
+
+/// The two texts of `(a,b)`, `"a" "b"` or `'a' 'b'`.
+fn compared(rest: &str) -> Option<(&str, &str)> {
+    if let Some(inside) = rest.strip_prefix('(') {
+        let inside = &inside[..inside.rfind(')')?];
+        let comma = find_outside(inside, ',')?;
+        return Some((inside[..comma].trim(), inside[comma + 1..].trim()));
+    }
+    let quoted = |rest: &str| -> Option<(usize, usize)> {
+        let quote = rest
+            .chars()
+            .next()
+            .filter(|one| matches!(one, '"' | '\''))?;
+        let end = rest[1..].find(quote)? + 1;
+        Some((end, end + 1))
+    };
+    let (end, after) = quoted(rest)?;
+    let one = &rest[1..end];
+    let rest = rest[after..].trim_start();
+    let (end, _) = quoted(rest)?;
+    Some((one, &rest[1..end]))
+}
+
+/// Reads `NAME = value`, `override NAME += value`... `None` when the line is something else.
+pub(crate) fn assignment(code: &str) -> Option<Assignment<'_>> {
+    let mut rest = code;
+    let mut is_override = false;
+    let mut is_exported = false;
+    loop {
+        let (word, after) = first_word(rest);
+        // `export = 1` is a variable.
+        if after.starts_with(['=', ':', '+', '?']) {
+            break;
+        }
+        match word {
+            "override" => is_override = true,
+            "export" => is_exported = true,
+            "private" | "unexport" => {}
+            _ => break,
+        }
+        rest = after;
+    }
+    // The first `=` that is not in `$(...)`, without a `:` before, except `:=`.
+    let equal = find_outside(rest, '=')?;
+    let before = &rest[..equal];
+    let (name, how) = if let Some(name) = before.strip_suffix(':') {
+        (name.trim_end_matches(':'), Assign::Now)
+    } else if let Some(name) = before.strip_suffix('+') {
+        (name, Assign::Append)
+    } else if let Some(name) = before.strip_suffix('?') {
+        (name, Assign::Default)
+    } else if let Some(name) = before.strip_suffix('!') {
+        (name, Assign::Shell)
+    } else {
+        (before, Assign::Later)
+    };
+    let name = name.trim();
+    let is_name = !name.is_empty()
+        && find_outside(name, ':').is_none()
+        && find_outside(name, ' ').is_none()
+        && find_outside(name, '\t').is_none();
+    is_name.then(|| Assignment {
+        name,
+        how,
+        value: rest[equal + 1..].trim_start(),
+        is_override,
+        is_exported,
+    })
+}
+
+/// `./a.c` and `a.c` are the same target.
+pub(crate) fn simple_path(path: &Rc<str>) -> Rc<str> {
+    let mut simple = &**path;
+    while let Some(rest) = simple.strip_prefix("./") {
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            break;
+        }
+        simple = rest;
+    }
+    if simple.len() == path.len() {
+        path.clone()
+    } else {
+        simple.into()
+    }
+}
+
+/// Whether `./configure` gives the name of a folder where the project is installed.
+fn is_installed(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("prefix")
+        || matches!(
+            &*name,
+            "bindir" | "sbindir" | "libdir" | "includedir" | "datadir"
+        )
+}
+
+/// The path of a file of the project, from the folder where Make runs.
+pub(crate) fn relative(folder: &str, path: &str) -> String {
+    let mut from: Vec<_> = folder.split('/').filter(|name| !name.is_empty()).collect();
+    let mut names: Vec<_> = path.split('/').collect();
+    while names.len() > 1 && from.first() == names.first() {
+        from.remove(0);
+        names.remove(0);
+    }
+    let up = from.iter().map(|_| "..");
+    up.chain(names).collect::<Vec<_>>().join("/")
+}
+
+/// Replaces each `@NAME@` of a template such as `Makefile.in` with an unknown.
+fn with_configured(conditions: &mut Conditions, text: &str) -> String {
+    let mut found = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let after = &rest[at + 1..];
+        let is_part = |one: char| one.is_ascii_alphanumeric() || one == '_';
+        let end = after.find(|one| !is_part(one)).unwrap_or(after.len());
+        // `$@` is the target.
+        let is_target = rest[..at].ends_with('$');
+        found += &rest[..at];
+        if end > 0 && !is_target && after[end..].starts_with('@') {
+            let name = &after[..end];
+            match conditions.configuration() {
+                // It can contain `$@`: `./configure` writes it in the Makefile.
+                Some(known) => found += &known.configure(name),
+                None => {
+                    let unknown = conditions.unknown(Unknown::Configure(name.into()));
+                    found += &text_of(conditions, unknown);
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            found.push('@');
+            rest = after;
+        }
+    }
+    found + rest
+}
+
+/// What is already replaced must not be replaced again when it is read as a line.
+fn escaped(text: &str) -> String {
+    text.replace('$', "$$")
+}
+
+pub(crate) fn shortened(text: &str) -> String {
+    const MOST: usize = 80;
+    match text.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
+    }
+}

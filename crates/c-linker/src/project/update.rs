@@ -30,7 +30,7 @@ impl Project {
     pub fn change(&mut self, path: &str, code: &Source) -> Option<Vec<FileId>> {
         let id = self.find_file(path)?;
         let includes = Includes::read(path, code, &Directives::read(code, &code.tokens()));
-        if self.changes_the_headers(id, &includes) {
+        if self.changes_the_headers(id, &includes) || !self.macros.replace_file(&includes) {
             return None;
         }
         let mut files = HashSet::from([id]);
@@ -211,6 +211,7 @@ impl Project {
         self.needs = RwLock::default();
         self.missing = OnceLock::new();
         self.system_headers = OnceLock::new();
+        self.replaced_headers = OnceLock::new();
         self.seen_by_others = OnceLock::new();
     }
 }

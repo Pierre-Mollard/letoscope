@@ -34,6 +34,7 @@ All the offsets are in bytes from the start of a file. `c_parser::Source::positi
 | `alias_of(place)`, `aliases(name)` | the function that a definition is only another name for, or all the other names of a function |
 | `used_in(name)` | the files that use a name, whatever it means there |
 | `headers()`, `macros()` | those of `c-parser` |
+| `set_given_macros(files)` | says which macros the build gives to some files: for each path, some `GivenMacro`, with a `name`, and `is_always` when the file gets it in all the builds |
 | `add_unused_templates(paths)` | the templates such as `config.h.in` that are not read, given by `c_parser::IncludedFiles::unused_templates`: `change` then knows that a new `#include` needs one of them |
 | `add_others(includes)` | adds what the files in other languages include, read with `c_parser::Includes::find`: a header that they need is not useless |
 
@@ -71,6 +72,7 @@ between threads, but each thread can have its own.
 | `kind` | `Certain`, `DependsOnBuild`, `CantTell` or `Outside` |
 | `list` | the definitions, the closest files first. Each `Link` has a `place` and a `condition`: when the name refers to it |
 | `declared` | where the file sees it announced, without its definition |
+| `is_given` | in some builds, it is a macro that the build gives, `-DUSE_JEMALLOC`: `list` is for the others |
 
 `include_at(offset)` gives the files that an `#include` can be.
 

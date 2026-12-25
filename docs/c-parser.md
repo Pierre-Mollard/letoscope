@@ -77,6 +77,8 @@ silently.
    - The headers that each `#include` can be, and all those that a file sees. A folder that repeats
      the layout of the project, such as `tools` in Linux, is a copy: its headers are only for its
      own files. The headers of the system, such as `<stdint.h>`, are known by their names.
+     When the build files say the folders where the compiler looks, they decide instead (see
+     [c-linker.md](c-linker.md)).
    - After a change in a header, which names can mean something else in the other files.
 
 ## Checking it

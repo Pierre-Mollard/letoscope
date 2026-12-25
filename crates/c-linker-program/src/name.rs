@@ -83,6 +83,9 @@ pub fn name(asked: &Asked, place: &str) -> io::Result<String> {
 
 fn add_links(asked: &Asked, out: &mut String, links: &Links) -> io::Result<()> {
     let _ = writeln!(out, ": {}", kind_name(links.kind));
+    if links.is_given {
+        let _ = writeln!(out, "    given by the build files, with -D");
+    }
     let list = links.list.iter();
     asked.definitions(out, list.map(|link| (link.place, &link.condition)))?;
     // `lockdep_is_held` is a macro in some builds, and only declared in the others.
