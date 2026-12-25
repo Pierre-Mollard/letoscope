@@ -824,6 +824,10 @@ impl<'p> Search<'_, 'p> {
             self.unordered = self.found.split_off(first);
             self.hiding = hiding;
         }
+        // `#undef A`, then `enum { A };`: the macro hides nothing when it can be removed.
+        let mut removed_in = project.undefined_in(self.name).iter();
+        let can_be_removed =
+            is_order_unknown && removed_in.any(|&file| file == view.id || view.sees(file));
         for (seen, are_always_there) in [(&always, true), (&possible, false)] {
             let hiding = self.hiding;
             let are_sure = are_always_there || are_in_one_file;
@@ -832,6 +836,9 @@ impl<'p> Search<'_, 'p> {
             }
             if are_always_there != are_in_one_file {
                 self.add(own_code(), None);
+            }
+            if can_be_removed {
+                self.hiding = 0;
             }
             if !are_sure {
                 self.hiding = hiding;
@@ -931,8 +938,10 @@ impl<'p> Search<'_, 'p> {
                 self.add(shared, None);
             }
             if self.has_found() {
-                // When only some of these files define a macro, the others see `#ifdef` without it.
-                let is_sure = !self.is_test || is_found_before || are_always_there;
+                // When only some of these files define a macro, the others see `#ifdef` without it,
+                // or `IS_ENABLED(CONFIG_A)` where the build gives it.
+                let can_be_missing = || self.is_test || self.can_be_from_build();
+                let is_sure = is_found_before || are_always_there || !can_be_missing();
                 return self.links(declared, is_sure);
             }
         }
@@ -954,6 +963,20 @@ impl<'p> Search<'_, 'p> {
             self.add(from_headers.copied(), None);
         }
         self.links(declared, view.missing().is_none())
+    }
+
+    /// Whether a file that includes this one never sees the macros that were found, and the build
+    /// can give them to it: other files use them without any definition.
+    fn can_be_from_build(&self) -> bool {
+        let (view, project) = (self.view, self.view.project);
+        let found = || self.found.iter().map(|link| link.place);
+        let mut around = view.around().iter();
+        found().all(|place| project.declared(place).kind == Kind::Macro)
+            && project.is_from_build(self.name)
+            && around.any(|view| {
+                let mut files = found().map(|place| place.file);
+                files.all(|file| file != view.id && !view.sees(file))
+            })
     }
 
     /// The value that the headers of the file give to the macro in all the builds, when they only
@@ -1393,6 +1416,23 @@ impl<'p> Search<'_, 'p> {
         Condition::any(all)
     }
 
+    /// Whether this is a macro or a `static` function, and another function or a variable is
+    /// declared in the builds that don't have it.
+    fn is_declared_without(&self, link: &Link, declared: &[Place]) -> bool {
+        let project = self.view.project;
+        let found = project.declared(link.place);
+        let is_other = |place: &&Place| {
+            let declared = project.declared(**place);
+            matches!(declared.kind, Kind::Function | Kind::Variable) && !declared.is_static()
+        };
+        (found.kind == Kind::Macro || found.is_static())
+            && link.condition != Condition::Always
+            && declared.iter().filter(is_other).any(|&place| {
+                let condition = self.condition_of_any(&[place]);
+                can_be_true(&[&self.around, &condition], &[&link.condition])
+            })
+    }
+
     /// Whether this is the name, maybe with the mark of a file.
     fn is_name(&self, text: &str) -> bool {
         let rest = text.strip_prefix(self.view.project.name(self.name));
@@ -1431,13 +1471,16 @@ impl<'p> Search<'_, 'p> {
             list = std::mem::take(&mut self.impossible);
             without_choices(&mut list);
         }
-        let kind = match &list[..] {
+        let mut kind = match &list[..] {
             [] => LinkKind::Outside,
             _ if !is_sure || !is_possible => LinkKind::CantTell,
             [_] if !can_be_outside => LinkKind::Certain,
             list if have_opposite_conditions(list) => LinkKind::DependsOnBuild,
             _ => LinkKind::CantTell,
         };
+        if kind == LinkKind::Certain && self.is_declared_without(&list[0], &declared) {
+            kind = LinkKind::DependsOnBuild;
+        }
         self.view.sort(&mut list);
         let are_in_one_file = are_in_one_file(&list);
         for link in &mut list {

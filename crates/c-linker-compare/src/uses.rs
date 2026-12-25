@@ -202,9 +202,9 @@ impl Comparison<'_> {
 
     fn outcome(&self, fact: &Fact, links: &Links) -> Outcome {
         let list = links.list.iter().map(|link| link.place);
-        // When we only give macros, we say that the name isn't what is declared.
+        // When we are certain of a macro, we say that the name isn't what is declared.
         let is_macro = |place: Place| self.project.declared(place).kind == Kind::Macro;
-        let are_macros = !links.list.is_empty() && list.clone().all(is_macro);
+        let are_macros = links.kind == LinkKind::Certain && list.clone().all(is_macro);
         let declared = links.declared.iter().filter(|_| !are_macros);
         let mut places = list.chain(declared.copied());
         let is_there = match fact.target {

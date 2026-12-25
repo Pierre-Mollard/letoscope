@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::io;
 
-use c_linker::{Kind, LinkKind, Links, Place, Used, View};
+use c_linker::{Kind, Link, LinkKind, Links, Place, Used, View};
 use c_parser::UseKind;
 
 use crate::ask::{Asked, SHOWN, add_condition, add_rest, count, declared_name, kind_name};
@@ -85,7 +85,10 @@ fn add_links(asked: &Asked, out: &mut String, links: &Links) -> io::Result<()> {
     let _ = writeln!(out, ": {}", kind_name(links.kind));
     let list = links.list.iter();
     asked.definitions(out, list.map(|link| (link.place, &link.condition)))?;
-    if links.kind == LinkKind::Outside {
+    // `lockdep_is_held` is a macro in some builds, and only declared in the others.
+    let is_macro = |link: &Link| asked.project().declared(link.place).kind == Kind::Macro;
+    let are_macros = links.kind != LinkKind::Certain && links.list.iter().all(is_macro);
+    if are_macros {
         for place in links.declared.iter().take(SHOWN) {
             let _ = writeln!(out, "    declared in {}", asked.place(*place)?);
         }

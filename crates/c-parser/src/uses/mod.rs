@@ -26,6 +26,9 @@ pub struct Uses {
     /// What the definitions of the macros use. The parameters are left out.
     pub in_macros: Vec<Use>,
     pub problems: Vec<Problem>,
+    /// Where the arguments of `TRACE_EVENT(name, ARGS(int a), ...)` are used in the same call. They
+    /// are not in the list, as the other local names. In order.
+    pub(crate) macro_arguments: Vec<usize>,
 }
 
 /// One name, at one place. Where it is defined is not known: it can be in another file.

@@ -98,20 +98,33 @@ fn difference_with_a_known_reason() {
     assert_eq!(count(&report, line), 1, "{report}");
 }
 
-/// Like `lockdep_is_held` in Linux: the function is declared for the other builds, and never defined.
-/// We are certain of the macro, the only definition.
+/// In `(push)(1)`, the parentheses prevent the macro from being used. The linker doesn't know it.
 #[test]
 fn difference_without_a_reason() {
+    let main = "#include \"push.h\"\nvoid f(void) { (push)(1); }\n";
+    let header = "void push(int a);\n#define push(a) push((a) + 1)\n";
+    let Some((report, is_explained)) = uses("macro", &[("main.c", main), ("push.h", header)])
+    else {
+        return;
+    };
+    assert!(!is_explained, "{report}");
+    assert!(
+        report.contains("main.c:2: push: we are certain of another answer"),
+        "{report}"
+    );
+}
+
+/// Like `lockdep_is_held` in Linux: a macro in some builds, and a function in the others.
+#[test]
+fn declared_for_the_other_builds() {
     let main = "#include \"held.h\"\nint g(int a) { return is_held(a); }\n";
     let held = "#ifdef DEBUG\n#define is_held(a) (a)\n#else\nint is_held(int a);\n#endif\n";
     let Some((report, is_explained)) = uses("held", &[("main.c", main), ("held.h", held)]) else {
         return;
     };
-    assert!(!is_explained, "{report}");
-    assert!(
-        report.contains("main.c:2: is_held: we are certain of another answer"),
-        "{report}"
-    );
+    assert!(is_explained, "{report}");
+    let line = "clang's answer is one of ours, which depend on the build";
+    assert_eq!(count(&report, line), 1, "{report}");
 }
 
 /// `None` when there is no compiler, or no libclang.

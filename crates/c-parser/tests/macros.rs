@@ -72,6 +72,33 @@ fn check_uses(macros: &str, body: &str, expected: &[&str]) {
     assert_eq!(uses(&[("a.c", &code)]), expected, "{code}");
 }
 
+#[test]
+fn an_argument_of_a_macro_with_several_stages() {
+    // Like `TRACE_EVENT` in Linux: `TEXT` has a definition for each stage.
+    let event =
+        "#define EVENT(name, args, text) struct s_##name { text }; void f_##name(args) { text }";
+    let main = "#include \"event.h\"\n#include \"one.h\"\n#include \"two.h\"\n\
+                EVENT(send, ARGS(struct device *dev, int n), TEXT(id, dev->name, n, other))";
+    let files = [
+        ("a.c", main),
+        ("event.h", event),
+        (
+            "one.h",
+            "#define ARGS(a...) a\n#undef TEXT\n#define TEXT(item, from, a, b) char *item;",
+        ),
+        (
+            "two.h",
+            "#undef TEXT\n#define TEXT(item, from, a, b) copy(from, a, b);",
+        ),
+    ];
+    let found = uses(&files);
+    assert!(found.contains(&"value other".into()), "{found:?}");
+    assert!(found.contains(&"struct device".into()), "{found:?}");
+    // `dev` and `n` are the arguments of `f_send`.
+    let is_argument = |used: &String| used.ends_with(" dev") || used.ends_with(" n");
+    assert!(!found.iter().any(is_argument), "{found:?}");
+}
+
 const SYSCALL: &str = "\
 #define __MAP0(m, ...)
 #define __MAP1(m, t, a, ...) m(t, a)

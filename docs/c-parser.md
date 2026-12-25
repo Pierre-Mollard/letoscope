@@ -46,6 +46,8 @@ silently.
 5. **Macros that define code**: such as `SYSCALL_DEFINE3` in Linux, found from their
    definition, with no list of Linux names in the parser. The caller gives the headers of the
    project, with their paths, and the parser follows the `#include`s to choose the definition.
+   The arguments that such a macro declares, `TP_PROTO(int a)` in `TRACE_EVENT`, are local names in
+   all the call.
 6. **Old C**: functions written the K&R way (`int f(a) int a; { ... }`), missing return types,
    calls to functions that were never declared, and names that became keywords later, such as
    `inline` or `bool`. The user doesn't have to say which version of C a project uses.

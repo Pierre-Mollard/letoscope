@@ -285,6 +285,16 @@ impl Restorer<'_, '_, '_> {
             if declared.contains(&(name.token.start(), name.full.as_deref())) {
                 continue;
             }
+            // Each definition of `__string` is for one stage of `TRACE_EVENT`. When they are mixed,
+            // an argument can look like something global.
+            let is_value = matches!(used.kind, UseKind::Value | UseKind::ValueOrType);
+            let arguments = &first.macro_arguments;
+            if is_value
+                && name.full.is_none()
+                && arguments.binary_search(&name.token.start()).is_ok()
+            {
+                continue;
+            }
             let field = used.field.and_then(|field| self.name(&field));
             list.push(Use {
                 name: name.token,
@@ -329,6 +339,7 @@ impl Restorer<'_, '_, '_> {
             list: kept.collect(),
             in_macros: Vec::new(),
             problems: self.problems(found.problems),
+            macro_arguments: Vec::new(),
         }
     }
 }

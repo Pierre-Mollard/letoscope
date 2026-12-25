@@ -362,6 +362,30 @@ fn rare_declarators() {
 }
 
 #[test]
+fn arguments_for_all_the_parts_of_a_macro() {
+    check(
+        "EVENT(name, PROTO(struct s *a, int b), ARGS(a, b), CODE(c->d = b; g(a);));\nint d = X(b);",
+        &[
+            "call EVENT",
+            "value name",
+            "call PROTO",
+            "struct s",
+            "call ARGS",
+            "call CODE",
+            "value c",
+            "call g",
+            "call X",
+            "value b",
+        ],
+    );
+    // Only for the macro: `g` is called with something global.
+    check(
+        "int d = X(Y(int a), a) + g(b);",
+        &["call X", "call Y", "call g", "value b"],
+    );
+}
+
+#[test]
 fn macro_that_defines_a_function() {
     // `g` is not one of its arguments.
     check("DEFINE(g, a) { return g(a); }", &["call DEFINE", "call g"]);

@@ -1012,6 +1012,61 @@ fn the_same_default_in_a_header_that_is_not_seen() {
 }
 
 #[test]
+fn a_macro_replaced_by_an_enum() {
+    let a = ("a.h", "#define SIZE 1");
+    let b = ("b.h", "#include \"a.h\"\n#undef SIZE\nenum { SIZE = 1 };");
+    let main = "#include \"b.h\"\nint a = SIZE;";
+    check(&[("main.c", main), a, b], "SIZE", "certain: b.h enumvalue");
+    // It is replaced where `ALL` is used: nothing says which one it is.
+    let main = "#include \"b.h\"\n#define ALL SIZE + 1";
+    let expected = "can't tell: a.h macro, b.h enumvalue";
+    check(&[("main.c", main), a, b], "SIZE", expected);
+}
+
+#[test]
+fn a_macro_or_a_declaration() {
+    let header = "#ifdef DEBUG\n#define is_held(a) check(a)\n#else\nint is_held(int a);\n#endif";
+    let main = "#include \"a.h\"\nvoid f(void) { is_held(1); }";
+    let expected = "depends: a.h macro when defined(DEBUG)";
+    check(&[("main.c", main), ("a.h", header)], "is_held", expected);
+    // There is only one possible answer in this build.
+    let main = "#include \"a.h\"\n#ifdef DEBUG\nvoid f(void) { is_held(1); }\n#endif";
+    let found = link(&[("main.c", main), ("a.h", header)], "is_held");
+    assert!(found.starts_with("certain: a.h macro"), "{found}");
+    // The function is always declared: the macro replaces it.
+    let header = "int is_held(int a);\n#ifdef DEBUG\n#define is_held(a) check(a)\n#endif";
+    let found = link(&[("main.c", main), ("a.h", header)], "is_held");
+    assert!(found.starts_with("certain: a.h macro"), "{found}");
+    let main = "#include \"a.h\"\nvoid f(void) { is_held(1); }";
+    check(&[("main.c", main), ("a.h", header)], "is_held", expected);
+    let header = "#ifdef DEBUG\nstatic int is_held(int a) { }\n#else\nint is_held(int a);\n#endif";
+    let expected = "depends: a.h function when defined(DEBUG)";
+    check(&[("main.c", main), ("a.h", header)], "is_held", expected);
+    let header = "static int is_held(int a);\n#ifdef DEBUG\nstatic int is_held(int a) { }\n#endif";
+    let expected = "certain: a.h function when defined(DEBUG)";
+    check(&[("main.c", main), ("a.h", header)], "is_held", expected);
+    // Here it is the same function, that the program needs.
+    let code = ("b.c", "#ifdef DEBUG\nint is_held(int a) { }\n#endif");
+    let header = ("a.h", "int is_held(int a);");
+    let expected = "certain: b.c function when defined(DEBUG)";
+    check(&[("main.c", main), header, code], "is_held", expected);
+}
+
+#[test]
+fn a_macro_that_some_of_the_files_around_dont_have() {
+    let header = ("use.h", "static int f(void) { return ENABLED(CONFIG_A); }");
+    let test = ("test.c", "#define CONFIG_A 1\n#include \"use.h\"");
+    let main = ("main.c", "#include \"use.h\"");
+    check(&[header, test], "CONFIG_A", "certain: test.c macro");
+    // The macro `ENABLED` of `main.c` can do nothing of its argument.
+    check(&[header, test, main], "CONFIG_A", "certain: test.c macro");
+    // The build gives it.
+    let other = ("other.c", "#ifdef CONFIG_A\nint a;\n#endif");
+    let expected = "can't tell: test.c macro";
+    check(&[header, test, main, other], "CONFIG_A", expected);
+}
+
+#[test]
 fn a_header_uses_a_macro_before_its_include() {
     let config = ("config.h", "#define SIZE 1");
     let use_it = ("use.h", "int a[SIZE];\n#include \"config.h\"");

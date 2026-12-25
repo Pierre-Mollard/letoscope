@@ -299,6 +299,18 @@ impl State {
         self.frames.push(frame);
     }
 
+    /// Whether this bracket is a call that is an argument of another one, outside the functions.
+    pub fn is_in_macro_call(&self, at: usize) -> bool {
+        let is_call = |frame: &Frame| matches!(frame.kind, Kind::Arguments(Callee::Any));
+        at >= 2 && self.frames[1..=at].iter().all(is_call)
+    }
+
+    /// Whether it is declared by the arguments of a macro, outside the functions.
+    pub fn is_macro_argument(&self, local: &Local) -> bool {
+        let first = self.frames.get(1);
+        local.depth == 2 && first.is_some_and(|frame| frame.kind == Kind::Arguments(Callee::Any))
+    }
+
     pub fn block(&self) -> Option<usize> {
         self.frames.last().and_then(|frame| frame.block)
     }

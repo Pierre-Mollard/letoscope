@@ -687,6 +687,26 @@ impl Project {
         })
     }
 
+    /// Whether the build can define a macro: a file that nothing includes tests it, with
+    /// `#ifdef CONFIG_A`, without seeing any definition.
+    pub(crate) fn is_from_build(&self, name: NameId) -> bool {
+        const TRIED: usize = 32;
+        let declared = self.declared_as(name);
+        let users = self.used_in(name).iter().copied();
+        let users = users.filter(|&user| {
+            let mut uses = self.file(user).uses.iter();
+            self.included_by(user).is_empty()
+                && uses.any(|used| used.name == name && used.is_test())
+        });
+        users.take(TRIED).any(|user| {
+            let seen = self.seen_from(user);
+            !declared.iter().any(|place| {
+                let header = self.header_of(place.file);
+                place.file == user || header.is_some_and(|header| seen.contains(header))
+            })
+        })
+    }
+
     /// Whether a name can also come from outside the project, such as `snprintf`: some files use it
     /// without seeing anything that declares it.
     pub(crate) fn is_outside(&self, name: NameId) -> bool {

@@ -53,6 +53,26 @@ Each difference is on one line, such as
 The reasons are found by simple rules, in `uses.rs` and `symbols.rs`. Each one can hide a mistake,
 so it is worth looking at a few of its lines when its number changes.
 
+## The projects of `target/checks`
+
+This folder is ignored by git, and `cargo clean` deletes it. It has the builds that both comparisons
+need, for Redis and for Linux:
+
+```
+C=$PWD/target/release/c-linker-compare; K=$PWD/target/checks; L=$K/link29
+R=$L/redis-build/redis; S=$K/order/safe.sh
+$C uses $K/redis
+$C symbols $R $L/redis-db $R/src/redis-server $R/src/redis-cli $R/src/redis-benchmark
+$S $C uses ~/cots/linux $K/lk 10          # 1 file in 10, 3 minutes with 4 cores
+$S $C symbols ~/cots/linux $L/lkdb        # 1 minute and a half
+```
+
+`safe.sh` runs one heavy job at a time, with 4 cores and 7 GB at most: Linux needs about 4 GB.
+
+On 2026-12-25, nothing was left to explain on Redis. On Linux, 5 differences were left in `uses`, and 8
+in `symbols`. The other numbers of `uses` change by about 10 from one run to the next, with the same
+version: when several files include a header, the first one that clang reads is not always the same.
+
 ## The code
 
 | File | Content |

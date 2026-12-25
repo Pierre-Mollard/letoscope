@@ -83,8 +83,13 @@ In this order, stopping at the first step that finds something:
   macros of an included `.c` file are only used when no header defines them.
 - A macro tested by an `#if` is a use of this macro. In a header, when only some of the files that
   include it define this macro, it is "can't tell".
+- (+) The same for `IS_ENABLED(CONFIG_MMU)` in a header: when `.c` files test `CONFIG_MMU` without any
+  definition, the build can give it, and the files that include the header don't all define it.
 - (+) The order of the `#define`, `#undef` and `#include` lines decides which macro is there, also
   inside the headers. When the order can't be known, or takes too long to find, it is "can't tell".
+  When a header also removes the macro, to make an `enum` with the same name, both are then given.
+- (+) `lockdep_is_held` in Linux is a macro in some builds, and only a declared function in the others:
+  it depends on the build. The same for a `static` function.
 - (+) Two headers that each give a default value, with `#ifndef SIZE`: the first one that is read
   gives the value. In a header alone, nothing says which one it is: "can't tell".
 - When a file sees a default value, the same default value in a header that it doesn't include is
@@ -97,6 +102,8 @@ In this order, stopping at the first step that finds something:
   other one before, in the other builds: its definitions are given too.
 - (+) `#include NAME`, where a macro gives the name of the header, is a missing header.
 - (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
+- (+) In `(push)(1)`, the parentheses prevent a macro `push` from being used. The linker doesn't know
+  it, and answers with the macro.
 
 ### Decisions to confirm
 

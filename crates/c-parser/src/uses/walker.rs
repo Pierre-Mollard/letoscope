@@ -55,6 +55,7 @@ pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations) -> Uses
     walker.variables.retain(|name| !functions.contains(name));
     walker.read();
     walker.found.list.sort_by_key(|used| used.name.start());
+    walker.found.macro_arguments.sort();
     walker.settle_unclear();
     walker.found
 }
@@ -990,6 +991,13 @@ impl<'s, 'a> Walker<'s, 'a> {
                 Kind::File if !state.is_old_style => None,
                 Kind::ForHead => Some(around),
                 Kind::Arguments(Callee::Definition { .. }) => Some(1),
+                // `TRACE_EVENT(name, ARGS(int a), ASSIGN(b = a;))`: the macro makes functions with
+                // these arguments, for all that it contains.
+                Kind::Arguments(Callee::Any)
+                    if state.is_in_macro_call(around) && self.next_is(place, &[",", ")"]) =>
+                {
+                    Some(2)
+                }
                 _ => Some(around + 1),
             };
             // `foo_t *RESTRICT,` in the arguments of a function that is only declared.
@@ -1085,6 +1093,10 @@ impl<'s, 'a> Walker<'s, 'a> {
             {
                 self.found(state, index, UseKind::PointerCall);
                 self.found.list.last_mut().expect("just added").is_local = true;
+            }
+            if state.is_macro_argument(local) {
+                let start = self.code.tokens[index].start();
+                self.found.macro_arguments.push(start);
             }
             return;
         }
