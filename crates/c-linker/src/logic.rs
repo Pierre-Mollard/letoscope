@@ -6,12 +6,6 @@
 
 use c_parser::Condition;
 
-/// A test whose result was chosen.
-struct Known<'c> {
-    test: Test<'c>,
-    value: bool,
-}
-
 /// `defined(A)`, or a test such as `A` or `A >= 3`.
 #[derive(Clone, Copy, PartialEq)]
 struct Test<'c> {
@@ -23,18 +17,108 @@ struct Test<'c> {
 const MAX_TESTS: usize = 12;
 const MAX_CASES: usize = 4000;
 
+/// Most of the time, there are fewer tests than this.
+const USUAL_SIZE: usize = 8;
+
+/// A part of a condition, where each test is a number. What is inside comes just after it.
+#[derive(Clone, Copy)]
+struct Node {
+    kind: NodeKind,
+    /// The number of the node that comes after what is inside.
+    end: u32,
+}
+
+#[derive(Clone, Copy)]
+enum NodeKind {
+    Known(bool),
+    Test(u32),
+    Not,
+    All,
+    Any,
+}
+
+/// The tests that have the same macro as another one, with what they are worth when the result of
+/// this one is `false`, then `true`.
+type Related = Vec<(u32, [Option<bool>; 2])>;
+
 struct Search<'c> {
-    known: Vec<Known<'c>>,
+    nodes: Vec<Node>,
+    tests: Vec<Test<'c>>,
+    /// The macro of each test: `A` in `A >= 3`.
+    macros: Vec<&'c str>,
+    /// Whether two tests are about the same macro, or a test is written twice.
+    are_linked: bool,
+    /// Found when a result is chosen for the test.
+    related: Vec<Option<Related>>,
+    /// The result of each test, when it was chosen or when another one says it.
+    values: Vec<Option<bool>>,
+    /// The tests whose result is known, in the order they were found.
+    known: Vec<u32>,
+    /// How many results were chosen.
+    chosen: usize,
     cases: usize,
 }
 
 /// Whether all these conditions can be true together, and all the `others` false.
 pub(crate) fn can_be_true(conditions: &[&Condition], others: &[&Condition]) -> bool {
+    // Most of the time, the tests are not needed, or there is only one.
+    let mut have_tests = false;
+    for (conditions, expected) in [(conditions, true), (others, false)] {
+        for condition in conditions {
+            match value_without_tests(condition) {
+                Some(value) if value != expected => return false,
+                Some(_) => {}
+                None => have_tests = true,
+            }
+        }
+    }
+    if !have_tests {
+        return true;
+    }
     let mut search = Search {
+        nodes: Vec::with_capacity(4 * USUAL_SIZE),
+        tests: Vec::with_capacity(USUAL_SIZE),
+        macros: Vec::with_capacity(USUAL_SIZE),
+        are_linked: false,
+        related: Vec::new(),
+        values: Vec::new(),
         known: Vec::new(),
+        chosen: 0,
         cases: 0,
     };
-    search.can_be_true(conditions, others)
+    for condition in conditions.iter().chain(others) {
+        search.add(condition);
+    }
+    if !search.are_linked {
+        // Each test can have any result, whatever the others are.
+        return true;
+    }
+    search.related.resize_with(search.tests.len(), || None);
+    search.values.resize(search.tests.len(), None);
+    search.can_be_true(conditions.len())
+}
+
+/// What a condition is worth when nothing is known about its tests.
+fn value_without_tests(condition: &Condition) -> Option<bool> {
+    let all = |parts: &[Condition], stop: bool| {
+        let mut value = Some(!stop);
+        for part in parts {
+            match value_without_tests(part) {
+                Some(part) if part == stop => return Some(stop),
+                Some(_) => {}
+                None => value = None,
+            }
+        }
+        value
+    };
+    match condition {
+        Condition::Always => Some(true),
+        Condition::Never => Some(false),
+        Condition::Not(inner) => Some(!value_without_tests(inner)?),
+        Condition::All(parts) => all(parts, false),
+        Condition::Any(parts) => all(parts, true),
+        Condition::Defined(_) | Condition::Test(_) => None,
+    }
 }
 
 /// Whether two conditions are never true together.
@@ -49,96 +133,138 @@ pub(crate) fn cover(around: &Condition, conditions: &[&Condition]) -> bool {
 }
 
 impl<'c> Search<'c> {
-    fn can_be_true(&mut self, conditions: &[&'c Condition], others: &[&'c Condition]) -> bool {
+    fn add(&mut self, condition: &'c Condition) {
+        let at = self.nodes.len();
+        let mut parts: &[Condition] = &[];
+        let kind = match condition {
+            Condition::Always => NodeKind::Known(true),
+            Condition::Never => NodeKind::Known(false),
+            Condition::Not(inner) => {
+                parts = std::slice::from_ref(inner);
+                NodeKind::Not
+            }
+            Condition::All(all) => {
+                parts = all;
+                NodeKind::All
+            }
+            Condition::Any(any) => {
+                parts = any;
+                NodeKind::Any
+            }
+            Condition::Defined(text) => self.test(text, true),
+            Condition::Test(text) => self.test(text, false),
+        };
+        self.nodes.push(Node { kind, end: 0 });
+        for part in parts {
+            self.add(part);
+        }
+        self.nodes[at].end = self.nodes.len() as u32;
+    }
+
+    fn test(&mut self, text: &'c str, is_defined: bool) -> NodeKind {
+        let test = Test { text, is_defined };
+        let name = test.macro_name();
+        let same = self.macros.iter().position(|known| *known == name);
+        self.are_linked |= same.is_some();
+        // The first test with this macro is often another one.
+        let known = same.and_then(|first| {
+            let known = self.tests[first..].iter().position(|known| *known == test);
+            known.map(|at| first + at)
+        });
+        let number = known.unwrap_or_else(|| {
+            self.tests.push(test);
+            self.macros.push(name);
+            self.tests.len() - 1
+        });
+        NodeKind::Test(number as u32)
+    }
+
+    /// The first conditions are those that must be true.
+    fn can_be_true(&mut self, expected: usize) -> bool {
         self.cases += 1;
-        if self.cases > MAX_CASES || self.known.len() > MAX_TESTS {
+        if self.cases > MAX_CASES || self.chosen > MAX_TESTS {
             return true;
         }
         // The first test whose result is needed.
         let mut unknown = None;
-        for (conditions, expected) in [(conditions, true), (others, false)] {
-            for condition in conditions {
-                match self.value(condition, &mut unknown) {
-                    Some(value) if value != expected => return false,
-                    _ => {}
-                }
+        let (mut at, mut number) = (0, 0);
+        while at < self.nodes.len() {
+            match self.value(at, &mut unknown) {
+                Some(value) if value != (number < expected) => return false,
+                _ => {}
             }
+            at = self.nodes[at].end as usize;
+            number += 1;
         }
         let Some(test) = unknown else {
             return true;
         };
         [true, false].into_iter().any(|value| {
-            self.known.push(Known { test, value });
-            let is_possible = self.can_be_true(conditions, others);
-            self.known.pop();
+            let before = self.known.len();
+            self.choose(test, value);
+            let is_possible = self.can_be_true(expected);
+            self.chosen -= 1;
+            for test in self.known.drain(before..) {
+                self.values[test as usize] = None;
+            }
             is_possible
         })
     }
 
+    /// Gives a result to a test, and to those that it is enough to know.
+    fn choose(&mut self, test: u32, value: bool) {
+        self.chosen += 1;
+        self.values[test as usize] = Some(value);
+        self.known.push(test);
+        let related = self.related[test as usize].get_or_insert_with(|| {
+            let one = self.tests[test as usize];
+            let others = (0..).zip(&self.tests);
+            let others = others.filter(|&(other, _)| other != test);
+            let name = self.macros[test as usize];
+            let same = others.filter(|&(other, _)| self.macros[other as usize] == name);
+            let related = same
+                .map(|(other, asked)| (other, [false, true].map(|value| one.says(value, *asked))));
+            related.collect()
+        });
+        for &(other, says) in &*related {
+            // What was chosen first decides.
+            if self.values[other as usize].is_none()
+                && let Some(value) = says[usize::from(value)]
+            {
+                self.values[other as usize] = Some(value);
+                self.known.push(other);
+            }
+        }
+    }
+
     /// `None` when it depends on a test whose result is not known. The first one is kept in
     /// `unknown`.
-    fn value(&self, condition: &'c Condition, unknown: &mut Option<Test<'c>>) -> Option<bool> {
-        let mut all = |parts: &'c [Condition], stop: bool| {
-            let mut value = Some(!stop);
-            for part in parts {
-                match self.value(part, unknown) {
-                    Some(part) if part == stop => return Some(stop),
-                    Some(_) => {}
-                    None => value = None,
+    fn value(&self, at: usize, unknown: &mut Option<u32>) -> Option<bool> {
+        let node = self.nodes[at];
+        let stop = match node.kind {
+            NodeKind::Known(value) => return Some(value),
+            NodeKind::Test(test) => {
+                let value = self.values[test as usize];
+                if value.is_none() {
+                    unknown.get_or_insert(test);
                 }
+                return value;
             }
-            value
+            NodeKind::Not => return Some(!self.value(at + 1, unknown)?),
+            NodeKind::All => false,
+            NodeKind::Any => true,
         };
-        let (text, is_defined) = match condition {
-            Condition::Always => return Some(true),
-            Condition::Never => return Some(false),
-            Condition::Not(inner) => return Some(!self.value(inner, unknown)?),
-            Condition::All(parts) => return all(parts, false),
-            Condition::Any(parts) => return all(parts, true),
-            Condition::Defined(text) => (text, true),
-            Condition::Test(text) => (text, false),
-        };
-        let test = Test { text, is_defined };
-        let value = self.known.iter().find_map(|known| known.says(test));
-        if value.is_none() {
-            unknown.get_or_insert(test);
+        let mut value = Some(!stop);
+        let mut part = at + 1;
+        while part < node.end as usize {
+            match self.value(part, unknown) {
+                Some(part) if part == stop => return Some(stop),
+                Some(_) => {}
+                None => value = None,
+            }
+            part = self.nodes[part].end as usize;
         }
         value
-    }
-}
-
-impl Known<'_> {
-    /// The result of another test, when this one is enough to know it.
-    fn says(&self, other: Test) -> Option<bool> {
-        if self.test == other {
-            return Some(self.value);
-        }
-        // `A` is a number, or 0 when it is not defined.
-        let (left, values) = self.test.values(self.value)?;
-        let (other_left, other_values) = other.values(true)?;
-        if left != other_left {
-            return None;
-        }
-        match (values, other_values) {
-            (Values::Text(operator, right), Values::Text(other_operator, other_right)) => {
-                let is_opposite = right == other_right && opposite(operator) == other_operator;
-                is_opposite.then_some(false)
-            }
-            (Values::Numbers(known), Values::Numbers(asked)) => {
-                if known
-                    .iter()
-                    .all(|one| asked.iter().any(|all| all.contains(one)))
-                {
-                    return Some(true);
-                }
-                let mut pairs = known
-                    .iter()
-                    .flat_map(|one| asked.iter().map(move |all| (one, all)));
-                let can_be_both = pairs.any(|(one, all)| one.meets(all));
-                (!can_be_both).then_some(false)
-            }
-            _ => None,
-        }
     }
 }
 
@@ -180,6 +306,45 @@ impl Range {
 }
 
 impl<'c> Test<'c> {
+    /// `A` in `A >= 3`. Tests of different macros say nothing about each other.
+    fn macro_name(self) -> &'c str {
+        let mut bytes = self.text.bytes();
+        match bytes.position(|byte| byte == b' ') {
+            Some(end) if !self.is_defined => &self.text[..end],
+            _ => self.text,
+        }
+    }
+
+    /// The result of another test, when the one of this test is enough to know it.
+    fn says(self, value: bool, other: Self) -> Option<bool> {
+        // `A` is a number, or 0 when it is not defined.
+        let (left, values) = self.values(value)?;
+        let (other_left, other_values) = other.values(true)?;
+        if left != other_left {
+            return None;
+        }
+        match (values, other_values) {
+            (Values::Text(operator, right), Values::Text(other_operator, other_right)) => {
+                let is_opposite = right == other_right && opposite(operator) == other_operator;
+                is_opposite.then_some(false)
+            }
+            (Values::Numbers(known), Values::Numbers(asked)) => {
+                if known
+                    .iter()
+                    .all(|one| asked.iter().any(|all| all.contains(one)))
+                {
+                    return Some(true);
+                }
+                let mut pairs = known
+                    .iter()
+                    .flat_map(|one| asked.iter().map(move |all| (one, all)));
+                let can_be_both = pairs.any(|(one, all)| one.meets(all));
+                (!can_be_both).then_some(false)
+            }
+            _ => None,
+        }
+    }
+
     /// The name, and what it is worth when the test has this result.
     fn values(self, result: bool) -> Option<(&'c str, Values<'c>)> {
         let (left, operator, right) = if self.is_defined {
@@ -261,10 +426,17 @@ fn comparison(text: &str) -> Option<(&str, &'static str, &str)> {
 
 /// Whether a condition contains `defined(name)`.
 pub(crate) fn tests(condition: &Condition, name: &str) -> bool {
+    has_test(condition, &|text| text == name)
+}
+
+/// The same for all the names that are accepted.
+pub(crate) fn has_test(condition: &Condition, is_name: &impl Fn(&str) -> bool) -> bool {
     match condition {
-        Condition::Defined(text) => text == name,
-        Condition::Not(inner) => tests(inner, name),
-        Condition::All(parts) | Condition::Any(parts) => parts.iter().any(|part| tests(part, name)),
+        Condition::Defined(text) => is_name(text),
+        Condition::Not(inner) => has_test(inner, is_name),
+        Condition::All(parts) | Condition::Any(parts) => {
+            parts.iter().any(|part| has_test(part, is_name))
+        }
         Condition::Always | Condition::Never | Condition::Test(_) => false,
     }
 }

@@ -1,5 +1,7 @@
 //! The names of a project, each one kept once and replaced by a number everywhere else.
 
+use std::ops::Range;
+
 /// The number of a name in [`Names`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NameId(u32);
@@ -16,8 +18,17 @@ pub(crate) struct Names {
     text: String,
     /// Where each name ends in the text.
     ends: Vec<usize>,
-    /// A hash table: the number of a name plus one, or 0. Its length is a power of two.
-    table: Vec<u32>,
+    /// A hash table. Its length is a power of two.
+    table: Vec<Slot>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Slot {
+    /// The number of a name plus one, or 0 when it is empty.
+    number: u32,
+    /// The hash of this name: most of the time, it is enough to tell that a name is another one,
+    /// without reading its text.
+    hash: u32,
 }
 
 impl Names {
@@ -31,9 +42,13 @@ impl Names {
     }
 
     pub fn text(&self, name: NameId) -> &str {
+        &self.text[self.place(name)]
+    }
+
+    fn place(&self, name: NameId) -> Range<usize> {
         let at = name.0 as usize;
         let start = at.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.text[start..self.ends[at]]
+        start..self.ends[at]
     }
 
     /// All of them, in the order of their numbers.
@@ -45,48 +60,101 @@ impl Names {
         if self.table.is_empty() {
             return None;
         }
-        let slot = self.slot(name);
-        self.table[slot].checked_sub(1).map(NameId)
+        self.table[self.slot(name, hash(name))].name()
     }
 
     pub fn add(&mut self, name: &str) -> NameId {
-        // Half of the table stays empty, so that a name is found quickly.
-        if self.table.len() < 2 * (self.ends.len() + 1) {
-            self.grow();
+        self.make_room(1);
+        self.add_hashed(name, hash(name))
+    }
+
+    /// Adds all those of a file. Gives their new numbers, in order.
+    ///
+    /// The table and the text of a big project are far too big for the cache of the processor, so
+    /// a name takes most of its time to wait for the memory. Each simple loop here asks for all
+    /// the names at once, which the processor does in parallel.
+    pub fn join(&mut self, other: &Self) -> Vec<NameId> {
+        self.make_room(other.len());
+        let mut hashes = vec![0; other.len()];
+        for slot in &other.table {
+            if let Some(NameId(at)) = slot.name() {
+                hashes[at as usize] = slot.hash;
+            }
         }
-        let slot = self.slot(name);
-        if let Some(known) = self.table[slot].checked_sub(1) {
-            return NameId(known);
+        let mask = self.table.len() - 1;
+        let first = hashes.iter().map(|&hash| {
+            let slot = self.table[hash as usize & mask];
+            slot.name().filter(|_| slot.hash == hash)
+        });
+        let first: Vec<_> = first.collect();
+        let places = first
+            .iter()
+            .map(|known| known.map(|known| self.place(known)));
+        let places: Vec<_> = places.collect();
+        let all = other.iter().zip(hashes).zip(first.into_iter().zip(places));
+        all.map(|((name, hash), known)| match known {
+            (Some(known), Some(place)) if self.text[place.clone()] == *name => known,
+            _ => self.add_hashed(name, hash),
+        })
+        .collect()
+    }
+
+    /// There must be room for it.
+    fn add_hashed(&mut self, name: &str, hash: u32) -> NameId {
+        let slot = self.slot(name, hash);
+        if let Some(known) = self.table[slot].name() {
+            return known;
         }
         self.text += name;
         self.ends.push(self.text.len());
-        self.table[slot] = self.ends.len() as u32;
-        NameId(self.ends.len() as u32 - 1)
+        let number = self.ends.len() as u32;
+        self.table[slot] = Slot { number, hash };
+        NameId(number - 1)
     }
 
     /// The place of a name in the table, or the empty one where it can be added.
-    fn slot(&self, name: &str) -> usize {
+    fn slot(&self, name: &str, hash: u32) -> usize {
         let mask = self.table.len() - 1;
-        let mut slot = hash(name) as usize & mask;
+        let mut at = hash as usize & mask;
         loop {
-            match self.table[slot].checked_sub(1) {
-                Some(known) if self.text(NameId(known)) != name => slot = (slot + 1) & mask,
-                _ => return slot,
+            let slot = self.table[at];
+            match slot.name() {
+                Some(known) if slot.hash != hash || self.text(known) != name => {
+                    at = (at + 1) & mask
+                }
+                _ => return at,
             }
         }
     }
 
-    fn grow(&mut self) {
-        self.table = vec![0; (2 * self.table.len()).max(64)];
-        for at in 0..self.ends.len() as u32 {
-            let slot = self.slot(self.text(NameId(at)));
-            self.table[slot] = at + 1;
+    /// Makes the table bigger if needed. Half of it stays empty, so that a name is found quickly.
+    fn make_room(&mut self, count: usize) {
+        let needed = 2 * (self.ends.len() + count);
+        if self.table.len() >= needed {
+            return;
+        }
+        let size = needed.next_power_of_two().max(64);
+        let old = std::mem::replace(&mut self.table, vec![Slot::default(); size]);
+        for slot in old {
+            if slot.number != 0 {
+                let mut at = slot.hash as usize & (size - 1);
+                while self.table[at].number != 0 {
+                    at = (at + 1) & (size - 1);
+                }
+                self.table[at] = slot;
+            }
         }
     }
 }
 
+impl Slot {
+    fn name(self) -> Option<NameId> {
+        self.number.checked_sub(1).map(NameId)
+    }
+}
+
 /// Each half of the product of two numbers depends on all their bits.
-fn hash(name: &str) -> u64 {
+fn hash(name: &str) -> u32 {
     let mut hash = name.len() as u64;
     for part in name.as_bytes().chunks(8) {
         let mut word = [0; 8];
@@ -95,7 +163,7 @@ fn hash(name: &str) -> u64 {
         let product = u128::from(word) * 0xa076_1d64_78bd_642f;
         hash = product as u64 ^ (product >> 64) as u64;
     }
-    hash
+    hash as u32
 }
 
 #[cfg(test)]
@@ -115,5 +183,21 @@ mod tests {
         }
         assert_eq!(names.find("other"), None);
         assert_eq!(Names::default().find("other"), None);
+    }
+
+    #[test]
+    fn join_gives_the_same_as_add() {
+        let mut joined = Names::default();
+        let mut added = Names::default();
+        for file in 0..50 {
+            let mut own = Names::default();
+            for n in 0..file {
+                own.add(&format!("name_{}", n * file % 97));
+            }
+            let ids: Vec<_> = own.iter().map(|name| added.add(name)).collect();
+            assert_eq!(joined.join(&own), ids);
+        }
+        assert!(joined.iter().eq(added.iter()));
+        assert_eq!(joined.join(&Names::default()), []);
     }
 }

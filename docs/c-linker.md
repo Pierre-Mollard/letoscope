@@ -70,6 +70,9 @@ In this order, stopping at the first step that finds something:
   a function with the same name in another file.
 - (+) What a file includes for sure comes before what it only may include. `<asm/page.h>` can be the
   one of 20 architectures: what all of them include is there for sure.
+- A type or a function can't be defined twice: when a header that defines it is always there, the
+  definitions of the others are never compiled with it. Only what another `<asm/types.h>` includes
+  can replace it.
 - (+) When several files define the same function, the one that includes the same declaration comes
   first: the others are for other programs.
 - (+) Some headers don't include what they need. The names are then looked for in what the files that
@@ -78,12 +81,20 @@ In this order, stopping at the first step that finds something:
   copy: its headers are only for its own files.
 - (+) Files with another extension are read too, when something includes them: `.def`, `.inc`... The
   macros of an included `.c` file are only used when no header defines them.
-- (+) A macro tested by an `#if` is a use of this macro. In a header, when only some of the files that
+- A macro tested by an `#if` is a use of this macro. In a header, when only some of the files that
   include it define this macro, it is "can't tell".
 - (+) The order of the `#define`, `#undef` and `#include` lines decides which macro is there, also
   inside the headers. When the order can't be known, or takes too long to find, it is "can't tell".
 - (+) Two headers that each give a default value, with `#ifndef SIZE`: the first one that is read
   gives the value. In a header alone, nothing says which one it is: "can't tell".
+- When a file sees a default value, the same default value in a header that it doesn't include is
+  ignored: `lua_assert` in Lua, that two headers define as `((void)0)`.
+- A default value changes nothing when another definition is there for sure. When only some of the
+  headers that `<asm/page.h>` can be define the macro, the default is for the others: both are given.
+- The folders where the compiler looks don't change during a compilation: once `<asm/page.h>` is
+  the one of ARM, the next `<asm/...>` are those of ARM too.
+- When a header only includes another one in some builds, the files that include it can read this
+  other one before, in the other builds: its definitions are given too.
 - (+) `#include NAME`, where a macro gives the name of the header, is a missing header.
 - (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
 
@@ -119,14 +130,14 @@ presents this order as an answer.
 
 Measured on 2026-12-25: certain / depends on the build / can't tell / outside the project, in %.
 
-| | Redis | ESP-IDF | Linux, before the fixes of LETO-39 |
+| | Redis | ESP-IDF | Linux |
 | --- | --- | --- | --- |
 | Files | 850 | 12,330 | 65,558 |
-| Calls | 73 / 4 / 12 / 11 | 49 / 16 / 30 / 5 | 84 / 10 / 6 / 1 |
-| Types | 60 / 3 / 19 / 18 | 38 / 4 / 21 / 36 | 93 / 4 / 2 / 1 |
-| Macros | 35 / 25 / 23 / 16 | 78 / 12 / 7 / 3 | 50 / 33 / 13 / 4 |
-| Values | 63 / 1 / 5 / 31 | 78 / 4 / 14 / 5 | 92 / 1 / 4 / 4 |
-| Tests in `#if` | 11 / 4 / 35 / 51 | 12 / 22 / 24 / 42 | 18 / 3 / 8 / 70 |
+| Calls | 73 / 4 / 12 / 11 | 49 / 16 / 30 / 5 | 83 / 9 / 7 / 1 |
+| Types | 60 / 3 / 19 / 18 | 38 / 4 / 21 / 36 | 91 / 4 / 4 / 1 |
+| Macros | 35 / 25 / 23 / 16 | 78 / 14 / 5 / 3 | 56 / 34 / 5 / 4 |
+| Values | 63 / 1 / 5 / 31 | 78 / 4 / 13 / 5 | 92 / 1 / 3 / 4 |
+| Tests in `#if` | 11 / 4 / 35 / 51 | 12 / 22 / 24 / 42 | 13 / 3 / 14 / 70 |
 | `#include` | 54 / 0 / 0 / 46 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
 
 ## Questions it answers

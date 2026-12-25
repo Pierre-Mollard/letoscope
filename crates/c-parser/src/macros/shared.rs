@@ -209,18 +209,15 @@ impl Macros {
     fn add_dependent(&mut self, changed: &mut HashSet<Box<[u8]>>) {
         let mut words: HashSet<_> = changed.iter().map(|name| hash(name)).collect();
         while !words.is_empty() {
-            // Those that use a macro read later don't know what is in it.
+            // A macro read later only knows the names written in it, and those that use it don't
+            // know what is in it: each new name can lead to others.
             let mut new = HashSet::default();
             for (name, definitions) in &mut self.definitions {
                 let mut is_changed = false;
-                let mut is_read_later = false;
                 for shared in definitions {
-                    if shared.forget(&words) {
-                        is_changed = true;
-                        is_read_later |= shared.is_read_later();
-                    }
+                    is_changed |= shared.forget(&words);
                 }
-                if is_changed && changed.insert(name.clone()) && is_read_later {
+                if is_changed && changed.insert(name.clone()) {
                     new.insert(hash(name));
                 }
             }

@@ -60,6 +60,11 @@ impl Conditions {
         id
     }
 
+    /// All of them, in the order of their numbers.
+    pub fn iter(&self) -> impl Iterator<Item = &Condition> {
+        self.list.iter()
+    }
+
     /// Whether a C compiler can read what depends on it.
     pub fn is_for_c(&self, id: ConditionId) -> bool {
         self.are_for_c[id.index()]

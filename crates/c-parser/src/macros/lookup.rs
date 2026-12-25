@@ -463,6 +463,8 @@ impl<'l> Lookup<'l> {
             let mut progress = self.progress.borrow_mut();
             progress.stack.push(name.to_vec());
             let around = (progress.lowest.take(), std::mem::take(&mut progress.words));
+            // `#define copy const`: a word of C is not replaced, but it can be a macro too.
+            progress.words.extend(definition.other_name().map(hash));
             (progress.stack.len() - 1, around)
         };
         let summary = Arc::new(Summary::of(definition, self, moment));

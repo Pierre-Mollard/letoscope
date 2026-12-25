@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use c_parser::{Condition, HeaderId, Headers, Includes, Macros, Seen};
 
 use crate::condition::{ConditionId, Conditions};
-use crate::file::{Declared, File, FileContent, Kind, distinct};
+use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
 use crate::lists::Lists;
 use crate::logic::{tests, words};
 use crate::names::{NameId, Names};
@@ -40,6 +40,9 @@ pub struct Project {
     /// The file of each header.
     file_of: Vec<Option<FileId>>,
     header_of: Vec<Option<HeaderId>>,
+    folders: Vec<Folder>,
+    /// The folder of each file.
+    folder_of: Vec<u32>,
     /// For each name, what declares it, in the order of the files.
     declared: Lists<Place>,
     /// For each name, the files that use it.
@@ -53,12 +56,16 @@ pub struct Project {
     /// For each name, how many times a file that nothing includes defines or removes a macro with
     /// this name. When there is one, the macro is not the same in all the files.
     changes: Vec<u32>,
+    /// For each condition, whether it contains such a macro.
+    have_changes: OnceLock<Vec<bool>>,
     /// The files that lead to a file with their `#include`s, itself included.
-    includers: RwLock<HashMap<FileId, Arc<Files>>>,
+    includers: PerFile<Files>,
     /// The files that lead to a file in all the builds, itself included.
-    always_includers: RwLock<HashMap<FileId, Arc<Files>>>,
-    /// What the files that share something can see.
-    seen: RwLock<HashMap<FileId, Arc<Seen>>>,
+    always_includers: PerFile<Files>,
+    /// The `#include`s that are there in all the builds.
+    sure_includes: OnceLock<SureIncludes>,
+    /// What each file can see.
+    seen: PerFile<Arc<Seen>>,
     /// For each macro that some `#undef` removes, the files that contain one, in order.
     undefined_in: OnceLock<HashMap<NameId, Vec<FileId>>>,
     /// Whether some names can also come from outside the project.
@@ -67,10 +74,21 @@ pub struct Project {
     needs: RwLock<HashMap<FileId, Arc<Needs>>>,
     /// The files where one of the headers can be the wrong one, in order.
     doubtful: Vec<FileId>,
+    /// For each file, what it includes that is not in the project.
+    missing: OnceLock<Vec<Option<Missing>>>,
+    /// See [`Self::system_headers`].
+    system_headers: OnceLock<Vec<(FileId, Vec<FileId>)>>,
     /// What the files in other languages include.
     others: Vec<Includes>,
     /// The headers that they see.
     seen_by_others: OnceLock<Files>,
+}
+
+#[derive(Debug)]
+struct Folder {
+    parent: u32,
+    /// How many folders contain what is in it, itself included.
+    depth: u32,
 }
 
 /// What a file needs before it.
@@ -85,9 +103,36 @@ pub(crate) struct Needs {
 
 const NO_CRASH: &str = "no thread stops here";
 
+/// What is found once for a file and kept, for all the threads.
+#[derive(Debug)]
+struct PerFile<T>(Vec<OnceLock<T>>);
+
+/// The `#include`s that no `#if` decides.
+#[derive(Debug)]
+struct SureIncludes {
+    /// For each file, those that include it with an `#include` that can't be another file.
+    from: Lists<FileId>,
+    /// What an `#include` can be when there are several files, and the files that contain it.
+    choices: Vec<(Vec<FileId>, Vec<FileId>)>,
+}
+
 /// A set of files.
 #[derive(Clone, Debug)]
 pub(crate) struct Files(Vec<u64>);
+
+impl<T> PerFile<T> {
+    fn new(count: usize) -> Self {
+        Self((0..count).map(|_| OnceLock::new()).collect())
+    }
+
+    fn get(&self, file: FileId) -> Option<&T> {
+        self.0[file.index()].get()
+    }
+
+    fn get_or_find(&self, file: FileId, find: impl FnOnce() -> T) -> &T {
+        self.0[file.index()].get_or_init(find)
+    }
+}
 
 impl Files {
     fn new(count: usize) -> Self {
@@ -95,7 +140,7 @@ impl Files {
     }
 
     /// `false` when it was already there.
-    fn insert(&mut self, file: FileId) -> bool {
+    pub fn insert(&mut self, file: FileId) -> bool {
         let word = &mut self.0[file.index() / 64];
         let bit = 1 << (file.0 % 64);
         let is_new = *word & bit == 0;
@@ -105,6 +150,12 @@ impl Files {
 
     pub fn contains(&self, file: FileId) -> bool {
         self.0[file.index() / 64] >> (file.0 % 64) & 1 == 1
+    }
+
+    fn add(&mut self, others: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&others.0) {
+            *word |= other;
+        }
     }
 
     fn has_common(&self, other: &Self) -> bool {
@@ -144,6 +195,8 @@ impl Project {
                 header_of[file.index()] = Some(header as HeaderId);
             }
         }
+        let count = files.len();
+        let (folders, folder_of) = find_folders(&files);
         let mut project = Self {
             macros,
             names,
@@ -152,19 +205,25 @@ impl Project {
             by_path,
             file_of,
             header_of,
+            folders,
+            folder_of,
             declared: Lists::default(),
             used_in: Lists::default(),
             with_field: Lists::default(),
             included_by: Lists::default(),
             stored: Lists::default(),
             changes: Vec::new(),
-            includers: RwLock::default(),
-            always_includers: RwLock::default(),
+            have_changes: OnceLock::new(),
+            includers: PerFile::new(count),
+            always_includers: PerFile::new(count),
+            sure_includes: OnceLock::new(),
             undefined_in: OnceLock::new(),
-            seen: RwLock::default(),
+            seen: PerFile::new(count),
             are_outside: RwLock::default(),
             needs: RwLock::default(),
             doubtful: Vec::new(),
+            missing: OnceLock::new(),
+            system_headers: OnceLock::new(),
             others: Vec::new(),
             seen_by_others: OnceLock::new(),
         };
@@ -240,7 +299,7 @@ impl Project {
     /// Whether a file in another language includes this one, directly or not.
     pub(crate) fn is_seen_by_others(&self, file: FileId) -> bool {
         let seen = self.seen_by_others.get_or_init(|| {
-            let mut found = Files::new(self.files.len());
+            let mut found = self.no_files();
             let mut left = Vec::new();
             let possible = self
                 .others
@@ -263,6 +322,36 @@ impl Project {
         &self.doubtful
     }
 
+    /// What a file includes that is not in the project.
+    pub(crate) fn missing(&self, file: FileId) -> Option<Missing> {
+        let find = || self.files.iter().map(File::missing).collect::<Vec<_>>();
+        self.missing.get_or_init(find)[file.index()]
+    }
+
+    /// The files that include missing system headers, and the headers of the project that have
+    /// the same name: `<stdint.h>` can be one of them, but usually isn't.
+    pub(crate) fn system_headers(&self) -> &[(FileId, Vec<FileId>)] {
+        self.system_headers.get_or_init(|| {
+            let mut known: HashMap<&str, Vec<FileId>> = HashMap::new();
+            let mut found = Vec::new();
+            for (id, file) in self.files().zip(&self.files) {
+                let mut same_name = Vec::new();
+                for include in file.missing_from_system() {
+                    same_name.extend_from_slice(known.entry(&include.path).or_insert_with(|| {
+                        let headers = self.headers().with_same_name(include).into_iter();
+                        headers.filter_map(|id| self.file_of(id)).collect()
+                    }));
+                }
+                if !same_name.is_empty() {
+                    same_name.sort();
+                    same_name.dedup();
+                    found.push((id, same_name));
+                }
+            }
+            found
+        })
+    }
+
     pub fn headers(&self) -> &Headers {
         self.macros.headers()
     }
@@ -270,6 +359,11 @@ impl Project {
     /// The numbers of all the files.
     pub fn files(&self) -> impl Iterator<Item = FileId> + Clone + use<> {
         (0..self.files.len() as u32).map(FileId)
+    }
+
+    /// An empty set of files.
+    pub(crate) fn no_files(&self) -> Files {
+        Files::new(self.files.len())
     }
 
     pub fn file(&self, id: FileId) -> &File {
@@ -342,6 +436,19 @@ impl Project {
         self.declared.get(name.index())
     }
 
+    /// What a file declares with this name.
+    pub(crate) fn places_in(&self, file: FileId, name: NameId) -> impl Iterator<Item = Place> {
+        let places = self.declared_as(name);
+        let first = places.partition_point(|place| place.file < file);
+        let own = places[first..].iter().copied();
+        own.take_while(move |place| place.file == file)
+    }
+
+    pub(crate) fn macros_in(&self, file: FileId, name: NameId) -> impl Iterator<Item = Place> {
+        let own = self.places_in(file, name);
+        own.filter(|&place| self.declared(place).kind == Kind::Macro)
+    }
+
     pub(crate) fn stored_in(&self, field: NameId) -> &[(FileId, u32)] {
         self.stored.get(field.index())
     }
@@ -383,7 +490,28 @@ impl Project {
     /// The condition of something in a file, to compare it with those of other files. A macro that
     /// is not the same everywhere gets the number of the file.
     pub(crate) fn global_condition(&self, id: ConditionId, file: FileId) -> Condition {
-        self.mark_changes(self.get_condition(id), file)
+        let condition = self.get_condition(id);
+        if self.has_changes(id) {
+            self.mark_changes(condition, file)
+        } else {
+            condition.clone()
+        }
+    }
+
+    /// Whether a condition contains a macro that is not the same everywhere.
+    fn has_changes(&self, id: ConditionId) -> bool {
+        let known = self.have_changes.get_or_init(|| {
+            let changes = |text: &str| words(text).any(|word| self.changes(word));
+            let conditions = self.conditions.iter();
+            conditions.map(|one| any_text(one, &changes)).collect()
+        });
+        known[id.index()]
+    }
+
+    fn changes(&self, name: &str) -> bool {
+        let name = self.names.find(name);
+        let count = name.and_then(|name| self.changes.get(name.index()));
+        count.is_some_and(|&count| count > 0)
     }
 
     /// The same condition, as it is written.
@@ -424,12 +552,7 @@ impl Project {
 
     fn mark_changes(&self, condition: &Condition, file: FileId) -> Condition {
         let mark = |text: &String| {
-            let changes = |word| {
-                let name = self.names.find(word);
-                let count = name.and_then(|name| self.changes.get(name.index()));
-                count.is_some_and(|&count| count > 0)
-            };
-            if !words(text).any(changes) {
+            if !words(text).any(|word| self.changes(word)) {
                 return text.clone();
             }
             // The number is on the macro: `A@5 == 1` and `A@6 == 2` say nothing about each other.
@@ -438,7 +561,7 @@ impl Project {
             for part in text.split_inclusive(is_end) {
                 let word = part.trim_end_matches(is_end);
                 marked += word;
-                if changes(word) {
+                if self.changes(word) {
                     marked += &format!("@{}", file.0);
                 }
                 marked += &part[word.len()..];
@@ -462,7 +585,7 @@ impl Project {
     /// Whether a compiler can read two files together: one includes the other, or a third one
     /// includes both.
     pub(crate) fn are_together(&self, one: FileId, other: FileId) -> bool {
-        self.includers(one).has_common(&self.includers(other))
+        self.includers(one).has_common(self.includers(other))
     }
 
     /// The files with an `#undef` of this name.
@@ -482,67 +605,86 @@ impl Project {
         known.get(&name).map_or(&[], Vec::as_slice)
     }
 
-    pub(crate) fn includers(&self, file: FileId) -> Arc<Files> {
-        if let Some(known) = self.includers.read().expect(NO_CRASH).get(&file) {
-            return known.clone();
-        }
-        let mut found = Files::new(self.files.len());
-        found.insert(file);
-        let mut left = vec![file];
-        while let Some(file) = left.pop() {
-            for &(includer, _) in self.included_by(file) {
-                if found.insert(includer) {
-                    left.push(includer);
+    /// The files that include another one, directly or not, and this one.
+    pub(crate) fn includers(&self, file: FileId) -> &Files {
+        self.includers.get_or_find(file, || {
+            let mut found = self.no_files();
+            found.insert(file);
+            let mut left = vec![file];
+            while let Some(file) = left.pop() {
+                if let Some(known) = self.includers.get(file) {
+                    found.add(known);
+                    continue;
                 }
+                let includers = self.included_by(file).iter().map(|&(from, _)| from);
+                left.extend(includers.filter(|&from| found.insert(from)));
             }
-        }
-        let found = Arc::new(found);
-        let mut known = self.includers.write().expect(NO_CRASH);
-        known.insert(file, found.clone());
-        found
+            found
+        })
     }
 
     /// The files that include another one in all the builds, directly or not: no `#if` on the way
     /// decides it, and when an `#include` can be several headers, they all lead there.
-    pub(crate) fn always_includers(&self, file: FileId) -> Arc<Files> {
-        if let Some(known) = self.always_includers.read().expect(NO_CRASH).get(&file) {
-            return known.clone();
-        }
-        let mut found = Files::new(self.files.len());
-        found.insert(file);
-        let mut left = vec![file];
-        while let Some(file) = left.pop() {
-            for &(includer, number) in self.included_by(file) {
-                let include = &self.file(includer).included[number as usize];
-                let leads = |&header: &HeaderId| {
-                    let file = self.file_of(header);
-                    file.is_some_and(|file| found.contains(file))
-                };
-                let is_always = include.condition == ConditionId::ALWAYS;
-                if is_always && include.possible.headers.iter().all(leads) && found.insert(includer)
-                {
-                    left.push(includer);
+    pub(crate) fn always_includers(&self, file: FileId) -> &Files {
+        self.always_includers.get_or_find(file, || {
+            let includes = self.sure_includes.get_or_init(|| self.find_sure_includes());
+            let mut choices: Vec<_> = includes.choices.iter().collect();
+            let mut found = self.no_files();
+            found.insert(file);
+            let mut left = vec![file];
+            while !left.is_empty() {
+                while let Some(file) = left.pop() {
+                    if let Some(known) = self.always_includers.get(file) {
+                        found.add(known);
+                        continue;
+                    }
+                    let includers = includes.from.get(file.index()).iter().copied();
+                    left.extend(includers.filter(|&from| found.insert(from)));
+                }
+                choices.retain(|(headers, from)| {
+                    let leads = headers.iter().all(|&file| found.contains(file));
+                    if leads {
+                        let from = from.iter().copied();
+                        left.extend(from.filter(|&from| found.insert(from)));
+                    }
+                    !leads
+                });
+            }
+            found
+        })
+    }
+
+    fn find_sure_includes(&self) -> SureIncludes {
+        let mut from = Vec::new();
+        let mut choices: HashMap<Vec<FileId>, Vec<FileId>> = HashMap::new();
+        for (file, content) in self.files().zip(&self.files) {
+            let included = content.included.iter();
+            for one in included.filter(|one| one.condition == ConditionId::ALWAYS) {
+                let headers = one.possible.headers.iter();
+                let headers: Option<Vec<_>> = headers.map(|&id| self.file_of(id)).collect();
+                match headers.as_deref() {
+                    // One of them can't lead anywhere.
+                    None | Some([]) => {}
+                    Some(&[header]) => from.push((header.index(), file)),
+                    Some(_) => choices
+                        .entry(headers.unwrap_or_default())
+                        .or_default()
+                        .push(file),
                 }
             }
         }
-        let found = Arc::new(found);
-        let mut known = self.always_includers.write().expect(NO_CRASH);
-        known.insert(file, found.clone());
-        found
+        SureIncludes {
+            from: Lists::new(self.files.len(), from.into_iter()),
+            choices: choices.into_iter().collect(),
+        }
     }
 
     /// The headers that a file sees.
-    pub(crate) fn seen_from(&self, file: FileId) -> Arc<Seen> {
-        if let Some(header) = self.header_of(file) {
-            return self.headers().seen_from_header(header);
-        }
-        if let Some(known) = self.seen.read().expect(NO_CRASH).get(&file) {
-            return known.clone();
-        }
-        let found = Arc::new(self.headers().seen_from(&self.file(file).includes));
-        let mut known = self.seen.write().expect(NO_CRASH);
-        known.insert(file, found.clone());
-        found
+    pub(crate) fn seen_from(&self, file: FileId) -> &Arc<Seen> {
+        self.seen.get_or_find(file, || match self.header_of(file) {
+            Some(header) => self.headers().seen_from_header(header),
+            None => Arc::new(self.headers().seen_from(&self.file(file).includes)),
+        })
     }
 
     /// Whether a name can also come from outside the project, such as `snprintf`: some files use it
@@ -635,12 +777,50 @@ impl Project {
 
     /// The number of folders that contain both files.
     pub(crate) fn closeness(&self, one: FileId, other: FileId) -> usize {
-        let folders = |file: FileId| {
-            let path = self.file(file).path();
-            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-            folder.split('/')
-        };
-        let common = folders(one).zip(folders(other));
-        common.take_while(|(one, other)| one == other).count()
+        let (mut one, mut other) = (self.folder_of[one.index()], self.folder_of[other.index()]);
+        // A folder has a greater number than those around it.
+        while one != other {
+            if one > other {
+                one = self.folders[one as usize].parent;
+            } else {
+                other = self.folders[other as usize].parent;
+            }
+        }
+        self.folders[one as usize].depth as usize
+    }
+}
+
+/// All the folders of these files, and the one of each file. What is around all of them comes
+/// first.
+fn find_folders(files: &[File]) -> (Vec<Folder>, Vec<u32>) {
+    let mut folders = vec![Folder {
+        parent: 0,
+        depth: 0,
+    }];
+    let mut known: HashMap<(u32, &str), u32> = HashMap::new();
+    let folder_of = files.iter().map(|file| {
+        let path = file.path();
+        let path = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        path.split('/').fold(0, |parent, name| {
+            *known.entry((parent, name)).or_insert_with(|| {
+                let depth = folders[parent as usize].depth + 1;
+                folders.push(Folder { parent, depth });
+                folders.len() as u32 - 1
+            })
+        })
+    });
+    let folder_of = folder_of.collect();
+    (folders, folder_of)
+}
+
+/// Whether one of the tests of a condition is accepted.
+fn any_text(condition: &Condition, accepts: &impl Fn(&str) -> bool) -> bool {
+    match condition {
+        Condition::Always | Condition::Never => false,
+        Condition::Defined(text) | Condition::Test(text) => accepts(text),
+        Condition::Not(inner) => any_text(inner, accepts),
+        Condition::All(parts) | Condition::Any(parts) => {
+            parts.iter().any(|part| any_text(part, accepts))
+        }
     }
 }

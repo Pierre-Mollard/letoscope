@@ -196,6 +196,52 @@ fn many_changes() {
 }
 
 #[test]
+fn macro_that_glues_and_uses_another_one() {
+    let files = [
+        ("a.h", "#define BODY { return 1; }"),
+        (
+            "b.h",
+            "#include \"a.h\"\n#define ALL BODY\n#define MAKE(name) int name##_get(void) ALL",
+        ),
+        ("main.c", "#include \"b.h\"\nMAKE(one)\nint after;"),
+    ];
+    let files = files.iter();
+    let mut files: Files = files
+        .map(|&(path, code)| (path.into(), code.into()))
+        .collect();
+    let mut project = read(&files);
+    let changed = change(&mut project, &mut files, "a.h", "#define BODY ;").unwrap();
+    assert!(changed.contains(&"main.c".into()));
+    assert_eq!(describe(&project), describe(&read(&files)));
+}
+
+#[test]
+fn macro_with_the_name_of_a_word_of_c() {
+    let files = [
+        ("a.h", "#define copy const"),
+        ("b.h", "#include \"a.h\"\n#define again copy"),
+        ("c.h", ""),
+        (
+            "main.c",
+            "#include \"a.h\"\n#include \"c.h\"\nvoid f(void) { copy(1); }",
+        ),
+        (
+            "again.c",
+            "#include \"b.h\"\n#include \"c.h\"\nvoid g(void) { again(1); }",
+        ),
+    ];
+    let files = files.iter();
+    let mut files: Files = files
+        .map(|&(path, code)| (path.into(), code.into()))
+        .collect();
+    let mut project = read(&files);
+    let code = "#define const(a) a = 1; if (a)";
+    let changed = change(&mut project, &mut files, "c.h", code).unwrap();
+    assert!(changed.contains(&"main.c".into()) && changed.contains(&"again.c".into()));
+    assert_eq!(describe(&project), describe(&read(&files)));
+}
+
+#[test]
 fn macro_in_a_macro_that_glues() {
     // What is in `MAKE` is only read with its arguments.
     let files = [

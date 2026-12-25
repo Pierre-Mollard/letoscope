@@ -5,6 +5,7 @@
 //! The folders where a compiler looks for headers are not known. So `<asm/page.h>` is every header
 //! whose path ends like this, or the closest ones when some are closer to the file.
 
+use std::cell::OnceCell;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::directive::{self, DirectiveKind, Directives};
@@ -102,8 +103,11 @@ pub struct Always<'h> {
     headers: &'h Headers,
     /// What each `#include` of the file can be.
     own: Vec<Vec<HeaderId>>,
+    /// The same, with those that can be missing.
+    all: Vec<HeaderId>,
+    folder: FolderId,
     /// The headers between the file and the core.
-    around: Graph,
+    around: OnceCell<Graph>,
     core: Option<Arc<Core>>,
 }
 
@@ -198,18 +202,14 @@ struct Core {
 struct Graph {
     /// For each header, the choices that contain it.
     choices_of: HashMap<HeaderId, Vec<u32>>,
-    choices: Vec<Choice>,
+    /// The number of headers in each choice.
+    counts: Vec<u32>,
+    /// For each choice, the headers that contain these `#include`s.
+    from: Vec<Vec<HeaderId>>,
     /// The number of each choice.
     numbers: HashMap<Box<[HeaderId]>, u32>,
-}
-
-/// What some `#include`s can be.
-#[derive(Debug)]
-struct Choice {
-    /// The number of headers in it.
-    count: u32,
-    /// The headers that contain these `#include`s.
-    from: Vec<HeaderId>,
+    /// The same when there is only one header.
+    single: HashMap<HeaderId, u32>,
 }
 
 /// The search of what one file can see.
@@ -281,8 +281,12 @@ impl Seen {
     pub fn iter(&self) -> impl Iterator<Item = HeaderId> {
         let words = self.0.iter().enumerate();
         words.flat_map(|(at, &word)| {
-            let bits = (0..64).filter(move |bit| word >> bit & 1 == 1);
-            bits.map(move |bit| at as HeaderId * 64 + bit)
+            let mut left = word;
+            std::iter::from_fn(move || {
+                let bit = (left != 0).then(|| left.trailing_zeros())?;
+                left &= left - 1;
+                Some(at as HeaderId * 64 + bit)
+            })
         })
     }
 
@@ -346,8 +350,7 @@ impl Search<'_> {
                         }
                         let candidates = links.candidates.get(target);
                         let kind = links.target_kinds[target as usize];
-                        let closest = links.closest(candidates, kind, self.folder, Some(from));
-                        let found: Vec<_> = closest.collect();
+                        let found = links.closest(candidates, kind, self.folder, Some(from));
                         found.iter().for_each(|&header| self.see(header));
                         add(id, included, &found);
                         self.followed.insert((target, from), found);
@@ -368,50 +371,76 @@ impl Always<'_> {
             let leading = leading.as_ref();
             leading.is_some_and(|(core, leading)| core.seen.contains(id) && leading.contains(id))
         };
+        let leads = |&id: &HeaderId| id == header || is_from_core(id);
+        if self.own.iter().any(|possible| possible.iter().all(leads)) {
+            return true;
+        }
         let mut found = Seen::with_room_for(self.headers.files.len());
         found.insert(header);
         let mut left = vec![header];
-        let around = self.around.choices_of.keys().copied();
-        left.extend(around.filter(|&id| is_from_core(id) && found.insert(id)));
-        self.around.lead_to(left, &mut found);
+        let around = self.around.get_or_init(|| self.find_around());
+        let headers = around.choices_of.keys().copied();
+        left.extend(headers.filter(|&id| is_from_core(id) && found.insert(id)));
+        around.lead_to(left, &mut found);
         self.own.iter().any(|possible| {
             let mut possible = possible.iter();
             possible.all(|&id| found.contains(id) || is_from_core(id))
         })
+    }
+
+    fn find_around(&self) -> Graph {
+        let links = self.headers.links();
+        let mut search = links.search(self.folder);
+        search.core.clone_from(&self.core);
+        for &id in &self.all {
+            search.see(id);
+        }
+        let mut around = Graph::default();
+        search.follow(|from, included, found| {
+            if !found.is_empty() && !links.can_be_missing(included) {
+                around.add(from, found);
+            }
+        });
+        around
     }
 }
 
 impl Graph {
     /// Adds an `#include` of a header, which can be all these ones.
     fn add(&mut self, from: HeaderId, possible: &[HeaderId]) {
-        let choice = match self.numbers.get(possible) {
+        let known = match possible {
+            [header] => self.single.get(header),
+            _ => self.numbers.get(possible),
+        };
+        let choice = match known {
             Some(&choice) => choice,
             None => {
-                let choice = self.choices.len() as u32;
+                let choice = self.counts.len() as u32;
                 for &header in possible {
                     self.choices_of.entry(header).or_default().push(choice);
                 }
-                self.choices.push(Choice {
-                    count: possible.len() as u32,
-                    from: Vec::new(),
-                });
-                self.numbers.insert(possible.into(), choice);
+                self.counts.push(possible.len() as u32);
+                self.from.push(Vec::new());
+                match possible {
+                    [header] => self.single.insert(*header, choice),
+                    _ => self.numbers.insert(possible.into(), choice),
+                };
                 choice
             }
         };
-        self.choices[choice as usize].from.push(from);
+        self.from[choice as usize].push(from);
     }
 
     /// Adds the headers that always include one of those `found`. `left` is the same ones.
     fn lead_to(&self, mut left: Vec<HeaderId>, found: &mut Seen) {
         // For each choice, how many of its headers are not found yet.
-        let mut others: Vec<_> = self.choices.iter().map(|choice| choice.count).collect();
+        let mut others = self.counts.clone();
         while let Some(id) = left.pop() {
             for &choice in self.choices_of.get(&id).into_iter().flatten() {
                 let others = &mut others[choice as usize];
                 *others -= 1;
                 if *others == 0 {
-                    let from = self.choices[choice as usize].from.iter();
+                    let from = self.from[choice as usize].iter();
                     left.extend(from.filter(|&&from| found.insert(from)));
                 }
             }
@@ -689,30 +718,24 @@ impl Headers {
     pub fn always(&self, file: &Includes) -> Always<'_> {
         let links = self.links();
         let folders = links.folder_path(&file.path);
-        let mut search = links.search(folders.last().copied().unwrap_or(ROOT));
-        search.core = links.hub.map(|hub| self.core(hub, &folders));
+        let folder = folders.last().copied().unwrap_or(ROOT);
         let mut own = Vec::new();
+        let mut all = Vec::new();
         for include in &file.list {
-            let possible = links.candidates(include, file, search.folder);
-            for &id in &possible.headers {
-                search.see(id);
-            }
+            let possible = links.candidates(include, file, folder);
+            all.extend(&possible.headers);
             let is_from_system = include.is_from_system() && !possible.is_exact;
             if !possible.can_be_missing && !is_from_system {
                 own.push(possible.headers);
             }
         }
-        let mut around = Graph::default();
-        search.follow(|from, included, found| {
-            if !found.is_empty() && !links.can_be_missing(included) {
-                around.add(from, found);
-            }
-        });
         Always {
             headers: self,
             own,
-            around,
-            core: search.core,
+            all,
+            folder,
+            around: OnceCell::new(),
+            core: links.hub.map(|hub| self.core(hub, &folders)),
         }
     }
 
@@ -872,9 +895,9 @@ impl Links {
         if has_same_name && let Some(own) = self.find(&file.path) {
             let mut others = candidates.to_vec();
             others.retain(|&header| header != own);
-            return self.closest(&others, kind, folder, None).collect();
+            return self.closest(&others, kind, folder, None);
         }
-        self.closest(candidates, kind, folder, None).collect()
+        self.closest(candidates, kind, folder, None)
     }
 
     /// The same, and how sure it is.
@@ -1069,18 +1092,18 @@ impl Links {
     /// then to the header that contains the `#include`, in the folder `from`. When several are as
     /// close, `include/linux/a.h` is made for all the files around `include`, but
     /// `test/linux/a.h` only for those of `test`.
-    fn closest<'c>(
+    fn closest(
         &self,
-        candidates: &'c [HeaderId],
+        candidates: &[HeaderId],
         kind: TargetKind,
         folder: FolderId,
         from: Option<FolderId>,
-    ) -> impl Iterator<Item = HeaderId> + use<'c> {
+    ) -> Vec<HeaderId> {
         let near = |id: HeaderId, folder: FolderId| {
             let around = self.around(folder, self.folder_of[id as usize]);
             self.folders[around as usize].depth
         };
-        let closeness = |&id: &HeaderId| {
+        let closeness = |id: HeaderId| {
             let own = self.folder_of[id as usize];
             let copy = self.copies[own as usize];
             let is_same_copy = copy == ROOT || self.around(folder, copy) == copy;
@@ -1091,12 +1114,19 @@ impl Links {
             let near_from = from.map(|from| near(id, from));
             is_possible.then_some((is_same_copy, near_file, near_from, is_for_file))
         };
-        let all: Vec<_> = candidates.iter().map(closeness).collect();
-        let best = all.iter().max().copied().flatten();
-        let all = candidates.iter().zip(all);
-        all.filter_map(move |(&id, closeness)| {
-            (closeness.is_some() && closeness == best).then_some(id)
-        })
+        let mut best = None;
+        let mut found = Vec::new();
+        for &id in candidates {
+            let closeness = closeness(id);
+            if closeness > best {
+                best = closeness;
+                found.clear();
+            }
+            if closeness.is_some() && closeness == best {
+                found.push(id);
+            }
+        }
+        found
     }
 
     fn name(&mut self, name: &str) -> NameId {

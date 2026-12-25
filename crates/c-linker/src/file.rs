@@ -77,6 +77,9 @@ pub struct File {
     computed: Vec<(u32, Box<str>)>,
     /// Including it a second time does nothing.
     pub(crate) is_guarded: bool,
+    /// Whether something can ask to read it again: `#if !defined(A_H) || defined(READ_AGAIN)`, or
+    /// no guard.
+    pub(crate) can_be_read_again: bool,
     /// Whether including it does something even when none of its names are used, because of a
     /// `#pragma`.
     pub(crate) acts_alone: bool,
@@ -324,6 +327,7 @@ impl FileContent {
         let zones = reader.zones();
         let computed = reader.computed_includes();
         let acts_alone = reader.acts_alone();
+        let can_be_read_again = !found.info.pragma_once && !has_simple_guard(source, &found);
         let possible = macros.headers().possible(&found.includes);
         let starts = found.includes.list.iter().map(|include| include.start);
         let included = starts.zip(possible).map(|(start, possible)| {
@@ -343,6 +347,7 @@ impl FileContent {
                 included,
                 computed,
                 is_guarded: found.info.guard.is_some() || found.info.pragma_once,
+                can_be_read_again,
                 acts_alone,
                 declared,
                 uses,
@@ -362,6 +367,23 @@ impl FileContent {
     pub fn path(&self) -> &str {
         self.file.path()
     }
+}
+
+/// Whether nothing but `#ifndef A_H` decides if a header is read again.
+fn has_simple_guard(source: &Source, found: &CFile) -> bool {
+    let mut directives = found.directives.list.iter();
+    let guard = directives.find(|directive| match directive.kind {
+        DirectiveKind::Branch(id) => found.directives.branch(id).guard.is_some(),
+        _ => false,
+    });
+    guard.is_some_and(|guard| {
+        let first = found
+            .tokens
+            .partition_point(|token| token.start() < guard.start);
+        let tokens = found.tokens[first..].iter();
+        let mut tokens = tokens.take_while(|token| token.start() < guard.end);
+        !tokens.any(|token| *source.text(token) == *b"||")
+    })
 }
 
 struct Reader<'r, 'a> {
@@ -661,7 +683,7 @@ impl FileContent {
             names: own_names,
             conditions: own_conditions,
         } = self;
-        let ids: Vec<_> = own_names.iter().map(|name| names.add(name)).collect();
+        let ids = names.join(&own_names);
         let name = |id: &mut NameId| *id = ids[id.index()];
         let ids = conditions.join(&own_conditions);
         let condition = |id: &mut ConditionId| *id = ids[id.index()];

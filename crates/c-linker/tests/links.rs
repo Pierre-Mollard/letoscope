@@ -449,6 +449,36 @@ fn types_that_are_always_there() {
 }
 
 #[test]
+fn a_header_that_only_one_architecture_has() {
+    let main = "#include <linux/io.h>\n#include <asm/mmu.h>\nint a = SIZE;";
+    let some = "#ifdef A\n#include <asm-generic/io.h>\n#endif";
+    let memory = "#include <asm/memory.h>\n#include <asm-generic/io.h>";
+    // Only PowerPC has `asm/mmu.h`: the other `<asm/...>` are its own too, even without `B`.
+    let files = [
+        ("drivers/main.c", main),
+        (
+            "include/linux/io.h",
+            "#include <asm/io.h>\n#include <asm/page.h>",
+        ),
+        ("include/asm-generic/io.h", "#include <asm/page.h>"),
+        ("arch/arm/include/asm/io.h", some),
+        ("arch/arm/include/asm/page.h", "#include <asm/memory.h>"),
+        ("arch/arm/include/asm/memory.h", "#define SIZE 1"),
+        ("arch/arm64/include/asm/io.h", memory),
+        ("arch/arm64/include/asm/memory.h", "#define SIZE 2"),
+        ("arch/mips/include/asm/page.h", "#define SIZE 3"),
+        ("arch/x86/include/asm/page.h", "#define SIZE 4"),
+        ("arch/powerpc/include/asm/page.h", "#define SIZE 5"),
+        (
+            "arch/powerpc/include/asm/mmu.h",
+            "#ifdef B\n#include <asm/page.h>\n#endif",
+        ),
+    ];
+    let expected = "certain: arch/powerpc/include/asm/page.h macro";
+    check(&files, "SIZE", expected);
+}
+
+#[test]
 fn macro_tested_by_an_if() {
     let header = (
         "a.h",
@@ -653,7 +683,7 @@ fn a_header_that_is_included_in_some_builds() {
     check(
         &[main, types, middle, flat, ("more.h", "")],
         "level_t",
-        "can't tell: types.h typedef when LEVELS > 3, flat.h typedef",
+        "depends: types.h typedef when LEVELS > 3, flat.h typedef when !(LEVELS > 3)",
     );
 }
 
@@ -957,6 +987,31 @@ fn two_headers_give_the_same_default() {
 }
 
 #[test]
+fn the_same_default_in_a_header_that_is_not_seen() {
+    let use_it = ("use.h", "#include \"a.h\"\nint a[SIZE(1)];");
+    let a = (
+        "a.h",
+        "#ifdef SIZE\nint b;\n#else\n#define SIZE(a) (a + 1)\n#endif",
+    );
+    let both = ("both.c", "#include \"b.h\"\n#include \"use.h\"");
+    let same = ("b.h", "#ifndef SIZE\n#define SIZE(b)  (b + 1)\n#endif");
+    check(&[use_it, a, same, both], "SIZE", "certain: a.h macro");
+    let expected = "can't tell: a.h macro, b.h macro";
+    let other = ("b.h", "#ifndef SIZE\n#define SIZE(b) (b + 2)\n#endif");
+    check(&[use_it, a, other, both], "SIZE", expected);
+    // This one is not a default value.
+    let always = ("b.h", "#define SIZE(b) (b + 1)");
+    check(&[use_it, a, always, both], "SIZE", expected);
+    // The first one is not there in all the builds.
+    let some = (
+        "a.h",
+        "#if defined(A) && !defined(SIZE)\n#define SIZE(a) (a + 1)\n#endif",
+    );
+    let found = link(&[use_it, some, same, both], "SIZE");
+    assert!(found.contains("b.h macro"), "{found}");
+}
+
+#[test]
 fn a_header_uses_a_macro_before_its_include() {
     let config = ("config.h", "#define SIZE 1");
     let use_it = ("use.h", "int a[SIZE];\n#include \"config.h\"");
@@ -1008,4 +1063,213 @@ fn a_default_used_under_a_test_of_itself() {
     );
     let expected = "certain: a.h macro when !ULTRA";
     check(&[("main.c", main), header], "FAST", expected);
+}
+
+#[test]
+fn a_default_changes_nothing_after_a_sure_definition() {
+    let null = ("stddef.h", "#undef NIL\n#define NIL 1");
+    let acpi = ("acpi.h", "#ifndef NIL\n#define NIL 2\n#endif");
+    for main in [
+        "#include \"stddef.h\"\n#include \"acpi.h\"\nint a = NIL;",
+        "#include \"acpi.h\"\n#include \"stddef.h\"\nint a = NIL;",
+    ] {
+        let files = [("main.c", main), null, acpi];
+        check(&files, "NIL", "certain: stddef.h macro");
+    }
+}
+
+#[test]
+fn a_header_read_in_both_cases() {
+    let main = "#ifdef FAST\n#include \"a.h\"\n#else\n#include \"a.h\"\n#endif\nint a = SIZE;";
+    let header = ("a.h", "#undef SIZE\n#define SIZE 1");
+    check(&[("main.c", main), header], "SIZE", "certain: a.h macro");
+}
+
+#[test]
+fn each_choice_of_a_header_is_read_by_itself() {
+    // What the first `asm/errno.h` reads is not already read for the other one.
+    let main = ("main.c", "#include <asm/errno.h>\nint a = EAGAIN;");
+    let alpha = (
+        "arch/alpha/asm/errno.h",
+        "#include <base.h>\n#undef EAGAIN\n#define EAGAIN 35",
+    );
+    let arm = ("arch/arm/asm/errno.h", "#include <base.h>");
+    let base = (
+        "include/base.h",
+        "#ifndef BASE_H\n#define BASE_H\n#define EAGAIN 11\n#endif",
+    );
+    check(
+        &[main, alpha, arm, base],
+        "EAGAIN",
+        "can't tell: arch/alpha/asm/errno.h macro, include/base.h macro",
+    );
+}
+
+#[test]
+fn a_file_reads_before_what_its_header_leaves_out() {
+    // `main.c` can already have `stddef.h` when `pages.h` doesn't include it.
+    let pages = (
+        "pages.h",
+        "#ifdef HIGH\nint a = NIL;\n#else\n#include \"stddef.h\"\n#endif",
+    );
+    let null = ("stddef.h", "#define NIL 1");
+    let main = ("main.c", "#include \"stddef.h\"\n#include \"pages.h\"");
+    check(&[pages, null, main], "NIL", "can't tell: stddef.h macro");
+    let copy = ("tools/nil.h", "#define NIL 2");
+    let tool = ("tools/tool.c", "#include \"nil.h\"\n#include \"pages.h\"");
+    check(
+        &[pages, null, main, copy, tool],
+        "NIL",
+        "can't tell: stddef.h macro, tools/nil.h macro",
+    );
+}
+
+#[test]
+fn a_struct_only_announced_in_some_builds() {
+    // Without `WRITEBACK`, another file reads `cgroup.h`: not the copy in `tools/`.
+    let dev = (
+        "dev.h",
+        "#include \"names.h\"\n#ifdef WRITEBACK\n#include \"cgroup.h\"\n#else\nstatic inline void offline(struct state *a) { }\n#endif",
+    );
+    let names = ("names.h", "struct state;");
+    let cgroup = ("cgroup.h", "struct state { int a; };");
+    let main = ("main.c", "#include \"cgroup.h\"\n#include \"dev.h\"");
+    let copy = ("tools/copy.h", "struct state { int b; };");
+    let tool = ("tools/tool.c", "#include \"copy.h\"");
+    check(
+        &[dev, names, cgroup, main, copy, tool],
+        "state",
+        "certain: cgroup.h struct",
+    );
+}
+
+#[test]
+fn a_guard_that_lets_a_header_be_read_again() {
+    let events = (
+        "events.h",
+        "#if !defined(EVENTS_H) || defined(READ_AGAIN)\n#define EVENTS_H\n#include \"trace.h\"\nEVENT(one)\n#endif\n#include \"define.h\"",
+    );
+    let trace = (
+        "trace.h",
+        "#ifndef TRACE_H\n#define TRACE_H\n#define EVENT(a) int a;\n#endif",
+    );
+    let define = (
+        "define.h",
+        "#ifndef READ_AGAIN\n#define READ_AGAIN\n#undef EVENT\n#define EVENT(a) int get_##a(void);\n#include \"events.h\"\n#endif",
+    );
+    let main = ("main.c", "#include \"events.h\"");
+    check(
+        &[events, trace, define, main],
+        "EVENT",
+        "can't tell: trace.h macro, define.h macro",
+    );
+}
+
+#[test]
+fn another_way_to_a_header_changes_nothing() {
+    // Every `asm/types.h` leads to `int.h`: that `io.h` only does it in some builds says nothing.
+    let main = (
+        "main.c",
+        "#include <asm/types.h>\n#include \"io.h\"\n#include \"acpi.h\"\nu32 a;",
+    );
+    let arm = ("arm/asm/types.h", "#include \"int.h\"");
+    let x86 = ("x86/asm/types.h", "#include \"int.h\"");
+    let int = ("int.h", "typedef unsigned int u32;");
+    let io = ("io.h", "#ifndef WIDE\n#include \"int.h\"\n#endif");
+    let acpi = (
+        "acpi.h",
+        "#ifndef SYSTEM_TYPES\ntypedef unsigned long u32;\n#endif",
+    );
+    check(
+        &[main, arm, x86, int, io, acpi],
+        "u32",
+        "certain: int.h typedef",
+    );
+}
+
+#[test]
+fn a_choice_changes_nothing_for_opposite_conditions() {
+    let main = (
+        "main.c",
+        "#include <asm/msr.h>\nvoid f(void) { read_it(1); }",
+    );
+    let arm = ("arm/asm/msr.h", "#ifdef VIRT\n#include \"virt.h\"\n#endif");
+    let x86 = (
+        "x86/asm/msr.h",
+        "#ifdef VIRT\n#include \"virt.h\"\n#else\nstatic inline void read_it(int a) { }\n#endif",
+    );
+    let virt = ("virt.h", "static inline void read_it(int a) { }");
+    check(
+        &[main, arm, x86, virt],
+        "read_it",
+        "depends: virt.h function when defined(VIRT), x86/asm/msr.h function when !defined(VIRT)",
+    );
+}
+
+#[test]
+fn a_default_for_the_headers_that_give_nothing() {
+    // `arm` always defines it, and `x86` never does.
+    let main = "#include <asm/cfi.h>\n#ifndef CALL\n#define CALL 1\n#endif\nint a = CALL;";
+    let arm = ("arm/asm/cfi.h", "#define CALL 2");
+    let x86 = ("x86/asm/cfi.h", "int cfi;");
+    check(
+        &[("main.c", main), arm, x86],
+        "CALL",
+        "can't tell: main.c macro, arm/asm/cfi.h macro",
+    );
+    let x86 = ("x86/asm/cfi.h", "#define CALL 3");
+    check(
+        &[("main.c", main), arm, x86],
+        "CALL",
+        "can't tell: arm/asm/cfi.h macro, x86/asm/cfi.h macro",
+    );
+}
+
+#[test]
+fn a_function_hides_no_macro_that_is_read_first() {
+    // The file that includes `fallback.h` read one of the `asm/atomic.h` before it.
+    let fallback = (
+        "fallback.h",
+        "#include \"compiler.h\"\nstatic int sub(int a) { return arch_sub(a); }",
+    );
+    let compiler = (
+        "compiler.h",
+        "#ifdef SMALL\n#include <asm/atomic.h>\n#endif",
+    );
+    let arm = ("arm/asm/atomic.h", "static int arch_sub(int a) { }");
+    let x86 = ("x86/asm/atomic.h", "#define arch_sub(a) arch_add(-(a))");
+    let main = (
+        "main.c",
+        "#include <asm/atomic.h>\n#include \"fallback.h\"\n",
+    );
+    let found = link(&[fallback, compiler, arm, x86, main], "arch_sub");
+    assert!(found.starts_with("can't tell: "), "{found}");
+    assert!(found.contains("arm/asm/atomic.h function"), "{found}");
+    assert!(found.contains("x86/asm/atomic.h macro"), "{found}");
+}
+
+#[test]
+fn a_type_that_only_one_choice_can_leave_out() {
+    // `power` reads `long.h` in some builds: it can replace `int.h`, but `acpi.h` can't.
+    let main = (
+        "main.c",
+        "#include <asm/types.h>\n#include \"acpi.h\"\nu32 a; big b;",
+    );
+    let arm = ("arm/asm/types.h", "#include \"int.h\"");
+    let power = (
+        "power/asm/types.h",
+        "#ifdef USER\n#include \"long.h\"\n#else\n#include \"int.h\"\n#endif",
+    );
+    let int = ("int.h", "typedef unsigned int u32; typedef long long big;");
+    let long = ("long.h", "typedef long big;");
+    let acpi = (
+        "acpi.h",
+        "#ifndef SYSTEM_TYPES\ntypedef unsigned long u32;\n#endif",
+    );
+    let files = [main, arm, power, int, long, acpi];
+    check(&files, "u32", "certain: int.h typedef");
+    let found = link(&files, "big");
+    assert!(found.starts_with("can't tell: "), "{found}");
+    assert!(found.contains("int.h typedef"), "{found}");
+    assert!(found.contains("long.h typedef"), "{found}");
 }

@@ -9,7 +9,7 @@ use std::sync::{OnceLock, RwLock};
 
 use c_parser::{Directives, IncludedPath, Includes, Macros, Source};
 
-use super::{FileId, Place, Project};
+use super::{FileId, PerFile, Place, Project};
 use crate::file::{File, FileContent};
 use crate::names::NameId;
 
@@ -187,12 +187,16 @@ impl Project {
 
     /// Forgets what was found when it was needed.
     fn forget(&mut self) {
-        self.includers = RwLock::default();
-        self.always_includers = RwLock::default();
+        self.have_changes = OnceLock::new();
+        self.includers = PerFile::new(self.files.len());
+        self.always_includers = PerFile::new(self.files.len());
+        self.sure_includes = OnceLock::new();
         self.undefined_in = OnceLock::new();
-        self.seen = RwLock::default();
+        self.seen = PerFile::new(self.files.len());
         self.are_outside = RwLock::default();
         self.needs = RwLock::default();
+        self.missing = OnceLock::new();
+        self.system_headers = OnceLock::new();
         self.seen_by_others = OnceLock::new();
     }
 }
