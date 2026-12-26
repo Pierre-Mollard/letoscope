@@ -376,3 +376,51 @@ fn one_configuration() {
     ];
     agrees(&files, &values);
 }
+
+/// The user can give several files at once, or none.
+#[test]
+fn lists_of_the_user() {
+    let lines = "list(LENGTH MORE count)\nlist(APPEND files b.c ${MORE})\nlist(LENGTH files all)\n\
+        add_library(x STATIC a.c)\nif(count)\n  target_compile_definitions(x PRIVATE COUNT)\nendif()\n\
+        if(b.c IN_LIST MORE)\n  target_compile_definitions(x PRIVATE B)\nendif()\n\
+        if(c.c IN_LIST MORE)\n  target_compile_definitions(x PRIVATE C)\nendif()\n\
+        target_compile_definitions(x PRIVATE ALL=${all})";
+    let expected = "a.c: -DALL=1 when MORE is empty, -DALL=the number of items of files when MORE is not \
+        empty, -DB=1 when MORE contains b.c, -DC=1 when MORE contains c.c, -DCOUNT=1 when MORE is not empty \
+        and the number of items of MORE is on";
+    assert_eq!(one(lines), [expected]);
+}
+
+/// Another value doesn't cut the words of this one.
+#[test]
+fn a_list_that_replaces_another_one() {
+    let start = text(
+        "if(DOC OR BT)\n  add_subdirectory(lib)\nendif()\nadd_library(x STATIC a.c)\n\
+         target_include_directories(x PRIVATE ${dirs})",
+    );
+    let files = [
+        ("CMakeLists.txt", &*start),
+        (
+            "lib/CMakeLists.txt",
+            "if(DOC)\n  set(dirs \"${CMAKE_CURRENT_LIST_DIR}/api\" PARENT_SCOPE)\n  return()\nendif()\n\
+             list(APPEND dirs \"${CMAKE_CURRENT_LIST_DIR}/osi\" \"${CMAKE_CURRENT_LIST_DIR}/api\")\n\
+             set(dirs \"${dirs}\" PARENT_SCOPE)",
+        ),
+    ];
+    let expected =
+        "a.c: -Ilib/osi when not (DOC is on) and BT is on, -Ilib/api when DOC is on or BT is on";
+    assert_eq!(compiled(&files), [expected]);
+}
+
+#[test]
+fn the_file_of_a_function() {
+    let start = text("include(lib/all.cmake)\nadd_all(prog)");
+    let files = [
+        ("CMakeLists.txt", &*start),
+        (
+            "lib/all.cmake",
+            "function(add_all name)\n  add_executable(${name} ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/a.c)\nendfunction()",
+        ),
+    ];
+    assert_eq!(compiled(&files), ["lib/a.c"]);
+}

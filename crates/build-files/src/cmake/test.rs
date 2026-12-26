@@ -8,7 +8,7 @@ use super::regex::Regex;
 use super::syntax::{Argument, Kind};
 use super::value::{compare_versions, constant, plain, shown};
 use crate::conditions::{Test, When};
-use crate::text::{Text, Word, are_same, has_unknown, partial};
+use crate::text::{Text, Word, are_same, has_unknown, only_unknown, partial};
 
 /// Two values that are compared, in two operators that say the same: `A LESS B` is not `A GREATER_EQUAL B`.
 const COMPARED: [(&str, &str, Ordering, bool); 15] = [
@@ -390,7 +390,11 @@ impl Evaluator<'_, '_> {
             };
             let mut found = When::NEVER;
             for word in self.words(&list) {
-                let is_same = self.are_same(&left, &Text::literal(word.text));
+                let is_same = match only_unknown(&word.text) {
+                    // The user can give several values.
+                    Some(_) => self.is_in_option(&word.text, &left),
+                    None => self.are_same(&left, &Text::literal(word.text)),
+                };
                 let here = self.conditions.and(is_same, word.when);
                 found = self.conditions.or(found, here);
             }
@@ -429,6 +433,24 @@ impl Evaluator<'_, '_> {
             true => found,
             false => self.conditions.not(found),
         }
+    }
+
+    /// Whether the list that an option gives has a value.
+    fn is_in_option(&mut self, option: &str, value: &Text) -> When {
+        let mut found = When::NEVER;
+        for choice in self.exact_choices(value) {
+            let one = match has_unknown(&choice.text) {
+                true => are_same(self.conditions, option, &choice.text),
+                false => {
+                    let list = partial(self.conditions, option);
+                    let value = partial(self.conditions, &plain(&choice.text));
+                    self.conditions.test(Test::Contains(list, value))
+                }
+            };
+            let one = self.conditions.and(one, choice.when);
+            found = self.conditions.or(found, one);
+        }
+        found
     }
 
     fn compare(&mut self, left: &Word, kind: &str, right: &Word, order: Ordering) -> When {

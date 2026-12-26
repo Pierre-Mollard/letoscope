@@ -107,6 +107,8 @@ pub(super) fn replaced(conditions: &mut Conditions, known: Text, new: Text, now:
     let not_now = conditions.not(now);
     let mut found = Text::default();
     let mut left = &new.pieces[..];
+    // Whether each one is in the middle of a word: a space of the other one must not cut it.
+    let (mut is_known_open, mut is_new_open) = (false, false);
     for piece in known.pieces {
         // A space is everywhere: it says nothing.
         let is_separator = &*piece.text == " ";
@@ -121,24 +123,33 @@ pub(super) fn replaced(conditions: &mut Conditions, known: Text, new: Text, now:
         match same {
             Some(at) => {
                 for new in &left[..at] {
-                    push_when(conditions, &mut found, new, now);
+                    push_when(conditions, &mut found, new, now, is_known_open);
                 }
                 left = &left[at + 1..];
+                is_new_open = !is_separator;
                 found.pieces.push(piece);
             }
-            None => push_when(conditions, &mut found, &piece, not_now),
+            None => push_when(conditions, &mut found, &piece, not_now, is_new_open),
         }
+        is_known_open = !is_separator;
     }
     for new in left {
-        push_when(conditions, &mut found, new, now);
+        push_when(conditions, &mut found, new, now, is_known_open);
     }
     found
 }
 
-fn push_when(conditions: &mut Conditions, text: &mut Text, piece: &Word, when: When) {
+/// `is_open` is for the other value.
+fn push_when(
+    conditions: &mut Conditions,
+    text: &mut Text,
+    piece: &Word,
+    when: When,
+    is_open: bool,
+) {
     let when = match &*piece.text {
         // It only separates the values.
-        " " => piece.when,
+        " " if !is_open => piece.when,
         _ => conditions.and(piece.when, when),
     };
     text.push(when, piece.text.clone());

@@ -538,6 +538,23 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 add(&format!("ARGV{number}"), value, defined);
             }
         }
+        if !function.is_macro {
+            // A macro has those of the function around it.
+            let folder = definition.file.rsplit_once('/');
+            let folder = self.absolute(folder.map_or("", |(folder, _)| folder));
+            let file = self.absolute(&definition.file);
+            for (end, value) in [
+                ("", function.name.to_string()),
+                ("_LIST_DIR", folder),
+                ("_LIST_FILE", file),
+            ] {
+                let name = format!("CMAKE_CURRENT_FUNCTION{end}");
+                if self.is_useful(&name) {
+                    let value = Variable::new(Text::literal(value));
+                    scope.variables.insert(name.into(), value);
+                }
+            }
+        }
         let place = self.place.clone();
         self.place.file = definition.file.clone();
         let is_first = self.called_from.is_none();

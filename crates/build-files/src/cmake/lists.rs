@@ -7,7 +7,7 @@ use super::regex::Regex;
 use super::syntax::Argument;
 use super::value::{Item, hidden, list, plain, shown};
 use crate::conditions::When;
-use crate::text::{Text, Word, has_unknown};
+use crate::text::{Text, Word, has_unknown, only_unknown};
 
 /// The longest file that `file(READ)` gives.
 const MOST_READ: usize = 1 << 20;
@@ -85,7 +85,7 @@ impl Evaluator<'_, '_> {
             _ => {}
         }
         let value = self.value(&name, now);
-        let words = self.words(&value);
+        let mut words = self.words(&value);
         let is_same = [
             "REMOVE_ITEM",
             "REMOVE_DUPLICATES",
@@ -147,6 +147,18 @@ impl Evaluator<'_, '_> {
                 if has_many_optional(&words) {
                     return self.assign_unknown(&output, now);
                 }
+                // The user can give several items at once, or none.
+                let mut given = When::NEVER;
+                for word in words
+                    .iter()
+                    .filter(|word| only_unknown(&word.text).is_some())
+                {
+                    let mut text = Text::default();
+                    text.push(word.when, word.text.clone());
+                    let filled = text.is_filled(self.conditions);
+                    given = self.conditions.or(given, filled);
+                }
+                words.retain(|word| only_unknown(&word.text).is_none());
                 let mut counts = vec![When::ALWAYS];
                 for word in &words {
                     counts.push(When::NEVER);
@@ -158,7 +170,12 @@ impl Evaluator<'_, '_> {
                 }
                 let mut value = Text::default();
                 for (count, when) in counts.into_iter().enumerate() {
+                    let when = self.conditions.without(when, given);
                     value.push(when, count.to_string());
+                }
+                if given != When::NEVER {
+                    let number = self.unknown_text(format!("the number of items of {name}"));
+                    value.push(given, number);
                 }
                 self.assign(&output, value, now, Level::Here);
             }
