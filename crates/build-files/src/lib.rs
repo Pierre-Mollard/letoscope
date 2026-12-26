@@ -11,7 +11,7 @@ mod text;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use conditions::Conditions;
+use conditions::{Conditions, When};
 use files::Files;
 use hash::HashMap;
 use kbuild::Searches;
@@ -181,13 +181,14 @@ impl Build {
         let mut conditions = Conditions::new(configuration);
         let found = make::read(&mut conditions, &files);
         let ways = found.compiled.iter();
-        let mut compiled: Vec<_> = ways.map(|one| compiled(&conditions, one)).collect();
+        let mut shown = Shown::new(&conditions);
+        let mut compiled: Vec<_> = ways.map(|one| compiled(&mut shown, one)).collect();
         compiled.sort_by(|one, other| (&one.file, &one.place).cmp(&(&other.file, &other.place)));
         let products = found.products.iter();
         let refused = found.refused.into_iter();
         Self {
             compiled,
-            products: products.map(|one| product(&conditions, one)).collect(),
+            products: products.map(|one| product(&mut shown, one)).collect(),
             refused: refused.map(|(file, when)| ((*file).into(), when)).collect(),
             not_read: found.not_read,
         }
@@ -351,7 +352,8 @@ impl Kbuild {
                 when: conditions.describe(file.when),
                 number: (project, number),
             }));
-            products.extend(one.products.iter().map(|one| product(&conditions, one)));
+            let mut shown = Shown::new(&conditions);
+            products.extend(one.products.iter().map(|one| product(&mut shown, one)));
             not_read.append(&mut one.not_read);
             for (when, lost) in std::mem::take(&mut one.lost) {
                 let options = options[project].as_mut();
@@ -493,62 +495,88 @@ impl Kbuild {
         let (project, number) = file.number;
         let found = &self.found[project];
         let options = found.options(&mut self.conditions, &found.compiled[number]);
-        compiled(&self.conditions, &options)
+        compiled(&mut Shown::new(&self.conditions), &options)
     }
 }
 
-fn product(conditions: &Conditions, found: &make::Product) -> Product {
-    let shown = |path: &str| describe(conditions, path).into();
-    let paths = |words: &[Word]| {
+/// The readable forms of the conditions. Hundreds of files often have the same ones.
+struct Shown<'a, 'c> {
+    conditions: &'a Conditions<'c>,
+    known: HashMap<When, Condition>,
+}
+
+impl<'a, 'c> Shown<'a, 'c> {
+    fn new(conditions: &'a Conditions<'c>) -> Self {
+        Self {
+            conditions,
+            known: HashMap::default(),
+        }
+    }
+
+    fn when(&mut self, when: When) -> Condition {
+        let known = self.known.entry(when);
+        known
+            .or_insert_with(|| self.conditions.describe(when))
+            .clone()
+    }
+}
+
+fn product(shown: &mut Shown, found: &make::Product) -> Product {
+    let conditions = shown.conditions;
+    let name = |path: &str| describe(conditions, path).into();
+    let mut paths = |words: &[Word]| {
         let words = words.iter();
-        let paths = words.map(|word| (conditions.describe(word.when), shown(&word.text)));
+        let paths = words.map(|word| (shown.when(word.when), name(&word.text)));
         paths.collect()
     };
+    let (files, missing) = (paths(&found.files), paths(&found.missing));
     let libraries = found.libraries.iter().map(|(word, is_inside)| Library {
-        when: conditions.describe(word.when),
-        name: shown(&word.text),
+        when: shown.when(word.when),
+        name: name(&word.text),
         is_inside: *is_inside,
     });
     Product {
-        path: shown(&found.path),
+        path: name(&found.path),
         kind: found.kind,
         place: found.place.clone(),
-        when: conditions.describe(found.when),
-        files: paths(&found.files),
         libraries: libraries.collect(),
-        missing: paths(&found.missing),
+        when: shown.when(found.when),
+        files,
+        missing,
     }
 }
 
 /// The readable form of a command.
-fn compiled(conditions: &Conditions, command: &make::Compile) -> Compiled {
+fn compiled(shown: &mut Shown, command: &make::Compile) -> Compiled {
     let folders = command.folders.iter().map(|folder| Folder {
-        when: conditions.describe(folder.when),
+        when: shown.when(folder.when),
         kind: folder.kind,
         path: folder.path.as_deref().map(Into::into),
         text: (*folder.text).into(),
     });
+    let folders = folders.collect();
     let macros = command.macros.iter().map(|one| Macro {
-        when: conditions.describe(one.when),
-        name: one.name.as_str().into(),
+        when: shown.when(one.when),
+        name: (*one.name).into(),
         value: one.value.as_deref().map(Into::into),
     });
+    let macros = macros.collect();
     let included = command.included.iter();
-    let included = included.map(|word| (conditions.describe(word.when), (*word.text).into()));
+    let included = included.map(|word| (shown.when(word.when), (*word.text).into()));
+    let included = included.collect();
     let unknown = command.unknown.iter().filter_map(|word: &Word| {
         let unknown = word.text.chars().next().and_then(unknown_of)?;
-        Some((
-            conditions.describe(word.when),
-            conditions.get(unknown).clone(),
-        ))
+        let name = shown.conditions.get(unknown).clone();
+        Some((shown.when(word.when), name))
     });
+    let unknown = unknown.collect();
     Compiled {
         file: (*command.files[0].text).into(),
         place: command.place.clone(),
-        when: conditions.describe(command.when),
-        folders: folders.collect(),
-        macros: macros.collect(),
-        included: included.collect(),
-        unknown: unknown.collect(),
+        when: shown.when(command.when),
+        folders,
+        macros,
+        included,
+        unknown,
     }
 }

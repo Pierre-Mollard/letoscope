@@ -212,12 +212,95 @@ pub enum Condition {
     Any(Vec<Condition>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Node {
+#[derive(Clone, Copy, Debug)]
+struct Node<'c> {
     unknown: UnknownId,
     /// In order, without those that are like `other`.
-    cases: Box<[(ValueId, When)]>,
+    cases: &'c [(ValueId, When)],
     other: When,
+}
+
+/// A node, in the table of all of them.
+struct Stored {
+    unknown: UnknownId,
+    other: When,
+    /// Where its cases end. They start at the end of those of the node before.
+    end: u32,
+    uses: Uses,
+}
+
+/// The unknowns that a condition looks at. Several of them can share a bit: two conditions without any
+/// common bit have no common unknown, but the opposite is not always true.
+#[derive(Clone, Copy, Debug, Default)]
+struct Uses([u64; 4]);
+
+impl Uses {
+    fn one(unknown: UnknownId) -> Self {
+        let mut bits = [0; 4];
+        bits[unknown.0 as usize / 64 % 4] = 1 << (unknown.0 % 64);
+        Self(bits)
+    }
+
+    fn add(&mut self, other: Self) {
+        for (bits, other) in self.0.iter_mut().zip(other.0) {
+            *bits |= other;
+        }
+    }
+
+    fn are_apart(self, other: Self) -> bool {
+        let common = self.0.iter().zip(other.0);
+        common.fold(0, |all, (one, other)| all | one & other) == 0
+    }
+}
+
+/// All the nodes. There can be millions of them, so they don't have their own memory.
+struct Nodes {
+    list: Vec<Stored>,
+    cases: Vec<(ValueId, When)>,
+}
+
+impl Nodes {
+    #[inline]
+    fn get(&self, when: When) -> Node<'_> {
+        let at = when.0 as usize;
+        let Stored {
+            unknown,
+            other,
+            end,
+            ..
+        } = self.list[at];
+        let start = at.checked_sub(1).map_or(0, |before| self.list[before].end);
+        Node {
+            unknown,
+            cases: &self.cases[start as usize..end as usize],
+            other,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    fn push(&mut self, node: Node) -> When {
+        let number = When(self.list.len() as u32);
+        let mut uses = Uses::one(node.unknown);
+        uses.add(self.uses(node.other));
+        for (_, then) in node.cases {
+            uses.add(self.uses(*then));
+        }
+        self.cases.extend_from_slice(node.cases);
+        self.list.push(Stored {
+            unknown: node.unknown,
+            other: node.other,
+            end: u32::try_from(self.cases.len()).expect("the memory is full before"),
+            uses,
+        });
+        number
+    }
+
+    fn uses(&self, when: When) -> Uses {
+        self.list[when.0 as usize].uses
+    }
 }
 
 /// The values that an unknown can still have.
@@ -284,20 +367,71 @@ impl Allowed {
     }
 }
 
+/// The answers about two conditions.
+struct Answers {
+    all: HashMap<u64, When>,
+    /// The last ones. The same questions come back for each command, and the whole table is too big for the
+    /// cache of the processor.
+    last: Box<[(u64, When)]>,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self {
+            all: HashMap::default(),
+            // Nobody asks about two conditions that are never true.
+            last: vec![(0, When::NEVER); 1 << Self::BITS].into(),
+        }
+    }
+}
+
+impl Answers {
+    const BITS: u32 = 16;
+
+    fn key(one: When, other: When) -> u64 {
+        u64::from(one.0) << 32 | u64::from(other.0)
+    }
+
+    fn place(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - Self::BITS)) as usize
+    }
+
+    #[inline]
+    fn get(&mut self, one: When, other: When) -> Option<When> {
+        let key = Self::key(one, other);
+        let last = &mut self.last[Self::place(key)];
+        if last.0 == key {
+            return Some(last.1);
+        }
+        let found = *self.all.get(&key)?;
+        *last = (key, found);
+        Some(found)
+    }
+
+    fn insert(&mut self, one: When, other: When, found: When) {
+        let key = Self::key(one, other);
+        self.last[Self::place(key)] = (key, found);
+        self.all.insert(key, found);
+    }
+}
+
 /// All the conditions.
 pub(crate) struct Conditions<'c> {
     /// When only one configuration is read, nothing is unknown.
     configuration: Option<&'c dyn Configuration>,
-    nodes: Vec<Node>,
+    nodes: Nodes,
     /// The number of each node, from its hash, or from the next one that is free.
     numbers: HashMap<u64, When>,
     unknowns: Vec<Unknown>,
     unknown_ids: HashMap<Unknown, UnknownId>,
     values: Vec<Box<str>>,
     value_ids: HashMap<Box<str>, ValueId>,
-    both: HashMap<(When, When), When>,
-    opposites: HashMap<When, When>,
-    simplified: HashMap<(When, When), When>,
+    both: Answers,
+    /// The opposite of each node, or `NEVER` when nobody asked for it.
+    opposites: Vec<When>,
+    simplified: Answers,
+    /// The cases of the nodes that are being made, one after the other.
+    cases: Vec<(ValueId, When)>,
     /// How many conditions became a single unknown.
     too_long: usize,
 }
@@ -305,23 +439,28 @@ pub(crate) struct Conditions<'c> {
 impl<'c> Conditions<'c> {
     pub fn new(configuration: Option<&'c dyn Configuration>) -> Self {
         // The first two are never read: they are the end of the trees.
-        let end = |other| Node {
+        let end = |other| Stored {
             unknown: UnknownId(u32::MAX),
-            cases: Box::default(),
             other,
+            end: 0,
+            uses: Uses::default(),
         };
         let mut conditions = Self {
             configuration,
-            nodes: vec![end(When::NEVER), end(When::ALWAYS)],
+            nodes: Nodes {
+                list: vec![end(When::NEVER), end(When::ALWAYS)],
+                cases: Vec::new(),
+            },
             numbers: HashMap::default(),
             unknowns: Vec::new(),
             unknown_ids: HashMap::default(),
             // Neither can be the text of a value: it never has a zero byte.
             values: vec!["\0unset".into()],
             value_ids: HashMap::default(),
-            both: HashMap::default(),
-            opposites: HashMap::default(),
-            simplified: HashMap::default(),
+            both: Answers::default(),
+            opposites: vec![When::NEVER; 2],
+            simplified: Answers::default(),
+            cases: Vec::new(),
             too_long: 0,
         };
         assert_eq!(conditions.value(""), EMPTY);
@@ -405,28 +544,45 @@ impl<'c> Conditions<'c> {
     }
 
     fn node(&mut self, unknown: UnknownId, mut cases: Vec<(ValueId, When)>, other: When) -> When {
-        cases.retain(|(_, then)| *then != other);
+        cases.sort_by_key(|(value, _)| *value);
+        let start = self.cases.len();
+        self.cases.append(&mut cases);
+        self.node_from(unknown, start, other)
+    }
+
+    /// The node with the last cases of `self.cases`, which are in order, and removes them from there.
+    fn node_from(&mut self, unknown: UnknownId, start: usize, other: When) -> When {
+        let mut end = start;
+        for at in start..self.cases.len() {
+            if self.cases[at].1 != other {
+                self.cases.swap(at, end);
+                end += 1;
+            }
+        }
+        self.cases.truncate(end);
+        let cases = &self.cases[start..];
         if cases.is_empty() {
             return other;
         }
-        cases.sort_by_key(|(value, _)| *value);
-        let node = Node {
-            unknown,
-            cases: cases.into(),
-            other,
-        };
         let mut hasher = NameHasher::default();
-        node.hash(&mut hasher);
+        (unknown, cases, other).hash(&mut hasher);
         let mut hash = hasher.finish();
         while let Some(&known) = self.numbers.get(&hash) {
-            if *self.at(known) == node {
+            let node = self.nodes.get(known);
+            if node.unknown == unknown && node.other == other && *node.cases == *cases {
+                self.cases.truncate(start);
                 return known;
             }
             hash = hash.wrapping_add(1);
         }
-        let number = When(self.nodes.len() as u32);
-        self.nodes.push(node);
+        let number = self.nodes.push(Node {
+            unknown,
+            cases,
+            other,
+        });
+        self.opposites.push(When::NEVER);
         self.numbers.insert(hash, number);
+        self.cases.truncate(start);
         number
     }
 
@@ -536,7 +692,11 @@ impl<'c> Conditions<'c> {
     }
 
     /// Where the ways out of a node lead: the same as `ways`.
-    fn next(&self, node: &Node, known: Option<&Allowed>) -> impl Iterator<Item = When> {
+    fn next<'n>(
+        &self,
+        node: Node<'n>,
+        known: Option<&'n Allowed>,
+    ) -> impl Iterator<Item = When> + use<'n, 'c> {
         let is_known = move |value| known.is_none_or(|known| known.has(value));
         let cases = node.cases.iter();
         let cases = cases.filter(move |(value, _)| is_known(*value));
@@ -567,9 +727,9 @@ impl<'c> Conditions<'c> {
     }
 
     /// The ways out of a node that the known values leave, with the values of each one.
-    fn ways(&self, node: &Node, known: Option<&Allowed>) -> Vec<(Allowed, When)> {
+    fn ways(&self, node: Node, known: Option<&Allowed>) -> Vec<(Allowed, When)> {
         let mut ways = Vec::with_capacity(node.cases.len() + 1);
-        for &(value, then) in &node.cases {
+        for &(value, then) in node.cases {
             if known.is_none_or(|known| known.has(value)) {
                 ways.push((Allowed::Only(BTreeSet::from([value])), then));
             }
@@ -627,8 +787,9 @@ impl<'c> Conditions<'c> {
         Some(&*self.values[allowed.only()?.0 as usize])
     }
 
-    fn at(&self, when: When) -> &Node {
-        &self.nodes[when.0 as usize]
+    #[inline]
+    fn at(&self, when: When) -> Node<'_> {
+        self.nodes.get(when)
     }
 
     /// What is left of a condition when an unknown has a value, or another one than those of the
@@ -670,7 +831,7 @@ impl<'c> Conditions<'c> {
             self.too_long += 1;
             let name = format!("a condition that is too long ({})", self.too_long);
             let found = self.test(Test::Other(name.into()));
-            self.both.insert((one.min(other), one.max(other)), found);
+            self.both.insert(one.min(other), one.max(other), found);
             found
         })
     }
@@ -683,27 +844,58 @@ impl<'c> Conditions<'c> {
             _ if one == other => return Some(one),
             _ => {}
         }
-        let key = (one.min(other), one.max(other));
-        if let Some(&known) = self.both.get(&key) {
+        let (one, other) = (one.min(other), one.max(other));
+        if let Some(known) = self.both.get(one, other) {
             return Some(known);
         }
         if self.nodes.len() > most {
             return None;
         }
-        let (unknown, values) = self.first(one, other);
-        let mut then = |value| {
-            let one = self.then(one, unknown, value);
-            let other = self.then(other, unknown, value);
-            self.and_until(one, other, most)
-        };
-        let mut cases = Vec::with_capacity(values.len());
-        for value in values {
-            cases.push((value, then(Some(value))?));
+        let unknown = self.at(one).unknown.min(self.at(other).unknown);
+        let start = self.cases.len();
+        // The cases of both are in order: where the reading of each one is.
+        let mut places = (0, 0);
+        loop {
+            let (left, right) = (
+                self.case(one, unknown, places.0),
+                self.case(other, unknown, places.1),
+            );
+            let value = match (left, right) {
+                (None, None) => break,
+                (Some((value, _)), None) | (None, Some((value, _))) => value,
+                (Some((left, _)), Some((right, _))) => left.min(right),
+            };
+            let then = |when, case: Option<(ValueId, When)>, place: &mut usize| match case {
+                Some((other, then)) if other == value => {
+                    *place += 1;
+                    then
+                }
+                _ => self.then(when, unknown, None),
+            };
+            let left = then(one, left, &mut places.0);
+            let right = then(other, right, &mut places.1);
+            let Some(both) = self.and_until(left, right, most) else {
+                self.cases.truncate(start);
+                return None;
+            };
+            self.cases.push((value, both));
         }
-        let other = then(None)?;
-        let found = self.node(unknown, cases, other);
-        self.both.insert(key, found);
+        let left = self.then(one, unknown, None);
+        let right = self.then(other, unknown, None);
+        let Some(left) = self.and_until(left, right, most) else {
+            self.cases.truncate(start);
+            return None;
+        };
+        let found = self.node_from(unknown, start, left);
+        self.both.insert(one, other, found);
         Some(found)
+    }
+
+    /// A case of a condition, when it starts with this unknown.
+    fn case(&self, when: When, unknown: UnknownId, at: usize) -> Option<(ValueId, When)> {
+        let node = self.at(when);
+        let cases = (node.unknown == unknown).then_some(node.cases)?;
+        cases.get(at).copied()
     }
 
     pub fn not(&mut self, when: When) -> When {
@@ -712,17 +904,22 @@ impl<'c> Conditions<'c> {
             When::ALWAYS => return When::NEVER,
             _ => {}
         }
-        if let Some(&known) = self.opposites.get(&when) {
+        let known = self.opposites[when.0 as usize];
+        if known != When::NEVER {
             return known;
         }
-        let node = self.at(when).clone();
-        let cases = node.cases.iter();
-        let cases = cases.map(|&(value, then)| (value, self.not(then)));
-        let cases = cases.collect();
-        let other = self.not(node.other);
-        let found = self.node(node.unknown, cases, other);
-        self.opposites.insert(when, found);
-        self.opposites.insert(found, when);
+        let Node { unknown, other, .. } = self.at(when);
+        let start = self.cases.len();
+        let mut at = 0;
+        while let Some((value, then)) = self.case(when, unknown, at) {
+            let then = self.not(then);
+            self.cases.push((value, then));
+            at += 1;
+        }
+        let other = self.not(other);
+        let found = self.node_from(unknown, start, other);
+        self.opposites[when.0 as usize] = found;
+        self.opposites[found.0 as usize] = when;
         found
     }
 
@@ -744,28 +941,60 @@ impl<'c> Conditions<'c> {
         self.and(one, other)
     }
 
+    /// Whether two conditions have no common unknown. What one says is then never known from the other.
+    fn are_apart(&self, one: When, other: When) -> bool {
+        self.nodes.uses(one).are_apart(self.nodes.uses(other))
+    }
+
+    /// Whether two conditions are never true in the same configuration.
+    pub fn are_never_both(&mut self, one: When, other: When) -> bool {
+        if one == When::NEVER || other == When::NEVER {
+            return true;
+        }
+        !self.are_apart(one, other) && self.and(one, other) == When::NEVER
+    }
+
+    /// The simplest condition that says when both are true, for who knows that `known` is: it is the same as
+    /// `simplify(and(when, known), known)`.
+    pub fn inside(&mut self, when: When, known: When) -> When {
+        if known == When::NEVER {
+            return When::NEVER;
+        }
+        if self.are_apart(when, known) {
+            return when;
+        }
+        let both = self.and(when, known);
+        self.simplify(both, known)
+    }
+
     /// The simplest condition that is the same as `when` in the configurations of `known`: what it
     /// says of the others doesn't matter.
     pub fn simplify(&mut self, when: When, known: When) -> When {
-        if matches!(when, When::ALWAYS | When::NEVER) || matches!(known, When::ALWAYS | When::NEVER)
-        {
+        if known == When::NEVER || self.are_apart(when, known) {
             return when;
         }
+        if let Some(found) = self.simplified.get(when, known) {
+            return found;
+        }
+        let found = self.simplify_new(when, known);
+        self.simplified.insert(when, known, found);
+        found
+    }
+
+    fn simplify_new(&mut self, when: When, known: When) -> When {
         if self.without(known, when) == When::NEVER {
             return When::ALWAYS;
         }
         if self.and(when, known) == When::NEVER {
             return When::NEVER;
         }
-        if let Some(&found) = self.simplified.get(&(when, known)) {
-            return found;
-        }
-        let node = self.at(when).clone();
-        let around = self.at(known).clone();
-        let found = if around.unknown < node.unknown {
+        let around = self.at(known);
+        if around.unknown < self.at(when).unknown {
             // The condition says nothing of this unknown: any of its values will do.
             let cases = around.cases.iter().map(|(_, then)| *then);
-            let any = cases.fold(around.other, |any, then| self.or(any, then));
+            let (cases, other): (Vec<_>, _) = (cases.collect(), around.other);
+            let any = cases.into_iter();
+            let any = any.fold(other, |any, then| self.or(any, then));
             self.simplify(when, any)
         } else {
             let (unknown, values) = self.first(when, known);
@@ -809,9 +1038,7 @@ impl<'c> Conditions<'c> {
                 }
                 self.node(unknown, cases, other)
             }
-        };
-        self.simplified.insert((when, known), found);
-        found
+        }
     }
 
     /// The readable form of a condition.
@@ -827,7 +1054,7 @@ impl<'c> Conditions<'c> {
         let node = self.at(when);
         // `A = 1 or A = 2` lead to the same.
         let mut thens: Vec<When> = Vec::new();
-        for (_, then) in &node.cases {
+        for (_, then) in node.cases {
             if !thens.contains(then) {
                 thens.push(*then);
             }
@@ -1106,6 +1333,66 @@ mod tests {
         let not_yes = all.not(yes);
         assert_eq!(all.simplify(both, not_yes), When::NEVER);
         assert_eq!(all.simplify(yes, both), When::ALWAYS);
+    }
+
+    /// The short way for two conditions without any common unknown gives the same as the long one.
+    #[test]
+    fn conditions_that_are_apart() {
+        const COUNT: usize = 6;
+        // In the second one, all the unknowns share the same bit: the short way is never taken.
+        let [mut short, mut long] = [1, 256].map(|step| {
+            let mut all = Conditions::new(None);
+            for number in 0..COUNT * step {
+                let name = match number % step {
+                    0 => format!("O{}", number / step),
+                    _ => format!("unused{number}"),
+                };
+                option(&mut all, &name);
+            }
+            (all, step as u32)
+        });
+        let mut seed = 1u32;
+        let mut random = |most: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % most
+        };
+        let mut count = 0;
+        for _ in 0..3000 {
+            // Two conditions, from the same operations.
+            let steps: Vec<_> = (0..random(5) + 2)
+                .map(|_| (random(COUNT as u32), random(4), random(4), random(2)))
+                .collect();
+            let mut found = [&mut short, &mut long].map(|(all, step)| {
+                let mut both = [When::NEVER; 2];
+                for &(unknown, value, how, side) in &steps {
+                    let unknown = UnknownId(unknown * *step);
+                    let one = match value {
+                        3 => all.is_set(unknown),
+                        value => all.is(unknown, ["", "y", "m"][value as usize]),
+                    };
+                    let known = &mut both[side as usize];
+                    *known = match how {
+                        0 | 1 => all.or(*known, one),
+                        2 => all.without(one, *known),
+                        _ => all.and(*known, one),
+                    };
+                }
+                let [when, known] = both;
+                let is_apart = all.are_apart(when, known);
+                let found = [all.inside(when, known), all.simplify(when, known)];
+                let shown = found.map(|when| all.describe(when).to_string());
+                let is_never = all.are_never_both(when, known);
+                let is_same = is_never == (all.and(when, known) == When::NEVER);
+                let is_end = |when| matches!(when, When::ALWAYS | When::NEVER);
+                assert!(is_same);
+                (shown, is_never, is_apart && !is_end(when) && !is_end(known))
+            });
+            count += usize::from(found[0].2);
+            assert!(!found[1].2);
+            found[0].2 = false;
+            assert_eq!(found[0], found[1]);
+        }
+        assert!(count > 300, "{count}");
     }
 
     /// `A` is one of 40 optional words: a tree that ends with `A` would need 2^40 nodes.

@@ -1,6 +1,7 @@
 //! Reads the lines of a Makefile in order, as Make does, but for all the configurations at once: both
 //! sides of an `ifeq` are read, each with its condition.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use super::lines::{Line, joined as joined_lines, lines};
@@ -66,6 +67,25 @@ pub(crate) struct Evaluator<'p, 'c> {
     pub doubts: Option<Vec<(When, NotRead)>>,
     /// The name of a variable is being replaced.
     is_name: bool,
+    /// The number of the variables that the target of a recipe has, when a recipe is read. Those that come
+    /// with the target, such as `$@`, are then in the second scope.
+    pub recipe: Option<usize>,
+    /// Whether `$@`, `$<` or another one was read.
+    uses_target: Cell<bool>,
+    /// How many problems were found, even those that are already reported.
+    problems: usize,
+    /// The values already found for the recipes, by name.
+    values: HashMap<Rc<str>, Vec<KnownValue>>,
+}
+
+/// The value of a variable in a recipe. The variables don't change any more there, so it is the same for all
+/// the targets, unless it uses the name of the target.
+struct KnownValue {
+    now: When,
+    recipe: usize,
+    value: Text,
+    /// How many variables it needs.
+    work: usize,
 }
 
 /// See [`Evaluator::in_names`].
@@ -157,11 +177,16 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             in_names: None,
             doubts: None,
             is_name: false,
+            recipe: None,
+            uses_target: Cell::new(false),
+            problems: 0,
+            values: HashMap::default(),
         }
     }
 
     /// Reports something that can't be read without running it.
     pub fn report(&mut self, reason: impl Into<String>) {
+        self.problems += 1;
         let found = NotRead {
             place: self.place.clone(),
             reason: reason.into(),
@@ -690,9 +715,15 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     pub fn find(&self, name: &str) -> Option<&Variable> {
-        let mut scopes = self.scopes.iter().rev();
-        let found = scopes.find_map(|scope| scope.get(name));
-        found.or_else(|| self.variables.get(name))
+        let mut scopes = self.scopes.iter().enumerate().rev();
+        let found = scopes.find_map(|(at, scope)| Some((at, scope.get(name)?)));
+        if let Some((at, found)) = found {
+            if at == 1 {
+                self.uses_target.set(true);
+            }
+            return Some(found);
+        }
+        self.variables.get(name)
     }
 
     /// `define NAME`, until its `endef`.
@@ -1082,7 +1113,36 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     pub fn value(&mut self, name: &str, now: When) -> Text {
-        self.value_of(name, now, false)
+        // Inside another value, one that needs itself has to be found.
+        let is_first = self.scopes.len() == 2 && self.depth == 0 && self.expanding.is_empty();
+        let Some(recipe) = self.recipe.filter(|_| is_first) else {
+            return self.value_of(name, now, false);
+        };
+        let known = self.values.get(name).into_iter().flatten();
+        let mut known = known.filter(|known| (known.now, known.recipe) == (now, recipe));
+        if let Some(known) = known.next()
+            && self.work + known.work <= MAX_WORK
+        {
+            self.work += known.work;
+            return known.value.clone();
+        }
+        let (work, problems) = (self.work, self.problems);
+        let around = self.uses_target.replace(false);
+        let value = self.value_of(name, now, false);
+        let uses_target = self.uses_target.replace(around);
+        self.uses_target.set(around || uses_target);
+        if !uses_target && self.problems == problems {
+            self.values
+                .entry(name.into())
+                .or_default()
+                .push(KnownValue {
+                    now,
+                    recipe,
+                    value: value.clone(),
+                    work: self.work - work,
+                });
+        }
+        value
     }
 
     /// In a call, a function can use itself.

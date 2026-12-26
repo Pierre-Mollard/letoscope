@@ -3,6 +3,8 @@
 //! A line depends on the configuration, as everything else: `$(QUIET)cc -c a.c` can be one command or
 //! two. So what is between quotes is first hidden, then the line is cut like any list.
 
+use std::rc::Rc;
+
 use crate::conditions::{Conditions, When};
 use crate::text::{Text, Word};
 
@@ -45,8 +47,7 @@ impl Commands {
 
     /// The different texts of a word. `None` when there are too many of them.
     pub fn choices(&self, conditions: &mut Conditions, word: &Word) -> Option<Vec<Word>> {
-        let is_quoted = |letter: char| (FIRST_QUOTED..LAST_QUOTED).contains(&u32::from(letter));
-        if !word.text.contains(is_quoted) {
+        if !has_quoted(&word.text) {
             return Some(vec![word.clone()]);
         }
         let text = self.text(&word.text).when(conditions, word.when);
@@ -57,6 +58,12 @@ impl Commands {
         choices.retain(|choice| choice.when != When::NEVER);
         Some(choices)
     }
+}
+
+/// Whether a word has a text between quotes that depends on the configuration.
+pub(crate) fn has_quoted(word: &str) -> bool {
+    let is_quoted = |letter: char| (FIRST_QUOTED..LAST_QUOTED).contains(&u32::from(letter));
+    !word.is_ascii() && word.contains(is_quoted)
 }
 
 // Characters that no program writes, for what the shell sees in the line.
@@ -90,18 +97,21 @@ pub(crate) fn commands(conditions: &mut Conditions, line: &Text) -> Option<Comma
     for word in hidden.words(conditions)? {
         let mut letters = word.text.chars();
         let first = letters.next().unwrap_or_default();
-        let is_end = letters.next().is_none() && matches!(first, END | OPEN | CLOSE);
+        let is_end = matches!(first, END | OPEN | CLOSE) && letters.next().is_none();
+        if !is_end {
+            for command in &mut open {
+                if !conditions.are_never_both(command.when, word.when) {
+                    command.words.push(word.clone());
+                }
+            }
+            continue;
+        }
         let mut next = Vec::with_capacity(open.len() + 1);
         let mut started = When::NEVER;
         let mut depth = 0;
         for mut command in open {
             let with = conditions.and(command.when, word.when);
             if with == When::NEVER {
-                next.push(command);
-                continue;
-            }
-            if !is_end {
-                command.words.push(word.clone());
                 next.push(command);
                 continue;
             }
@@ -140,7 +150,8 @@ fn shown(conditions: &mut Conditions, command: &Command, when: When) -> Command 
     let mut words: Vec<Word> = Vec::with_capacity(command.words.len());
     let mut is_file = false;
     for word in &command.words {
-        let there = conditions.and(word.when, when);
+        // What is always true for this command says nothing.
+        let there = conditions.inside(word.when, when);
         if there == When::NEVER {
             continue;
         }
@@ -151,16 +162,19 @@ fn shown(conditions: &mut Conditions, command: &Command, when: When) -> Command 
         if std::mem::take(&mut is_file) {
             continue;
         }
-        let mut text = plain(&word.text);
+        let mut text = match word.text.is_ascii() {
+            true => word.text.clone(),
+            false => plain(&word.text).into(),
+        };
         // `@cc`, `-rm`: how Make runs the line.
         if words.is_empty() {
-            text = text.trim_start_matches(['@', '-', '+']).to_owned();
+            if text.starts_with(['@', '-', '+']) {
+                text = text.trim_start_matches(['@', '-', '+']).into();
+            }
             if text.is_empty() {
                 continue;
             }
         }
-        // What is always true for this command says nothing.
-        let there = conditions.simplify(there, when);
         words.push(Word::new(there, text));
     }
     Command {
@@ -186,7 +200,34 @@ struct Lexer {
 
 impl Lexer {
     /// Hides what is between quotes, and marks the end of each command.
-    fn hide(&mut self, piece: &Word, is_last: bool) -> String {
+    fn hide(&mut self, piece: &Word, is_last: bool) -> Rc<str> {
+        let is_special = |byte| {
+            matches!(
+                byte,
+                b'\''
+                    | b'"'
+                    | b'`'
+                    | b'\\'
+                    | b'$'
+                    | b'#'
+                    | b';'
+                    | b'\n'
+                    | b'|'
+                    | b'&'
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+            )
+        };
+        let is_inside = self.quote.is_some() || self.depth > 0 || self.is_comment;
+        if !is_inside && !piece.text.bytes().any(is_special) {
+            return piece.text.clone();
+        }
+        self.hide_special(piece, is_last).into()
+    }
+
+    fn hide_special(&mut self, piece: &Word, is_last: bool) -> String {
         let mut found = String::with_capacity(piece.text.len() + 8);
         // Where the text between quotes starts, in what is found.
         let mut start = 0;
@@ -376,6 +417,7 @@ mod tests {
             (value.pieces[1].when, &*value.pieces[1].text),
             (debug, "-g -DX='a b'")
         );
+        assert!(has_quoted(&words[1].text) && !has_quoted(&words[2].text));
         let choices = found.choices(&mut all, &words[1]).unwrap();
         let mut choices: Vec<_> = choices.iter().map(|word| &*word.text).collect();
         choices.sort();

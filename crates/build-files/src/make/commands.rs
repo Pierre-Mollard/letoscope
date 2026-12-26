@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use super::evaluator::{Evaluator, Given, simple_path};
 use super::products::{self, Step};
-use super::shell::{Command, Commands};
+use super::shell::{Command, Commands, has_quoted};
 use super::walk::Ran;
 use crate::conditions::{Conditions, When};
 use crate::hash::HashMap;
-use crate::text::{Word, describe, has_unknown, is_unknown, only_unknown};
+use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown};
 use crate::{FolderKind, Place};
 
 /// Files compiled together, with the options of the command.
@@ -34,16 +34,16 @@ pub(crate) struct FolderOption {
     /// As it is written, once the variables are replaced.
     pub text: Rc<str>,
     /// From the folder of the project, when it is inside.
-    pub path: Option<String>,
+    pub path: Option<Rc<str>>,
 }
 
 /// `-DNAME=1`, or `-UNAME`
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MacroOption {
     pub when: When,
-    pub name: String,
+    pub name: Rc<str>,
     /// `None` when it is removed.
-    pub value: Option<String>,
+    pub value: Option<Rc<str>>,
 }
 
 /// `$(MAKE) -C lib all CFLAGS=-g`
@@ -106,7 +106,7 @@ struct Around {
 }
 
 /// Reads the commands of a line.
-pub(crate) fn read(all: &mut Evaluator, ran: Ran, done: &mut Done) {
+pub(crate) fn read(all: &mut Evaluator, mut ran: Ran, known: &mut Known, done: &mut Done) {
     let folder = Some(all.folder.to_string());
     let around = Around {
         folders: vec![(When::ALWAYS, folder)],
@@ -116,7 +116,7 @@ pub(crate) fn read(all: &mut Evaluator, ran: Ran, done: &mut Done) {
     // The variables of `for file in a b c`.
     let mut variables: HashMap<String, Vec<Word>> = HashMap::default();
     let place = std::mem::replace(&mut all.place, ran.place.clone());
-    for mut command in ran.commands.list.clone() {
+    for mut command in std::mem::take(&mut ran.commands.list) {
         while arounds.len() > command.depth + 1 {
             arounds.pop();
         }
@@ -128,8 +128,7 @@ pub(crate) fn read(all: &mut Evaluator, ran: Ran, done: &mut Done) {
             continue;
         }
         for word in &mut command.words {
-            let when = all.conditions.and(word.when, command.when);
-            word.when = all.conditions.simplify(when, command.when);
+            word.when = all.conditions.inside(word.when, command.when);
         }
         command.words.retain(|word| word.when != When::NEVER);
         let is_start =
@@ -143,7 +142,7 @@ pub(crate) fn read(all: &mut Evaluator, ran: Ran, done: &mut Done) {
         }
         for command in with_variables(all, command, &variables) {
             let around = arounds.last_mut().expect("there is always one");
-            one(all, &ran, command, around, done);
+            one(all, &ran, command, around, known, done);
         }
     }
     all.place = place;
@@ -188,7 +187,14 @@ fn with_variables(
     vec![command]
 }
 
-fn one(all: &mut Evaluator, ran: &Ran, mut command: Command, around: &mut Around, done: &mut Done) {
+fn one(
+    all: &mut Evaluator,
+    ran: &Ran,
+    mut command: Command,
+    around: &mut Around,
+    known: &mut Known,
+    done: &mut Done,
+) {
     let (commands, target) = (&ran.commands, &ran.target);
     let Some(first) = command.words.first() else {
         return;
@@ -196,11 +202,18 @@ fn one(all: &mut Evaluator, ran: &Ran, mut command: Command, around: &mut Around
     let first = first.text.clone();
     let name = first.rsplit('/').next().unwrap_or_default();
     let is_make = matches!(name, "make" | "gmake");
-    if !is_make {
+    if !is_make && command.words.iter().any(|word| has_quoted(&word.text)) {
         let mut words = Vec::with_capacity(command.words.len());
         for word in &command.words {
-            match commands.choices(all.conditions, word) {
-                Some(choices) => words.extend(choices),
+            if !has_quoted(&word.text) {
+                words.push(word.clone());
+                continue;
+            }
+            let key = (word.when, commands.text(&word.text));
+            let choices = known.choices.entry(key);
+            let choices = choices.or_insert_with(|| commands.choices(all.conditions, word));
+            match choices {
+                Some(choices) => words.extend(choices.iter().cloned()),
                 None => all.report("a word of a command with too many different values"),
             }
         }
@@ -225,7 +238,8 @@ fn one(all: &mut Evaluator, ran: &Ran, mut command: Command, around: &mut Around
             sub_make(all, commands, command, when, &folder, done);
             continue;
         }
-        done.compiled.extend(compile(all, command, when, &folder));
+        done.compiled
+            .extend(compile(all, command, when, &folder, known));
         products::read(all, command, target, when, &folder, &mut done.steps);
     }
 }
@@ -329,20 +343,98 @@ const WITH_VALUE: [&str; 14] = [
     "-arch",
 ];
 
-fn compile(all: &mut Evaluator, command: &Command, when: When, folder: &str) -> Option<Compile> {
+/// The options that are already read. The commands of a Makefile often have the same ones, by hundreds,
+/// for different files.
+#[derive(Default)]
+pub(crate) struct Known {
+    /// By the folder where the command runs, and its words. Without the files.
+    compiles: HashMap<(Rc<str>, Vec<Word>), Compile>,
+    /// The different texts of the words with quotes, as [`Commands::choices`] gives them.
+    choices: HashMap<(When, Text), Option<Vec<Word>>>,
+}
+
+fn compile(
+    all: &mut Evaluator,
+    command: &Command,
+    when: When,
+    folder: &str,
+    known: &mut Known,
+) -> Option<Compile> {
     let has = |option: &str| command.words.iter().any(|word| &*word.text == option);
     let is_compiler = is_compiler(command);
-    let is_only_read = !has("-c") && (has("-E") || has("-M") || has("-MM"));
-    if is_only_read || !(is_compiler || has("-c") && !is_other_program(command)) {
+    let has_object = has("-c");
+    let is_only_read = !has_object && (has("-E") || has("-M") || has("-MM"));
+    if is_only_read || !(is_compiler || has_object && !is_other_program(command)) {
         return None;
     }
-    let mut found = options(all, &command.words[1..], folder);
+    let words = &command.words[1..];
+    let mut found = match without_files(words) {
+        Some((same, files)) => {
+            let mut sources = Compile::new(all.place.clone());
+            for file in files {
+                add_sources(all, &mut sources, &file.text, file.when, folder);
+            }
+            if sources.files.is_empty() {
+                return None;
+            }
+            let key = (Rc::from(folder), same);
+            let options = match known.compiles.get(&key) {
+                Some(options) => options.clone(),
+                None => {
+                    let mut options = options(all, &key.1, folder);
+                    options.merge(all.conditions);
+                    known.compiles.entry(key).or_insert(options).clone()
+                }
+            };
+            Compile {
+                place: sources.place,
+                files: sources.files,
+                ..options
+            }
+        }
+        None => {
+            let mut found = options(all, words, folder);
+            found.merge(all.conditions);
+            found
+        }
+    };
     found.when = when;
-    if found.files.is_empty() {
-        return None;
+    (!found.files.is_empty()).then_some(found)
+}
+
+/// The words of a command without what is only there for one file, and its files. The words that say
+/// nothing are empty. `None` when a file can be the value of an option.
+fn without_files(words: &[Word]) -> Option<(Vec<Word>, Vec<&Word>)> {
+    let nothing: Rc<str> = "".into();
+    let mut same = Vec::with_capacity(words.len());
+    let mut files = Vec::new();
+    // The option just before, when it is followed by a value.
+    let mut before: Option<&str> = None;
+    for word in words {
+        let text = &*word.text;
+        let is_option = text.starts_with('-');
+        let option = WITH_VALUE.iter().find(|option| **option == text);
+        let is_file = !is_option && is_source(text) && only_unknown(text).is_none();
+        if is_file {
+            if before.is_some() {
+                return None;
+            }
+            files.push(word);
+        }
+        // `a.o` in `-o a.o`
+        let is_read = before.is_some_and(is_useful) || is_option || only_unknown(text).is_some();
+        same.push(match is_read {
+            true => word.clone(),
+            false => Word::new(word.when, nothing.clone()),
+        });
+        before = option.copied();
     }
-    found.merge(all.conditions);
-    Some(found)
+    Some((same, files))
+}
+
+/// Whether the value of an option of `WITH_VALUE` is read.
+fn is_useful(option: &str) -> bool {
+    !matches!(option, "-o" | "-MF" | "-MT" | "-MQ" | "-x" | "-arch")
 }
 
 /// The files and the options of a command, without its first word.
@@ -363,7 +455,13 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
             continue;
         }
         let text = &*word.text;
-        if let Some(option) = WITH_VALUE.iter().find(|option| **option == text) {
+        if !text.starts_with('-') {
+            if only_unknown(text).is_some() {
+                found.unknown.push(Word::new(left, text));
+            } else if is_source(text) {
+                add_sources(all, &mut found, text, left, folder);
+            }
+        } else if let Some(option) = WITH_VALUE.iter().find(|option| **option == text) {
             open.push((option, left));
         } else if let Some(option) = WITH_VALUE[..4]
             .iter()
@@ -371,10 +469,6 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
             .find(|option| text.starts_with(**option))
         {
             add_option(all, &mut found, option, &text[option.len()..], left, folder);
-        } else if only_unknown(text).is_some() {
-            found.unknown.push(Word::new(left, text));
-        } else if !text.starts_with('-') && is_source(text) {
-            add_sources(all, &mut found, text, left, folder);
         }
     }
     found
@@ -610,8 +704,8 @@ fn add_option(
         "-idirafter" => FolderKind::Last,
         "-D" | "-U" => {
             let (name, text) = value.split_once('=').unwrap_or((value, "1"));
-            let name = describe(all.conditions, name);
-            let text = describe(all.conditions, text);
+            let name = describe(all.conditions, name).into();
+            let text = describe(all.conditions, text).into();
             return found.macros.push(MacroOption {
                 when,
                 name,
@@ -625,7 +719,7 @@ fn add_option(
         }
         _ => return,
     };
-    let known = all.path_from(folder, value);
+    let known = all.path_from(folder, value).map(Into::into);
     found.folders.push(FolderOption {
         when,
         kind,

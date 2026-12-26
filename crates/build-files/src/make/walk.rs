@@ -30,7 +30,12 @@ pub(crate) struct Walk<'e, 'p, 'c> {
     pub found: Vec<Ran>,
     /// The targets that need the one that is read: Make ignores a target that needs itself.
     open: HashSet<Rc<str>>,
+    /// Where `vpath` looks for the files, once it is known.
+    folders: Option<Rc<[Searched]>>,
 }
+
+/// A folder of `vpath`, with the pattern of the files that are looked for there.
+type Searched = (Rc<str>, Word);
 
 /// The commands of a line.
 pub(crate) struct Ran {
@@ -61,6 +66,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             scope_numbers: HashMap::default(),
             found: Vec::new(),
             open: HashSet::default(),
+            folders: None,
         }
     }
 
@@ -245,15 +251,15 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
     /// Where `vpath` finds a file.
     fn elsewhere(&mut self, name: &str) -> Vec<Word> {
         let mut found = Vec::new();
-        let mut folders = self.all.rules.folders.clone();
-        let searched = self.all.value("VPATH", When::ALWAYS);
-        for word in self.all.words(&searched) {
-            for folder in word.text.split(':').filter(|name| !name.is_empty()) {
-                folders.push(("%".into(), Word::new(word.when, folder)));
+        let folders = match &self.folders {
+            Some(known) => known.clone(),
+            None => {
+                let folders: Rc<[_]> = self.searched_folders().into();
+                self.folders.insert(folders).clone()
             }
-        }
-        for (pattern, folder) in folders {
-            if super::functions::stem(&pattern, name).is_none() {
+        };
+        for (pattern, folder) in folders.iter() {
+            if super::functions::stem(pattern, name).is_none() {
                 continue;
             }
             let path = format!("{}/{name}", folder.text.trim_end_matches('/'));
@@ -266,6 +272,18 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             }
         }
         found
+    }
+
+    /// The folders of `vpath` and of `VPATH`, with the pattern of their files.
+    fn searched_folders(&mut self) -> Vec<Searched> {
+        let mut folders = self.all.rules.folders.clone();
+        let searched = self.all.value("VPATH", When::ALWAYS);
+        for word in self.all.words(&searched) {
+            for folder in word.text.split(':').filter(|name| !name.is_empty()) {
+                folders.push(("%".into(), Word::new(word.when, folder)));
+            }
+        }
+        folders
     }
 
     /// The path of a prerequisite, as the recipe sees it.
@@ -343,9 +361,11 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         let automatic = self.automatic(&automatic);
         self.all.scopes.push(self.scopes[scope].clone());
         self.all.scopes.push(automatic.into());
+        self.all.recipe = Some(scope);
         for line in &recipe {
             self.line(line, target, when);
         }
+        self.all.recipe = None;
         self.all.scopes.pop();
         self.all.scopes.pop();
     }
