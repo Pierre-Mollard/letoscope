@@ -3,13 +3,17 @@
 mod files;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use build_files::{Build, Compiled, Condition, Configuration, FolderKind, Product, ProductKind};
+
+/// The folders shown, from the one with the most files.
+const SHOWN: usize = 10;
 
 const USAGE: &str = "\
 Usage:
@@ -170,10 +174,15 @@ fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
     let _ = writeln!(out, "{compiled} C files are compiled by a Makefile");
     let _ = writeln!(out, "{} ways to compile a file", build.compiled.len());
     let _ = writeln!(out, "{} programs and libraries", build.products.len());
+    let others = sources.iter().filter(|path| !is_compiled(path));
+    add_not_compiled(&mut out, &paths, others.map(|path| path.as_str()));
+    if build.not_read.is_empty() {
+        return Ok(out);
+    }
     let _ = writeln!(
         out,
-        "\n{} things can't be read without a build:",
-        build.not_read.len()
+        "\n{} that can't be read without a build:",
+        count(build.not_read.len(), "thing")
     );
     for one in &build.not_read {
         let _ = writeln!(
@@ -183,6 +192,55 @@ fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
         );
     }
     Ok(out)
+}
+
+/// Says which C files no Makefile compiles, and why it can be.
+fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator<Item = &'p str>) {
+    let mut folders: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in files {
+        let folder = path.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        *folders.entry(folder).or_default() += 1;
+    }
+    if folders.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\nNot compiled by any Makefile, so nothing is known about them: {}",
+        count(folders.values().sum(), "C file")
+    );
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    folders.sort_by_key(|(_, files)| Reverse(*files));
+    for (folder, files) in folders.iter().take(SHOWN) {
+        let _ = writeln!(out, "  {files:>6}  {folder}");
+    }
+    if folders.len() > SHOWN {
+        let rest = count(folders.len() - SHOWN, "other folder");
+        let _ = writeln!(out, "          and {rest}");
+    }
+    // What can compile them, and is not read.
+    let others = [
+        ("CMakeLists.txt", "of CMake"),
+        ("meson.build", "of Meson"),
+        ("SConstruct", "of SCons"),
+        ("BUILD.bazel", "of Bazel"),
+        ("Makefile.am", "of Automake"),
+    ];
+    let mut found = Vec::new();
+    for (name, tool) in others {
+        let is_named = |path: &&String| path.rsplit('/').next() == Some(name);
+        let files = paths.iter().filter(is_named).count();
+        if files > 0 {
+            found.push(format!("{} {tool}", count(files, "file")));
+        }
+    }
+    let scripts = paths.iter().filter(|path| path.ends_with(".sh")).count();
+    if scripts > 0 {
+        found.push(count(scripts, "shell script"));
+    }
+    if !found.is_empty() {
+        let _ = writeln!(out, "These files are not read: {}", found.join(", "));
+    }
 }
 
 fn one_file(folder: &Path, file: &str, values: &[&str]) -> io::Result<String> {
@@ -208,6 +266,9 @@ fn products(folder: &Path, values: &[&str]) -> io::Result<String> {
             kind_name(one.kind),
             count(one.files.len(), "file")
         );
+        if !one.missing.is_empty() {
+            let _ = write!(out, " and {} not in the project", one.missing.len());
+        }
         add_condition(&mut out, &one.when);
     }
     let _ = writeln!(out, "\n{} programs and libraries", build.products.len());
@@ -266,6 +327,7 @@ fn kind_name(kind: ProductKind) -> &'static str {
         ProductKind::Program => "program",
         ProductKind::StaticLibrary => "static library",
         ProductKind::SharedLibrary => "shared library",
+        ProductKind::Image => "image",
     }
 }
 

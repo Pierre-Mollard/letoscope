@@ -64,6 +64,40 @@ pub(crate) struct Done {
     pub steps: Vec<Step>,
 }
 
+/// When something is compiled.
+pub(crate) fn when_compiled(conditions: &mut Conditions, compiled: &[Compile]) -> When {
+    let mut found = When::NEVER;
+    for one in compiled {
+        for file in &one.files {
+            let when = conditions.and(one.when, file.when);
+            found = conditions.or(found, when);
+        }
+    }
+    found
+}
+
+impl Done {
+    pub fn when_compiled(&self, conditions: &mut Conditions) -> When {
+        when_compiled(conditions, &self.compiled)
+    }
+
+    /// Only keeps what is done in some configurations.
+    pub fn limit(&mut self, conditions: &mut Conditions, limit: When) {
+        for one in &mut self.compiled {
+            one.when = conditions.and(one.when, limit);
+        }
+        for one in &mut self.makes {
+            one.when = conditions.and(one.when, limit);
+        }
+        for one in &mut self.steps {
+            one.when = conditions.and(one.when, limit);
+        }
+        self.compiled.retain(|one| one.when != When::NEVER);
+        self.makes.retain(|one| one.when != When::NEVER);
+        self.steps.retain(|one| one.when != When::NEVER);
+    }
+}
+
 /// Where a command runs.
 #[derive(Clone)]
 struct Around {
@@ -607,7 +641,7 @@ pub(crate) fn is_other_program(command: &Command) -> bool {
         .unwrap_or_default();
     let names = [
         "sh", "bash", "dash", "zsh", "python", "python3", "perl", "git", "tar", "install", "cat",
-        "wc", "grep", "cmp", "echo", "printf", "test", "[", "rm", "cp", "mv",
+        "wc", "grep", "cmp", "find", "sort", "echo", "printf", "test", "[", "rm", "cp", "mv",
     ];
     names.contains(&name)
 }

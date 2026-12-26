@@ -560,6 +560,13 @@ impl<'c> Conditions<'c> {
         if !(values.contains(&UNSET) && values.contains(&EMPTY)) && values.contains(&UNSET) {
             parts.push(Condition::IsSet(name.clone()).negated());
         }
+        // `A is empty` is also true when nobody gives it.
+        let is_option = matches!(name, Unknown::Option(_));
+        if is_option && values.contains(&EMPTY) && !values.contains(&UNSET) {
+            values.retain(|value| *value != EMPTY);
+            let empty = Condition::Is(name.clone(), "".into());
+            parts.push(Condition::all(vec![Condition::IsSet(name.clone()), empty]));
+        }
         values.retain(|value| *value != UNSET);
         let texts = values.iter().map(|value| &self.values[value.0 as usize]);
         parts.extend(texts.map(|text| Condition::Is(name.clone(), text.clone())));

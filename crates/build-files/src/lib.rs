@@ -99,6 +99,8 @@ pub enum ProductKind {
     Program,
     StaticLibrary,
     SharedLibrary,
+    /// What is written in the memory of a device: `objcopy -O binary`.
+    Image,
 }
 
 /// A library that a product uses.

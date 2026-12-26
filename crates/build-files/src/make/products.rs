@@ -10,7 +10,7 @@ use super::shell::Command;
 use crate::conditions::{Conditions, Unknown, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
-use crate::text::{Word, are_same, has_unknown, only_unknown, unknown_of};
+use crate::text::{Word, are_same, has_unknown, is_unknown, only_unknown, unknown_of};
 use crate::{Place, ProductKind};
 
 /// `cp` with more names than this, which depend on the configuration, is not read.
@@ -34,6 +34,8 @@ pub(crate) struct Step {
 pub(crate) enum StepKind {
     Object,
     Product(ProductKind),
+    /// `objcopy -O binary`: what is written in the memory, from a program.
+    Image,
     Copy,
     /// The first file isn't there any more.
     Rename,
@@ -60,12 +62,6 @@ pub(crate) struct Product {
     /// What it needs and that nothing makes, or that is made from a file which isn't in the project.
     pub missing: Vec<Word>,
 }
-
-/// The ends of the names of the programs that link. A name such as `$(HOSTCC)` is the one of the
-/// variable.
-const LINKERS: [&str; 9] = [
-    "cc", "ld", "clang", "++", "cxx", "tcc", "link", "ldd", "icx",
-];
 
 /// A compiler can come after another program: `ccache gcc`.
 const MAX_BEFORE: usize = 3;
@@ -149,13 +145,13 @@ fn one(
     let mut names = command.words.iter().take(MAX_BEFORE);
     let links = names.any(|word| {
         let name = program_name(all.conditions, word);
-        name.map_or(has("-o"), |name| {
-            LINKERS.iter().any(|end| name.ends_with(end))
-        })
+        name.map_or(has("-o"), |name| is_linker(&name))
     });
-    if program.ends_with("ar") {
+    if program.ends_with("objcopy") {
+        objcopy(all, command, when, folder, steps);
+    } else if is_archiver(&program) {
         archive(all, command, target, when, folder, steps);
-    } else if matches!(&*program, "cp" | "ln" | "install" | "mv" | "objcopy") {
+    } else if is_copy(&program) {
         copy(all, command, when, folder, &program, steps);
     } else if (links || (has("-c") || has("-o")) && !is_other_program(command))
         && !(has("-E") || has("-M") || has("-MM") || has("-S"))
@@ -164,19 +160,64 @@ fn one(
     }
 }
 
-/// `gcc` for `/usr/bin/gcc-12`, and `ar` for `$(AR)`. `None` for `$(shell ...)`.
+/// `gcc` for `/usr/bin/gcc-12` and for `$(CROSS)gcc`, and `ar` for `$(AR)` and `$(AR)-12`. `None` for
+/// `$(shell ...)`.
 fn program_name(conditions: &Conditions, word: &Word) -> Option<String> {
-    let mut letters = word.text.chars();
-    let unknown = letters.next().and_then(unknown_of);
-    match unknown.map(|unknown| conditions.get(unknown)) {
-        Some(Unknown::Option(name) | Unknown::Configure(name)) => Some(name.to_ascii_lowercase()),
-        Some(_) => None,
-        None => {
-            let name = word.text.rsplit('/').next().unwrap_or_default();
-            let is_version = |one: char| one.is_ascii_digit() || matches!(one, '.' | '-');
-            Some(name.trim_end_matches(is_version).to_owned())
+    let last = word.text.rsplit('/').next().unwrap_or_default();
+    let mut names = Vec::new();
+    let mut rest = last;
+    while let Some(letter) = rest.chars().next_back() {
+        let start = rest.rfind(is_unknown);
+        if let Some(unknown) = unknown_of(letter) {
+            if let Unknown::Option(name) | Unknown::Configure(name) = conditions.get(unknown) {
+                names.push(name.to_ascii_lowercase());
+            }
+            rest = &rest[..rest.len() - letter.len_utf8()];
+            continue;
         }
+        let end = start.map_or(0, |at| {
+            at + rest[at..].chars().next().map_or(0, char::len_utf8)
+        });
+        let is_version = |one: char| one.is_ascii_digit() || matches!(one, '.' | '-');
+        let name = rest[end..].trim_end_matches(is_version);
+        if !name.is_empty() {
+            names.push(name.to_owned());
+        }
+        rest = &rest[..end];
     }
+    // The end says the most, unless it is only a version: `$(CC)$(SUFFIX)`.
+    let known = names.iter().position(|name| is_tool(name));
+    let at = known.unwrap_or_default();
+    (at < names.len()).then(|| names.swap_remove(at))
+}
+
+fn is_tool(name: &str) -> bool {
+    is_linker(name) || is_archiver(name) || is_copy(name) || name.ends_with("objcopy")
+}
+
+fn is_copy(name: &str) -> bool {
+    matches!(name, "cp" | "ln" | "install" | "mv")
+}
+
+/// `gcc`, `arm-none-eabi-ld`, `clang++`, or the name of a variable such as `HOSTCC`.
+fn is_linker(name: &str) -> bool {
+    let last = name.rsplit(['-', '_', '.']).next().unwrap_or(name);
+    let ends = ["cc", "clang", "++", "cxx"];
+    ends.iter().any(|end| last.ends_with(end))
+        || matches!(
+            last,
+            "ld" | "lld" | "gold" | "bfd" | "link" | "icx" | "hostld"
+        )
+}
+
+/// `ar`, `gcc-ar`, `HOSTAR`: not `tar`.
+fn is_archiver(name: &str) -> bool {
+    let before = name.strip_suffix("ar");
+    before.is_some_and(|before| {
+        before.is_empty()
+            || before.ends_with(['-', '_'])
+            || matches!(before, "host" | "build" | "target" | "cross" | "x")
+    })
 }
 
 fn is_object(path: &str) -> bool {
@@ -225,6 +266,8 @@ fn link(
     let mut folders: Vec<(When, String)> = Vec::new();
     let mut names: Vec<Word> = Vec::new();
     let (mut only_object, mut shared) = (When::NEVER, When::NEVER);
+    // Where `-o` is not followed by a name: `find . -name a -o -name b`.
+    let mut not_made = When::NEVER;
     // The options whose value is the next word.
     let mut open: Vec<(&str, When)> = Vec::new();
     for word in command.words.iter().skip(1) {
@@ -242,6 +285,9 @@ fn link(
                 open.push((option, rest));
             }
             match option {
+                "-o" if word.text.starts_with('-') => {
+                    not_made = all.conditions.or(not_made, here);
+                }
                 "-o" => outputs.push(Word::new(here, word.text.clone())),
                 "-L" => folders.extend(path(all, folder, &word.text).map(|path| (here, path))),
                 "-l" => names.push(Word::new(here, word.text.clone())),
@@ -295,7 +341,8 @@ fn link(
         }
     }
     let folders: Rc<[(When, String)]> = folders.into();
-    if inputs.is_empty() {
+    let when = all.conditions.without(when, not_made);
+    if inputs.is_empty() || when == When::NEVER {
         return;
     }
     let with_objects = all.conditions.and(when, only_object);
@@ -321,28 +368,43 @@ fn link(
         library: Some(folders.clone()),
     }));
     if outputs.is_empty() {
+        // `ldd liba.so` makes nothing.
+        let is_part = |input: &Input| is_source(&input.path) || is_object(&input.path);
+        if !has_unknown_options && !inputs.iter().any(is_part) {
+            return;
+        }
         let usual = if has_unknown_options { target } else { "a.out" };
         outputs.push(Word::new(When::ALWAYS, usual));
     }
     let outputs = located(all, outputs, folder);
     for output in outputs {
         let name = output.text.rsplit('/').next().unwrap_or_default();
-        let is_shared =
-            shared != When::NEVER || is_library(name) || is_other_shared(all.conditions, name);
-        let kind = if is_object(&output.text) && shared == When::NEVER {
-            StepKind::Object
-        } else if is_shared {
-            StepKind::Product(ProductKind::SharedLibrary)
-        } else {
-            StepKind::Product(ProductKind::Program)
+        let mut shared = shared;
+        if is_library(name) || is_other_shared(all.conditions, name) {
+            shared = When::ALWAYS;
+        }
+        let usual = match is_object(&output.text) {
+            true => StepKind::Object,
+            false => StepKind::Product(ProductKind::Program),
         };
-        steps.push(Step {
-            place: all.place.clone(),
-            when,
-            kind,
-            outputs: vec![output],
-            inputs: inputs.clone(),
-        });
+        let kinds = [
+            (
+                StepKind::Product(ProductKind::SharedLibrary),
+                all.conditions.and(when, shared),
+            ),
+            (usual, all.conditions.without(when, shared)),
+        ];
+        for (kind, when) in kinds {
+            if when != When::NEVER {
+                steps.push(Step {
+                    place: all.place.clone(),
+                    when,
+                    kind,
+                    outputs: vec![output.clone()],
+                    inputs: inputs.clone(),
+                });
+            }
+        }
     }
 }
 
@@ -429,7 +491,188 @@ fn archive(
     }
 }
 
-/// `cp a b`, `ln -sf a b`, `install a b`, `mv a b`, or `objcopy -O binary a.elf a.bin`
+/// The options of `objcopy` that are followed by a value. The long ones can also have a `=`.
+const OBJCOPY_VALUES: [&str; 60] = [
+    "-I",
+    "-O",
+    "-F",
+    "-B",
+    "-j",
+    "-R",
+    "-N",
+    "-K",
+    "-G",
+    "-L",
+    "-W",
+    "-b",
+    "--input-target",
+    "--output-target",
+    "--target",
+    "--binary-architecture",
+    "--only-section",
+    "--remove-section",
+    "--remove-relocations",
+    "--strip-symbol",
+    "--strip-symbols",
+    "--strip-unneeded-symbol",
+    "--strip-unneeded-symbols",
+    "--keep-symbol",
+    "--keep-symbols",
+    "--localize-symbol",
+    "--localize-symbols",
+    "--globalize-symbol",
+    "--globalize-symbols",
+    "--keep-global-symbol",
+    "--keep-global-symbols",
+    "--weaken-symbol",
+    "--weaken-symbols",
+    "--byte",
+    "--interleave-width",
+    "--gap-fill",
+    "--pad-to",
+    "--set-start",
+    "--change-start",
+    "--adjust-start",
+    "--change-addresses",
+    "--adjust-vma",
+    "--change-section-address",
+    "--adjust-section-vma",
+    "--change-section-lma",
+    "--change-section-vma",
+    "--rename-section",
+    "--set-section-flags",
+    "--set-section-alignment",
+    "--add-section",
+    "--dump-section",
+    "--update-section",
+    "--add-symbol",
+    "--add-gnu-debuglink",
+    "--redefine-sym",
+    "--redefine-syms",
+    "--srec-len",
+    "--prefix-symbols",
+    "--prefix-sections",
+    "--prefix-alloc-sections",
+];
+
+/// The words of a command after the name of the program: each option of `with_value` with its value,
+/// and the others alone. An option and its value can depend on the configuration.
+fn arguments<'w>(
+    all: &mut Evaluator,
+    command: &'w Command,
+    with_value: &[&str],
+) -> Vec<(Option<&'w str>, Word)> {
+    let mut found = Vec::new();
+    let mut open: Vec<(&str, When)> = Vec::new();
+    for word in command.words.iter().skip(1) {
+        let mut left = word.when;
+        for (option, there) in std::mem::take(&mut open) {
+            let here = all.conditions.and(left, there);
+            if here != When::NEVER {
+                found.push((Some(option), Word::new(here, word.text.clone())));
+                left = all.conditions.without(left, here);
+            }
+            let rest = all.conditions.without(there, here);
+            if rest != When::NEVER {
+                open.push((option, rest));
+            }
+        }
+        if left == When::NEVER {
+        } else if with_value.contains(&&*word.text) {
+            open.push((&word.text, left));
+        } else {
+            found.push((None, Word::new(left, word.text.clone())));
+        }
+    }
+    found
+}
+
+/// `objcopy -O binary a.elf a.bin` makes an image, `objcopy -I binary data.bin data.o` an object
+/// file, and without a format, it is only a copy.
+fn objcopy(
+    all: &mut Evaluator,
+    command: &Command,
+    when: When,
+    folder: &str,
+    steps: &mut Vec<Step>,
+) {
+    let mut names = Vec::new();
+    let mut is_image = When::NEVER;
+    for (option, word) in arguments(all, command, &OBJCOPY_VALUES) {
+        let text = &*word.text;
+        let format = match option {
+            Some("-O" | "-F" | "--output-target" | "--target") => Some(text),
+            Some(_) => None,
+            None => ["--output-target=", "--target=", "-O", "-F"]
+                .iter()
+                .find_map(|start| text.strip_prefix(start)),
+        };
+        if format.is_some_and(|name| matches!(name, "binary" | "ihex" | "srec" | "verilog")) {
+            is_image = all.conditions.or(is_image, word.when);
+        } else if option.is_none() && !text.starts_with('-') {
+            names.push(word);
+        }
+    }
+    copies(all, &names, when, &mut |all, from, to, when| {
+        let input = path(all, folder, &from.text)?;
+        let output = path(all, folder, &to.text)?;
+        let image = all.conditions.and(when, is_image);
+        let others = all.conditions.without(when, is_image);
+        let kinds = if is_object(&output) {
+            [(StepKind::Object, when), (StepKind::Copy, When::NEVER)]
+        } else {
+            [(StepKind::Image, image), (StepKind::Copy, others)]
+        };
+        for (kind, when) in kinds {
+            // `objcopy --strip-debug a a` is the same file.
+            if when == When::NEVER || kind == StepKind::Copy && input == output {
+                continue;
+            }
+            steps.push(Step {
+                place: all.place.clone(),
+                when,
+                kind,
+                outputs: vec![Word::new(When::ALWAYS, output.as_str())],
+                inputs: vec![Input {
+                    when: When::ALWAYS,
+                    path: input.as_str().into(),
+                    library: None,
+                }],
+            });
+        }
+        Some(())
+    });
+}
+
+/// Gives the first file and the second one, for each configuration that has two of them.
+fn copies(
+    all: &mut Evaluator,
+    names: &[Word],
+    when: When,
+    add: &mut dyn FnMut(&mut Evaluator, &Word, &Word, When) -> Option<()>,
+) {
+    if names.len() > MAX_NAMES {
+        return;
+    }
+    // Only the copy of one file is read: `cp a b c folder` says nothing.
+    for (at, from) in names.iter().enumerate() {
+        for to in &names[at + 1..] {
+            let mut when = all.conditions.and(when, from.when);
+            when = all.conditions.and(when, to.when);
+            for other in names {
+                if !std::ptr::eq(other, from) && !std::ptr::eq(other, to) {
+                    when = all.conditions.without(when, other.when);
+                }
+            }
+            if when != When::NEVER {
+                // A path that is not known gives nothing.
+                add(all, from, to, when);
+            }
+        }
+    }
+}
+
+/// `cp a b`, `ln -sf a b`, `install a b`, or `mv a b`
 fn copy(
     all: &mut Evaluator,
     command: &Command,
@@ -438,34 +681,16 @@ fn copy(
     program: &str,
     steps: &mut Vec<Step>,
 ) {
-    let with_value = ["-m", "-o", "-g", "-O", "-I", "-j", "-R", "-t", "-S"];
-    let mut words = command.words.iter().skip(1);
-    let mut names: Vec<&Word> = Vec::new();
-    while let Some(word) = words.next() {
-        if with_value.contains(&&*word.text) && program != "ln" && program != "cp" {
-            words.next();
-        } else if !word.text.starts_with('-') {
-            names.push(word);
-        }
-    }
-    if names.len() > MAX_NAMES {
-        return;
-    }
-    // In each configuration, only the copy of one file is read: `cp a b c folder` says nothing.
-    for (at, from) in names.iter().enumerate() {
-        for to in &names[at + 1..] {
-            let mut when = all.conditions.and(when, from.when);
-            when = all.conditions.and(when, to.when);
-            for other in &names {
-                if !std::ptr::eq(*other, *from) && !std::ptr::eq(*other, *to) {
-                    when = all.conditions.without(when, other.when);
-                }
-            }
-            if when != When::NEVER {
-                copy_one(all, (from, to), when, folder, program, steps);
-            }
-        }
-    }
+    let with_value = ["-m", "-o", "-g", "-t", "-S"];
+    let has_values = !matches!(program, "ln" | "cp" | "mv");
+    let with_value = if has_values { &with_value[..] } else { &[] };
+    let words = arguments(all, command, with_value).into_iter();
+    let words = words.filter(|(option, word)| option.is_none() && !word.text.starts_with('-'));
+    let names: Vec<_> = words.map(|(_, word)| word).collect();
+    copies(all, &names, when, &mut |all, from, to, when| {
+        copy_one(all, (from, to), when, folder, program, steps);
+        Some(())
+    });
 }
 
 fn copy_one(
@@ -591,7 +816,7 @@ impl Steps {
         let mut made = self.made.get(path).into_iter().flatten();
         depth < MAX_DEPTH
             && made.any(|one| match one.kind {
-                StepKind::Object => false,
+                StepKind::Object | StepKind::Image => false,
                 StepKind::Product(kind) => kind != ProductKind::Program,
                 StepKind::Copy | StepKind::Rename => {
                     self.makes_library(&one.inputs[0].path, depth + 1)
@@ -619,66 +844,84 @@ impl Steps {
             if files.has(&path) {
                 continue;
             }
-            let Some((kind, place, when)) = self.kind(conditions, &path, When::ALWAYS, 0) else {
-                continue;
-            };
             let renamed = self.renamed.get(&path).copied().unwrap_or(When::NEVER);
-            let when = conditions.without(when, renamed);
-            if when == When::NEVER {
-                continue;
+            for (kind, place, when) in self.kinds(conditions, &path, When::ALWAYS, 0) {
+                let when = conditions.without(when, renamed);
+                if when == When::NEVER {
+                    continue;
+                }
+                let mut product = Product {
+                    path: path.clone(),
+                    kind,
+                    place,
+                    when,
+                    files: Vec::new(),
+                    libraries: Vec::new(),
+                    missing: Vec::new(),
+                };
+                let mut parts = Parts {
+                    steps: self,
+                    files,
+                    product: &mut product,
+                    open: HashSet::default(),
+                };
+                parts.add(conditions, &path, when);
+                product.simplify(conditions);
+                found.push(product);
             }
-            let mut product = Product {
-                path: path.clone(),
-                kind,
-                place,
-                when,
-                files: Vec::new(),
-                libraries: Vec::new(),
-                missing: Vec::new(),
-            };
-            let mut parts = Parts {
-                steps: self,
-                files,
-                product: &mut product,
-                open: HashSet::default(),
-            };
-            parts.add(conditions, &path, when);
-            product.simplify(conditions);
-            found.push(product);
         }
         found
     }
 
-    /// What a path is. `None` when it isn't a program nor a library.
-    fn kind(
+    /// What a path is: usually one thing, but `fw` can be an image in some configurations, and a program
+    /// in the others. Nothing for an object file.
+    fn kinds(
         &self,
         conditions: &mut Conditions,
         path: &Rc<str>,
         around: When,
         depth: usize,
-    ) -> Option<(ProductKind, Place, When)> {
-        let mut found: Option<(ProductKind, Place, When)> = None;
-        for made in self.made.get(path)?.iter().filter(|_| depth < MAX_DEPTH) {
-            let when = conditions.and(made.when, around);
-            let one = match made.kind {
-                StepKind::Object => None,
-                StepKind::Product(kind) => Some((kind, when)),
+    ) -> Vec<(ProductKind, Place, When)> {
+        let mut found: Vec<(ProductKind, Place, When)> = Vec::new();
+        if depth >= MAX_DEPTH {
+            return found;
+        }
+        let mut left = around;
+        // The last command replaces what the others wrote.
+        for made in self.made.get(path).into_iter().flatten().rev() {
+            let when = conditions.and(made.when, left);
+            if when == When::NEVER {
+                continue;
+            }
+            let kinds = match made.kind {
+                StepKind::Object => {
+                    left = conditions.without(left, when);
+                    continue;
+                }
+                StepKind::Product(kind) => vec![(kind, when)],
+                StepKind::Image => vec![(ProductKind::Image, when)],
                 StepKind::Copy | StepKind::Rename => {
-                    let input = &made.inputs[0];
-                    let when = conditions.and(when, input.when);
-                    let inner = self.kind(conditions, &input.path, when, depth + 1);
-                    inner.map(|(kind, _, when)| (kind, when))
+                    let input = &made.inputs[0].path;
+                    let inner = self.kinds(conditions, input, when, depth + 1);
+                    inner
+                        .into_iter()
+                        .map(|(kind, _, when)| (kind, when))
+                        .collect()
                 }
             };
-            let Some((kind, when)) = one else {
-                continue;
-            };
-            match &mut found {
-                Some((_, _, known)) => *known = conditions.or(*known, when),
-                None => found = Some((kind, made.place.clone(), when)),
+            for (kind, when) in kinds {
+                left = conditions.without(left, when);
+                match found.iter_mut().find(|(other, _, _)| *other == kind) {
+                    Some((_, place, known)) => {
+                        *place = made.place.clone();
+                        *known = conditions.or(*known, when);
+                    }
+                    None => found.push((kind, made.place.clone(), when)),
+                }
             }
         }
-        found.filter(|(_, _, when)| *when != When::NEVER)
+        found.reverse();
+        found
     }
 }
 
@@ -703,7 +946,10 @@ impl Parts<'_, '_> {
             if when == When::NEVER {
                 continue;
             }
-            let is_copy = matches!(made.kind, StepKind::Copy | StepKind::Rename);
+            let is_copy = matches!(
+                made.kind,
+                StepKind::Image | StepKind::Copy | StepKind::Rename
+            );
             for input in made.inputs.iter() {
                 let when = conditions.and(input.when, when);
                 if when == When::NEVER {
@@ -738,7 +984,13 @@ impl Parts<'_, '_> {
                 // It is in the project, or a command whose result isn't known makes it.
                 return add_library(conditions, self.product, path, true, when);
             }
-            return add(conditions, &mut self.product.missing, path, when);
+            // Such as `data.bin`, that `objcopy` puts in an object file.
+            let list = if self.files.has(path) {
+                &mut self.product.files
+            } else {
+                &mut self.product.missing
+            };
+            return add(conditions, list, path, when);
         };
         if is_library(path) || self.steps.makes_library(path, 0) {
             return add_library(conditions, self.product, path, true, when);

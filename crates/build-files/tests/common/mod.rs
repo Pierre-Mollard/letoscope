@@ -115,6 +115,7 @@ fn show(one: &Product) -> String {
         ProductKind::Program => "program",
         ProductKind::StaticLibrary => "static",
         ProductKind::SharedLibrary => "shared",
+        ProductKind::Image => "image",
     };
     let files = one.files.iter();
     let files = files.map(|(when, path)| with(path.to_string(), when));
@@ -154,7 +155,9 @@ fn in_one(build: &Build, values: &Values) -> BTreeSet<String> {
         let folders = one.folders.iter().filter(|one| holds(&one.when));
         let folders: Vec<_> = folders.filter_map(|one| one.path.as_deref()).collect();
         let macros = one.macros.iter().filter(|one| holds(&one.when));
-        let macros: Vec<_> = macros.map(|one| (&one.name, &one.value)).collect();
+        let value = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let macros = macros.map(|one| (&one.name, one.value.as_deref().map(value)));
+        let macros: Vec<_> = macros.collect();
         found.insert(format!("{} {folders:?} {macros:?}", one.file));
     }
     for one in build.products.iter().filter(|one| holds(&one.when)) {

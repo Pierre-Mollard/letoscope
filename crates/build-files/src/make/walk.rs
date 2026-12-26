@@ -15,7 +15,7 @@ use crate::text::{Text, Word};
 /// The rules with a pattern can need each other: `%.so: %.xo`, then `%.xo: %.c`.
 const MAX_CHAIN: usize = 4;
 
-/// Beyond this, the targets need each other in a circle.
+/// Beyond this, the targets that need each other are not followed.
 const MAX_DEPTH: usize = 400;
 
 pub(crate) struct Walk<'e, 'p, 'c> {
@@ -28,7 +28,8 @@ pub(crate) struct Walk<'e, 'p, 'c> {
     scope_numbers: HashMap<(usize, Vec<(usize, When)>), usize>,
     /// The commands of all the targets.
     pub found: Vec<Ran>,
-    depth: usize,
+    /// The targets that need the one that is read: Make ignores a target that needs itself.
+    open: HashSet<Rc<str>>,
 }
 
 /// The commands of a line.
@@ -45,6 +46,8 @@ struct Automatic<'a> {
     stem: &'a str,
     /// Those of the rule come first.
     prerequisites: &'a [(Word, bool)],
+    /// Whether the rule has a pattern: the stem is then the one of the pattern.
+    has_pattern: bool,
 }
 
 impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
@@ -57,7 +60,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             scopes: vec![Rc::default()],
             scope_numbers: HashMap::default(),
             found: Vec::new(),
-            depth: 0,
+            open: HashSet::default(),
         }
     }
 
@@ -69,20 +72,21 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         let known = self.done.get(&(target.clone(), scope)).copied();
         let known = known.unwrap_or(When::NEVER);
         let when = self.all.conditions.without(when, known);
-        if when == When::NEVER || self.depth > MAX_DEPTH {
+        if when == When::NEVER || self.open.len() > MAX_DEPTH || self.open.contains(target) {
             return;
         }
         let known = self.all.conditions.or(known, when);
         self.done.insert((target.clone(), scope), known);
-        self.depth += 1;
+        self.open.insert(target.clone());
         let scope = self.scope(target, scope);
         let explicit = self.all.rules.explicit(self.all.conditions, target);
-        let mut needed: Vec<(Word, bool)> = Vec::new();
+        // With the rule that says it.
+        let mut needed: Vec<(usize, Word, bool)> = Vec::new();
         for found in &explicit {
             for (mut word, is_order_only) in self.all.rules.prerequisites(found) {
                 word.when = self.all.conditions.and(word.when, found.when);
                 if word.when != When::NEVER {
-                    needed.push((word, is_order_only));
+                    needed.push((found.rule, word, is_order_only));
                 }
             }
         }
@@ -96,7 +100,8 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             }
             left = self.all.conditions.without(left, has_recipe);
             let mut prerequisites = self.all.rules.prerequisites(found);
-            prerequisites.extend(needed.iter().cloned());
+            let others = needed.iter().filter(|(rule, _, _)| *rule != found.rule);
+            prerequisites.extend(others.map(|(_, word, is_before)| (word.clone(), *is_before)));
             self.run(found, here, target, &prerequisites, scope);
         }
         let phony = self.all.rules.phony(target);
@@ -106,13 +111,14 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
                 self.need(word, found.when, scope);
             }
             let mut prerequisites = prerequisites;
-            prerequisites.extend(needed.iter().cloned());
+            let others = needed.iter();
+            prerequisites.extend(others.map(|(_, word, is_before)| (word.clone(), *is_before)));
             self.run(&found, found.when, target, &prerequisites, scope);
         }
-        for (word, _) in &needed {
+        for (_, word, _) in &needed {
             self.need(word, when, scope);
         }
-        self.depth -= 1;
+        self.open.remove(target);
     }
 
     /// Whether a target is a file of the project that no rule makes.
@@ -155,7 +161,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         if left == When::NEVER {
             return found;
         }
-        let candidates = self.all.rules.implicit(target);
+        let candidates = self.all.rules.implicit(self.all.conditions, target);
         // First those whose files are there, then those that another rule can make.
         for can_chain in [false, true] {
             if can_chain && used.len() >= MAX_CHAIN {
@@ -308,12 +314,15 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         prerequisites: &[(Word, bool)],
         scope: usize,
     ) {
-        let recipe = self.all.rules.all[found.rule].recipe.clone();
+        let rule = &self.all.rules.all[found.rule];
+        let has_pattern = rule.pattern.is_some() || rule.targets[0].text.contains('%');
+        let recipe = rule.recipe.clone();
         let stem = format!("{}{}", found.folder, found.stem);
         let automatic = Automatic {
             target,
             stem: &stem,
             prerequisites,
+            has_pattern,
         };
         let automatic = self.automatic(&automatic);
         self.all.scopes.push(self.scopes[scope].clone());
@@ -331,6 +340,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             return;
         }
         let around = std::mem::replace(&mut self.all.place, line.place.clone());
+        self.all.work = 0;
         let text = self.all.expand(&line.text, when);
         match shell::commands(self.all.conditions, &text) {
             Some(commands) => self.found.push(Ran {
@@ -375,9 +385,21 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             }
         }
         // `$^` has each one only once.
-        let mut known = HashSet::default();
-        let distinct = |word: &&Word| known.insert((word.text.clone(), word.when));
-        let distinct = Text::list(usual.iter().filter(distinct).cloned());
+        let distinct = |words: &[Word]| {
+            let mut known = HashSet::default();
+            let is_new = |word: &&Word| known.insert((word.text.clone(), word.when));
+            Text::list(words.iter().filter(is_new).cloned())
+        };
+        let (before, distinct) = (distinct(&before), distinct(&usual));
+        let mut stem = Text::literal(given.stem);
+        if !given.has_pattern
+            && let Some(known) = without_suffix(given.target)
+        {
+            // In a usual rule, `$*` is the target without its suffix, when Make knows this one.
+            let without = self.all.rules.without_usual.0;
+            let when = self.all.conditions.not(without);
+            stem = Text::literal(known).when(self.all.conditions, when);
+        }
         let target = Text::literal(given.target.clone());
         let values = [
             ("@", target.clone()),
@@ -386,12 +408,25 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             ("^", distinct.clone()),
             ("?", distinct),
             ("+", Text::list(usual)),
-            ("|", Text::list(before)),
-            ("*", Text::literal(given.stem)),
+            ("|", before),
+            ("*", stem),
         ];
         let values = values.into_iter();
         values
             .map(|(name, text)| (name.into(), Variable::done(text)))
             .collect()
     }
+}
+
+/// `src/a` for `src/a.o`, when the suffix is one of those that Make knows by itself.
+fn without_suffix(target: &str) -> Option<&str> {
+    let known = [
+        ".out", ".a", ".ln", ".o", ".c", ".cc", ".C", ".cpp", ".p", ".f", ".F", ".m", ".r", ".y",
+        ".l", ".ym", ".yl", ".s", ".S", ".mod", ".sym", ".def", ".h", ".info", ".dvi", ".tex",
+        ".texinfo", ".texi", ".txinfo", ".w", ".ch", ".web", ".sh", ".elc", ".el",
+    ];
+    let mut known = known.iter();
+    known
+        .find_map(|suffix| target.strip_suffix(suffix))
+        .filter(|name| !name.is_empty())
 }

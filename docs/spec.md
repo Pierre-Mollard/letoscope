@@ -123,6 +123,9 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) The configurations that a Makefile refuses, with `$(error)`, are given apart, and the other
   conditions say nothing about them.
 - (+) A copy or a link of a program is also a program, with the same files: `redis-sentinel`.
+- (+) A Makefile that compiles nothing from its own folder is read as if it was started from a folder
+  `build` inside it: `cd build && make -f ../Makefile`.
+- (+) An image to write in a device, made with `objcopy`, is a product, with the files of its program.
 - (+) What a program contains and that isn't in the project, such as a file that the build writes,
   is given apart.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
@@ -138,7 +141,7 @@ Proposed:
 
 | | Content |
 | --- | --- |
-| Product | its name, its kind (program, static library, shared library), its files and its libraries, each with its condition |
+| Product | its name, its kind (program, static library, shared library, image), its files and its libraries, each with its condition |
 | Compiled file | its condition, its include folders and its macros. The same file can be compiled several times, in different ways |
 | Not read | the file, the line and the reason |
 

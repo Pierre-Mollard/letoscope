@@ -30,6 +30,9 @@ use crate::{NotRead, Place};
 /// The names of a Makefile in a folder, the first one that Make reads first.
 const NAMES: [&str; 4] = ["GNUmakefile", "makefile", "Makefile", "Makefile.in"];
 
+/// Where a Makefile runs when it is made to be started from another folder than its own.
+const BUILD_FOLDER: &str = "build";
+
 /// Beyond this, the Makefiles start each other in too many different ways.
 const MAX_STARTS: usize = 4000;
 
@@ -50,6 +53,19 @@ struct Start {
     steps: Vec<Step>,
     /// The configurations that it refuses.
     refused: Option<When>,
+    /// For one that is read again as if it was started from a build folder: only what it does in these
+    /// configurations is kept.
+    limit: Option<When>,
+    /// The number of the same one, read from its own folder.
+    from_own: Option<usize>,
+}
+
+/// What a Makefile does.
+struct Read {
+    done: Done,
+    exported: Vec<Given>,
+    refused: When,
+    not_read: Vec<NotRead>,
 }
 
 /// What the Makefiles of a project compile.
@@ -74,9 +90,14 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
     };
     all.find();
     let mut next = 0;
+    let mut has_tried = false;
     while next < all.starts.len() {
         all.read(next);
         next += 1;
+        if next == all.starts.len() && !has_tried {
+            has_tried = true;
+            all.try_build_folders();
+        }
     }
     all.finish()
 }
@@ -143,45 +164,20 @@ impl Makefiles<'_, '_> {
     }
 
     fn read(&mut self, number: usize) {
-        let start = &self.starts[number];
-        let (folder, file) = (start.folder.clone(), start.file.clone());
-        let mut all = Evaluator::new(self.conditions, self.files, &folder, &file, self.root);
-        all.read(include_str!("usual.mk"), 1, When::ALWAYS);
-        all.rules.end_of_usual();
-        let current = Text::literal(all.absolute(&folder));
-        all.variables
-            .insert("CURDIR".into(), Variable::done(current));
-        for given in &start.environment {
-            all.give(given, false);
+        let Read {
+            mut done,
+            exported,
+            refused,
+            mut not_read,
+        } = self.read_from(number);
+        if let Some(limit) = self.starts[number].limit {
+            // The rest is already known from its own folder. Without any file, it is not the right one.
+            let compiled = done.when_compiled(self.conditions);
+            let limit = self.conditions.and(limit, compiled);
+            done.limit(self.conditions, limit);
+        } else {
+            self.not_read.append(&mut not_read);
         }
-        for given in &start.variables {
-            all.give(given, true);
-        }
-        all.read_file(&file, When::ALWAYS);
-        let targets = wanted(&mut all, start.targets.as_deref());
-        let mut exported = Vec::new();
-        let names: Vec<_> = all
-            .exported
-            .iter()
-            .map(|(name, when)| (name.clone(), *when))
-            .collect();
-        for (name, when) in names {
-            let value = all.value(&name, when);
-            let value = value.when(all.conditions, when);
-            exported.push(Given { name, when, value });
-        }
-        exported.sort_by(|one, other| one.name.cmp(&other.name));
-        let mut walk = Walk::new(&mut all);
-        for target in targets {
-            walk.target(&target.text, target.when, 0);
-        }
-        let ran = std::mem::take(&mut walk.found);
-        let mut done = Done::default();
-        for ran in ran {
-            commands::read(&mut all, ran, &mut done);
-        }
-        let refused = all.refused;
-        self.not_read.append(&mut all.not_read);
         for found in &mut done.makes {
             // The variables of the command line are also given to the Makefiles started from this one.
             for given in &self.starts[number].variables {
@@ -196,6 +192,78 @@ impl Makefiles<'_, '_> {
         self.starts[number].compiled = done.compiled;
         self.starts[number].steps = done.steps;
         self.starts[number].refused = Some(refused);
+    }
+
+    /// `cd build && make -f ../Makefile`: some Makefiles are made to be started from a build folder.
+    /// They compile nothing from their own one, so they are read again from there. A script often starts
+    /// them: nothing then says the name of the folder, but it changes nothing for the files.
+    fn try_build_folders(&mut self) {
+        for number in 0..self.starts.len() {
+            let start = &self.starts[number];
+            let (folder, file) = (start.folder.clone(), start.file.clone());
+            let text = self.files.text(&file).unwrap_or_default();
+            if start.targets.is_some() || !text.contains("..") {
+                continue;
+            }
+            // Where nothing is compiled.
+            let valid = self.conditions.not(start.refused.unwrap_or(When::NEVER));
+            let compiled = commands::when_compiled(self.conditions, &start.compiled);
+            let limit = self.conditions.without(valid, compiled);
+            if limit == When::NEVER {
+                continue;
+            }
+            // Another Makefile can say the folder.
+            let mut others = self.starts.iter();
+            let other = others.find(|other| other.file == file && other.folder != folder);
+            let folder = match (other, &*folder) {
+                (Some(other), _) => other.folder.clone(),
+                (None, "") => BUILD_FOLDER.into(),
+                (None, folder) => format!("{folder}/{BUILD_FOLDER}").into(),
+            };
+            self.starts.push(Start {
+                folder,
+                file,
+                limit: Some(limit),
+                from_own: Some(number),
+                ..Start::default()
+            });
+        }
+    }
+
+    /// Reads a Makefile, from the folder where it is started.
+    fn read_from(&mut self, number: usize) -> Read {
+        let start = &self.starts[number];
+        let (folder, file) = (start.folder.clone(), start.file.clone());
+        let mut all = Evaluator::new(self.conditions, self.files, &folder, &file, self.root);
+        all.read(include_str!("usual.mk"), 1, When::ALWAYS);
+        all.end_of_usual();
+        let current = Text::literal(all.absolute(&folder));
+        all.variables
+            .insert("CURDIR".into(), Variable::done(current));
+        for given in &start.environment {
+            all.give(given, false);
+        }
+        for given in &start.variables {
+            all.give(given, true);
+        }
+        all.read_file(&file, When::ALWAYS);
+        let targets = wanted(&mut all, start.targets.as_deref());
+        let exported = all.environment();
+        let mut walk = Walk::new(&mut all);
+        for target in targets {
+            walk.target(&target.text, target.when, 0);
+        }
+        let ran = std::mem::take(&mut walk.found);
+        let mut done = Done::default();
+        for ran in ran {
+            commands::read(&mut all, ran, &mut done);
+        }
+        Read {
+            done,
+            exported,
+            refused: all.refused,
+            not_read: std::mem::take(&mut all.not_read),
+        }
     }
 
     /// Adds a Makefile that another one starts.
@@ -308,13 +376,21 @@ impl Makefiles<'_, '_> {
                 }
             }
         }
+        // Where a build folder is the right one, its own folder gives programs without any file.
+        let mut moved: HashMap<usize, When> = HashMap::default();
+        for start in &self.starts {
+            if let Some(own) = start.from_own {
+                moved.insert(own, commands::when_compiled(conditions, &start.compiled));
+            }
+        }
         let mut compiled = Ways::default();
         let mut steps = Steps::default();
         let mut refused = Vec::new();
-        for (start, around) in self.starts.into_iter().zip(whens) {
+        for (number, (start, around)) in self.starts.into_iter().zip(whens).enumerate() {
             let is_first = start.targets.is_none();
             let not_valid = start.refused.unwrap_or(When::NEVER);
-            if is_first && not_valid != When::NEVER {
+            let moved = moved.get(&number).copied().unwrap_or(When::NEVER);
+            if is_first && start.from_own.is_none() && not_valid != When::NEVER {
                 refused.push((start.file.clone(), conditions.describe(not_valid)));
             }
             let valid = conditions.not(not_valid);
@@ -324,6 +400,7 @@ impl Makefiles<'_, '_> {
             for step in &start.steps {
                 let inputs = step.inputs.clone().into();
                 let when = conditions.and(step.when, around);
+                let when = conditions.without(when, moved);
                 for output in &step.outputs {
                     let mut when = conditions.and(when, output.when);
                     let place = (start.file.clone(), output.text.clone());

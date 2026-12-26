@@ -53,6 +53,32 @@ fn variables() {
     );
 }
 
+/// An option that is given can be empty: it is not the same as when nobody gives it.
+#[test]
+fn option_that_is_given_but_empty() {
+    let makefile = "V := $(A:c=d) $(flavor A)\na.o: a.c\n\tcc '-DX=$(V)' -c a.c";
+    let files: Files = &[("Makefile", makefile), ("a.c", "")];
+    let found = commands(&build(files));
+    assert!(found[0].contains("undefined when A is not given"));
+    assert!(found[0].contains("recursive when A is given and A is empty"));
+    agrees(files, &[&[], &[("A", "")]]);
+}
+
+/// `$(foreach folder,$(FOLDERS),-I$(folder))` gives nothing when nobody gives the folders.
+#[test]
+fn functions_on_an_option() {
+    for text in [
+        "$(foreach i,$(A),-D$(i))",
+        "$(addprefix -D,$(A))",
+        "$(patsubst %,-D%,$(A))",
+        "$(addsuffix =1,-DB $(A:%=-D%))",
+    ] {
+        let makefile = format!("a.o: a.c\n\tcc {text} -c a.c");
+        let files: Files = &[("Makefile", &makefile), ("a.c", "")];
+        agrees(files, &[&[], &[("A", "")]]);
+    }
+}
+
 /// The variables that no Makefile sets, and those that are set with `?=`.
 #[test]
 fn options() {
@@ -154,6 +180,87 @@ fn other_makefiles() {
     );
 }
 
+/// `$(origin CC)` is how many Makefiles know whether the user chose a compiler.
+#[test]
+fn origin_and_flavor() {
+    let of = |before: &str, function: &str| {
+        let makefile = format!("{before}\na.o: a.c\n\tcc '-DX=$({function})' -c a.c");
+        let found = commands(&build(&[("Makefile", &makefile), ("a.c", "")]));
+        found[0].trim_start_matches("a.c: -DX=").to_owned()
+    };
+    let user = "command line when CC is given";
+    assert_eq!(
+        of("", "origin CC"),
+        format!("default when CC is not given, -DX={user}")
+    );
+    assert_eq!(of("CC = gcc", "origin CC"), "file");
+    // Once something is added, it is the one of the Makefile.
+    assert_eq!(of("CC += -m32", "origin CC"), "file");
+    assert_eq!(of("A := 1", "flavor A"), "simple");
+    assert_eq!(of("A = 1", "flavor A"), "recursive");
+    let files: Files = &[
+        ("Makefile", "all:\n\t$(MAKE) -C lib OPT=-DX"),
+        ("lib/Makefile", "a.o: a.c\n\tcc -DF=$(flavor OPT) -c a.c"),
+        ("lib/a.c", ""),
+    ];
+    check_all(files, &["lib/a.c: -DF=recursive"]);
+}
+
+#[test]
+fn automatic_variables() {
+    // The stem of a usual rule is the target without its suffix.
+    check(
+        "a.o: a.c | dir\na.o: a.c | dir\n\tcc '-DA=$*' '-DB=$|' '-DC=$+' '-DD=$^' -c $*.c",
+        &["a.c: -DA=a, -DB=dir, -DC=a.c a.c, -DD=a.c"],
+    );
+}
+
+/// `$(wordlist 2,999,...)` is all the words except the first one.
+#[test]
+fn long_lists() {
+    let words: Vec<_> = (0..200).map(|number| format!("w{number}")).collect();
+    let makefile = format!(
+        "L = $(FIRST) {}\na.o: a.c\n\tcc -DN=$(words $(wordlist 2,999,$(L))) -DL=$(lastword \
+         $(wordlist 1,150,x $(L))) -c a.c",
+        words.join(" ")
+    );
+    let given: &[&[_]] = &[&[("FIRST", "")], &[("FIRST", "a")]];
+    let files: Files = &[("Makefile", &makefile), ("a.c", "")];
+    agrees(files, given);
+    let alone = common::build_one(files, &common::Values(vec![("FIRST", "")]));
+    assert_eq!(commands(&alone), ["a.c: -DL=w148, -DN=199"]);
+}
+
+/// Make stops there.
+#[test]
+fn variable_that_needs_itself() {
+    let build = build(&[
+        (
+            "Makefile",
+            "A = $(B) $(B)\nB = $(A) $(A)\na.o: a.c\n\tcc $(A) -c a.c",
+        ),
+        ("a.c", ""),
+    ]);
+    assert_eq!(build.compiled.len(), 1);
+    assert_eq!(build.not_read.len(), 1);
+}
+
+#[test]
+fn several_files_included_at_once() {
+    let files: Files = &[
+        (
+            "Makefile",
+            "F =\ninclude rules/*.mk\na.o: a.c\n\tcc $(F) -c a.c",
+        ),
+        ("rules/one.mk", "F += -DONE"),
+        ("rules/two.mk", "F += -DTWO"),
+        ("a.c", ""),
+    ];
+    check_all(files, &["a.c: -DONE=1, -DTWO=1"]);
+    let nothing = build(&[("Makefile", "include rules/*.mk")]);
+    assert_eq!(nothing.not_read.len(), 1);
+}
+
 /// `L := -DZ $(L)` in one configuration only: the others keep the spaces between the words.
 #[test]
 fn words_added_in_some_configurations() {
@@ -180,4 +287,50 @@ fn kbuild_is_not_read() {
     ]);
     assert!(build.compiled.is_empty());
     assert_eq!(build.not_read.len(), 1);
+}
+
+/// What would never end: a file that includes itself, and targets that need each other.
+#[test]
+fn circles() {
+    let files: Files = &[
+        (
+            "Makefile",
+            "include *.mk\na.o: a.c b.o\n\tcc $(F) -c a.c\nb.o: F = -DB\nb.o: b.c a.o\n\tcc $(F) -c b.c",
+        ),
+        ("one.mk", "include *.mk\nF = -DA"),
+        ("two.mk", "include *.mk"),
+        ("a.c", ""),
+        ("b.c", ""),
+    ];
+    let found = commands(&build(files));
+    assert!(found.contains(&"a.c: -DA=1".into()) && found.contains(&"b.c: -DB=1".into()));
+}
+
+#[test]
+fn exports() {
+    let of = |top: &str| {
+        let top = format!("{top}\nall:\n\t$(MAKE) -C sub");
+        let sub = "A ?= -DUSUAL\na.o: a.c\n\tcc $(A) -c a.c";
+        let found = build(&[("Makefile", &top), ("sub/Makefile", sub), ("sub/a.c", "")]);
+        commands(&found)[0].replace("sub/a.c: ", "")
+    };
+    let usual = "-DUSUAL=1 when A is not given, $(A) when A is given";
+    assert_eq!(of("A = -DTOP"), usual);
+    assert_eq!(of("export A = -DTOP"), "-DTOP=1");
+    assert_eq!(of("A = -DTOP\nexport"), "-DTOP=1");
+    assert_eq!(of(".EXPORT_ALL_VARIABLES:\nA = -DTOP"), "-DTOP=1");
+    assert_eq!(of("export A = -DTOP\nunexport A"), usual);
+    assert_eq!(of("export\nunexport A\nA = -DTOP"), usual);
+}
+
+/// The variables of a target win over those of a pattern, and the last of two same rules is used.
+#[test]
+fn which_rule_wins() {
+    check(
+        "a.o: F = -DTARGET\n%.o: F = -DPATTERN\nall: a.o\n%.o: %.c\n\tcc -DOLD -c $<\n\
+         %.o: %.c\n\tcc -DNEW $(F) -c $<",
+        &["a.c: -DNEW=1, -DTARGET=1"],
+    );
+    // Without a command, it cancels the one of Make.
+    check("all: a.o\n%.o: %.c", &[]);
 }

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::lines::{Line, joined as joined_lines, lines};
 use super::rules::{Recipe, Rule, Rules, TargetVariable};
 use super::template::{Part, Template, find_outside};
-use super::variables::{Body, Raw, Variable};
+use super::variables::{Body, Origin, Raw, Stored, Variable};
 use crate::conditions::{Conditions, Test, Unknown, UnknownId, When};
 use crate::files::{Files, joined};
 use crate::hash::HashMap;
@@ -15,6 +15,12 @@ use crate::{NotRead, Place};
 
 /// Beyond this, something calls itself.
 const MAX_DEPTH: usize = 120;
+
+/// A Makefile with more files than this includes them again and again.
+const MAX_FILES: usize = 5000;
+
+/// The variables that one line can use, with all those that they use.
+const MAX_WORK: usize = 1_000_000;
 
 pub(crate) struct Evaluator<'p, 'c> {
     pub conditions: &'p mut Conditions<'c>,
@@ -31,7 +37,10 @@ pub(crate) struct Evaluator<'p, 'c> {
     /// When each variable comes from the command line, `make CFLAGS=-g`: the Makefile can't change it.
     given: HashMap<Rc<str>, When>,
     /// The variables that the other Makefiles started from this one can see.
-    pub exported: HashMap<Rc<str>, When>,
+    exported: HashMap<Rc<str>, When>,
+    /// `export` alone: all of them, except those of `unexport`.
+    exports_all: When,
+    unexported: HashMap<Rc<str>, When>,
     pub rules: Rules,
     /// The configurations that `$(error)` refuses.
     pub refused: When,
@@ -40,6 +49,14 @@ pub(crate) struct Evaluator<'p, 'c> {
     open: Vec<(When, usize)>,
     pub place: Place,
     pub depth: usize,
+    /// The files that include the one that is read, and itself.
+    reading: Vec<Box<str>>,
+    /// How many files were read.
+    count: usize,
+    /// The variables whose value is being replaced: one that needs itself has none.
+    expanding: Vec<Rc<str>>,
+    /// How many variables were replaced for the line that is read.
+    pub work: usize,
     /// In a recipe, `$(eval)` comes too late to change what is compiled.
     pub is_recipe: bool,
 }
@@ -106,12 +123,18 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             scopes: Vec::new(),
             given: HashMap::default(),
             exported: HashMap::default(),
+            exports_all: When::NEVER,
+            unexported: HashMap::default(),
             rules: Rules::default(),
             refused: When::NEVER,
             not_read: Vec::new(),
             open: Vec::new(),
             place: Place::default(),
             depth: 0,
+            reading: Vec::new(),
+            count: 0,
+            expanding: Vec::new(),
+            work: 0,
             is_recipe: false,
         }
     }
@@ -143,6 +166,13 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let Some(text) = self.files.text(path) else {
             return false;
         };
+        self.count += 1;
+        if self.reading.iter().any(|other| **other == *path) || self.count > MAX_FILES {
+            // `include *.mk` in one of them.
+            self.report(format!("a file that includes itself: {path}"));
+            return true;
+        }
+        self.reading.push(path.into());
         let text = if path.ends_with(".in") {
             with_configured(self.conditions, &text).into()
         } else {
@@ -165,6 +195,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         self.read(&text, 1, when);
         self.close_rules(when);
         self.place = around;
+        self.reading.pop();
         true
     }
 
@@ -180,6 +211,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         while let Some(line) = all.next() {
             if !is_eval {
                 self.place.line = line.number;
+                self.work = 0;
             }
             let now = ifs.last().map_or(when, |last| last.now);
             if line.raw.starts_with('\t') {
@@ -313,12 +345,31 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 }
                 return;
             }
-            "unexport" if assignment(code).is_none() => return,
-            "export" if assignment(code).is_none() => {
+            "export" | "unexport" if assignment(code).is_none() => {
+                let is_export = word == "export";
+                if rest.is_empty() {
+                    let all = self.exports_all;
+                    self.exports_all = match is_export {
+                        true => self.conditions.or(all, now),
+                        false => self.conditions.without(all, now),
+                    };
+                }
                 let names = self.expand(&Template::read(rest), now);
                 for name in self.words(&names) {
                     let when = self.conditions.and(name.when, now);
-                    self.export(&name.text, when);
+                    let hidden = self.unexported.entry(name.text.clone());
+                    let hidden = hidden.or_insert(When::NEVER);
+                    *hidden = match is_export {
+                        true => self.conditions.without(*hidden, when),
+                        false => self.conditions.or(*hidden, when),
+                    };
+                    if is_export {
+                        self.export(&name.text, when);
+                        // Without any value yet, it gets an empty one: a next `?=` changes nothing.
+                        self.assign_empty(&name.text, when);
+                    } else if let Some(known) = self.exported.get_mut(&name.text) {
+                        *known = self.conditions.without(*known, when);
+                    }
                 }
                 return;
             }
@@ -371,6 +422,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         variable.clear(self.conditions, given.when);
         variable.add_text(self.conditions, given.when, given.value.clone());
         variable.define(self.conditions, given.when, is_command_line);
+        let origin = match is_command_line {
+            true => Origin::User,
+            false => Origin::Environment,
+        };
+        variable.origins.push((given.when, origin));
         self.variables.insert(given.name.clone(), variable);
         if is_command_line {
             self.given.insert(given.name.clone(), given.when);
@@ -388,6 +444,76 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     fn export(&mut self, name: &Rc<str>, when: When) {
         let known = self.exported.entry(name.clone()).or_insert(When::NEVER);
         *known = self.conditions.or(*known, when);
+    }
+
+    /// Gives an empty value to a variable, where nothing gives it.
+    fn assign_empty(&mut self, name: &Rc<str>, when: When) {
+        let option = self.option_id(name);
+        let given = self.conditions.is_set(option);
+        let variable = self.variables.entry(name.clone()).or_default();
+        let missing = self.conditions.without(when, variable.defined.0);
+        let without = self.conditions.without(missing, given);
+        let given = self.conditions.and(missing, given);
+        if given != When::NEVER {
+            variable.add(given, Body::Done(text_of(self.conditions, option).into()));
+            variable.origins.push((given, Origin::User));
+        }
+        variable.define(self.conditions, missing, false);
+        variable.simple.0 = self.conditions.or(variable.simple.0, without);
+    }
+
+    /// The variables given to the Makefiles that this one starts, with their values.
+    pub fn environment(&mut self) -> Vec<Given> {
+        let mut names: Vec<_> = self
+            .exported
+            .iter()
+            .map(|(name, when)| (name.clone(), *when))
+            .collect();
+        if self.exports_all != When::NEVER {
+            let is_name = |name: &str| {
+                let is_part = |one: char| one.is_ascii_alphanumeric() || one == '_';
+                name.chars().all(is_part) && !name.starts_with(|one: char| one.is_ascii_digit())
+            };
+            let all: Vec<_> = self
+                .variables
+                .keys()
+                .filter(|name| is_name(name))
+                .cloned()
+                .collect();
+            for name in all {
+                // Not those that Make knows by itself.
+                let known = &self.variables[&name];
+                let mut when = self.conditions.and(known.defined.0, self.exports_all);
+                if let Some(&hidden) = self.unexported.get(&name) {
+                    when = self.conditions.without(when, hidden);
+                }
+                for &(origin, _) in known
+                    .origins
+                    .iter()
+                    .filter(|(_, from)| *from == Origin::Usual)
+                {
+                    when = self.conditions.without(when, origin);
+                }
+                match names.iter_mut().find(|(other, _)| *other == name) {
+                    Some((_, known)) => *known = self.conditions.or(*known, when),
+                    None => names.push((name, when)),
+                }
+            }
+        }
+        names.retain(|(name, when)| {
+            *when != When::NEVER && !matches!(&**name, "CURDIR" | "MAKEFILE_LIST")
+        });
+        names.sort();
+        // A function with an `$(error)` is not called.
+        let around = std::mem::replace(&mut self.is_recipe, true);
+        let mut found = Vec::with_capacity(names.len());
+        for (name, when) in names {
+            let value = self.value(&name, when);
+            let value = value.when(self.conditions, when);
+            found.push(Given { name, when, value });
+        }
+        self.is_recipe = around;
+        found
     }
 
     /// Gives a value to a variable. In a scope, only the innermost one is changed.
@@ -426,6 +552,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                     variable.add_text(self.conditions, missing, given);
                 }
                 variable.define(self.conditions, missing, false);
+                variable.is_from_makefile(self.conditions, when);
                 variable.add_space();
                 let now = self.conditions.and(when, variable.simple.0);
                 let later = self.conditions.without(when, variable.simple.0);
@@ -446,6 +573,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 let given = self.conditions.and(missing, given);
                 variable.add(without, Body::Raw(Raw::new(value)));
                 variable.add(given, Body::Done(text_of(self.conditions, option).into()));
+                variable.origins.push((given, Origin::User));
                 variable.define(self.conditions, missing, false);
             }
         }
@@ -549,12 +677,18 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             if when == When::NEVER {
                 continue;
             }
-            let path = self.path(&name.text);
-            let found = path.filter(|path| {
+            let is_found = self.path(&name.text).is_some_and(|path| {
+                if path.contains(['*', '?', '[']) {
+                    let mut is_found = false;
+                    for file in self.files.matching(&path) {
+                        is_found |= self.read_file(file, when);
+                    }
+                    return is_found;
+                }
                 // `./configure` can make it.
-                self.read_file(path, when) || self.read_file(&format!("{path}.in"), when)
+                self.read_file(&path, when) || self.read_file(&format!("{path}.in"), when)
             });
-            if found.is_none() && is_needed {
+            if !is_found && is_needed {
                 self.report_path("a file that is not in the project", &name.text);
             }
         }
@@ -671,6 +805,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         }
         let first = &targets[0].text;
         let is_special = first.starts_with('.') && !first.contains('/') && targets.len() == 1;
+        if is_special && &**first == ".EXPORT_ALL_VARIABLES" {
+            self.exports_all = self.conditions.or(self.exports_all, now);
+        }
         if is_special && self.rules.add_special(self.conditions, first, &usual, now) {
             return;
         }
@@ -854,8 +991,29 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         found
     }
 
+    /// Says that the variables read until now are those that Make knows by itself.
+    pub fn end_of_usual(&mut self) {
+        self.rules.end_of_usual();
+        for variable in self.variables.values_mut() {
+            let mut left = variable.defined.0;
+            for &(given, _) in &variable.origins {
+                left = self.conditions.without(left, given);
+            }
+            variable.origins.push((left, Origin::Usual));
+        }
+    }
+
     pub fn value(&mut self, name: &str, now: When) -> Text {
-        if self.depth > MAX_DEPTH {
+        self.value_of(name, now, false)
+    }
+
+    /// In a call, a function can use itself.
+    pub fn value_of(&mut self, name: &str, now: When, is_call: bool) -> Text {
+        self.work += 1;
+        if self.depth > MAX_DEPTH || self.work > MAX_WORK {
+            self.report(format!(
+                "a value that never ends, or takes too long: $({name})"
+            ));
             return Text::literal(self.unknown_text(format!("$({name})")));
         }
         // `$(@D)` is the folder of `$@`.
@@ -876,6 +1034,16 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         };
         let (defined, is_assigned) = (known.defined.0, known.is_assigned);
         let parts = known.parts.clone();
+        let is_raw = |part: &Stored| matches!(part.body, Body::Raw(_));
+        let has_raw = !is_call && parts.iter().any(is_raw);
+        if has_raw {
+            if self.expanding.iter().any(|other| **other == *name) {
+                // Make stops there.
+                self.report(format!("a variable that needs itself: $({name})"));
+                return Text::literal(self.unknown_text(format!("$({name})")));
+            }
+            self.expanding.push(name.into());
+        }
         self.depth += 1;
         let mut found = Text::default();
         for part in parts {
@@ -893,6 +1061,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             }
         }
         self.depth -= 1;
+        if has_raw {
+            self.expanding.pop();
+        }
         let missing = self.conditions.without(now, defined);
         if missing != When::NEVER && !is_assigned {
             let given = self.option(name).when(self.conditions, missing);

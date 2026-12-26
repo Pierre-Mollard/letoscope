@@ -17,6 +17,19 @@ pub(crate) struct Variable {
     pub simple: Defined,
     /// Whether some Makefile gives it with `=`: it is then not an option.
     pub is_assigned: bool,
+    /// When its value doesn't come from a Makefile.
+    pub origins: Vec<(When, Origin)>,
+}
+
+/// Where a value comes from, when no Makefile gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Make knows it by itself: `cc` for `CC`.
+    Usual,
+    /// The options.
+    User,
+    /// Another Makefile, which starts this one, exports it.
+    Environment,
 }
 
 /// A condition that is false at first.
@@ -70,7 +83,16 @@ impl Variable {
             defined: Defined(When::ALWAYS),
             simple: Defined(When::ALWAYS),
             is_assigned: true,
+            origins: Vec::new(),
         }
+    }
+
+    /// Says that a Makefile changes it in some configurations.
+    pub fn is_from_makefile(&mut self, conditions: &mut Conditions, when: When) {
+        for (origin, _) in &mut self.origins {
+            *origin = conditions.without(*origin, when);
+        }
+        self.origins.retain(|(origin, _)| *origin != When::NEVER);
     }
 
     /// Removes the value that it has in some configurations.
@@ -83,6 +105,7 @@ impl Variable {
             }
             self.parts.retain(|part| part.when != When::NEVER);
         }
+        self.is_from_makefile(conditions, when);
         self.defined.0 = conditions.without(self.defined.0, when);
         self.simple.0 = conditions.without(self.simple.0, when);
     }

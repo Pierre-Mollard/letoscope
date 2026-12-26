@@ -74,6 +74,23 @@ pub(crate) struct Match {
     pub folder: Rc<str>,
 }
 
+impl Rule {
+    /// Whether two rules have the same targets and the same prerequisites, as they are written.
+    fn is_like(&self, other: &Self) -> bool {
+        let texts = |words: &[Word], others: &[Word]| {
+            let words = words.iter().map(|word| &word.text);
+            words.eq(others.iter().map(|word| &word.text))
+        };
+        let needed = |rule: &Self| -> Vec<_> {
+            let words = rule.prerequisites.iter();
+            words
+                .map(|(word, is_before)| (word.text.clone(), *is_before))
+                .collect()
+        };
+        texts(&self.targets, &other.targets) && needed(self) == needed(other)
+    }
+}
+
 impl Rules {
     /// Says that the rules read until now are those that Make knows by itself.
     pub fn end_of_usual(&mut self) {
@@ -96,7 +113,14 @@ impl Rules {
         }
         let is_pattern = rule.pattern.is_none() && rule.targets[0].text.contains('%');
         if is_pattern {
-            self.patterns.push(number);
+            // The last one of two rules with the same pattern replaces the other.
+            let mut known = self.patterns.iter();
+            let same = known.position(|&other| {
+                let other = &self.all[other];
+                !other.is_usual && other.is_like(&rule)
+            });
+            self.patterns
+                .insert(same.unwrap_or(self.patterns.len()), number);
         } else {
             for target in &rule.targets {
                 let rules = self.explicit.entry(target.text.clone()).or_default();
@@ -145,16 +169,18 @@ impl Rules {
         self.variables.push(variable);
     }
 
-    /// The variables that come with a target, in the order of the file.
+    /// The variables that come with a target. Those of the patterns come first, from the least precise
+    /// one, then those of the target itself.
     pub fn variables_of(&self, target: &str) -> Vec<usize> {
-        let mut found = self.variables_of.get(target).cloned().unwrap_or_default();
-        let patterns = self.pattern_variables.iter().filter(|number| {
-            let pattern = &self.variables[**number].target.text;
-            stem(pattern, target).is_some()
+        let patterns = self.pattern_variables.iter().filter_map(|&number| {
+            let pattern = &self.variables[number].target.text;
+            Some((number, stem(pattern, target)?.len()))
         });
-        found.extend(patterns);
-        found.sort();
-        found
+        let mut patterns: Vec<_> = patterns.collect();
+        patterns.sort_by_key(|(_, stem)| std::cmp::Reverse(*stem));
+        let own = self.variables_of.get(target).into_iter().flatten();
+        let patterns = patterns.into_iter().map(|(number, _)| number);
+        patterns.chain(own.copied()).collect()
     }
 
     pub fn phony(&self, target: &str) -> When {
@@ -210,7 +236,7 @@ impl Rules {
     }
 
     /// The rules with a pattern that could make a target. The closest patterns come first.
-    pub fn implicit(&self, target: &str) -> Vec<Match> {
+    pub fn implicit(&self, conditions: &mut Conditions, target: &str) -> Vec<Match> {
         let (folder, name) = target
             .rsplit_once('/')
             .map_or(("", target), |(folder, name)| {
@@ -239,6 +265,17 @@ impl Rules {
         }
         // Those of the project come before the usual ones.
         found.sort_by_key(|found| (self.all[found.rule].is_usual, found.stem.len()));
+        // A rule replaces those that have the same pattern, even when it has no command.
+        for at in 1..found.len() {
+            let (before, rest) = found.split_at_mut(at);
+            let here = &mut rest[0];
+            for other in before {
+                if self.all[other.rule].is_like(&self.all[here.rule]) {
+                    here.when = conditions.without(here.when, other.when);
+                }
+            }
+        }
+        found.retain(|found| found.when != When::NEVER);
         found
     }
 

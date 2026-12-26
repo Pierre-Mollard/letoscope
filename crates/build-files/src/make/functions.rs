@@ -5,11 +5,14 @@ use std::rc::Rc;
 
 use super::evaluator::{Evaluator, Scope, relative};
 use super::template::{Function, Template};
-use super::variables::{Body, Variable};
+use super::variables::{Body, Origin, Variable};
 use crate::conditions::{Test, Unknown, When};
 use crate::text::{
     Text, Word, are_same, describe, has_unknown, is_filled, is_unknown, mark, only_unknown, partial,
 };
+
+/// What `$(origin)` says of an option.
+const USER: &str = "command line";
 
 impl Evaluator<'_, '_> {
     pub fn function(
@@ -65,8 +68,8 @@ impl Evaluator<'_, '_> {
                 Text::default()
             }
             Function::Value => self.raw_value(first, now),
-            Function::Origin => self.origin(first, now, ["undefined", "command line", "file"]),
-            Function::Flavor => self.origin(first, now, ["undefined", "recursive", "recursive"]),
+            Function::Origin => self.origin(first, now),
+            Function::Flavor => self.flavor(first, now),
             Function::Strip => {
                 let words = self.words(first);
                 Text::list(words)
@@ -87,39 +90,30 @@ impl Evaluator<'_, '_> {
                 None => self.unknown_call(function, &given),
             },
             Function::WordList => match (self.number(first), self.number(second)) {
-                (Some(from), Some(to)) => {
-                    let mut found = Text::default();
-                    for number in from..=to.min(from + 64) {
-                        let word = self.word_number(number, third);
-                        found.append(word);
-                        found.push(When::ALWAYS, " ");
-                    }
-                    found
-                }
+                (Some(from), Some(to)) => match self.words_between(from, to, third) {
+                    Some(words) => Text::list(words),
+                    None => self.unknown_call(function, &given),
+                },
                 _ => self.unknown_call(function, &given),
             },
             Function::Words => self.count(first),
             Function::Dir | Function::NotDir | Function::Suffix | Function::BaseName => {
                 let words = self.words(first).into_iter();
                 let words: Vec<_> = words
-                    .map(|word| Word::new(word.when, self.part_of(function, &word.text)))
+                    .map(|word| Word::new(self.is_there(&word), self.part_of(function, &word.text)))
                     .collect();
                 Text::list(words)
             }
             Function::AddPrefix => self.for_choices(first, |all, prefix| {
-                let words = all.words(second).into_iter();
-                Text::list(words.map(|word| Word::new(word.when, format!("{prefix}{}", word.text))))
+                all.for_words(second, |word| format!("{prefix}{word}"))
             }),
             Function::AddSuffix => self.for_choices(first, |all, suffix| {
-                let words = all.words(second).into_iter();
-                Text::list(words.map(|word| Word::new(word.when, format!("{}{suffix}", word.text))))
+                all.for_words(second, |word| format!("{word}{suffix}"))
             }),
             Function::Join => {
                 let (ones, others) = (self.words(first), self.words(second));
-                let are_always = ones
-                    .iter()
-                    .chain(&others)
-                    .all(|word| word.when == When::ALWAYS);
+                let mut all = ones.iter().chain(&others);
+                let are_always = all.all(|word| self.is_there(word) == When::ALWAYS);
                 if !are_always {
                     return self.unknown_call(function, &given);
                 }
@@ -154,6 +148,15 @@ impl Evaluator<'_, '_> {
             found.append(part);
         }
         found
+    }
+
+    /// Changes each word of a list. An option that nobody gives is not a word.
+    fn for_words(&mut self, text: &Text, change: impl Fn(&str) -> String) -> Text {
+        let words = self.words(text).into_iter();
+        let words: Vec<_> = words
+            .map(|word| Word::new(self.is_there(&word), change(&word.text)))
+            .collect();
+        Text::list(words)
     }
 
     /// The result of a function on something that is not known: it has the text of the call.
@@ -270,7 +273,9 @@ impl Evaluator<'_, '_> {
         let name: Rc<str> = name.trim().into();
         let list = self.expand(list, now);
         let mut found = Text::default();
-        for word in self.words(&list) {
+        for mut word in self.words(&list) {
+            // `$(foreach folder,$(FOLDERS),-I$(folder))`: nothing when nobody gives them.
+            word.when = self.is_there(&word);
             let when = self.conditions.and(word.when, now);
             if when == When::NEVER {
                 continue;
@@ -302,7 +307,7 @@ impl Evaluator<'_, '_> {
         for name in name {
             let when = self.conditions.and(name.when, now);
             if when != When::NEVER {
-                let text = self.value(&name.text, when);
+                let text = self.value_of(&name.text, when, true);
                 let text = text.when(self.conditions, name.when);
                 found.append(text);
             }
@@ -327,28 +332,66 @@ impl Evaluator<'_, '_> {
         found
     }
 
-    /// Where a variable comes from: nowhere, the user, or a Makefile.
-    fn origin(&mut self, name: &Text, now: When, names: [&str; 3]) -> Text {
+    /// Where a variable comes from: nowhere, the user, a Makefile...
+    fn origin(&mut self, name: &Text, now: When) -> Text {
         let name = name.always().unwrap_or_default();
         let name = name.trim();
-        let known = self.find(name);
-        let (defined, is_assigned) = known.map_or((When::NEVER, false), |known| {
-            (known.defined.0, known.is_assigned)
-        });
+        let known = self.find(name).cloned().unwrap_or_default();
         let mut found = Text::default();
-        found.push(defined, names[2]);
-        let missing = self.conditions.without(now, defined);
-        if is_assigned {
-            found.push(missing, names[0]);
-        } else {
-            let option = self.conditions.unknown(Unknown::Option(name.into()));
-            let given = self.conditions.is_set(option);
-            let with = self.conditions.and(missing, given);
-            let without = self.conditions.without(missing, given);
-            found.push(with, names[1]);
-            found.push(without, names[0]);
+        let mut left = known.defined.0;
+        for (when, origin) in known.origins {
+            let when = self.conditions.and(when, left);
+            left = self.conditions.without(left, when);
+            let shown = match origin {
+                Origin::Usual => "default",
+                Origin::User => USER,
+                Origin::Environment => "environment",
+            };
+            found.push(when, shown);
         }
+        found.push(left, "file");
+        let missing = self.conditions.without(now, known.defined.0);
+        self.push_missing(&mut found, name, missing, known.is_assigned, USER);
         found
+    }
+
+    /// Whether the value of a variable is replaced each time, or only once.
+    fn flavor(&mut self, name: &Text, now: When) -> Text {
+        let name = name.always().unwrap_or_default();
+        let name = name.trim();
+        let known = self.find(name).cloned().unwrap_or_default();
+        let (defined, mut simple) = (known.defined.0, known.simple.0);
+        for (when, _) in known.origins {
+            // Those of the command line and of the environment are never simple.
+            simple = self.conditions.without(simple, when);
+        }
+        let mut found = Text::default();
+        found.push(self.conditions.and(defined, simple), "simple");
+        found.push(self.conditions.without(defined, simple), "recursive");
+        let missing = self.conditions.without(now, defined);
+        self.push_missing(&mut found, name, missing, known.is_assigned, "recursive");
+        found
+    }
+
+    /// Adds what `$(origin)` and `$(flavor)` say of a variable that no Makefile gives. `given` is for
+    /// when the user gives it.
+    fn push_missing(
+        &mut self,
+        found: &mut Text,
+        name: &str,
+        missing: When,
+        is_assigned: bool,
+        given: &str,
+    ) {
+        let mut without = missing;
+        if !is_assigned {
+            let option = self.conditions.unknown(Unknown::Option(name.into()));
+            let is_given = self.conditions.is_set(option);
+            let with = self.conditions.and(missing, is_given);
+            without = self.conditions.without(missing, is_given);
+            found.push(with, given);
+        }
+        found.push(without, "undefined");
     }
 
     fn subst(&mut self, from: &Text, to: &Text, text: &Text) -> Text {
@@ -366,25 +409,64 @@ impl Evaluator<'_, '_> {
         } else {
             None
         };
+        // `$(subst ",,$(NAME))` is the usual way to remove quotes: an option rarely has some.
+        let changes_all = from.chars().any(char::is_alphanumeric);
         for piece in pieces.as_ref().unwrap_or(&text.pieces) {
-            found.push(piece.when, piece.text.replace(&*from, &to));
+            let mut known = piece.text.replace(&*from, &to);
+            if changes_all && has_unknown(&known) {
+                let mut changed = String::new();
+                for letter in known.chars() {
+                    if is_unknown(letter) {
+                        let before = format!("{from},{to},");
+                        let letter = letter.to_string();
+                        changed += &self.unknown_word(Function::Subst, &before, &letter);
+                    } else {
+                        changed.push(letter);
+                    }
+                }
+                known = changed;
+            }
+            found.push(piece.when, known);
         }
         found
     }
 
     /// `$(patsubst %.o,%.c,...)`
     fn replaced(&mut self, from: &str, to: &str, text: &Text) -> Text {
+        let has_pattern = from.contains('%');
         let mut words = self.words(text);
         for word in &mut words {
             if let Some(stem) = stem(from, &word.text) {
-                word.text = with_stem(to, stem).into();
-            } else if only_unknown(&word.text).is_some() && from.contains('%') {
+                word.when = self.is_there(word);
+                word.text = match has_pattern {
+                    true => with_stem(to, stem).into(),
+                    false => to.into(),
+                };
+            } else if only_unknown(&word.text).is_some() && has_pattern {
                 let before = format!("{from},{to},");
                 let found = self.unknown_word(Function::PatSubst, &before, &word.text);
+                word.when = self.is_there(word);
                 word.text = found.into();
             }
         }
-        Text::list(words)
+        if has_pattern || !words.iter().any(|word| has_unknown(&word.text)) {
+            return Text::list(words);
+        }
+        // `$(patsubst y,1,$(OPTION))`
+        let mut found = Vec::with_capacity(words.len());
+        for word in words {
+            let is_same = match has_unknown(&word.text) {
+                true => are_same(self.conditions, &word.text, from),
+                false => When::NEVER,
+            };
+            found.push(Word::new(self.conditions.and(word.when, is_same), to));
+            found.push(Word::new(
+                self.conditions.without(word.when, is_same),
+                word.text,
+            ));
+        }
+        found.retain(|word| word.when != When::NEVER);
+        Text::list(found)
     }
 
     /// `$(OBJECTS:.o=.c)` or `$(OBJECTS:%.o=%.c)`
@@ -509,19 +591,55 @@ impl Evaluator<'_, '_> {
     /// The word of a list that has this number, from 1.
     fn word_number(&mut self, number: usize, text: &Text) -> Text {
         let mut found = Text::default();
-        // When each number of words comes before.
+        match self.words_between(number, number, text) {
+            Some(words) => {
+                for word in words {
+                    found.push(word.when, word.text);
+                }
+                found
+            }
+            None => self.unknown_call(Function::WordNumber, std::slice::from_ref(text)),
+        }
+    }
+
+    /// The words of a list whose number is between two others. `None` when too many of the first ones
+    /// depend on the configuration.
+    fn words_between(&mut self, from: usize, to: usize, text: &Text) -> Option<Vec<Word>> {
+        /// The different numbers that a word can have.
+        const MOST: usize = 64;
+        let mut found = Vec::new();
+        // How many words are always before, and when there are 0, 1, 2... more.
+        let mut least = 0;
         let mut before = vec![When::ALWAYS];
         for word in self.words(text) {
-            let there = self.is_there(&word);
-            if let Some(&when) = before.get(number.wrapping_sub(1)) {
-                found.push(self.conditions.and(when, there), word.text);
-            }
-            before = self.counted(&before, there, number);
-            if before.iter().all(|when| *when == When::NEVER) {
+            if least >= to {
                 break;
             }
+            let there = self.is_there(&word);
+            let mut here = When::NEVER;
+            for (more, &when) in before.iter().enumerate() {
+                if (from..=to).contains(&(least + more + 1)) {
+                    here = self.conditions.or(here, when);
+                }
+            }
+            let here = self.conditions.and(here, there);
+            if here != When::NEVER {
+                found.push(Word::new(here, word.text));
+            }
+            if there == When::ALWAYS {
+                least += 1;
+                continue;
+            }
+            before = self.counted(&before, there, usize::MAX);
+            let never = before.iter().take_while(|when| **when == When::NEVER);
+            let never = never.count();
+            before.drain(..never);
+            least += never;
+            if before.len() > MOST {
+                return None;
+            }
         }
-        found
+        Some(found)
     }
 
     /// Adds a word to the number of words that are there. Only the first numbers are kept.
