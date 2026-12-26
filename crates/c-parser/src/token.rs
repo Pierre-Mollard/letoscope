@@ -353,7 +353,7 @@ impl Lexer<'_, '_> {
                 if self.eat_first(&[b"\"", b"L\"", b"u8\"", b"u\"", b"U\""]) {
                     return (TokenKind::String, self.quoted(b'"'));
                 }
-                if self.eat_first(&[b"'", b"L'", b"u'", b"U'"]) {
+                if self.eat_first(&[b"'", b"L'", b"u8'", b"u'", b"U'"]) {
                     return (TokenKind::Character, self.quoted(b'\''));
                 }
                 self.word();

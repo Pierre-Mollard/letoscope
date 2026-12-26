@@ -94,7 +94,8 @@ silently.
 
 - Types of expressions, for data flow and for calls through function pointers
 - Conditions and loops, for control flow
-- C23, except the separators in numbers, such as `1'000`, which are read
+- C23, except what is already read: the separators in numbers (`1'000`), the characters such as
+  `u8'a'`, the type of the values of an enum (`enum color : int;`), and the `[[attributes]]`
 
 ## Open questions
 

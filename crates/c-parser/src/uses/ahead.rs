@@ -74,8 +74,19 @@ impl<'a> Walker<'_, 'a> {
         let mut kept = Next::default();
         let mut depth = 0;
         let mut after_attribute = false;
+        // The last token that is kept is a `[`, just before.
+        let mut after_square = false;
         for index in self.after(place).take(FAR) {
             let bracket = self.code.bracket(index);
+            let is_square = depth == 0 && bracket == Some(Bracket::Open(Shape::Square));
+            if after_square && is_square {
+                // `[[attribute]]`
+                kept.length -= 1;
+                depth = 2;
+                after_square = false;
+                continue;
+            }
+            after_square = is_square;
             if depth > 0 || (after_attribute && self.is_open_round(index)) {
                 match bracket {
                     Some(Bracket::Open(_)) => depth += 1,

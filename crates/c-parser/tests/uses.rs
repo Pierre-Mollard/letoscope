@@ -487,6 +487,27 @@ fn gnu_labels() {
     check_body("a = ({ int c = X; g(c); c; });", &["value X", "call g"]);
 }
 
+/// The type of the values of an enum, and an attribute before the name of a type: both since C23.
+#[test]
+fn types_of_c23() {
+    check("enum e : foo_t;", &["type foo_t"]);
+    check("enum [[deprecated]] e : foo_t { A };", &["type foo_t"]);
+    check(
+        "struct s { enum e : foo_t { A } a; enum g b : X; enum g : Y; };",
+        &["type foo_t", "enum g", "value X", "enum g", "value Y"],
+    );
+    check(
+        "struct s { struct [[gnu::packed]] t { foo_t a; } b; };",
+        &["type foo_t"],
+    );
+    check("struct s { struct [[gnu::packed]] t b; };", &["struct t"]);
+    check_body("enum e : int; enum h : foo_t { A } c = A;", &["type foo_t"]);
+    check_body(
+        "struct [[deprecated]] t { int c; } d = { 1 }; d.c = u8'a';",
+        &[],
+    );
+}
+
 #[test]
 fn attributes_everywhere() {
     check_body(

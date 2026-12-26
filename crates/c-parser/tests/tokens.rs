@@ -88,6 +88,21 @@ fn separators_in_numbers() {
 }
 
 #[test]
+fn characters_in_utf_8() {
+    check(
+        "u8'a' u8'\"' u8\"b\" u8 'c' u8x",
+        &[
+            (Character, "u8'a'"),
+            (Character, "u8'\"'"),
+            (String, "u8\"b\""),
+            (Word, "u8"),
+            (Character, "'c'"),
+            (Word, "u8x"),
+        ],
+    );
+}
+
+#[test]
 fn strings_and_characters() {
     check(
         r#""a\"b" L"w" u8"x" '\'' L'c' "/* no */" u8"#,
