@@ -1,0 +1,113 @@
+//! What is read of a project on the disk, with each mode turned on and off.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::ask::Asked;
+use crate::load::{Modes, project_and_build};
+use crate::name::name;
+
+const SIGNED: &str = "/* config.h.  Generated from config.h.in by configure.  */\n#define SIZE 8\n";
+
+/// A folder that is removed at the end of the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let name = format!("c-linker-{name}-{}", std::process::id());
+        let folder = Self(std::env::temp_dir().join(name));
+        for (path, text) in files {
+            let path = folder.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        folder
+    }
+
+    fn git(&self, arguments: &[&str]) {
+        let mut git = Command::new("git");
+        let output = git.arg("-C").arg(&self.0).args(arguments).output();
+        assert!(output.unwrap().status.success(), "git {arguments:?}");
+    }
+
+    /// The files that are read.
+    fn files(&self, modes: Modes) -> Vec<String> {
+        let (project, _) = project_and_build(&self.0, modes).unwrap();
+        let files = project.files().map(|file| project.file(file));
+        files.map(|file| file.path().to_owned()).collect()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn configured(name: &str, header: &str) -> Folder {
+    let files = [
+        ("a.c", "#include \"config.h\"\nint a = SIZE;\n"),
+        ("config.h.in", "#undef SIZE\n"),
+        ("config.h", header),
+    ];
+    Folder::new(name, &files)
+}
+
+#[test]
+fn header_made_by_configure() {
+    let modes = Modes::default();
+    let folder = configured("signed", SIGNED);
+    assert_eq!(folder.files(modes), ["a.c", "config.h.in"]);
+    let real_first = Modes {
+        templates_first: false,
+        ..modes
+    };
+    assert_eq!(folder.files(real_first), ["a.c", "config.h"]);
+    // Nothing says that `./configure` made this one.
+    let folder = configured("written", "#define SIZE 8\n");
+    assert_eq!(folder.files(modes), ["a.c", "config.h"]);
+}
+
+#[test]
+fn files_that_git_tracks() {
+    let modes = Modes::default();
+    let folder = configured("tracked", SIGNED);
+    folder.git(&["init", "-q"]);
+    folder.git(&["add", "a.c", "config.h.in"]);
+    fs::write(folder.0.join("new.c"), "int b;\n").unwrap();
+    assert_eq!(folder.files(modes), ["a.c", "config.h.in"]);
+    let all = Modes {
+        only_tracked: false,
+        ..modes
+    };
+    assert_eq!(folder.files(all), ["a.c", "config.h.in", "new.c"]);
+    // It is then a file of the project.
+    folder.git(&["add", "config.h"]);
+    assert_eq!(folder.files(modes), ["a.c", "config.h"]);
+}
+
+#[test]
+fn build_files() {
+    let files = [
+        ("Makefile", "a.o: a.c\n\tcc -Iinc -c a.c\n"),
+        ("a.c", "#include \"a.h\"\nint b = SIZE;\n"),
+        ("inc/a.h", "#define SIZE 1\n"),
+        ("other/a.h", "#define SIZE 2\n"),
+    ];
+    let folder = Folder::new("build", &files);
+    let answer = |modes| {
+        let (project, built) = project_and_build(&folder.0, modes).unwrap();
+        let asked = Asked::new(&project, &folder.0, built.as_ref());
+        name(&asked, "a.c:2").unwrap()
+    };
+    let modes = Modes::default();
+    let found = answer(modes);
+    assert!(found.contains("SIZE, value: certain") && !found.contains("other/a.h"));
+    let without = Modes {
+        build_files: false,
+        ..modes
+    };
+    let found = answer(without);
+    assert!(found.contains("SIZE, value: can't tell") && found.contains("other/a.h"));
+}

@@ -7,6 +7,8 @@ mod files;
 mod includes;
 mod load;
 mod name;
+#[cfg(test)]
+mod tests;
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -71,7 +73,7 @@ fn check(folder: &Path) -> io::Result<()> {
 }
 
 fn answer(folder: &Path, question: &str, about: &str) -> io::Result<()> {
-    let (project, built) = load::project_and_build(folder)?;
+    let (project, built) = load::project_and_build(folder, load::Modes::default())?;
     let asked = Asked::new(&project, folder, built.as_ref());
     io::stdout().write_all(answer_to(&asked, question, about)?.as_bytes())
 }
@@ -125,7 +127,7 @@ fn ask(folder: &Path) -> io::Result<()> {
 /// Reads the project, and says how long it took.
 fn read(folder: &Path) -> io::Result<(Project, Option<load::Built>)> {
     let start = Instant::now();
-    let (project, built) = load::project_and_build(folder)?;
+    let (project, built) = load::project_and_build(folder, load::Modes::default())?;
     let count = project.files().count();
     let time = start.elapsed().as_secs_f32();
     eprintln!("{count} files read in {time:.1} s. Ask a question, such as: name src/main.c:12");

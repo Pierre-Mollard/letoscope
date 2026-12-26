@@ -104,7 +104,8 @@ Decided:
 - `$(shell ...)` is never run. It becomes an unknown with a name, and what depends on it gets a
   condition, such as "the system is Linux".
 - What a build left behind is ignored: a leftover `.make-settings` silently sets the options of
-  Redis. It is what git doesn't track. Without git, all the files are read.
+  Redis. It is what git doesn't track. Without git, all the files are read, except the headers that
+  `./configure` made from a template of the project.
 - The include folders (`-I`) and the macros (`-D`) of each file are given too.
 - The conditions are simplified before they are shown.
 - One crate, `build-files`, with one part for each tool and no dependency. Nothing else has to know

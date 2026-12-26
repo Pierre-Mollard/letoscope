@@ -6,15 +6,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The paths of the files of a project, from its folder, in order. What a build left there is not a
-/// part of the project: git doesn't know these files. Without git, all of them are given.
-pub fn of_project(folder: &Path) -> io::Result<Vec<String>> {
-    let mut paths = match tracked(folder) {
+/// part of the project: git doesn't know these files. Without git, all of them are given. The second value
+/// says whether the files are only those that git tracks.
+pub fn of_project(folder: &Path, only_tracked: bool) -> io::Result<(Vec<String>, bool)> {
+    let tracked = only_tracked.then(|| tracked(folder)).flatten();
+    let is_tracked = tracked.is_some();
+    let mut paths = match tracked {
         Some(paths) => paths,
         None => everything(folder)?,
     };
     paths.sort();
     paths.dedup();
-    Ok(paths)
+    Ok((paths, is_tracked))
 }
 
 /// The files that git tracks. `None` when it doesn't know this folder.

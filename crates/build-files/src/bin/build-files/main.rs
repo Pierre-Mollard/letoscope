@@ -135,7 +135,7 @@ impl Configuration for Values {
 }
 
 fn read(folder: &Path, values: &[&str]) -> io::Result<(Vec<String>, Build)> {
-    let paths = files::of_project(folder)?;
+    let (paths, _) = files::of_project(folder, true)?;
     let read = |path: &str| {
         let bytes = std::fs::read(folder.join(path)).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -277,7 +277,7 @@ fn one_file(folder: &Path, file: &str, values: &[&str]) -> io::Result<String> {
 }
 
 fn read_with_kbuild(folder: &Path) -> io::Result<Kbuild> {
-    let paths = files::of_project(folder)?;
+    let (paths, _) = files::of_project(folder, true)?;
     let read = |path: &str| {
         let bytes = std::fs::read(folder.join(path)).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())

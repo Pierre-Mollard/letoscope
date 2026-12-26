@@ -1,8 +1,8 @@
 //! Templates such as `config.h.in`, that `./configure` reads to make `config.h`.
 
 use c_parser::{
-    CFile, DeclarationKind, DirectiveKind, IncludedFiles, Macros, Source, TokenKind, is_header,
-    is_template,
+    CFile, DeclarationKind, DirectiveKind, IncludedFiles, Macros, Source, TokenKind, is_configured,
+    is_header, is_template,
 };
 
 fn template(code: &str) -> Source<'_> {
@@ -24,6 +24,28 @@ fn paths() {
     assert!(!is_template("a/config.h") && is_header("a/config.h"));
     assert!(!is_template("Makefile.in") && !is_header("Makefile.in"));
     assert!(!is_header("a.c"));
+}
+
+#[test]
+fn headers_that_configure_made() {
+    let is_made = |header: &str| is_configured("src/config.h.in", header.as_bytes());
+    for comment in [
+        "/* src/config.h.  Generated from config.h.in by configure.  */",
+        "/* A license.\n * config.h.  Generated from a.h.in, config.h.in by configure. */\nint a;",
+        "// Generated from src/config.h.in by configure.",
+        "/* config.h.  Generated automatically by configure.  */",
+    ] {
+        assert!(is_made(comment), "{comment}");
+    }
+    for comment in [
+        "/* config.h.in.  Generated from configure.ac by autoheader.  */",
+        "/* other.h.  Generated from other.h.in by configure.  */",
+        "/* Generated from config.h.in by hand */",
+        "char *a = \"Generated from config.h.in by configure.\";",
+        "#define SIZE 8",
+    ] {
+        assert!(!is_made(comment), "{comment}");
+    }
 }
 
 #[test]

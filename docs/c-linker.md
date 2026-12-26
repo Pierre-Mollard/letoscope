@@ -63,8 +63,10 @@ In this order, stopping at the first step that finds something:
 - An `#include` whose file is missing is reported. A name that could come from it is linked to the
   headers of the project that define it, as "can't tell".
 - When `X.h` is missing and the project has its template `X.h.in` at the same place, the template is
-  read instead. `./configure` makes the real file from it, before the build. The real one always
-  comes first when it is there.
+  read instead. `./configure` makes the real file from it, before the build.
+  - A real one that a build left behind only shows one compilation path, so the template is read. Git
+    doesn't track this file. Without git, `./configure` says it in the file: "Generated from X.h.in by
+    configure". Any other real one is a file of the project, and comes first.
   - `#undef HAVE_EPOLL` in a template doesn't remove the macro: it means that `./configure` decides
     whether it exists, and its value. The macro is an option of the project, as `CONFIG_SMP` in Linux:
     a link to it "depends on the build", and is never certain. Every `#undef` of a template is read

@@ -2,9 +2,12 @@
 
 #[path = "../../build-files/src/bin/build-files/files.rs"]
 pub mod files;
+#[path = "modes.rs"]
+mod modes;
 #[path = "together.rs"]
 mod together;
 
+pub use modes::Modes;
 pub use together::Built;
 use together::Reading;
 
@@ -17,7 +20,9 @@ use std::thread;
 
 use build_files::{Build, Compiled, Condition, FolderKind, KbuildMacro, KbuildSearches, Unknown};
 use c_linker::{FileContent, GivenMacro, Project};
-use c_parser::{IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template};
+use c_parser::{
+    IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_configured, is_template,
+};
 
 /// Files in other languages that can include a C header.
 const OTHERS: [&str; 10] = [
@@ -27,15 +32,20 @@ const OTHERS: [&str; 10] = [
 /// Reads every `.c` and `.h` file of a folder, and the other files that they include. Those that
 /// can't be read are reported and left out.
 pub fn project(folder: &Path) -> io::Result<Project> {
-    let (project, _) = project_and_build(folder)?;
+    let (project, _) = project_and_build(folder, Modes::default())?;
     Ok(project)
 }
 
 /// The same, with what Kbuild says of the files, for Linux and U-Boot.
-pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> {
-    let mut paths = files::of_project(folder)?;
-    let build = read_build(folder, &paths);
-    let built = Built::start(folder.to_owned(), &paths, &build);
+pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Option<Built>)> {
+    let (mut paths, is_tracked) = files::of_project(folder, modes.only_tracked)?;
+    if modes.templates_first && !is_tracked {
+        remove_configured(folder, &mut paths);
+    }
+    // Without them, nothing is known of the build.
+    let made: &[String] = if modes.build_files { &paths } else { &[] };
+    let build = read_build(folder, made);
+    let built = Built::start(folder.to_owned(), made, &build);
     let mut searched = search_paths(&build, &paths);
     // What Kbuild compiles is only known later.
     let has_kbuild = built.as_ref().is_some_and(Reading::has_searches);
@@ -128,6 +138,21 @@ pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> 
     project.add_others(others);
     project.add_unused_templates(included.unused_templates(&headers));
     Ok((project, built))
+}
+
+/// Removes the headers that `./configure` made from a template of the project.
+fn remove_configured(folder: &Path, paths: &mut Vec<String>) {
+    let templates = paths.iter().filter(|path| is_template(path));
+    let made = templates.filter_map(|template| {
+        let header = template.strip_suffix(".in")?;
+        paths
+            .binary_search_by(|path| path.as_str().cmp(header))
+            .ok()?;
+        let text = fs::read(folder.join(header)).ok()?;
+        is_configured(template, &text).then(|| header.to_owned())
+    });
+    let made: HashSet<_> = made.collect();
+    paths.retain(|path| !made.contains(path));
 }
 
 /// Reads the Makefiles of a project, without running them.
