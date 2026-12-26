@@ -85,9 +85,7 @@ impl Evaluator<'_, '_> {
         for number in 0..self.targets.len() {
             self.place = self.targets[number].place.clone();
             self.folder = self.targets[number].folder.clone();
-            if self.targets[number].real.is_empty() {
-                self.add_made(number, found, ways);
-            }
+            self.add_made(number, found, ways);
         }
         found.not_read.append(&mut self.not_read);
     }
@@ -388,6 +386,15 @@ impl Evaluator<'_, '_> {
                 return vec![(now, Linked::Target(number))];
             }
             let mut found = Vec::new();
+            // `uv` can be a library in some configurations, and another name for `uv_a` in the others.
+            let mut own = When::NEVER;
+            for (when, _) in &self.targets[number].kinds {
+                own = self.conditions.or(own, *when);
+            }
+            let own = self.conditions.and(own, now);
+            if own != When::NEVER {
+                found.push((own, Linked::Target(number)));
+            }
             for (when, name) in real {
                 let when = self.conditions.and(when, now);
                 if when == When::NEVER {

@@ -417,11 +417,12 @@ impl Evaluator<'_, '_> {
         }
     }
 
-    /// The same, or the real one for an alias.
+    /// The same, or the real one for a name that is only an alias.
     pub fn target_of(&self, name: &str) -> Option<usize> {
         let mut number = self.find_target(name)?;
         for _ in 0..MAX_DEPTH {
-            let Some((_, real)) = self.targets[number].real.first() else {
+            let target = &self.targets[number];
+            let Some((_, real)) = target.real.first().filter(|_| target.kinds.is_empty()) else {
                 break;
             };
             number = self.find_target(real)?;

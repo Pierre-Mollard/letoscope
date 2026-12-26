@@ -202,6 +202,20 @@ fn object_libraries_and_other_names() {
 }
 
 #[test]
+fn a_library_or_another_name() {
+    let lines = "option(SHARED \"\")\nif(SHARED)\nadd_library(uv SHARED a.c)\nendif()\n\
+        add_library(uv_a STATIC a.c)\nadd_executable(prog b.c)\ntarget_link_libraries(prog uv)\n\
+        if(NOT SHARED)\nadd_library(uv ALIAS uv_a)\nendif()";
+    let expected = [
+        "build/libuv.so (shared) when SHARED is on: a.c",
+        "build/libuv_a.a (static): a.c",
+        "build/prog (program): b.c, [build/libuv.so] when SHARED is on, \
+            [build/libuv_a.a] when not (SHARED is on)",
+    ];
+    assert_eq!(made(lines), expected);
+}
+
+#[test]
 fn several_folders() {
     let files = [
         (

@@ -37,7 +37,7 @@ pub(super) struct Target {
     pub place: Place,
     /// The folder of its `CMakeLists.txt`.
     pub folder: Rc<str>,
-    /// With `ALIAS`, the names of the real ones.
+    /// With `ALIAS`, the names of the real ones. In other configurations, it can also be a real one itself.
     pub real: Vec<(When, Rc<str>)>,
 }
 
