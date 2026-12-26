@@ -70,6 +70,24 @@ fn numbers() {
 }
 
 #[test]
+fn separators_in_numbers() {
+    check(
+        "1'000 0xFF'ff 0b1010'1010 1'0.0'1e1'0f 7'000UL",
+        &[
+            (Number, "1'000"),
+            (Number, "0xFF'ff"),
+            (Number, "0b1010'1010"),
+            (Number, "1'0.0'1e1'0f"),
+            (Number, "7'000UL"),
+        ],
+    );
+    // In older versions of C, the `'` starts a character.
+    check("1'a'", &[(Number, "1"), (Character, "'a'")]);
+    check("1u'0'", &[(Number, "1u"), (Character, "'0'")]);
+    check("a'0'", &[(Word, "a"), (Character, "'0'")]);
+}
+
+#[test]
 fn strings_and_characters() {
     check(
         r#""a\"b" L"w" u8"x" '\'' L'c' "/* no */" u8"#,

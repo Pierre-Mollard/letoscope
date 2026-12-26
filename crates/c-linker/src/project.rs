@@ -727,7 +727,7 @@ impl Project {
                 return text.clone();
             }
             // The number is on the macro: `A@5 == 1` and `A@6 == 2` say nothing about each other.
-            let is_end = |one: char| !one.is_alphanumeric() && one != '_';
+            let is_end = |one: char| !one.is_alphanumeric() && !matches!(one, '_' | '\'');
             let mut marked = String::new();
             for part in text.split_inclusive(is_end) {
                 let word = part.trim_end_matches(is_end);

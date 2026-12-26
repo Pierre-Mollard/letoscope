@@ -575,6 +575,9 @@ impl Lexer<'_, '_> {
             self.at += 1;
         }
         while let Some(byte) = self.peek() {
+            if byte == b'\'' && self.separator(start) {
+                continue;
+            }
             if byte != b'.' && !is_word_byte(byte) {
                 break;
             }
@@ -584,5 +587,22 @@ impl Lexer<'_, '_> {
             }
         }
         true
+    }
+
+    /// Moves after the `'` of `1'000`. It has to be between two digits: in older versions of C, `1'a'`
+    /// is a number, then a character.
+    fn separator(&mut self, number: usize) -> bool {
+        let bytes = self.source.bytes();
+        let is_hexadecimal = matches!(bytes[number..], [b'0', b'x' | b'X', ..]);
+        let is_digit = |byte: u8| match is_hexadecimal {
+            true => byte.is_ascii_hexdigit(),
+            false => byte.is_ascii_digit(),
+        };
+        let next = self.source.next_byte(self.at + 1);
+        let is_one = is_digit(bytes[self.at - 1]) && next.is_some_and(|(next, _)| is_digit(next));
+        if is_one {
+            self.bump();
+        }
+        is_one
     }
 }

@@ -94,7 +94,7 @@ silently.
 
 - Types of expressions, for data flow and for calls through function pointers
 - Conditions and loops, for control flow
-- C23
+- C23, except the separators in numbers, such as `1'000`, which are read
 
 ## Open questions
 

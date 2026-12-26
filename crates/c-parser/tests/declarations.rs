@@ -467,6 +467,14 @@ fn names_that_look_like_macros() {
 }
 
 #[test]
+fn separators_in_an_enum() {
+    check(
+        "enum e { A = 1'000, B };\nint z;",
+        &["enum e", "enumvalue A", "enumvalue B", "variable z"],
+    );
+}
+
+#[test]
 fn macros_in_an_enum() {
     check(
         "enum e { A, LIST(b) C, D };",
