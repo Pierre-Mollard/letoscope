@@ -59,7 +59,8 @@ For Linux, U-Boot, and the other projects made with Kbuild:
 
 For Makefiles and CMake, with values at the end, only one configuration is read: `BUILD_TLS=yes` for an option, or
 `"uname -s=Linux"` for what a command prints (a part of the command is enough). For CMake, what the computer says is
-also an option: `UNIX=1`, `CMAKE_SYSTEM_NAME=Linux`, `HAVE_POLL=1`.
+also an option: `UNIX=1`, `CMAKE_SYSTEM_NAME=Linux`, `HAVE_POLL=1`. For ESP-IDF, the chip is `IDF_TARGET=esp32c3`:
+without it, it is `esp32`.
 
 What git doesn't track is ignored: it can be what a build left behind. Without git, all the files
 are read, except the headers and the Makefiles that `./configure` made from a template of the project: it says
@@ -121,6 +122,11 @@ condition. The outermost `CMakeLists.txt` with a `project()` is read first, then
 
 A project is read as if `cmake -B build` made it: a library is `build/lib/liba.a`. The names are those of Linux.
 
+The components of ESP-IDF have their own functions, such as `idf_component_register`. The real ones start Python and a
+second CMake, so they are not followed: what they do is in `esp_idf.cmake`, a short file read like the others. No other
+file adds a component, so `esp_idf.rs` finds them, and which one a name asks for: the one of the same project, or else
+the one of ESP-IDF. A component is the library `build/esp-idf/log/liblog.a`, from the folder of its project.
+
 ### Kbuild
 
 `Kbuild::read` gives the files, the products, and what is not read. In each folder of Linux, a Makefile
@@ -168,7 +174,17 @@ For CMake:
 - What needs another project is not known: the folders and the macros of `ZLIB::ZLIB`, a project that the build
   downloads, or the functions of the modules that come with CMake (`add_jar`). They are reported, or given as a
   library outside of the project.
-- The components of ESP-IDF, `idf_component_register`, are not read yet.
+- `if(DEFINED A)` can be wrong when `A` is a copy of an option that is given empty.
+- One library that is made in several folders, depending on an option, has the path and the options of the first one.
+
+For ESP-IDF:
+
+- The program of an application (`app.elf`), the programs of the ULP processor, and `project_include.cmake` are not
+  read. Neither are the tools of its second version of the build, `cmakev2`.
+- The options `CONFIG_...` are independent: nothing says that `CONFIG_IDF_TARGET_ESP32` goes with `IDF_TARGET = esp32`,
+  or what Kconfig says of the others.
+- An application can change a component of ESP-IDF for itself only: it is reported, and the component stays as it is.
+- `EXTRA_COMPONENT_DIRS` is not read. A component of another folder is only found when no other one has its name.
 - What `check_symbol_exists`, `find_package` or `execute_process` say is an option with the name of the variable.
 - The options of the computer are independent: nothing says that `WIN32` and `UNIX` are never both on.
 - A value with more than 64 different texts is not known, and reported.

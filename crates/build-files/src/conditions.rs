@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::hash::{HashMap, HashSet, NameHasher};
 
@@ -221,7 +222,8 @@ impl fmt::Display for Test {
     }
 }
 
-/// When something is there. This is the readable form of a condition.
+/// When something is there. This is the readable form of a condition. Thousands of files can have the same one, so a
+/// copy shares its parts.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Condition {
     Always,
@@ -232,9 +234,9 @@ pub enum Condition {
     IsSet(Unknown),
     /// For [`Unknown::Test`].
     True(Unknown),
-    Not(Box<Condition>),
-    All(Vec<Condition>),
-    Any(Vec<Condition>),
+    Not(Arc<Condition>),
+    All(Arc<[Condition]>),
+    Any(Arc<[Condition]>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -461,6 +463,13 @@ pub(crate) struct Conditions<'c> {
     cases: Vec<(ValueId, When)>,
     /// How many conditions became a single unknown.
     too_long: usize,
+}
+
+/// The one that is there the most, and the last one of those.
+fn most_common(all: &[When]) -> When {
+    let count = |one: &When| all.iter().filter(|other| *other == one).count();
+    let best = all.iter().max_by_key(|one| count(one));
+    best.copied().unwrap_or(When::NEVER)
 }
 
 impl<'c> Conditions<'c> {
@@ -1067,7 +1076,11 @@ impl<'c> Conditions<'c> {
             if let Some(&same) = same {
                 same
             } else {
-                let other = simple[simple.len() - 1];
+                // Without other values, the shortest is to only name those that are not like most of them.
+                let other = match parts.last() {
+                    Some((None, ..)) => simple[simple.len() - 1],
+                    _ => most_common(&simple),
+                };
                 let mut cases = Vec::with_capacity(parts.len());
                 for (&(value, known, when), simple) in parts.iter().zip(simple) {
                     if let Some(value) = value
@@ -1246,7 +1259,7 @@ impl Condition {
             Self::Not(inner) => !inner.holds(configuration)?,
             Self::All(parts) => {
                 let mut all = Ok(true);
-                for part in parts {
+                for part in parts.iter() {
                     match part.holds(configuration) {
                         Ok(true) => {}
                         Ok(false) => return Ok(false),
@@ -1257,7 +1270,7 @@ impl Condition {
             }
             Self::Any(parts) => {
                 let mut any = Ok(false);
-                for part in parts {
+                for part in parts.iter() {
                     match part.holds(configuration) {
                         Ok(true) => return Ok(true),
                         Ok(false) => {}
@@ -1273,10 +1286,10 @@ impl Condition {
         match self {
             Self::Always => Self::Never,
             Self::Never => Self::Always,
-            Self::Not(inner) => *inner,
-            Self::All(parts) => Self::Any(parts.into_iter().map(Self::negated).collect()),
-            Self::Any(parts) => Self::All(parts.into_iter().map(Self::negated).collect()),
-            other => Self::Not(Box::new(other)),
+            Self::Not(inner) => Arc::unwrap_or_clone(inner),
+            Self::All(parts) => Self::Any(parts.iter().cloned().map(Self::negated).collect()),
+            Self::Any(parts) => Self::All(parts.iter().cloned().map(Self::negated).collect()),
+            other => Self::Not(Arc::new(other)),
         }
     }
 
@@ -1286,14 +1299,14 @@ impl Condition {
             match part {
                 Self::Always => {}
                 Self::Never => return Self::Never,
-                Self::All(inner) => all.extend(inner),
+                Self::All(inner) => all.extend(inner.iter().cloned()),
                 other => all.push(other),
             }
         }
         match all.len() {
             0 => Self::Always,
             1 => all.remove(0),
-            _ => Self::All(all),
+            _ => Self::All(all.into()),
         }
     }
 
@@ -1303,14 +1316,14 @@ impl Condition {
             match part {
                 Self::Never => {}
                 Self::Always => return Self::Always,
-                Self::Any(inner) => any.extend(inner),
+                Self::Any(inner) => any.extend(inner.iter().cloned()),
                 other => any.push(other),
             }
         }
         match any.len() {
             0 => Self::Never,
             1 => any.remove(0),
-            _ => Self::Any(any),
+            _ => Self::Any(any.into()),
         }
     }
 }

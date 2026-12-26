@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use super::esp_idf::{self, Asked};
 use super::evaluator::Evaluator;
 use super::expressions::{Around, OBJECTS};
 use super::targets::{Kind, file_owner, folder_owner};
@@ -24,6 +25,14 @@ const OF_FILE: [&str; 5] = [
     "HEADER_FILE_ONLY",
 ];
 
+/// The properties of a target, with what it gives to those that use it.
+pub(super) const SOURCES: (&str, &str) = ("SOURCES", "INTERFACE_SOURCES");
+pub(super) const INCLUDE_DIRECTORIES: (&str, &str) =
+    ("INCLUDE_DIRECTORIES", "INTERFACE_INCLUDE_DIRECTORIES");
+pub(super) const COMPILE_DEFINITIONS: (&str, &str) =
+    ("COMPILE_DEFINITIONS", "INTERFACE_COMPILE_DEFINITIONS");
+pub(super) const COMPILE_OPTIONS: (&str, &str) = ("COMPILE_OPTIONS", "INTERFACE_COMPILE_OPTIONS");
+
 /// What a target is linked with.
 #[derive(Clone, Debug)]
 pub(super) struct Link {
@@ -33,6 +42,8 @@ pub(super) struct Link {
     is_only_linked: bool,
     /// The target asks for it, and not only another library.
     is_direct: bool,
+    /// It is not one of those that ESP-IDF gives to all its components.
+    is_listed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +51,18 @@ pub(super) enum Linked {
     Target(usize),
     /// `m`, or the path of a library.
     Other(Rc<str>),
+}
+
+/// The links of a target, while they are searched.
+#[derive(Default)]
+struct Search {
+    found: Vec<Link>,
+    /// When each target is already there, and whether it is only linked.
+    known: HashMap<(usize, bool), When>,
+    /// What a static library needs is only linked by a program.
+    is_linked: bool,
+    /// The project that is built: the names of the components of ESP-IDF depend on it.
+    project: Rc<str>,
 }
 
 /// The files of a target.
@@ -61,6 +84,7 @@ impl Evaluator<'_, '_> {
         }
         for number in 0..self.targets.len() {
             self.place = self.targets[number].place.clone();
+            self.folder = self.targets[number].folder.clone();
             if self.targets[number].real.is_empty() {
                 self.add_made(number, found, ways);
             }
@@ -93,7 +117,8 @@ impl Evaluator<'_, '_> {
                 continue;
             }
             if !options.contains_key(language) {
-                let known = self.options_of(number, &links, language);
+                let mut known = self.options_of(number, &links, language);
+                known.merge(self.conditions);
                 options.insert(language, known);
             }
             let mut one = options[language].clone();
@@ -108,7 +133,7 @@ impl Evaluator<'_, '_> {
                 one.when = self.conditions.and(one.when, used);
             }
             one.merge(self.conditions);
-            one.simplify(self.conditions, When::ALWAYS);
+            one.simplify(self.conditions, self.valid);
             if one.when == When::NEVER {
                 continue;
             }
@@ -118,7 +143,15 @@ impl Evaluator<'_, '_> {
             one.files = vec![Word::new(When::ALWAYS, file.text.clone())];
             ways.add(self.conditions, one);
         }
-        let libraries = self.libraries(&links);
+        let direct = links.iter().filter(|link| link.is_direct).cloned();
+        let direct: Vec<_> = direct.collect();
+        // A static library isn't linked: it only says what it needs.
+        let direct = self.libraries(&direct);
+        let is_static = |(_, kind): &(When, Kind)| *kind == Kind::Static;
+        let libraries = match target.kinds.iter().all(is_static) {
+            true => Vec::new(),
+            false => self.libraries(&links),
+        };
         for (when, kind) in target.kinds {
             let kind = match kind {
                 Kind::Program => ProductKind::Program,
@@ -126,11 +159,13 @@ impl Evaluator<'_, '_> {
                 Kind::Shared | Kind::Module => ProductKind::SharedLibrary,
                 Kind::Object | Kind::Interface | Kind::Imported => continue,
             };
-            for path in self.paths_of(number, kind) {
+            for path in self.paths_of(number, kind).iter() {
                 let when = self.conditions.and(when, path.when);
                 if when == When::NEVER {
                     continue;
                 }
+                let shown = self.conditions.simplify(when, self.valid);
+                let when = self.conditions.and(when, self.valid);
                 let mut files: Vec<Word> = Vec::new();
                 for file in sources.own.iter().chain(&sources.others) {
                     self.add_word(&mut files, file, when);
@@ -141,16 +176,17 @@ impl Evaluator<'_, '_> {
                     self.add_word(&mut missing, file, when);
                 }
                 let mut linked: Vec<(Word, bool)> = Vec::new();
-                for (library, is_inside) in &libraries {
+                let is_static = kind == ProductKind::StaticLibrary;
+                for (library, is_inside) in if is_static { &direct } else { &libraries } {
                     let mut one = Vec::new();
                     self.add_word(&mut one, library, when);
                     linked.extend(one.into_iter().map(|word| (word, *is_inside)));
                 }
                 found.products.push(Product {
-                    path: path.text,
+                    path: path.text.clone(),
                     kind,
                     place: target.place.clone(),
-                    when,
+                    when: shown,
                     files,
                     libraries: linked,
                     missing,
@@ -195,10 +231,17 @@ impl Evaluator<'_, '_> {
         if let Some(known) = self.links.get(&number) {
             return known.clone();
         }
-        let mut found = Vec::new();
-        let mut known: HashMap<(usize, bool), When> = HashMap::default();
-        self.add_links(number, When::ALWAYS, true, false, &mut known, &mut found);
-        let found: Rc<[Link]> = found.into();
+        let is_program = |kind: &Kind| matches!(kind, Kind::Program | Kind::Shared | Kind::Module);
+        let mut kinds = self.targets[number].kinds.iter();
+        let mut search = Search {
+            is_linked: kinds.any(|(_, kind)| is_program(kind)),
+            project: self.components.project_of(&self.targets[number].folder),
+            ..Search::default()
+        };
+        // Two components of ESP-IDF often need each other.
+        search.known.insert((number, false), When::ALWAYS);
+        self.add_links(number, When::ALWAYS, true, false, &mut search);
+        let found: Rc<[Link]> = search.found.into();
         self.links.insert(number, found.clone());
         found
     }
@@ -209,59 +252,111 @@ impl Evaluator<'_, '_> {
         now: When,
         is_first: bool,
         is_only_linked: bool,
-        known: &mut HashMap<(usize, bool), When>,
-        found: &mut Vec<Link>,
+        search: &mut Search,
     ) {
-        let owner = self.targets[from].owner.clone();
-        let around = Around {
-            target: Some(from),
-            ..Around::default()
-        };
         let mut names = vec![("INTERFACE_LINK_LIBRARIES", is_only_linked, now)];
         if is_first {
             names = vec![("LINK_LIBRARIES", false, now)];
-        } else {
+        } else if search.is_linked {
             let when = self.when_static(from);
             let when = self.conditions.and(when, now);
             names.push(("LINK_LIBRARIES", true, when));
         }
         for (name, is_only_linked, now) in names {
-            let Some(value) = self.property(&owner, name) else {
-                continue;
-            };
-            for word in self.values_of(&value, around) {
-                let when = self.conditions.and(word.when, now);
-                if when == When::NEVER {
-                    continue;
-                }
-                for (when, to) in self.linked(&word.text, when) {
+            for asked in self.asked(from, name, &search.project).iter() {
+                let when = self.conditions.and(asked.when, now);
+                if when != When::NEVER {
                     let link = Link {
                         when,
-                        to: to.clone(),
+                        to: asked.to.clone(),
                         is_only_linked,
                         is_direct: is_first,
+                        is_listed: asked.is_listed,
                     };
-                    let Linked::Target(target) = to else {
-                        found.push(link);
+                    let Linked::Target(target) = asked.to else {
+                        search.found.push(link);
                         continue;
                     };
+                    if target == from {
+                        continue;
+                    }
                     // What is used is also linked.
-                    let used = known.get(&(target, false)).copied();
+                    let used = search.known.get(&(target, false)).copied();
                     let mut before = used.unwrap_or(When::NEVER);
-                    if is_only_linked && let Some(&linked) = known.get(&(target, true)) {
+                    if is_only_linked && let Some(&linked) = search.known.get(&(target, true)) {
                         before = self.conditions.or(before, linked);
                     }
                     let when = self.conditions.without(when, before);
-                    if when == When::NEVER || target == from {
+                    if is_first {
+                        // Maybe another one already brought it, but the target also asks for it.
+                        search.found.push(link);
+                    } else if when != When::NEVER {
+                        search.found.push(Link { when, ..link });
+                    }
+                    if when == When::NEVER {
                         continue;
                     }
-                    let all = known.entry((target, is_only_linked)).or_insert(When::NEVER);
+                    let all = search
+                        .known
+                        .entry((target, is_only_linked))
+                        .or_insert(When::NEVER);
                     *all = self.conditions.or(*all, when);
-                    found.push(Link { when, ..link });
-                    self.add_links(target, when, false, is_only_linked, known, found);
+                    self.add_links(target, when, false, is_only_linked, search);
                 }
             }
         }
+    }
+
+    /// What a property of a target asks for: the targets and the libraries, by their names.
+    fn asked(&mut self, from: usize, name: &'static str, project: &Rc<str>) -> Rc<[Link]> {
+        let key = (from, name, project.clone());
+        if let Some(known) = self.asked.get(&key) {
+            return known.clone();
+        }
+        let around_folder = std::mem::replace(&mut self.folder, project.clone());
+        let around = Around {
+            target: Some(from),
+            ..Around::default()
+        };
+        let mut found = Vec::new();
+        for word in self.values_of_target(from, name, around).iter() {
+            let is_listed = !esp_idf::is_common(&word.text);
+            let links = self.linked(&word.text, word.when).into_iter();
+            found.extend(links.map(|(when, to)| Link {
+                when,
+                to,
+                is_only_linked: false,
+                is_direct: false,
+                is_listed,
+            }));
+        }
+        self.folder = around_folder;
+        let found: Rc<[Link]> = found.into();
+        self.asked.insert(key, found.clone());
+        found
+    }
+
+    /// The values of a property of a target. Most of them are the same for all those that read it.
+    fn values_of_target(
+        &mut self,
+        number: usize,
+        name: &'static str,
+        around: Around,
+    ) -> Rc<[Word]> {
+        if let Some(known) = self.values.get(&(number, name)) {
+            return known.clone();
+        }
+        let owner = self.targets[number].owner.clone();
+        let Some(value) = self.property(&owner, name) else {
+            let nothing: Rc<[Word]> = Rc::new([]);
+            self.values.insert((number, name), nothing.clone());
+            return nothing;
+        };
+        let found: Rc<[Word]> = self.values_of(&value, around).into();
+        if !value.pieces.iter().any(|piece| piece.text.contains("$<")) {
+            self.values.insert((number, name), found.clone());
+        }
+        found
     }
 
     /// When what a target asks for is linked by the program that uses it: it isn't linked itself.
@@ -278,6 +373,15 @@ impl Evaluator<'_, '_> {
     /// The targets or the library that a name is.
     fn linked(&mut self, name: &str, now: When) -> Vec<(When, Linked)> {
         let name = name.trim_start_matches("::@");
+        if let Some(asked) = self.components.asked(name, &self.folder) {
+            let target = |number| (now, Linked::Target(number));
+            return match asked {
+                Asked::One(Ok(number)) => vec![target(number)],
+                Asked::One(Err(name)) => vec![(now, Linked::Other(name))],
+                Asked::Maybe(number) => number.map(target).into_iter().collect(),
+                Asked::All(all) => all.into_iter().map(target).collect(),
+            };
+        }
         if let Some(&number) = self.target_names.get(name) {
             let real = self.targets[number].real.clone();
             if real.is_empty() {
@@ -314,7 +418,7 @@ impl Evaluator<'_, '_> {
                 None => found.push((word, is_inside)),
             }
         };
-        for link in links {
+        for link in links.iter().filter(|link| link.is_listed) {
             let number = match &link.to {
                 Linked::Target(number) => *number,
                 Linked::Other(name) => {
@@ -341,10 +445,10 @@ impl Evaluator<'_, '_> {
                     }
                     Kind::Program | Kind::Object | Kind::Interface => continue,
                 };
-                for path in self.paths_of(number, kind) {
+                for path in self.paths_of(number, kind).iter() {
                     let when = self.conditions.and(when, path.when);
                     if when != When::NEVER {
-                        add(self, Word::new(when, path.text), true);
+                        add(self, Word::new(when, path.text.clone()), true);
                     }
                 }
             }
@@ -360,7 +464,7 @@ impl Evaluator<'_, '_> {
             target: Some(number),
             ..Around::default()
         };
-        let mut words = self.all_values(number, "SOURCES", true, around);
+        let mut words = self.all_values(number, SOURCES, true, around);
         // An object library that is linked gives its files.
         for link in links.iter().filter(|link| link.is_direct) {
             if let Linked::Target(target) = link.to {
@@ -420,36 +524,31 @@ impl Evaluator<'_, '_> {
     pub fn all_values(
         &mut self,
         number: usize,
-        name: &str,
+        (own, given): (&'static str, &'static str),
         is_own: bool,
         around: Around,
     ) -> Vec<Word> {
-        let owner = self.targets[number].owner.clone();
-        let start = if is_own { "" } else { "INTERFACE_" };
-        let mut found = Vec::new();
-        if let Some(value) = self.property(&owner, &format!("{start}{name}")) {
-            found = self.values_of(&value, around);
-        }
-        let mut links = Vec::new();
-        if is_own {
-            links.extend(self.links(number).iter().cloned());
-        } else {
-            let mut known = HashMap::default();
-            self.add_links(number, When::ALWAYS, false, false, &mut known, &mut links);
-        }
-        let interface = format!("INTERFACE_{name}");
+        let name = if is_own { own } else { given };
+        let mut found = self.values_of_target(number, name, around).to_vec();
+        let links = match is_own {
+            true => self.links(number),
+            false => {
+                let mut search = Search {
+                    project: self.components.project_of(&self.folder),
+                    ..Search::default()
+                };
+                self.add_links(number, When::ALWAYS, false, false, &mut search);
+                search.found.into()
+            }
+        };
         for link in links.iter().filter(|link| !link.is_only_linked) {
             let Linked::Target(target) = link.to else {
                 continue;
             };
-            let owner = self.targets[target].owner.clone();
-            let Some(value) = self.property(&owner, &interface) else {
-                continue;
-            };
-            for mut word in self.values_of(&value, around) {
-                word.when = self.conditions.and(word.when, link.when);
-                if word.when != When::NEVER {
-                    found.push(word);
+            for word in self.values_of_target(target, given, around).iter() {
+                let when = self.conditions.and(word.when, link.when);
+                if when != When::NEVER {
+                    found.push(Word::new(when, word.text.clone()));
                 }
             }
         }
@@ -491,7 +590,7 @@ impl Evaluator<'_, '_> {
             Some(value) => self.values_of(&value, around),
             None => Vec::new(),
         };
-        macros.extend(self.all_values(number, "COMPILE_DEFINITIONS", true, around));
+        macros.extend(self.all_values(number, COMPILE_DEFINITIONS, true, around));
         self.add_macros(&mut found, macros);
 
         // The folders.
@@ -510,21 +609,18 @@ impl Evaluator<'_, '_> {
             let Linked::Target(linked) = link.to else {
                 continue;
             };
-            let owner = self.targets[linked].owner.clone();
             let kinds = &self.targets[linked].kinds;
             let is_imported = kinds.iter().any(|(_, kind)| *kind == Kind::Imported);
             let name = match is_imported {
-                true => "INTERFACE_INCLUDE_DIRECTORIES",
+                true => INCLUDE_DIRECTORIES.1,
                 false => "INTERFACE_SYSTEM_DIRECTORIES",
             };
-            if let Some(value) = self.property(&owner, name) {
-                for mut word in self.values_of(&value, around) {
-                    word.when = self.conditions.and(word.when, link.when);
-                    system.push(word);
-                }
+            for word in self.values_of_target(linked, name, around).iter() {
+                let when = self.conditions.and(word.when, link.when);
+                system.push(Word::new(when, word.text.clone()));
             }
         }
-        for word in self.all_values(number, "INCLUDE_DIRECTORIES", true, around) {
+        for word in self.all_values(number, INCLUDE_DIRECTORIES, true, around) {
             let mut is_system = When::NEVER;
             for other in system.iter().filter(|other| other.text == word.text) {
                 is_system = self.conditions.or(is_system, other.when);
@@ -566,7 +662,7 @@ impl Evaluator<'_, '_> {
             let value = Text::list(self.values_of(&value, around));
             self.add_flags(&mut found, &value, around, When::ALWAYS);
         }
-        let options = self.all_values(number, "COMPILE_OPTIONS", true, around);
+        let options = self.all_values(number, COMPILE_OPTIONS, true, around);
         self.add_flags(&mut found, &Text::list(options), around, When::ALWAYS);
         found
     }
@@ -719,7 +815,16 @@ impl Evaluator<'_, '_> {
     // The names of what is made.
 
     /// The paths of a program or a library, as Linux names them.
-    fn paths_of(&mut self, number: usize, kind: ProductKind) -> Vec<Word> {
+    fn paths_of(&mut self, number: usize, kind: ProductKind) -> Rc<[Word]> {
+        if let Some(known) = self.paths.get(&(number, kind)) {
+            return known.clone();
+        }
+        let found: Rc<[Word]> = self.find_paths(number, kind).into();
+        self.paths.insert((number, kind), found.clone());
+        found
+    }
+
+    fn find_paths(&mut self, number: usize, kind: ProductKind) -> Vec<Word> {
         let target = self.targets[number].clone();
         let around = Around {
             target: Some(number),

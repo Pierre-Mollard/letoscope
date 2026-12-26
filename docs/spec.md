@@ -154,7 +154,7 @@ Kbuild and Kconfig are written (LETO-35). The precisions added while writing it,
   Makefiles say it, without what Kconfig adds.
 - (+) A `.config` can be given: it says which files this build compiles.
 
-CMake is written (LETO-36), except the components of ESP-IDF. The precisions added while writing it, to be
+CMake is written (LETO-36), with the components of ESP-IDF. The precisions added while writing it, to be
 reviewed:
 
 - (+) The outermost `CMakeLists.txt` that has a `project()` is read first, and then those that it adds. One that
@@ -176,7 +176,19 @@ reviewed:
 - (+) A condition with more than 1000 tests isn't written: it says the names of its first options. This is also true
   for Makefiles.
 
-To decide: how the components of ESP-IDF are read (LETO-36).
+For the components of ESP-IDF:
+
+- What its functions do is known in advance, as the rules that Make has by itself. Each component is read alone, from
+  its own `CMakeLists.txt`, with `CONFIG_...` and `IDF_TARGET` as options. It gives a static library, with its files,
+  its folders, and the components of `REQUIRES` and `PRIV_REQUIRES`.
+- (+) `IDF_TARGET` is one of the chips of `components/soc`, or of a list when ESP-IDF isn't in the project. With only
+  one configuration, it is `esp32` when nobody gives it, as for ESP-IDF.
+- (+) Two components can have the same name. The one of the same project is taken first, then the one of ESP-IDF, as
+  the real build does.
+- (+) The components that all the others need, such as `freertos` and `log`, give their folders. They are not in the
+  libraries of each component, since it doesn't ask for them.
+- (+) A component `main` that requires nothing sees the folders of all the others: ESP-IDF does this too.
+- (+) What an application changes in a component of ESP-IDF, for itself only, is in "not read".
 
 Proposed:
 

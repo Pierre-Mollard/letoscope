@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Files, agrees, build, commands, products};
+use common::{Files, Values, agrees, build, build_one, commands, products};
 
 const START: &str = "cmake_minimum_required(VERSION 3.20)\nproject(P C)\n";
 
@@ -412,6 +412,17 @@ fn a_list_that_replaces_another_one() {
     assert_eq!(compiled(&files), [expected]);
 }
 
+/// A library that another one also brings.
+#[test]
+fn a_library_that_is_asked_for_twice() {
+    let lines = "add_library(low STATIC a.c)\nadd_library(mid STATIC b.c)\nif(LOW)\n\
+        \x20 target_link_libraries(mid PUBLIC low)\nendif()\nadd_library(top STATIC c.c)\n\
+        target_link_libraries(top PRIVATE mid low)";
+    let expected = "build/libtop.a (static): c.c, [build/libmid.a], [build/liblow.a]";
+    let made = made(lines);
+    assert!(made.iter().any(|one| one == expected), "{made:?}");
+}
+
 #[test]
 fn the_file_of_a_function() {
     let start = text("include(lib/all.cmake)\nadd_all(prog)");
@@ -423,4 +434,170 @@ fn the_file_of_a_function() {
         ),
     ];
     assert_eq!(compiled(&files), ["lib/a.c"]);
+}
+
+/// Two components of an application for ESP-IDF, which is somewhere else.
+const COMPONENTS: &[(&str, &str)] = &[
+    (
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.22)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(app)",
+    ),
+    ("main/main.c", ""),
+    (
+        "main/CMakeLists.txt",
+        "idf_component_register(SRCS main.c INCLUDE_DIRS .)",
+    ),
+    ("components/led/led.c", ""),
+    ("components/led/etm.c", ""),
+    (
+        "components/led/CMakeLists.txt",
+        "set(srcs led.c)\nif(CONFIG_SOC_ETM)\n  list(APPEND srcs etm.c)\nendif()\n\
+         idf_component_register(SRCS ${srcs} INCLUDE_DIRS include PRIV_INCLUDE_DIRS src\n\
+         REQUIRES bus PRIV_REQUIRES esp_timer)\ntarget_compile_definitions(${COMPONENT_LIB} PRIVATE LED=1)",
+    ),
+    ("components/bus/src/bus.c", ""),
+    ("components/bus/src/old.c", ""),
+    ("components/bus/linux/fake.c", ""),
+    (
+        "components/bus/CMakeLists.txt",
+        "idf_build_get_property(target IDF_TARGET)\nif(${target} STREQUAL \"linux\")\n\
+         idf_component_register(SRCS linux/fake.c INCLUDE_DIRS linux)\n  return()\nendif()\n\
+         idf_component_register(SRC_DIRS src EXCLUDE_SRCS src/old.c INCLUDE_DIRS include ${target}/include)",
+    ),
+];
+
+#[test]
+fn components_of_esp_idf() {
+    let build = build(COMPONENTS);
+    assert_eq!(build.not_read, []);
+    let chip = "IDF_TARGET != linux";
+    let expected = [
+        "build/esp-idf/bus/libbus.a (static) when IDF_TARGET = linux: components/bus/linux/fake.c",
+        "build/esp-idf/bus/libbus.a (static) when IDF_TARGET != linux: components/bus/src/bus.c",
+        "build/esp-idf/led/libled.a (static): components/led/etm.c when CONFIG_SOC_ETM is on, \
+         components/led/led.c, [build/esp-idf/bus/libbus.a], [-lesp_timer]",
+        // It can use all the others, without asking for them.
+        "build/esp-idf/main/libmain.a (static): main/main.c",
+    ];
+    assert_eq!(products(&build), expected);
+    let lines = commands(&build);
+    let led = lines.iter().find(|line| line.contains("led.c")).unwrap();
+    for part in [
+        "-Icomponents/led/include, -Icomponents/led/src, -Ibuild/config",
+        "-Icomponents/bus/linux when IDF_TARGET = linux",
+        &format!("-Icomponents/bus/include when {chip}"),
+        "-Icomponents/bus/esp32c3/include when IDF_TARGET = esp32c3",
+        "-DESP_PLATFORM=1, -DLED=1",
+    ] {
+        assert!(led.contains(part), "{part} is not in {led}");
+    }
+    // What a component gives to nobody stays with it.
+    let main = lines.iter().find(|line| line.contains("main.c")).unwrap();
+    assert!(main.contains("-Icomponents/led/include"), "{main}");
+    assert!(
+        !main.contains("-Icomponents/led/src") && !main.contains("LED"),
+        "{main}"
+    );
+    agrees(
+        COMPONENTS,
+        &[
+            &[("IDF_TARGET", "linux")],
+            &[("IDF_TARGET", "esp32c3"), ("CONFIG_SOC_ETM", "y")],
+        ],
+    );
+    // Without a chip, ESP-IDF takes the first one.
+    let alone = |values: &[_]| commands(&build_one(COMPONENTS, &Values(values.to_vec())));
+    assert_eq!(alone(&[]), alone(&[("IDF_TARGET", "esp32")]));
+    let refused = build_one(COMPONENTS, &Values(vec![("IDF_TARGET", "z80")])).refused;
+    assert_eq!(refused.len(), 1);
+}
+
+#[test]
+fn esp_idf_itself() {
+    let register = |file| format!("idf_component_register(SRCS {file} INCLUDE_DIRS include)");
+    let log = register("log.c");
+    let files = [
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.22)\nproject(esp-idf)",
+        ),
+        (
+            "tools/cmake/idf.cmake",
+            "function(idf_component_register)\n  run()\nendfunction()",
+        ),
+        ("components/log/CMakeLists.txt", &*log),
+        ("components/log/log.c", ""),
+        ("components/soc/esp32/include/soc/soc_caps.h", ""),
+        ("components/soc/esp32c3/include/soc/soc_caps.h", ""),
+        ("components/soc/esp32p4/include/soc/soc_caps.h", ""),
+        ("components/soc/esp32p4/CMakeLists.txt", ""),
+        // The folder of the chip has its own files.
+        (
+            "components/soc/CMakeLists.txt",
+            "idf_component_register(INCLUDE_DIRS include)\nadd_subdirectory(${IDF_TARGET})",
+        ),
+        (
+            "components/soc/esp32/CMakeLists.txt",
+            "target_include_directories(${COMPONENT_LIB} INTERFACE one)",
+        ),
+        (
+            "components/soc/esp32c3/CMakeLists.txt",
+            "target_include_directories(${COMPONENT_LIB} INTERFACE two)",
+        ),
+        (
+            "components/old/CMakeLists.txt",
+            "set(COMPONENT_SRCDIRS \"src more\")\nset(COMPONENT_ADD_INCLUDEDIRS include)\nregister_component()",
+        ),
+        ("components/old/src/a.c", ""),
+        ("components/old/more/b.c", ""),
+        // An example has its own `log`.
+        (
+            "examples/one/CMakeLists.txt",
+            "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(one)",
+        ),
+        (
+            "examples/one/main/CMakeLists.txt",
+            "idf_component_register(SRCS m.c REQUIRES log soc)\n\
+             idf_component_get_property(lib old COMPONENT_LIB)\ntarget_compile_definitions(${lib} PRIVATE MINE)",
+        ),
+        ("examples/one/main/m.c", ""),
+        (
+            "examples/one/components/log/CMakeLists.txt",
+            "idf_component_register(SRCS mine.c INCLUDE_DIRS mine)",
+        ),
+        ("examples/one/components/log/mine.c", ""),
+    ];
+    let build = build(&files);
+    // The other projects don't have it.
+    let [change] = &build.not_read[..] else {
+        panic!("{:?}", build.not_read);
+    };
+    assert_eq!(
+        change.reason,
+        "a change of the component old, for one project only"
+    );
+    let expected = [
+        "build/esp-idf/log/liblog.a (static): components/log/log.c",
+        "build/esp-idf/old/libold.a (static): components/old/more/b.c, components/old/src/a.c",
+        "examples/one/build/esp-idf/log/liblog.a (static): examples/one/components/log/mine.c",
+        "examples/one/build/esp-idf/main/libmain.a (static): examples/one/main/m.c, \
+         [examples/one/build/esp-idf/log/liblog.a]",
+    ];
+    assert_eq!(products(&build), expected);
+    // All the components need `log` and `soc`, without saying it.
+    let commands = commands(&build);
+    let old = commands.iter().find(|line| line.contains("/a.c")).unwrap();
+    for part in [
+        "-Icomponents/log/include",
+        "-Icomponents/soc/esp32/one when IDF_TARGET = esp32,",
+        "-Icomponents/soc/esp32c3/two when IDF_TARGET = esp32c3",
+    ] {
+        assert!(old.contains(part), "{part} is not in {old}");
+    }
+    let main = commands.iter().find(|line| line.contains("/m.c")).unwrap();
+    assert!(
+        main.contains("-Iexamples/one/components/log/mine"),
+        "{main}"
+    );
+    assert!(!main.contains("-Icomponents/log/include"), "{main}");
 }

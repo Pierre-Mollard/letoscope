@@ -199,7 +199,16 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 | `#include` | 59 / 0 / 0 / 41 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
 
 Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake with its own
-functions, which are not read yet.
+functions, which were not read yet. With them, on the same day, without its submodules (11,233 files):
+
+| | Before | With its components |
+| --- | --- | --- |
+| Calls | 37.5 / 22.4 / 31.2 / 8.9 | 38.5 / 22.5 / 30.2 / 8.9 |
+| Types | 37.6 / 2.0 / 22.4 / 38.1 | 37.4 / 2.0 / 24.0 / 36.6 |
+| `#include` | 53.8 / 0.0 / 20.4 / 25.8 | 54.4 / 0.0 / 25.6 / 20.0 |
+
+More headers are found, but most of them have one version for each chip, and the linker doesn't use the condition of a
+folder: it says "can't tell" where it could say "depends on the build".
 
 Measured on 2026-12-26, with what Kbuild gives for each file:
 

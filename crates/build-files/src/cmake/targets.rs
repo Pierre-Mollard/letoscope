@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use super::esp_idf;
 use super::evaluator::{Evaluator, Level};
 use super::syntax::{self, Argument};
 use super::value::{Item, hidden, list, shown};
@@ -243,6 +244,13 @@ impl Evaluator<'_, '_> {
                 else {
                     return;
                 };
+                let target = self
+                    .target_of(&owner)
+                    .filter(|_| name == "get_target_property");
+                let usual = target.and_then(|target| self.usual_property(target, &property));
+                if let Some(usual) = usual {
+                    return self.assign(&output, Text::literal(usual), now, Level::Here);
+                }
                 let owner = match name {
                     "get_target_property" => self.owner_of(&owner),
                     _ => self.owner_of_file(&owner),
@@ -577,6 +585,10 @@ impl Evaluator<'_, '_> {
         for name in self.choices_of(first, now) {
             let now = name.when;
             let text = &*name.text;
+            // What it does is known.
+            if esp_idf::is_start(text) {
+                continue;
+            }
             let folder = self.folder.clone();
             // The others come with CMake.
             let is_file = text.contains(['/', '.']);
@@ -766,14 +778,19 @@ impl Evaluator<'_, '_> {
 
     fn target_number(&mut self, name: &Rc<str>, now: When) -> usize {
         let now = self.whole(now);
+        // When a function of the project makes it, who calls this one says more.
+        let place = self.called_from.as_ref().unwrap_or(&self.place).clone();
         if let Some(&number) = self.target_names.get(name) {
             let when = self.conditions.or(self.targets[number].when, now);
-            self.targets[number].when = when;
+            let target = &mut self.targets[number];
+            target.when = when;
+            // A component of ESP-IDF is known before its file is read.
+            if target.place.line == 0 {
+                target.place = place;
+            }
             return number;
         }
         let number = self.targets.len();
-        // When a function of the project makes it, who calls this one says more.
-        let place = self.called_from.as_ref().unwrap_or(&self.place).clone();
         self.targets.push(Target {
             name: name.clone(),
             owner: format!("target {name}").into(),
@@ -884,13 +901,12 @@ impl Evaluator<'_, '_> {
         self.property_mut(owner, name).start(value, now);
     }
 
+    /// Who has the properties of a target. Those of an alias are those of the real one.
     pub fn owner_of(&self, target: &str) -> Rc<str> {
-        let number = self.target_names.get(target);
-        let target = number.map(|number| &self.targets[*number]);
-        // The properties of an alias are those of the real one.
-        let real = target.and_then(|target| target.real.first());
-        let name = real.map_or(target.map_or("", |target| &target.name), |(_, name)| name);
-        format!("target {name}").into()
+        let number = self.target_of(target).or_else(|| self.find_target(target));
+        number.map_or("target ".into(), |number| {
+            self.targets[number].owner.clone()
+        })
     }
 
     pub fn owner_of_file(&self, path: &str) -> Rc<str> {
@@ -969,9 +985,17 @@ impl Evaluator<'_, '_> {
         }
         for target in targets {
             let now = target.when;
-            if !self.target_names.contains_key(&target.text) {
+            let number = self.find_target(&target.text);
+            let is_of_another = number.is_some_and(|number| {
+                let target = &self.targets[number];
+                self.components.is_of_another(target, &self.folder)
+            });
+            if number.is_none() || is_of_another {
                 let shown = shown(self.conditions, &target.text);
-                self.report(format!("a target that is not known: {shown}"));
+                self.report(match shown.strip_prefix("idf::") {
+                    Some(name) => format!("a change of the component {name}, for one project only"),
+                    None => format!("a target that is not known: {shown}"),
+                });
                 continue;
             }
             let owner = self.owner_of(&target.text);

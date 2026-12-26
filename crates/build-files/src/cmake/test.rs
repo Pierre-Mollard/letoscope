@@ -242,8 +242,8 @@ impl Evaluator<'_, '_> {
     }
 
     fn is_target(&mut self, name: &str) -> When {
-        if let Some(target) = self.target_names.get(name) {
-            let when = self.targets[*target].when;
+        if let Some(target) = self.find_target(name) {
+            let when = self.targets[target].when;
             return self.known_test(when);
         }
         // The one of another project, which `find_package` gives.

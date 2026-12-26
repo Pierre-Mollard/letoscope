@@ -3,7 +3,9 @@
 
 use std::cmp::Ordering;
 
+use super::esp_idf::Asked;
 use super::evaluator::Evaluator;
+use super::made::{COMPILE_DEFINITIONS, COMPILE_OPTIONS, INCLUDE_DIRECTORIES, SOURCES};
 use super::targets::folder_owner;
 use super::value::{compare_versions, plain, shown};
 use crate::conditions::{When, is_on};
@@ -403,47 +405,62 @@ impl Evaluator<'_, '_> {
         found
     }
 
-    /// The number of a target: the real one for an alias.
+    /// The number of a target. A component of ESP-IDF is searched from the folder that is read.
+    pub fn find_target(&self, name: &str) -> Option<usize> {
+        if let Some(number) = self.target_names.get(name) {
+            return Some(*number);
+        }
+        match self.components.asked(name, &self.folder)? {
+            Asked::One(found) => found.ok(),
+            Asked::Maybe(found) => found,
+            Asked::All(_) => None,
+        }
+    }
+
+    /// The same, or the real one for an alias.
     pub fn target_of(&self, name: &str) -> Option<usize> {
-        let mut number = *self.target_names.get(name)?;
+        let mut number = self.find_target(name)?;
         for _ in 0..MAX_DEPTH {
             let Some((_, real)) = self.targets[number].real.first() else {
                 break;
             };
-            number = *self.target_names.get(real)?;
+            number = self.find_target(real)?;
         }
         Some(number)
     }
 
+    /// The properties that every target has.
+    pub fn usual_property(&self, target: usize, name: &str) -> Option<String> {
+        let known = &self.targets[target];
+        Some(match name {
+            "NAME" => known.name.to_string(),
+            "SOURCE_DIR" => self.absolute(&known.folder),
+            "BINARY_DIR" => self.built(&known.folder),
+            _ => return None,
+        })
+    }
+
     /// `$<TARGET_PROPERTY:name,PROPERTY>`
     fn property_of(&mut self, target: usize, property: &str, around: Around) -> Vec<Word> {
-        let interface = property.strip_prefix("INTERFACE_");
         let shared = [
-            "INCLUDE_DIRECTORIES",
-            "COMPILE_DEFINITIONS",
-            "COMPILE_OPTIONS",
-            "SOURCES",
+            SOURCES,
+            INCLUDE_DIRECTORIES,
+            COMPILE_DEFINITIONS,
+            COMPILE_OPTIONS,
         ];
-        let name = interface.unwrap_or(property);
-        if shared.contains(&name) {
-            return self.all_values(target, name, interface.is_none(), around);
+        for names in shared {
+            if property == names.0 || property == names.1 {
+                return self.all_values(target, names, property == names.0, around);
+            }
         }
         let known = &self.targets[target];
         let owner = known.owner.clone();
-        match property {
-            "NAME" => vec![Word::new(When::ALWAYS, known.name.clone())],
-            "SOURCE_DIR" => {
-                let folder = known.folder.clone();
-                vec![Word::new(When::ALWAYS, self.absolute(&folder))]
-            }
-            "BINARY_DIR" => {
-                let folder = known.folder.clone();
-                vec![Word::new(When::ALWAYS, self.built(&folder))]
-            }
-            _ => match self.property(&owner, property) {
-                Some(value) => self.values_of(&value, around),
-                None => Vec::new(),
-            },
+        if let Some(value) = self.usual_property(target, property) {
+            return vec![Word::new(When::ALWAYS, value)];
+        }
+        match self.property(&owner, property) {
+            Some(value) => self.values_of(&value, around),
+            None => Vec::new(),
         }
     }
 }

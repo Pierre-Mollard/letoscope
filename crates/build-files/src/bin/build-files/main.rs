@@ -166,7 +166,7 @@ fn every_file(folder: &Path, values: &[&str]) -> io::Result<String> {
     let mut out = String::new();
     for one in &build.compiled {
         out += &one.file;
-        for folder in &one.folders {
+        for folder in one.folders.iter() {
             let kind = match folder.kind {
                 FolderKind::Usual => "-I",
                 FolderKind::Quoted => "-iquote ",
@@ -598,7 +598,7 @@ fn describe(out: &mut String, one: &Compiled) {
         line => write!(out, "{}  by {}:{line}", one.file, one.place.file),
     };
     add_condition(out, &one.when);
-    for folder in &one.folders {
+    for folder in one.folders.iter() {
         let kind = match folder.kind {
             FolderKind::Usual => "folder",
             FolderKind::Quoted => "folder, only for \"\"",

@@ -1,6 +1,7 @@
 //! Reads the CMake files of a project.
 
 mod blocks;
+mod esp_idf;
 mod evaluator;
 mod expressions;
 mod lists;
@@ -60,7 +61,6 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
             lost.insert(path, lines);
             included.extend(commands.iter().filter_map(included_name));
             let blocks = blocks(commands);
-            names.add(&blocks);
             parsed.insert(path.into(), blocks);
         }
         let is_new = |path: &&str| {
@@ -73,6 +73,18 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
     }
     let projects = parsed.iter().filter(|(_, blocks)| is_project(blocks));
     let projects: HashSet<_> = projects.map(|(path, _)| path.clone()).collect();
+    let components = esp_idf::find(files, &parsed, &projects);
+    if components.is_some() {
+        let (commands, _) = syntax::commands(esp_idf::FUNCTIONS);
+        parsed.insert(esp_idf::FILE.into(), blocks(commands));
+    }
+    // What ESP-IDF does with its variables says nothing of those of the components.
+    let is_tool = |path: &str| components.as_ref().is_some_and(|all| all.is_tool(path));
+    for (path, blocks) in &parsed {
+        if !is_tool(path) {
+            names.add(blocks);
+        }
+    }
     let mut useful = Useful::default();
     useful.has_written = has_written;
     // The order is only the same one each time.
@@ -92,10 +104,32 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
     let root = conditions.unknown(Unknown::Text("the folder of the project".into()));
     let mut known: HashSet<Rc<str>> = HashSet::default();
     let mut ways = Ways::default();
+    let names = (&names, &useful);
+    if let Some(components) = components
+        .as_ref()
+        .filter(|components| !components.is_empty())
+    {
+        let mut all = Evaluator::new(
+            conditions,
+            files,
+            names,
+            root,
+            "",
+            std::mem::take(&mut parsed),
+        );
+        components.prepare(&mut all);
+        components.read(&mut all);
+        known.extend(all.known.keys().cloned());
+        let start = all.start.clone();
+        all.finish(&start, &mut found, &mut ways);
+        parsed = all.parsed;
+    }
     for path in lists {
         if known.contains(path) {
             continue;
         }
+        let folder = path.strip_suffix(NAME).unwrap_or(path);
+        let folder = folder.trim_end_matches('/');
         if !projects.contains(path) {
             found.not_read.push(NotRead {
                 place: Place {
@@ -106,17 +140,17 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
             });
             continue;
         }
-        let folder = path.strip_suffix(NAME).unwrap_or(path);
-        let folder = folder.trim_end_matches('/');
+        if components
+            .as_ref()
+            .is_some_and(|components| components.is_idf(folder))
+        {
+            continue;
+        }
         let parsed_files = std::mem::take(&mut parsed);
-        let mut all = Evaluator::new(
-            conditions,
-            files,
-            (&names, &useful),
-            root,
-            folder,
-            parsed_files,
-        );
+        let mut all = Evaluator::new(conditions, files, names, root, folder, parsed_files);
+        if let Some(components) = &components {
+            components.prepare(&mut all);
+        }
         all.read_folder(folder, When::ALWAYS);
         known.extend(all.known.keys().cloned());
         all.finish(path, &mut found, &mut ways);
@@ -152,12 +186,16 @@ fn included_name(command: &Command) -> Option<Rc<str>> {
     (name.contains('.') && !name.contains('$')).then(|| name.into())
 }
 
-/// Whether it can be the first one that CMake reads.
+/// Whether it can be the first one that CMake reads. A component of ESP-IDF can also ask for a version of CMake.
 fn is_project(blocks: &[Block]) -> bool {
-    let is_start = |name: &str| matches!(name, "project" | "cmake_minimum_required");
+    has_command(blocks, "project")
+        || has_command(blocks, "cmake_minimum_required") && !esp_idf::has_component(blocks)
+}
+
+fn has_command(blocks: &[Block], name: &str) -> bool {
     blocks.iter().any(|block| match block {
-        Block::Command(command) => is_start(&command.name),
-        Block::If(sides) => sides.iter().any(|(_, side)| is_project(side)),
+        Block::Command(command) => *command.name == *name,
+        Block::If(sides) => sides.iter().any(|(_, side)| has_command(side, name)),
         _ => false,
     })
 }

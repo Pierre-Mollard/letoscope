@@ -27,7 +27,7 @@ pub(crate) struct Compile {
 }
 
 /// `-Isrc`
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FolderOption {
     pub when: When,
     pub kind: FolderKind,

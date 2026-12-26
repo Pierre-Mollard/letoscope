@@ -17,6 +17,7 @@ use files::Files;
 use hash::HashMap;
 use kbuild::Searches;
 use kconfig::{Case, Kconfig, can_be_together};
+use make::FolderOption;
 use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
@@ -45,7 +46,7 @@ pub struct Compiled {
     pub place: Place,
     pub when: Condition,
     /// Where the compiler looks for the headers, in the order of the command.
-    pub folders: Vec<Folder>,
+    pub folders: Arc<[Folder]>,
     /// In order: the last one for a name is the good one.
     pub macros: Vec<Macro>,
     /// The headers of `-include`, from the folder of the project.
@@ -505,6 +506,8 @@ impl Kbuild {
 struct Shown<'a, 'c> {
     conditions: &'a Conditions<'c>,
     known: HashMap<When, Condition>,
+    /// The files of a program or of a library often have the same folders.
+    folders: HashMap<Box<[FolderOption]>, Arc<[Folder]>>,
 }
 
 impl<'a, 'c> Shown<'a, 'c> {
@@ -512,7 +515,23 @@ impl<'a, 'c> Shown<'a, 'c> {
         Self {
             conditions,
             known: HashMap::default(),
+            folders: HashMap::default(),
         }
+    }
+
+    fn folders(&mut self, all: &[FolderOption]) -> Arc<[Folder]> {
+        if let Some(known) = self.folders.get(all) {
+            return known.clone();
+        }
+        let found = all.iter().map(|folder| Folder {
+            when: self.when(folder.when),
+            kind: folder.kind,
+            path: folder.path.as_deref().map(Into::into),
+            text: (*folder.text).into(),
+        });
+        let found: Arc<[Folder]> = found.collect();
+        self.folders.insert(all.into(), found.clone());
+        found
     }
 
     fn when(&mut self, when: When) -> Condition {
@@ -550,13 +569,7 @@ fn product(shown: &mut Shown, found: &make::Product) -> Product {
 
 /// The readable form of a command.
 fn compiled(shown: &mut Shown, command: &make::Compile) -> Compiled {
-    let folders = command.folders.iter().map(|folder| Folder {
-        when: shown.when(folder.when),
-        kind: folder.kind,
-        path: folder.path.as_deref().map(Into::into),
-        text: (*folder.text).into(),
-    });
-    let folders = folders.collect();
+    let folders = shown.folders(&command.folders);
     let macros = command.macros.iter().map(|one| Macro {
         when: shown.when(one.when),
         name: (*one.name).into(),
