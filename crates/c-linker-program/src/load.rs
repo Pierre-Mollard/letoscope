@@ -148,14 +148,28 @@ pub fn read_build(folder: &Path, paths: &[String]) -> Build {
 }
 
 /// Whether a file is also compiled by a tool that is not read yet: the file of this tool is in one of
-/// the folders around it.
-fn other_tools(paths: &[String]) -> impl Fn(&str) -> bool {
-    let tools = ["CMakeLists.txt", "meson.build", "SConstruct", "BUILD.bazel"];
-    let folders = paths.iter().filter_map(move |path| {
-        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-        tools.contains(&name).then_some(folder)
-    });
-    let folders: HashSet<&str> = folders.collect();
+/// the folders around it. It can also be a file of CMake that nobody knows how to start.
+fn other_tools(build: &Build, paths: &[String]) -> impl Fn(&str) -> bool {
+    let tools = ["meson.build", "SConstruct", "BUILD.bazel"];
+    let folder_of = |path: &str| {
+        path.rsplit_once('/')
+            .map_or("", |(folder, _)| folder)
+            .to_owned()
+    };
+    let is_tool = |path: &&String| tools.contains(&path.rsplit('/').next().unwrap_or(path));
+    let mut folders: HashSet<String> = paths
+        .iter()
+        .filter(is_tool)
+        .map(|path| folder_of(path))
+        .collect();
+    // The line is only known for what is read.
+    let unread = build
+        .not_read
+        .iter()
+        .map(|one| &one.place)
+        .filter(|place| place.line == 0);
+    let unread = unread.filter(|place| place.file.ends_with("CMakeLists.txt"));
+    folders.extend(unread.map(|place| folder_of(&place.file)));
     move |file| {
         let ends = file.match_indices('/').map(|(end, _)| end);
         let mut around = [""].into_iter().chain(ends.map(|end| &file[..end]));
@@ -165,7 +179,7 @@ fn other_tools(paths: &[String]) -> impl Fn(&str) -> bool {
 
 /// The macros that the commands give to each C file. A file can be compiled in several ways.
 pub fn given_macros<'b>(build: &'b Build, paths: &[String]) -> HashMap<&'b str, Vec<GivenMacro>> {
-    let has_other_tool = other_tools(paths);
+    let has_other_tool = other_tools(build, paths);
     let mut ways: HashMap<&str, Vec<&Compiled>> = HashMap::new();
     for one in build.compiled.iter().filter(|one| one.file.ends_with(".c")) {
         ways.entry(&one.file).or_default().push(one);
@@ -261,7 +275,7 @@ pub fn search_paths<'b>(
     build: &'b Build,
     paths: &'b [String],
 ) -> HashMap<&'b str, Vec<SearchPath>> {
-    let has_other_tool = other_tools(paths);
+    let has_other_tool = other_tools(build, paths);
     let unknown = || SearchPath {
         is_unknown: true,
         ..SearchPath::default()

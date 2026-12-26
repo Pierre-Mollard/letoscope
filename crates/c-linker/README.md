@@ -91,8 +91,8 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
   project, whose result is not known. When another folder has
   a header with the same name, this one is taken instead, except in a folder of tests or examples:
   it is then "can't tell".
-- The folders and the macros only come from plain Makefiles. For the files that Kbuild or CMake
-  compile, the closest header is taken.
+- The folders and the macros come from Makefiles, CMake and Kbuild. For the files that another tool compiles, or
+  that nothing compiles, the closest header is taken.
 - The headers of `-include` are not used, and a macro that is only given in some builds decides
   nothing.
 - `#pragma weak` is not read, and `#include NAME` is never followed.

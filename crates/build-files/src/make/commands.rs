@@ -326,7 +326,7 @@ fn sub_make(
 }
 
 /// The options that are followed by a value.
-const WITH_VALUE: [&str; 14] = [
+pub(crate) const WITH_VALUE: [&str; 14] = [
     "-I",
     "-D",
     "-U",
@@ -447,7 +447,8 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
         for (option, there) in std::mem::take(&mut open) {
             let here = all.conditions.and(left, there);
             if here != When::NEVER {
-                add_option(all, &mut found, option, &word.text, here, folder);
+                let path = || all.path_from(folder, &word.text);
+                add_option(all.conditions, &mut found, option, &word.text, here, path);
                 left = all.conditions.without(left, here);
             }
         }
@@ -468,7 +469,9 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
             .chain(&["-iquote"])
             .find(|option| text.starts_with(**option))
         {
-            add_option(all, &mut found, option, &text[option.len()..], left, folder);
+            let value = &text[option.len()..];
+            let path = || all.path_from(folder, value);
+            add_option(all.conditions, &mut found, option, value, left, path);
         }
     }
     found
@@ -689,13 +692,14 @@ fn joined<T: Conditional>(
     Some(found)
 }
 
-fn add_option(
-    all: &mut Evaluator,
+/// Adds a folder, a macro or a header. `path` gives the one of a file or a folder, from the folder of the project.
+pub(crate) fn add_option(
+    conditions: &Conditions,
     found: &mut Compile,
     option: &str,
     value: &str,
     when: When,
-    folder: &str,
+    path: impl FnOnce() -> Option<String>,
 ) {
     let kind = match option {
         "-I" => FolderKind::Usual,
@@ -704,8 +708,8 @@ fn add_option(
         "-idirafter" => FolderKind::Last,
         "-D" | "-U" => {
             let (name, text) = value.split_once('=').unwrap_or((value, "1"));
-            let name = describe(all.conditions, name).into();
-            let text = describe(all.conditions, text).into();
+            let name = describe(conditions, name).into();
+            let text = describe(conditions, text).into();
             return found.macros.push(MacroOption {
                 when,
                 name,
@@ -713,18 +717,16 @@ fn add_option(
             });
         }
         "-include" | "-imacros" => {
-            let path = all.path_from(folder, value);
-            let shown = path.unwrap_or_else(|| describe(all.conditions, value));
+            let shown = path().unwrap_or_else(|| describe(conditions, value));
             return found.included.push(Word::new(when, shown));
         }
         _ => return,
     };
-    let known = all.path_from(folder, value).map(Into::into);
     found.folders.push(FolderOption {
         when,
         kind,
-        text: describe(all.conditions, value).into(),
-        path: known,
+        text: describe(conditions, value).into(),
+        path: path().map(Into::into),
     });
 }
 

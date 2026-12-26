@@ -1,0 +1,791 @@
+//! What the targets make, once all the files are read.
+
+use std::rc::Rc;
+
+use super::evaluator::Evaluator;
+use super::expressions::{Around, OBJECTS};
+use super::targets::{Kind, file_owner, folder_owner};
+use super::value::{hidden_letter, plain};
+use crate::ProductKind;
+use crate::conditions::When;
+use crate::hash::HashMap;
+use crate::make::{Compile, Found, MacroOption, Product, WITH_VALUE, Ways, add_option, is_source};
+use crate::text::{Text, Word, has_unknown, only_unknown};
+
+/// The object libraries that use each other, in a row.
+const MAX_DEPTH: usize = 20;
+
+/// The properties of a file that say how it is compiled.
+const OF_FILE: [&str; 5] = [
+    "COMPILE_DEFINITIONS",
+    "INCLUDE_DIRECTORIES",
+    "COMPILE_FLAGS",
+    "COMPILE_OPTIONS",
+    "HEADER_FILE_ONLY",
+];
+
+/// What a target is linked with.
+#[derive(Clone, Debug)]
+pub(super) struct Link {
+    when: When,
+    to: Linked,
+    /// It is only linked: its folders and its macros are not used.
+    is_only_linked: bool,
+    /// The target asks for it, and not only another library.
+    is_direct: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Linked {
+    Target(usize),
+    /// `m`, or the path of a library.
+    Other(Rc<str>),
+}
+
+/// The files of a target.
+#[derive(Default)]
+struct Sources {
+    /// Those that it compiles.
+    own: Vec<Word>,
+    /// Those of the object libraries that it uses.
+    others: Vec<Word>,
+    missing: Vec<Word>,
+}
+
+impl Evaluator<'_, '_> {
+    /// Adds the files that are compiled, and what is made with them.
+    pub fn finish(&mut self, file: &str, found: &mut Found, ways: &mut Ways) {
+        for when in std::mem::take(&mut self.refused) {
+            let refused = self.conditions.describe(when);
+            found.refused.push((file.into(), refused));
+        }
+        for number in 0..self.targets.len() {
+            self.place = self.targets[number].place.clone();
+            if self.targets[number].real.is_empty() {
+                self.add_made(number, found, ways);
+            }
+        }
+        found.not_read.append(&mut self.not_read);
+    }
+
+    fn add_made(&mut self, number: usize, found: &mut Found, ways: &mut Ways) {
+        let target = self.targets[number].clone();
+        let is_compiled = |kind: &Kind| !matches!(kind, Kind::Interface | Kind::Imported);
+        let mut when = When::NEVER;
+        for (here, _) in target.kinds.iter().filter(|(_, kind)| is_compiled(kind)) {
+            when = self.conditions.or(when, *here);
+        }
+        if when == When::NEVER {
+            return;
+        }
+        let links = self.links(number);
+        let sources = self.sources(number, &links, 0);
+        let mut options: HashMap<&'static str, Compile> = HashMap::default();
+        // The files that are there in the same configurations have the same options.
+        let mut same: HashMap<(&'static str, When), Compile> = HashMap::default();
+        for file in &sources.own {
+            let language = language_of(&file.text);
+            let is_alone = self.has_own_options(&file.text, &target.folder);
+            if let Some(known) = same.get(&(language, file.when)).filter(|_| !is_alone) {
+                let mut one = known.clone();
+                one.files = vec![Word::new(When::ALWAYS, file.text.clone())];
+                ways.add(self.conditions, one);
+                continue;
+            }
+            if !options.contains_key(language) {
+                let known = self.options_of(number, &links, language);
+                options.insert(language, known);
+            }
+            let mut one = options[language].clone();
+            one.when = self.conditions.and(when, file.when);
+            if is_alone {
+                let around = Around {
+                    target: Some(number),
+                    language,
+                    depth: 0,
+                };
+                let used = self.add_options_of_file(&file.text, around, &mut one);
+                one.when = self.conditions.and(one.when, used);
+            }
+            one.merge(self.conditions);
+            one.simplify(self.conditions, When::ALWAYS);
+            if one.when == When::NEVER {
+                continue;
+            }
+            if !is_alone {
+                same.insert((language, file.when), one.clone());
+            }
+            one.files = vec![Word::new(When::ALWAYS, file.text.clone())];
+            ways.add(self.conditions, one);
+        }
+        let libraries = self.libraries(&links);
+        for (when, kind) in target.kinds {
+            let kind = match kind {
+                Kind::Program => ProductKind::Program,
+                Kind::Static => ProductKind::StaticLibrary,
+                Kind::Shared | Kind::Module => ProductKind::SharedLibrary,
+                Kind::Object | Kind::Interface | Kind::Imported => continue,
+            };
+            for path in self.paths_of(number, kind) {
+                let when = self.conditions.and(when, path.when);
+                if when == When::NEVER {
+                    continue;
+                }
+                let mut files: Vec<Word> = Vec::new();
+                for file in sources.own.iter().chain(&sources.others) {
+                    self.add_word(&mut files, file, when);
+                }
+                files.sort_by(|one, other| one.text.cmp(&other.text));
+                let mut missing = Vec::new();
+                for file in &sources.missing {
+                    self.add_word(&mut missing, file, when);
+                }
+                let mut linked: Vec<(Word, bool)> = Vec::new();
+                for (library, is_inside) in &libraries {
+                    let mut one = Vec::new();
+                    self.add_word(&mut one, library, when);
+                    linked.extend(one.into_iter().map(|word| (word, *is_inside)));
+                }
+                found.products.push(Product {
+                    path: path.text,
+                    kind,
+                    place: target.place.clone(),
+                    when,
+                    files,
+                    libraries: linked,
+                    missing,
+                });
+            }
+        }
+    }
+
+    /// Adds a word to a list where each one is only once, for who knows that `known` is true.
+    fn add_word(&mut self, list: &mut Vec<Word>, word: &Word, known: When) {
+        let mut when = self.conditions.simplify(word.when, known);
+        if when == When::NEVER {
+            return;
+        }
+        match list.iter_mut().find(|other| other.text == word.text) {
+            Some(other) => {
+                if when != other.when {
+                    when = self.conditions.or(other.when, when);
+                    other.when = self.conditions.simplify(when, known);
+                }
+            }
+            None => list.push(Word::new(when, word.text.clone())),
+        }
+    }
+
+    /// The same, where nothing is known: the word is only there in some configurations.
+    fn add_when(&mut self, list: &mut Vec<Word>, word: &Word, now: When) {
+        let when = self.conditions.and(word.when, now);
+        if when == When::NEVER {
+            return;
+        }
+        match list.iter_mut().find(|other| other.text == word.text) {
+            Some(other) => other.when = self.conditions.or(other.when, when),
+            None => list.push(Word::new(when, word.text.clone())),
+        }
+    }
+
+    // The links.
+
+    /// All that a target is linked with: what it asks for, then what its libraries give to those that use them.
+    fn links(&mut self, number: usize) -> Rc<[Link]> {
+        if let Some(known) = self.links.get(&number) {
+            return known.clone();
+        }
+        let mut found = Vec::new();
+        let mut known: HashMap<(usize, bool), When> = HashMap::default();
+        self.add_links(number, When::ALWAYS, true, false, &mut known, &mut found);
+        let found: Rc<[Link]> = found.into();
+        self.links.insert(number, found.clone());
+        found
+    }
+
+    fn add_links(
+        &mut self,
+        from: usize,
+        now: When,
+        is_first: bool,
+        is_only_linked: bool,
+        known: &mut HashMap<(usize, bool), When>,
+        found: &mut Vec<Link>,
+    ) {
+        let owner = self.targets[from].owner.clone();
+        let around = Around {
+            target: Some(from),
+            ..Around::default()
+        };
+        let mut names = vec![("INTERFACE_LINK_LIBRARIES", is_only_linked, now)];
+        if is_first {
+            names = vec![("LINK_LIBRARIES", false, now)];
+        } else {
+            let when = self.when_static(from);
+            let when = self.conditions.and(when, now);
+            names.push(("LINK_LIBRARIES", true, when));
+        }
+        for (name, is_only_linked, now) in names {
+            let Some(value) = self.property(&owner, name) else {
+                continue;
+            };
+            for word in self.values_of(&value, around) {
+                let when = self.conditions.and(word.when, now);
+                if when == When::NEVER {
+                    continue;
+                }
+                for (when, to) in self.linked(&word.text, when) {
+                    let link = Link {
+                        when,
+                        to: to.clone(),
+                        is_only_linked,
+                        is_direct: is_first,
+                    };
+                    let Linked::Target(target) = to else {
+                        found.push(link);
+                        continue;
+                    };
+                    // What is used is also linked.
+                    let used = known.get(&(target, false)).copied();
+                    let mut before = used.unwrap_or(When::NEVER);
+                    if is_only_linked && let Some(&linked) = known.get(&(target, true)) {
+                        before = self.conditions.or(before, linked);
+                    }
+                    let when = self.conditions.without(when, before);
+                    if when == When::NEVER || target == from {
+                        continue;
+                    }
+                    let all = known.entry((target, is_only_linked)).or_insert(When::NEVER);
+                    *all = self.conditions.or(*all, when);
+                    found.push(Link { when, ..link });
+                    self.add_links(target, when, false, is_only_linked, known, found);
+                }
+            }
+        }
+    }
+
+    /// When what a target asks for is linked by the program that uses it: it isn't linked itself.
+    fn when_static(&mut self, number: usize) -> When {
+        let mut found = When::NEVER;
+        for (when, kind) in &self.targets[number].kinds {
+            if matches!(kind, Kind::Static | Kind::Object) {
+                found = self.conditions.or(found, *when);
+            }
+        }
+        found
+    }
+
+    /// The targets or the library that a name is.
+    fn linked(&mut self, name: &str, now: When) -> Vec<(When, Linked)> {
+        let name = name.trim_start_matches("::@");
+        if let Some(&number) = self.target_names.get(name) {
+            let real = self.targets[number].real.clone();
+            if real.is_empty() {
+                return vec![(now, Linked::Target(number))];
+            }
+            let mut found = Vec::new();
+            for (when, name) in real {
+                let when = self.conditions.and(when, now);
+                if when == When::NEVER {
+                    continue;
+                }
+                match self.target_of(&name) {
+                    Some(number) => found.push((when, Linked::Target(number))),
+                    None => found.push((when, Linked::Other(name))),
+                }
+            }
+            return found;
+        }
+        let library = match name.strip_prefix("-l") {
+            Some(library) => library,
+            None if name.starts_with('-') || name.starts_with(OBJECTS) => return Vec::new(),
+            None => name,
+        };
+        vec![(now, Linked::Other(library.into()))]
+    }
+
+    /// The names of the libraries, and whether the project makes them.
+    fn libraries(&mut self, links: &[Link]) -> Vec<(Word, bool)> {
+        let mut found: Vec<(Word, bool)> = Vec::new();
+        let mut add = |all: &mut Self, word: Word, is_inside: bool| {
+            let known = found.iter_mut().find(|(other, _)| other.text == word.text);
+            match known {
+                Some((known, _)) => known.when = all.conditions.or(known.when, word.when),
+                None => found.push((word, is_inside)),
+            }
+        };
+        for link in links {
+            let number = match &link.to {
+                Linked::Target(number) => *number,
+                Linked::Other(name) => {
+                    // The folder of the project says nothing in the name of a library.
+                    let path = self.path_from("", name).filter(|_| name.contains('/'));
+                    let name: Rc<str> = match path {
+                        Some(path) => path.into(),
+                        None => plain(name).into(),
+                    };
+                    add(self, Word::new(link.when, name), false);
+                    continue;
+                }
+            };
+            for (when, kind) in self.targets[number].kinds.clone() {
+                let when = self.conditions.and(when, link.when);
+                let kind = match kind {
+                    _ if when == When::NEVER => continue,
+                    Kind::Static => ProductKind::StaticLibrary,
+                    Kind::Shared | Kind::Module => ProductKind::SharedLibrary,
+                    Kind::Imported => {
+                        let name = self.targets[number].name.clone();
+                        add(self, Word::new(when, name), false);
+                        continue;
+                    }
+                    Kind::Program | Kind::Object | Kind::Interface => continue,
+                };
+                for path in self.paths_of(number, kind) {
+                    let when = self.conditions.and(when, path.when);
+                    if when != When::NEVER {
+                        add(self, Word::new(when, path.text), true);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    // The files.
+
+    fn sources(&mut self, number: usize, links: &[Link], depth: usize) -> Sources {
+        let mut found = Sources::default();
+        let around = Around {
+            target: Some(number),
+            ..Around::default()
+        };
+        let mut words = self.all_values(number, "SOURCES", true, around);
+        // An object library that is linked gives its files.
+        for link in links.iter().filter(|link| link.is_direct) {
+            if let Linked::Target(target) = link.to {
+                for (when, kind) in self.targets[target].kinds.clone() {
+                    let when = self.conditions.and(when, link.when);
+                    if kind == Kind::Object && when != When::NEVER {
+                        let name = &self.targets[target].name;
+                        words.push(Word::new(when, format!("{OBJECTS}{name}")));
+                    }
+                }
+            }
+        }
+        for word in words {
+            if let Some(name) = word.text.strip_prefix(OBJECTS) {
+                let target = self.target_of(name).filter(|_| depth < MAX_DEPTH);
+                let Some(target) = target else {
+                    let missing = Word::new(word.when, format!("the objects of {name}"));
+                    found.missing.push(missing);
+                    continue;
+                };
+                let links = self.links(target);
+                let inside = self.sources(target, &links, depth + 1);
+                let exists = self.targets[target].when;
+                let when = self.conditions.and(word.when, exists);
+                for file in inside.own.iter().chain(&inside.others) {
+                    self.add_when(&mut found.others, file, when);
+                }
+                for file in &inside.missing {
+                    self.add_when(&mut found.missing, file, when);
+                }
+                continue;
+            }
+            let path = self.path_from("", &word.text);
+            let is_there = path.as_ref().is_some_and(|path| self.files.has(path));
+            let text = plain(&word.text);
+            let is_object = text.ends_with(".o") || text.ends_with(".obj");
+            // A file that is not known can be anything.
+            let is_known = !has_unknown(text.rsplit('/').next().unwrap_or(&text));
+            if is_known && !is_source(&text) && !is_object {
+                continue;
+            }
+            let (list, text) = match path {
+                Some(path) if is_there => (&mut found.own, path),
+                Some(path) => (&mut found.missing, path),
+                None => (&mut found.missing, self.shown_path(&word.text)),
+            };
+            let word = Word::new(word.when, text);
+            match list.iter_mut().find(|other| other.text == word.text) {
+                Some(other) => other.when = self.conditions.or(other.when, word.when),
+                None => list.push(word),
+            }
+        }
+        found
+    }
+
+    /// The values of a property, with those that its libraries give.
+    pub fn all_values(
+        &mut self,
+        number: usize,
+        name: &str,
+        is_own: bool,
+        around: Around,
+    ) -> Vec<Word> {
+        let owner = self.targets[number].owner.clone();
+        let start = if is_own { "" } else { "INTERFACE_" };
+        let mut found = Vec::new();
+        if let Some(value) = self.property(&owner, &format!("{start}{name}")) {
+            found = self.values_of(&value, around);
+        }
+        let mut links = Vec::new();
+        if is_own {
+            links.extend(self.links(number).iter().cloned());
+        } else {
+            let mut known = HashMap::default();
+            self.add_links(number, When::ALWAYS, false, false, &mut known, &mut links);
+        }
+        let interface = format!("INTERFACE_{name}");
+        for link in links.iter().filter(|link| !link.is_only_linked) {
+            let Linked::Target(target) = link.to else {
+                continue;
+            };
+            let owner = self.targets[target].owner.clone();
+            let Some(value) = self.property(&owner, &interface) else {
+                continue;
+            };
+            for mut word in self.values_of(&value, around) {
+                word.when = self.conditions.and(word.when, link.when);
+                if word.when != When::NEVER {
+                    found.push(word);
+                }
+            }
+        }
+        found
+    }
+
+    // The options.
+
+    /// What is given to all the files of a target in a language.
+    fn options_of(&mut self, number: usize, links: &[Link], language: &str) -> Compile {
+        let target = self.targets[number].clone();
+        let around = Around {
+            target: Some(number),
+            language,
+            depth: 0,
+        };
+        let folder = folder_owner(&target.folder);
+        let mut found = Compile::new(target.place.clone());
+
+        // The macros.
+        for (when, kind) in &target.kinds {
+            if matches!(kind, Kind::Shared | Kind::Module) {
+                let own = self.property(&target.owner, "DEFINE_SYMBOL");
+                let name = own.and_then(|name| name.always());
+                let name = name.unwrap_or_else(|| {
+                    let is_part = |one: char| one.is_ascii_alphanumeric() || one == '_';
+                    let letters = target.name.chars();
+                    let letters = letters.map(|one| if is_part(one) { one } else { '_' });
+                    format!("{}_EXPORTS", letters.collect::<String>()).into()
+                });
+                found.macros.push(MacroOption {
+                    when: *when,
+                    name,
+                    value: Some("1".into()),
+                });
+            }
+        }
+        let mut macros = match self.property(&folder, "COMPILE_DEFINITIONS") {
+            Some(value) => self.values_of(&value, around),
+            None => Vec::new(),
+        };
+        macros.extend(self.all_values(number, "COMPILE_DEFINITIONS", true, around));
+        self.add_macros(&mut found, macros);
+
+        // The folders.
+        let current = self.property(&folder, "CMAKE_INCLUDE_CURRENT_DIR");
+        if let Some(value) = current {
+            let when = self.is_value_true(&value);
+            for path in [self.built(&target.folder), self.absolute(&target.folder)] {
+                self.add_folder_option(&mut found, "-I", &path, when);
+            }
+        }
+        let mut system = match self.property(&target.owner, "SYSTEM_DIRECTORIES") {
+            Some(value) => self.values_of(&value, around),
+            None => Vec::new(),
+        };
+        for link in links.iter().filter(|link| !link.is_only_linked) {
+            let Linked::Target(linked) = link.to else {
+                continue;
+            };
+            let owner = self.targets[linked].owner.clone();
+            let kinds = &self.targets[linked].kinds;
+            let is_imported = kinds.iter().any(|(_, kind)| *kind == Kind::Imported);
+            let name = match is_imported {
+                true => "INTERFACE_INCLUDE_DIRECTORIES",
+                false => "INTERFACE_SYSTEM_DIRECTORIES",
+            };
+            if let Some(value) = self.property(&owner, name) {
+                for mut word in self.values_of(&value, around) {
+                    word.when = self.conditions.and(word.when, link.when);
+                    system.push(word);
+                }
+            }
+        }
+        for word in self.all_values(number, "INCLUDE_DIRECTORIES", true, around) {
+            let mut is_system = When::NEVER;
+            for other in system.iter().filter(|other| other.text == word.text) {
+                is_system = self.conditions.or(is_system, other.when);
+            }
+            let usual = self.conditions.without(word.when, is_system);
+            let is_system = self.conditions.and(word.when, is_system);
+            self.add_folder_option(&mut found, "-I", &word.text, usual);
+            self.add_folder_option(&mut found, "-isystem", &word.text, is_system);
+        }
+
+        // The compiler looks at these ones last.
+        found.folders.sort_by_key(|folder| folder.kind);
+
+        // The other options, as they are written.
+        let kind = self.build_type(around);
+        let flags = format!("CMAKE_{language}_FLAGS");
+        if let Some(value) = self.property(&folder, &flags) {
+            self.add_flags(&mut found, &value, around, When::ALWAYS);
+        } else {
+            let value = self.value(&flags, When::ALWAYS);
+            self.add_flags(&mut found, &value, around, When::ALWAYS);
+        }
+        for (name, _) in super::evaluator::BUILD_FLAGS {
+            let mut when = When::NEVER;
+            for choice in self.exact_choices(&kind) {
+                let one = match only_unknown(&choice.text) {
+                    Some(option) => self.is_build_type(option, name),
+                    None if choice.text.eq_ignore_ascii_case(name) => When::ALWAYS,
+                    None => When::NEVER,
+                };
+                let one = self.conditions.and(one, choice.when);
+                when = self.conditions.or(when, one);
+            }
+            if let Some(value) = self.property(&folder, &format!("{flags}_{name}")) {
+                self.add_flags(&mut found, &value, around, when);
+            }
+        }
+        if let Some(value) = self.property(&target.owner, "COMPILE_FLAGS") {
+            let value = Text::list(self.values_of(&value, around));
+            self.add_flags(&mut found, &value, around, When::ALWAYS);
+        }
+        let options = self.all_values(number, "COMPILE_OPTIONS", true, around);
+        self.add_flags(&mut found, &Text::list(options), around, When::ALWAYS);
+        found
+    }
+
+    /// `CMAKE_BUILD_TYPE` is `Release`, or another one.
+    fn is_build_type(&mut self, option: crate::conditions::UnknownId, name: &str) -> When {
+        let usual = match name {
+            "DEBUG" => "Debug",
+            "RELEASE" => "Release",
+            "RELWITHDEBINFO" => "RelWithDebInfo",
+            _ => "MinSizeRel",
+        };
+        self.conditions.is(option, usual)
+    }
+
+    /// Whether some options are only for this file.
+    fn has_own_options(&self, file: &str, folder: &str) -> bool {
+        let owner = file_owner(&self.absolute(file), folder);
+        let mut names = OF_FILE.iter();
+        names.any(|&name| self.properties.contains_key(&(owner.clone(), name.into())))
+    }
+
+    /// Adds what is only for one file. Gives when it is compiled.
+    fn add_options_of_file(&mut self, file: &str, around: Around, found: &mut Compile) -> When {
+        let folder = around
+            .target
+            .map(|target| self.targets[target].folder.clone());
+        let owner = file_owner(&self.absolute(file), &folder.unwrap_or_default());
+        if let Some(value) = self.property(&owner, "COMPILE_DEFINITIONS") {
+            let words = self.values_of(&value, around);
+            self.add_macros(found, words);
+        }
+        if let Some(value) = self.property(&owner, "INCLUDE_DIRECTORIES") {
+            for word in self.values_of(&value, around) {
+                self.add_folder_option(found, "-I", &word.text, word.when);
+            }
+        }
+        for name in ["COMPILE_FLAGS", "COMPILE_OPTIONS"] {
+            if let Some(value) = self.property(&owner, name) {
+                let value = Text::list(self.values_of(&value, around));
+                self.add_flags(found, &value, around, When::ALWAYS);
+            }
+        }
+        let Some(value) = self.property(&owner, "HEADER_FILE_ONLY") else {
+            return When::ALWAYS;
+        };
+        let is_header = self.is_value_true(&value);
+        self.conditions.not(is_header)
+    }
+
+    fn add_macros(&mut self, found: &mut Compile, mut words: Vec<Word>) {
+        // CMake writes them in the order of the alphabet: the last one is the good one when there are several.
+        words.sort_by(|one, other| one.text.cmp(&other.text));
+        for word in words {
+            let text = plain(&word.text);
+            let text = text.strip_prefix("-D").unwrap_or(&text);
+            if !text.is_empty() {
+                add_option(self.conditions, found, "-D", text, word.when, || None);
+            }
+        }
+    }
+
+    fn add_folder_option(&mut self, found: &mut Compile, option: &str, path: &str, when: When) {
+        if when != When::NEVER && !path.is_empty() {
+            let known = || self.path_from("", path);
+            let text = plain(path);
+            let text = text.trim_start_matches(crate::text::mark(self.root));
+            let text = text.trim_start_matches('/');
+            let is_inside = text.len() < path.len();
+            let text = if is_inside && text.is_empty() {
+                "."
+            } else {
+                text
+            };
+            add_option(self.conditions, found, option, text, when, known);
+        }
+    }
+
+    /// Adds options that are written as in a command: `-DA -I b`.
+    fn add_flags(&mut self, found: &mut Compile, value: &Text, around: Around, now: When) {
+        let space = hidden_letter(' ');
+        let mut text = Text::default();
+        for piece in &value.pieces {
+            text.push(
+                piece.when,
+                piece.text.replace(space, " ").replace("SHELL:", ""),
+            );
+        }
+        // An option whose value is the next word.
+        let mut open: Vec<(&str, When)> = Vec::new();
+        for word in self.words(&text) {
+            let mut left = self.conditions.and(word.when, now);
+            let known: String = plain(&word.text)
+                .chars()
+                .filter(|one| !"\"\\".contains(*one))
+                .collect();
+            for (option, there) in std::mem::take(&mut open) {
+                let here = self.conditions.and(left, there);
+                if here != When::NEVER {
+                    self.add_flag(found, option, &known, around, here);
+                    left = self.conditions.without(left, here);
+                }
+            }
+            if left == When::NEVER {
+                continue;
+            }
+            if only_unknown(&known).is_some() {
+                found.unknown.push(Word::new(left, known));
+            } else if let Some(option) = WITH_VALUE.iter().find(|option| **option == known) {
+                open.push((option, left));
+            } else if let Some((option, value)) = with_its_value(&known) {
+                self.add_flag(found, option, value, around, left);
+            }
+        }
+    }
+
+    fn add_flag(
+        &mut self,
+        found: &mut Compile,
+        option: &str,
+        value: &str,
+        around: Around,
+        when: When,
+    ) {
+        // The compiler runs in the folder where the target is built.
+        let target = around
+            .target
+            .map(|target| self.targets[target].folder.clone());
+        let folder = self.built(&target.unwrap_or_default());
+        let path = || self.path_from("", &self.whole_path(&folder, value));
+        add_option(self.conditions, found, option, value, when, path);
+    }
+
+    /// Whether a value is `ON`, `1`...
+    fn is_value_true(&mut self, value: &Text) -> When {
+        let mut found = When::NEVER;
+        for choice in self.exact_choices(value) {
+            let text = choice.text.trim();
+            let one = match only_unknown(text) {
+                Some(option) => self.conditions.is_on(option, false),
+                None if crate::conditions::is_on(text) => When::ALWAYS,
+                None => When::NEVER,
+            };
+            let one = self.conditions.and(one, choice.when);
+            found = self.conditions.or(found, one);
+        }
+        found
+    }
+
+    // The names of what is made.
+
+    /// The paths of a program or a library, as Linux names them.
+    fn paths_of(&mut self, number: usize, kind: ProductKind) -> Vec<Word> {
+        let target = self.targets[number].clone();
+        let around = Around {
+            target: Some(number),
+            ..Around::default()
+        };
+        let (start, end, place) = match kind {
+            ProductKind::StaticLibrary => ("lib", ".a", "ARCHIVE"),
+            ProductKind::SharedLibrary => ("lib", ".so", "LIBRARY"),
+            _ => ("", "", "RUNTIME"),
+        };
+        let owner = &target.owner;
+        let usual = self.built(&target.folder);
+        let folder = [&*format!("{place}_OUTPUT_DIRECTORY")];
+        let folder = self.first_property(owner, &folder, &usual, around);
+        let names = [&*format!("{place}_OUTPUT_NAME"), "OUTPUT_NAME"];
+        let name = self.first_property(owner, &names, &target.name, around);
+        let start = self.first_property(owner, &["PREFIX"], start, around);
+        let end = self.first_property(owner, &["SUFFIX"], end, around);
+        let mut path = folder;
+        path.push(When::ALWAYS, "/");
+        path.append(start);
+        path.append(name);
+        path.append(end);
+        let mut found = Vec::new();
+        for choice in self.exact_choices(&path) {
+            let base = self.built(&target.folder);
+            let whole = self.whole_path(&base, &choice.text);
+            let text = self.path_from("", &whole);
+            let text = text.unwrap_or_else(|| self.shown_path(&whole));
+            found.push(Word::new(choice.when, text));
+        }
+        found
+    }
+
+    /// The value of the first property that is there, or the usual one.
+    fn first_property(&mut self, owner: &str, names: &[&str], usual: &str, around: Around) -> Text {
+        let mut found = Text::default();
+        let mut left = When::ALWAYS;
+        for name in names {
+            let Some(value) = self.property(owner, name) else {
+                continue;
+            };
+            let defined = self.when_property(owner, name, When::ALWAYS);
+            let here = self.conditions.and(left, defined);
+            let value = Text::list(self.values_of(&value, around)).tight(self.conditions);
+            found.append(value.when(self.conditions, here));
+            left = self.conditions.without(left, defined);
+        }
+        found.push(left, usual);
+        found
+    }
+}
+
+/// `-DA` or `-Isrc`, cut in two.
+fn with_its_value(text: &str) -> Option<(&'static str, &str)> {
+    let mut options = WITH_VALUE[..4].iter().chain(&["-iquote"]);
+    let option = options.find(|option| text.starts_with(**option))?;
+    Some((option, &text[option.len()..]))
+}
+
+fn language_of(file: &str) -> &'static str {
+    match file.rsplit_once('.').map(|(_, end)| end) {
+        Some("c") => "C",
+        Some("S" | "s") => "ASM",
+        Some("m") => "OBJC",
+        Some("mm") => "OBJCXX",
+        _ => "CXX",
+    }
+}

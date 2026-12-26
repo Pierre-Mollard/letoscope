@@ -124,7 +124,7 @@ In this order, stopping at the first step that finds something:
   - When the include folders of a file are known, an `#include` is the first header with this name in
     them, as for the compiler.
   - (+) A header gets the folders of all the files that include it, since each one can give it other
-    headers. For the files that only another tool compiles, such as CMake, the closest header is still
+    headers. For the files that only another tool compiles, such as Meson, the closest header is still
     taken, as well.
   - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
     compiles a file without its headers. `<a.h>` can also be the one of the system: jemalloc in Redis.
@@ -198,8 +198,8 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 | Tests in `#if` | 10 / 13 / 34 / 44 | 12 / 20 / 26 / 42 | 13 / 3 / 14 / 70 |
 | `#include` | 59 / 0 / 0 / 41 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
 
-Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake, which
-is not read yet.
+Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake with its own
+functions, which are not read yet.
 
 Measured on 2026-12-26, with what Kbuild gives for each file:
 

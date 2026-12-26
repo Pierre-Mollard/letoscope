@@ -200,7 +200,10 @@ fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
     };
     let compiled = sources.iter().filter(is_compiled).count();
     let _ = writeln!(out, "{} files, {} of them in C", paths.len(), sources.len());
-    let _ = writeln!(out, "{compiled} C files are compiled by a Makefile");
+    let _ = writeln!(
+        out,
+        "{compiled} C files are compiled by a Makefile or by CMake"
+    );
     let _ = writeln!(out, "{} ways to compile a file", build.compiled.len());
     let _ = writeln!(out, "{} programs and libraries", build.products.len());
     let others = sources.iter().filter(|path| !is_compiled(path));
@@ -223,7 +226,7 @@ fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
     Ok(out)
 }
 
-/// Says which C files no Makefile compiles, and why it can be.
+/// Says which C files nothing compiles, and why it can be.
 fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator<Item = &'p str>) {
     let mut folders: BTreeMap<&str, usize> = BTreeMap::new();
     for path in files {
@@ -235,7 +238,7 @@ fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator
     }
     let _ = writeln!(
         out,
-        "\nNot compiled by any Makefile, so nothing is known about them: {}",
+        "\nNot compiled by any Makefile or by CMake, so nothing is known about them: {}",
         count(folders.values().sum(), "C file")
     );
     let mut folders: Vec<_> = folders.into_iter().collect();
@@ -249,7 +252,6 @@ fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator
     }
     // What can compile them, and is not read.
     let others = [
-        ("CMakeLists.txt", "of CMake"),
         ("meson.build", "of Meson"),
         ("SConstruct", "of SCons"),
         ("BUILD.bazel", "of Bazel"),
@@ -279,7 +281,7 @@ fn one_file(folder: &Path, file: &str, values: &[&str]) -> io::Result<String> {
         describe(&mut out, one);
     }
     if out.is_empty() {
-        out = format!("no Makefile compiles {file}\n");
+        out = format!("no Makefile and no file of CMake compiles {file}\n");
     }
     Ok(out)
 }

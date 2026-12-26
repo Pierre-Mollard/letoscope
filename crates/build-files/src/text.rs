@@ -210,6 +210,11 @@ impl Text {
     /// The words of a list, in order. A word can be made of several pieces: it is then given once
     /// for each different text. `None` when there are too many of them.
     pub fn words(&self, conditions: &mut Conditions) -> Option<Vec<Word>> {
+        self.words_with(conditions, MAX_OPEN)
+    }
+
+    /// The same, with at most some different texts for the words that are not finished.
+    pub fn words_with(&self, conditions: &mut Conditions, most: usize) -> Option<Vec<Word>> {
         let mut words = Vec::with_capacity(self.pieces.len() / 2 + 1);
         // The words that are not finished, for different configurations.
         let mut open: Vec<(When, Made)> = Vec::new();
@@ -234,7 +239,7 @@ impl Text {
                         }
                     } else {
                         open = extended(conditions, open, piece.when, part);
-                        if open.len() > MAX_OPEN {
+                        if open.len() > most {
                             return None;
                         }
                     }

@@ -7,6 +7,7 @@
 //! tree, the last case being "any other value". The same tree is only stored once, and the unknowns
 //! are always looked at in the same order, so two equal conditions have the same number.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -19,6 +20,12 @@ const MOST_SHOWN: usize = 80;
 /// How many nodes one operation can add. `A` is one of 60 optional words: with `A` at the end of the
 /// tree, there would be one node for each group of words. Such a condition becomes a single unknown.
 const MOST_NEW_NODES: usize = 20_000;
+
+/// The longest condition that is written with all its tests.
+const MOST_WRITTEN: usize = 1000;
+
+/// How many options are shown for a longer one.
+const MOST_NAMES: usize = 5;
 
 /// The number of a condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,6 +73,9 @@ pub enum Test {
     /// The first text has the form of the second one, where `%` is any text.
     Like(Partial, Partial),
     Same(Partial, Partial),
+    /// The value is one of those that mean "yes" for CMake: `ON`, `1`, `TRUE`... The second part says it when
+    /// nobody gives a value.
+    On(Unknown, bool),
     /// A line that is not understood.
     Other(Box<str>),
 }
@@ -140,6 +150,10 @@ impl Unknown {
                     Test::Same(one, other) => {
                         one.value(configuration)?.trim() == other.value(configuration)?.trim()
                     }
+                    Test::On(unknown, usual) => match unknown.value(configuration)? {
+                        Some(text) => is_on(&text),
+                        None => *usual,
+                    },
                     Test::Other(_) => return Err(Unclear),
                 };
                 is_true.then(String::new)
@@ -147,6 +161,16 @@ impl Unknown {
             Self::Text(_) => return Err(Unclear),
         })
     }
+}
+
+/// What `if(NAME)` of CMake thinks of a value.
+pub(crate) fn is_on(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    let is_off = matches!(
+        &*upper,
+        "" | "0" | "OFF" | "NO" | "FALSE" | "N" | "IGNORE" | "NOTFOUND"
+    );
+    !is_off && !upper.ends_with("-NOTFOUND")
 }
 
 /// Even a configuration doesn't say it.
@@ -191,6 +215,7 @@ impl fmt::Display for Test {
             Self::Contains(text, part) => write!(f, "{} contains {part}", name(text)),
             Self::Like(text, form) => write!(f, "{} is like {form}", name(text)),
             Self::Same(one, other) => write!(f, "{} = {}", name(one), name(other)),
+            Self::On(unknown, _) => write!(f, "{} is on", unknown.name()),
             Self::Other(text) => f.write_str(text),
         }
     }
@@ -430,6 +455,8 @@ pub(crate) struct Conditions<'c> {
     /// The opposite of each node, or `NEVER` when nobody asked for it.
     opposites: Vec<When>,
     simplified: Answers,
+    /// How long each condition is once it is written.
+    lengths: RefCell<HashMap<When, usize>>,
     /// The cases of the nodes that are being made, one after the other.
     cases: Vec<(ValueId, When)>,
     /// How many conditions became a single unknown.
@@ -460,6 +487,7 @@ impl<'c> Conditions<'c> {
             both: Answers::default(),
             opposites: vec![When::NEVER; 2],
             simplified: Answers::default(),
+            lengths: RefCell::default(),
             cases: Vec::new(),
             too_long: 0,
         };
@@ -536,6 +564,18 @@ impl<'c> Conditions<'c> {
             };
         }
         self.node(option, vec![(UNSET, When::NEVER)], When::ALWAYS)
+    }
+
+    /// Whether an option of CMake is on. `usual` is what it is when nobody gives it.
+    pub fn is_on(&mut self, option: UnknownId, usual: bool) -> When {
+        let unknown = self.get(option).clone();
+        if let Some(configuration) = self.configuration
+            && let Ok(value) = unknown.value(configuration)
+        {
+            let is_on = value.map_or(usual, |text| is_on(&text));
+            return if is_on { When::ALWAYS } else { When::NEVER };
+        }
+        self.test(Test::On(unknown, usual))
     }
 
     pub fn test(&mut self, test: Test) -> When {
@@ -1041,8 +1081,55 @@ impl<'c> Conditions<'c> {
         }
     }
 
-    /// The readable form of a condition.
+    /// The readable form of a condition. A very long one, which nobody can read, only says what it depends on.
     pub fn describe(&self, when: When) -> Condition {
+        match self.length(when) > MOST_WRITTEN {
+            true => self.describe_names(when),
+            false => self.describe_all(when),
+        }
+    }
+
+    /// How many tests a condition has once it is written: the same one is there each time that something needs it.
+    fn length(&self, when: When) -> usize {
+        if matches!(when, When::ALWAYS | When::NEVER) {
+            return 0;
+        }
+        if let Some(known) = self.lengths.borrow().get(&when) {
+            return *known;
+        }
+        let node = self.at(when);
+        let thens = node.cases.iter().map(|(_, then)| *then);
+        let lengths = thens.chain([node.other]).map(|then| self.length(then));
+        let length = lengths.fold(1, usize::saturating_add);
+        self.lengths.borrow_mut().insert(when, length);
+        length
+    }
+
+    fn describe_names(&self, when: When) -> Condition {
+        let mut known = HashSet::default();
+        let mut names = BTreeSet::new();
+        let mut left = vec![when];
+        while let Some(when) = left.pop() {
+            if matches!(when, When::ALWAYS | When::NEVER) || !known.insert(when) {
+                continue;
+            }
+            let node = self.at(when);
+            names.insert(node.unknown);
+            left.extend(node.cases.iter().map(|(_, then)| *then));
+            left.push(node.other);
+        }
+        let count = names.len();
+        let shown = names
+            .iter()
+            .take(MOST_NAMES)
+            .map(|name| self.get(*name).name());
+        let shown = shown.collect::<Vec<_>>().join(", ");
+        let rest = if count > MOST_NAMES { ", ..." } else { "" };
+        let text = format!("{count} options and tests allow it: {shown}{rest}");
+        Condition::True(Unknown::Test(Test::Other(text.into()).into()))
+    }
+
+    fn describe_all(&self, when: When) -> Condition {
         match when {
             When::ALWAYS => return Condition::Always,
             When::NEVER => return Condition::Never,
@@ -1069,7 +1156,7 @@ impl<'c> Conditions<'c> {
         let left = node.cases.iter().filter(|(_, then)| *then != When::ALWAYS);
         let left = left.map(|(value, _)| *value).collect();
         let is_left = self.describe_values(node.unknown, left).negated();
-        let other = self.describe(node.other);
+        let other = self.describe_all(node.other);
         // `A = 1 or b` says the same as `A = 1 or (A != 1 and b)`.
         let is_simple = |then: &When| matches!(*then, When::ALWAYS | When::NEVER);
         if let [then] = thens[..]
@@ -1078,12 +1165,13 @@ impl<'c> Conditions<'c> {
             return match (then, node.other) {
                 (When::ALWAYS, _) => Condition::any(vec![has_value(then), other]),
                 (When::NEVER, _) => Condition::all(vec![is_other, other]),
-                (_, When::ALWAYS) => Condition::any(vec![is_other, self.describe(then)]),
-                _ => Condition::all(vec![has_value(then), self.describe(then)]),
+                (_, When::ALWAYS) => Condition::any(vec![is_other, self.describe_all(then)]),
+                _ => Condition::all(vec![has_value(then), self.describe_all(then)]),
             };
         }
         let cases = thens.into_iter();
-        let cases = cases.map(|then| Condition::all(vec![has_value(then), self.describe(then)]));
+        let cases =
+            cases.map(|then| Condition::all(vec![has_value(then), self.describe_all(then)]));
         let mut parts: Vec<_> = cases.collect();
         parts.push(Condition::all(vec![is_left, other]));
         Condition::any(parts)
@@ -1112,12 +1200,12 @@ impl<'c> Conditions<'c> {
             return None;
         }
         let any = Condition::any(parts);
-        let first = Condition::all(vec![any.clone(), self.describe(same)]);
+        let first = Condition::all(vec![any.clone(), self.describe_all(same)]);
         Some(match left {
             When::NEVER => first,
             _ => Condition::any(vec![
                 first,
-                Condition::all(vec![any.negated(), self.describe(left)]),
+                Condition::all(vec![any.negated(), self.describe_all(left)]),
             ]),
         })
     }

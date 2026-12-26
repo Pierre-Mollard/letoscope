@@ -14,8 +14,11 @@ mod walk;
 
 use std::rc::Rc;
 
-pub(crate) use commands::{Compile, FolderOption, MacroOption, options};
+pub(crate) use commands::{
+    Compile, FolderOption, MacroOption, WITH_VALUE, add_option, is_source, options,
+};
 use commands::{Done, Known, SubMake};
+pub(crate) use evaluator::relative;
 use evaluator::{Evaluator, Given};
 pub(crate) use products::Product;
 use products::{Step, Steps};
@@ -78,6 +81,18 @@ pub(crate) struct Found {
     /// The configurations that each Makefile refuses.
     pub refused: Vec<(Rc<str>, Condition)>,
     pub not_read: Vec<NotRead>,
+}
+
+impl Found {
+    /// Adds what the files of another tool make.
+    pub fn join(&mut self, mut other: Self) {
+        self.compiled.append(&mut other.compiled);
+        self.products.append(&mut other.products);
+        self.products
+            .sort_by(|one, other| one.path.cmp(&other.path));
+        self.refused.append(&mut other.refused);
+        self.not_read.append(&mut other.not_read);
+    }
 }
 
 pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
@@ -445,13 +460,13 @@ impl Makefiles<'_, '_> {
 
 /// The ways to compile each file, without repeating one.
 #[derive(Default)]
-struct Ways {
-    list: Vec<Compile>,
+pub(crate) struct Ways {
+    pub list: Vec<Compile>,
     of_file: HashMap<Rc<str>, Vec<usize>>,
 }
 
 impl Ways {
-    fn add(&mut self, conditions: &mut Conditions, one: Compile) {
+    pub fn add(&mut self, conditions: &mut Conditions, one: Compile) {
         let known = self.of_file.entry(one.files[0].text.clone()).or_default();
         for &at in known.iter() {
             if self.list[at].join(conditions, &one) {

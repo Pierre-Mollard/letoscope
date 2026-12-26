@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod cmake;
 mod conditions;
 mod files;
 mod hash;
@@ -179,7 +180,8 @@ impl Build {
         let paths: Vec<&str> = paths.into_iter().collect();
         let files = Files::new(paths, read);
         let mut conditions = Conditions::new(configuration);
-        let found = make::read(&mut conditions, &files);
+        let mut found = make::read(&mut conditions, &files);
+        found.join(cmake::read(&mut conditions, &files));
         let ways = found.compiled.iter();
         let mut shown = Shown::new(&conditions);
         let mut compiled: Vec<_> = ways.map(|one| compiled(&mut shown, one)).collect();

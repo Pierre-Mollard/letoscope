@@ -154,6 +154,30 @@ Kbuild and Kconfig are written (LETO-35). The precisions added while writing it,
   Makefiles say it, without what Kconfig adds.
 - (+) A `.config` can be given: it says which files this build compiles.
 
+CMake is written (LETO-36), except the components of ESP-IDF. The precisions added while writing it, to be
+reviewed:
+
+- (+) The outermost `CMakeLists.txt` that has a `project()` is read first, and then those that it adds. One that
+  nothing adds is read alone when it has a `project()`, as many examples. Otherwise it is in "not read".
+- (+) An option is what the project declares with `option()` or `set(... CACHE)`, a variable that no file sets, or one
+  that is tested before it is set: `if(NOT DEFINED A) set(A 1)`. A variable that the project only uses for itself
+  starts empty, even if CMake would let the user give it: `list(APPEND FILES a.c)`.
+- (+) What the computer or the compiler says is an option with the name of its variable: `WIN32 is on`,
+  `HAVE_POLL is on`, `CMAKE_C_COMPILER_ID = GNU`, `the target ZLIB::ZLIB exists`.
+- (+) The project is read as if it was built in its folder `build`, or `_build` when it already has one, with the
+  names of Linux: `build/lib/liba.a`. A library that can be static or shared is there twice, each with its condition.
+- (+) `-DNDEBUG` is given when `CMAKE_BUILD_TYPE` is `Release`, `RelWithDebInfo` or `MinSizeRel`, as CMake does.
+- (+) The place of a target is the line of the `CMakeLists.txt` that asks for it, even when a function of the project
+  makes it.
+- (+) What can't change what is compiled is not followed: summaries, headers to write, warnings of the compiler. So
+  it isn't in "not read" either.
+- (+) A CMake file that the project writes from one of its own files, and includes, is followed: curl gets its list of
+  files this way.
+- (+) A condition with more than 1000 tests isn't written: it says the names of its first options. This is also true
+  for Makefiles.
+
+To decide: how the components of ESP-IDF are read (LETO-36).
+
 Proposed:
 
 - Later: use what a real build says, when there is one, such as `compile_commands.json`.

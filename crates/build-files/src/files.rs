@@ -95,6 +95,23 @@ impl<'f> Files<'f> {
     }
 }
 
+impl<'f> Files<'f> {
+    /// The files of a folder and of those inside, whose names are like the end of a pattern: `src/*.c`.
+    pub fn matching_inside(&self, pattern: &str) -> Vec<&'f str> {
+        let (folder, name) = pattern.rsplit_once('/').unwrap_or(("", pattern));
+        let start = if folder.is_empty() {
+            String::new()
+        } else {
+            format!("{folder}/")
+        };
+        let from = (Bound::Included(&*start), Bound::Unbounded);
+        let files = self.paths.range::<str, _>(from).copied();
+        let files = files.take_while(|path| path.starts_with(&start));
+        let is_like = |path: &&str| matches(name, path.rsplit('/').next().unwrap_or(path));
+        files.filter(is_like).collect()
+    }
+}
+
 /// Whether a path is one of a pattern with `*`, `?` and `[a-z]`. A `*` stays in one folder.
 fn matches(pattern: &str, path: &str) -> bool {
     let Some(first) = pattern.chars().next() else {
