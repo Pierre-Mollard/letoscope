@@ -9,6 +9,10 @@ impl Assumptions {
     pub fn add(&mut self, condition: &Condition) {
         match condition {
             Condition::Always => {}
+            // Its parts are already different: a long list of `#elif` is not compared with itself.
+            Condition::All(parts) if self.0.is_empty() && parts.iter().all(is_simple) => {
+                self.0.clone_from(parts);
+            }
             Condition::All(parts) => parts.iter().for_each(|part| self.add(part)),
             Condition::Not(inner) if let Condition::Any(parts) = &**inner => {
                 for part in parts {
@@ -68,5 +72,14 @@ impl Assumptions {
             Condition::Any(parts) => list(parts, true),
             Condition::Defined(_) | Condition::Test(_) => None,
         }
+    }
+}
+
+/// Whether a condition is only one part of the list.
+fn is_simple(condition: &Condition) -> bool {
+    match condition {
+        Condition::Always | Condition::All(_) => false,
+        Condition::Not(inner) => !matches!(**inner, Condition::Any(_)),
+        _ => true,
     }
 }

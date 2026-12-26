@@ -7,9 +7,15 @@ use super::evaluator::{Evaluator, Scope, relative};
 use super::template::{Function, Template};
 use super::variables::{Body, Origin, Variable};
 use crate::conditions::{Test, Unknown, When};
+use crate::hash::HashMap;
 use crate::text::{
-    Text, Word, are_same, describe, has_unknown, is_filled, is_unknown, mark, only_unknown, partial,
+    Text, Word, are_same, can_be_same, describe, has_unknown, is_filled, is_unknown, mark,
+    only_unknown, partial,
 };
+
+/// How many words that depend on options a word with an unknown is compared with, one by one. Each answer
+/// depends on other options, so all of them together can be a condition with `2^n` cases.
+const MOST_COMPARED: usize = 4;
 
 /// What `$(origin)` says of an option.
 const USER: &str = "command line";
@@ -428,7 +434,7 @@ impl Evaluator<'_, '_> {
         let pieces = if from.trim().is_empty() && text.always().is_none() {
             text.choices(self.conditions)
         } else {
-            None
+            Some(text.joined_for(self.conditions, &from))
         };
         // `$(subst ",,$(NAME))` is the usual way to remove quotes: an option rarely has some.
         let changes_all = from.chars().any(char::is_alphanumeric);
@@ -539,11 +545,58 @@ impl Evaluator<'_, '_> {
     }
 
     fn filter(&mut self, patterns: &Text, text: &Text, is_kept: bool) -> Text {
+        let list = patterns;
         let patterns = self.words(patterns);
+        // Most of them are plain words: a long list is not compared one by one with another long list.
+        let mut same: HashMap<&str, Vec<usize>> = HashMap::default();
+        let mut special = Vec::new();
+        for (at, pattern) in patterns.iter().enumerate() {
+            if pattern.text.contains('%') || has_unknown(&pattern.text) {
+                special.push(at);
+            } else {
+                same.entry(&pattern.text).or_default().push(at);
+            }
+        }
         let mut found = Vec::new();
         for word in self.words(text) {
             let mut left = word.when;
-            for pattern in &patterns {
+            let is_compared = |pattern: &&Word| {
+                // `$(filter a b,$(A))` only looks at one option.
+                has_unknown(&word.text)
+                    && (has_unknown(&pattern.text) || pattern.when != When::ALWAYS)
+                    && pattern.text != word.text
+                    && (pattern.text.contains('%') || can_be_same(&pattern.text, &word.text))
+            };
+            let has_many = patterns.iter().filter(is_compared).count() > MOST_COMPARED;
+            if has_many {
+                // Only one question for all of them.
+                let mut there = When::NEVER;
+                for pattern in patterns.iter().filter(is_compared) {
+                    there = self.conditions.or(there, pattern.when);
+                }
+                let shown = describe(self.conditions, &word.text);
+                // The whole list: another one can start with the same words.
+                let text = format!("{shown} is in {}", list.describe(self.conditions));
+                let is_one = self.conditions.test(Test::Other(text.into()));
+                let when = self.conditions.and(there, is_one);
+                let kept = self.conditions.and(left, when);
+                left = self.conditions.without(left, when);
+                if is_kept && kept != When::NEVER {
+                    found.push(Word::new(kept, word.text.clone()));
+                }
+            }
+            let numbers: Vec<usize> = if has_unknown(&word.text) {
+                (0..patterns.len()).collect()
+            } else {
+                let same = same.get(&*word.text).into_iter().flatten();
+                let mut numbers: Vec<_> = same.chain(&special).copied().collect();
+                numbers.sort_unstable();
+                numbers
+            };
+            for pattern in numbers.into_iter().map(|at| &patterns[at]) {
+                if has_many && is_compared(&pattern) {
+                    continue;
+                }
                 let is_same = self.is_like(&pattern.text, &word.text);
                 let when = self.conditions.and(is_same, pattern.when);
                 let kept = self.conditions.and(left, when);

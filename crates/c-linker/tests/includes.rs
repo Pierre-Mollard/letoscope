@@ -19,9 +19,12 @@ fn check(files: &[(&str, &str)], expected: &[&str]) {
         if !names.is_empty() {
             text += &format!(" {}", names.join(" "));
         }
-        if let Some(start) = one.if_stays {
-            let line = files[0].1[..start].lines().count() + 1;
-            text += &format!(" if line {line} stays");
+        let lines = one.if_stays.iter();
+        let lines: Vec<_> = lines
+            .map(|&start| (files[0].1[..start].matches('\n').count() + 1).to_string())
+            .collect();
+        if !lines.is_empty() {
+            text += &format!(" if line {} stays", lines.join(" and "));
         }
         if one.usefulness != Usefulness::Used
             && let Some(&from) = one.from.first()
@@ -206,6 +209,29 @@ fn only_one_has_to_stay() {
         &[("main.c", code), one, two, ("queue.h", guarded)],
         &expected,
     );
+}
+
+/// `a.h` gives both macros, and each of the others only one.
+#[test]
+fn several_have_to_stay() {
+    let code = "#include \"a.h\"\n#include \"b.h\"\n#include \"c.h\"\nint v = X + Y;";
+    let files = [
+        ("main.c", code),
+        ("a.h", "#include \"x.h\"\n#include \"y.h\""),
+        ("b.h", "#include \"x.h\""),
+        ("c.h", "#include \"y.h\""),
+        ("x.h", "#pragma once\n#define X 1"),
+        ("y.h", "#pragma once\n#define Y 2"),
+    ];
+    let expected = [
+        "Useless if line 2 and 3 stays",
+        "Useless if line 1 stays",
+        "Useless if line 1 stays",
+    ];
+    // The answer doesn't depend on the order of a hash table.
+    for _ in 0..20 {
+        check(&files, &expected);
+    }
 }
 
 #[test]

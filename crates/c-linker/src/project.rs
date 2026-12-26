@@ -16,6 +16,7 @@ use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
 use crate::logic::{BUILD, CHOICE, MARK, any_text, tests, words};
 use crate::names::{NameId, Names};
+use crate::view::Link;
 
 /// The number of a file in a [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +73,8 @@ pub struct Project {
     undefined_in: OnceLock<HashMap<NameId, Vec<FileId>>>,
     /// Whether some names can also come from outside the project.
     are_outside: RwLock<HashMap<NameId, bool>>,
+    /// The functions stored in the fields with each name: the same for all the files.
+    stored_functions: RwLock<HashMap<NameId, Arc<[Link]>>>,
     /// What some headers need from the files that include them.
     needs: RwLock<HashMap<FileId, Arc<Needs>>>,
     /// The files where one of the headers can be the wrong one, in order.
@@ -237,6 +240,7 @@ impl Project {
             undefined_in: OnceLock::new(),
             seen: PerFile::new(count),
             are_outside: RwLock::default(),
+            stored_functions: RwLock::default(),
             needs: RwLock::default(),
             doubtful: Vec::new(),
             missing: OnceLock::new(),
@@ -587,6 +591,21 @@ impl Project {
         self.stored.get(field.index())
     }
 
+    /// The functions stored in the fields with this name. `find` looks for them the first time.
+    pub(crate) fn stored_functions(
+        &self,
+        field: NameId,
+        find: impl FnOnce() -> Vec<Link>,
+    ) -> Arc<[Link]> {
+        if let Some(known) = self.stored_functions.read().expect(NO_CRASH).get(&field) {
+            return known.clone();
+        }
+        // Without the lock: looking for them can ask for other fields.
+        let found: Arc<[Link]> = find().into();
+        let mut known = self.stored_functions.write().expect(NO_CRASH);
+        known.entry(field).or_insert(found).clone()
+    }
+
     pub(crate) fn header_of(&self, file: FileId) -> Option<HeaderId> {
         self.header_of[file.index()]
     }
@@ -862,6 +881,8 @@ impl Project {
     /// Whether a name can also come from outside the project, such as `snprintf`: some files use it
     /// without seeing anything that declares it.
     pub(crate) fn is_outside(&self, name: NameId) -> bool {
+        // Not all the files: among the thousands that use `BIT`, one that doesn't see its definition says
+        // nothing about the others.
         const TRIED: usize = 32;
         if let Some(known) = self.are_outside.read().expect(NO_CRASH).get(&name) {
             return *known;

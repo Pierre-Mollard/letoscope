@@ -7,6 +7,7 @@
 //! In a piece, an unknown is only one character, from those that Unicode leaves to the programs. So
 //! `lib$(NAME).a` is compared, cut and matched like any other word.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::conditions::{Conditions, Partial, PartialPart, Test, UnknownId, When};
@@ -294,6 +295,68 @@ impl Text {
         Some(open.map(|(when, text)| Word::new(when, text)).collect())
     }
 
+    /// Joins the pieces between which `wanted` can be cut: `src/` in `$(D)/a.c`. When the conditions of these
+    /// pieces are not the same, there is one text for each case.
+    pub fn joined_for(&self, conditions: &mut Conditions, wanted: &str) -> Vec<Word> {
+        let mut found: Vec<Word> = Vec::with_capacity(self.pieces.len());
+        let mut open: Vec<Word> = Vec::new();
+        let mut close = |conditions: &mut Conditions, open: &mut Vec<Word>| {
+            let pieces = std::mem::take(open);
+            let is_same = pieces.windows(2).all(|two| two[0].when == two[1].when);
+            match &pieces[..] {
+                [] | [_] => found.extend(pieces),
+                [first, ..] if is_same => {
+                    let texts = pieces.iter().map(|piece| &*piece.text);
+                    let text: String = texts.collect();
+                    found.push(Word::new(first.when, text));
+                }
+                _ => {
+                    let text = Self { pieces };
+                    match text.exact_choices(conditions) {
+                        Some(choices) => {
+                            let is_there =
+                                |one: &Word| one.when != When::NEVER && !one.text.is_empty();
+                            found.extend(choices.into_iter().filter(is_there));
+                        }
+                        None => found.extend(text.pieces),
+                    }
+                }
+            }
+        };
+        // The starts of `wanted` that the open pieces can end with, by their length.
+        let mut starts: BTreeSet<usize> = BTreeSet::new();
+        for piece in &self.pieces {
+            let ends = wanted.char_indices().map(|(at, _)| at).skip(1);
+            let mut next: BTreeSet<usize> = ends
+                .filter(|&at| piece.text.ends_with(&wanted[..at]))
+                .collect();
+            let mut is_cut = false;
+            for &start in &starts {
+                let rest = &wanted[start..];
+                if piece.text.starts_with(rest) {
+                    is_cut = true;
+                } else if rest.starts_with(&*piece.text) {
+                    is_cut = true;
+                    next.insert(start + piece.text.len());
+                }
+            }
+            // What is only there in some configurations can be skipped in the others.
+            let is_always = piece.when == When::ALWAYS;
+            if !is_cut && (starts.is_empty() || is_always) {
+                close(conditions, &mut open);
+                starts.clear();
+            }
+            if is_always {
+                starts = next;
+            } else {
+                starts.append(&mut next);
+            }
+            open.push(piece.clone());
+        }
+        close(conditions, &mut open);
+        found
+    }
+
     /// Cuts the lines of a Makefile where the rest doesn't depend on what comes before. Six optional blocks
     /// are then read one by one, and not as 64 different texts.
     pub fn blocks(&self) -> Vec<Self> {
@@ -419,6 +482,7 @@ pub(crate) fn are_same(conditions: &mut Conditions, one: &str, other: &str) -> W
         (false, false) => When::NEVER,
         (true, false) => is(conditions, one, other),
         (false, true) => is(conditions, other, one),
+        (true, true) if !can_be_same(one, other) => When::NEVER,
         (true, true) => {
             let one = partial(conditions, one);
             let other = partial(conditions, other);
@@ -431,6 +495,19 @@ pub(crate) fn are_same(conditions: &mut Conditions, one: &str, other: &str) -> W
             conditions.test(Test::Same(one, other))
         }
     }
+}
+
+/// Whether what is known at both ends of two texts can be the same: never for `a$(A).o` and `b$(B).o`.
+pub(crate) fn can_be_same(one: &str, other: &str) -> bool {
+    let start = |text: &str| text.find(is_unknown).unwrap_or(text.len());
+    let end = |text: &str| {
+        let last = text.char_indices().rfind(|(_, letter)| is_unknown(*letter));
+        last.map_or(0, |(at, letter)| at + letter.len_utf8())
+    };
+    let starts = (&one[..start(one)], &other[..start(other)]);
+    let ends = (&one[end(one)..], &other[end(other)..]);
+    (starts.0.starts_with(starts.1) || starts.1.starts_with(starts.0))
+        && (ends.0.ends_with(ends.1) || ends.1.ends_with(ends.0))
 }
 
 /// When a text with an unknown is the same as one without any.

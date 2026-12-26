@@ -14,6 +14,7 @@ use std::sync::Arc;
 use conditions::Conditions;
 use files::Files;
 use hash::HashMap;
+use kbuild::Searches;
 use kconfig::{Case, Kconfig, can_be_together};
 use text::{Word, describe, unknown_of};
 
@@ -206,6 +207,58 @@ pub struct Kbuild {
     options: Vec<Option<Kconfig>>,
 }
 
+/// Where the compiler looks for the headers of the C files that Kbuild compiles.
+#[derive(Clone, Debug, Default)]
+pub struct KbuildSearches {
+    /// Each different one, once.
+    pub all: Vec<KbuildSearch>,
+    /// For each C file, the numbers of its own: one for each architecture that it can be compiled for. In
+    /// alphabetical order.
+    pub files: Vec<(Box<str>, Vec<usize>)>,
+}
+
+/// Where the compiler looks for the headers of a file, for one architecture.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KbuildSearch {
+    /// In the order of the command. The one of the file itself is left out: only a build outside of the
+    /// sources gives it.
+    pub folders: Vec<KbuildFolder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KbuildFolder {
+    /// From the folder of the project. `None` when it is outside, or not known.
+    pub path: Option<Box<str>>,
+    pub kind: FolderKind,
+    /// In all the builds that compile the file for this architecture. When it isn't sure, `false`.
+    pub is_always: bool,
+}
+
+/// A macro that Kbuild gives to a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KbuildMacro {
+    pub name: Box<str>,
+    /// Each time the file is compiled. When it isn't sure, `false`.
+    pub is_always: bool,
+}
+
+impl KbuildMacro {
+    /// For a file that is compiled in two ways: only what both always give is always there.
+    fn join(one: Vec<Self>, other: Vec<Self>) -> Vec<Self> {
+        let is_always_in = |list: &[Self], name: &str| {
+            let mut list = list.iter();
+            list.any(|one| one.is_always && *one.name == *name)
+        };
+        let mut all = one.clone();
+        let is_new = |new: &&Self| one.iter().all(|known| known.name != new.name);
+        all.extend(other.iter().filter(is_new).cloned());
+        for found in &mut all {
+            found.is_always = is_always_in(&one, &found.name) && is_always_in(&other, &found.name);
+        }
+        all
+    }
+}
+
 /// The options that each file needs, once the Kconfig files are read too.
 #[derive(Debug)]
 pub struct Together {
@@ -334,6 +387,59 @@ impl Kbuild {
             ways.push(options.cases(&mut self.conditions, when));
         }
         Together { files }
+    }
+
+    /// Where the compiler looks for the headers of each C file.
+    pub fn searches(&mut self) -> KbuildSearches {
+        let mut searches = KbuildSearches::default();
+        for (found, options) in self.found.iter().zip(&mut self.options) {
+            let mut all = Searches::new(found, std::mem::take(&mut searches.all));
+            let files = found.compiled.iter();
+            for file in files.filter(|file| file.file.ends_with(".c")) {
+                let ways = all.of(&mut self.conditions, options, file);
+                searches.files.push(((*file.file).into(), ways.to_vec()));
+            }
+            searches.all = all.all;
+        }
+        // A file is there once for each Makefile.
+        searches.files.sort();
+        searches.files.dedup_by(|(file, ways), (known, all)| {
+            let is_same = file == known;
+            if is_same {
+                all.append(ways);
+                all.sort_unstable();
+                all.dedup();
+            }
+            is_same
+        });
+        searches
+    }
+
+    /// The macros that each C file gets, in alphabetical order.
+    pub fn macros(&mut self) -> Vec<(Box<str>, Vec<KbuildMacro>)> {
+        let mut files: Vec<(Box<str>, Vec<KbuildMacro>)> = Vec::new();
+        for found in &self.found {
+            let mut known = HashMap::default();
+            let compiled = found.compiled.iter();
+            files.extend(
+                compiled
+                    .filter(|file| file.file.ends_with(".c"))
+                    .map(|file| {
+                        let macros = found.macros(&mut self.conditions, file, &mut known);
+                        ((*file.file).into(), macros)
+                    }),
+            );
+        }
+        files.sort_by(|(one, _), (other, _)| one.cmp(other));
+        // A file is there once for each Makefile.
+        files.dedup_by(|(file, macros), (known, all)| {
+            let is_same = file == known;
+            if is_same {
+                *all = KbuildMacro::join(std::mem::take(all), std::mem::take(macros));
+            }
+            is_same
+        });
+        files
     }
 
     /// The names of all the options: `CONFIG_USB`.

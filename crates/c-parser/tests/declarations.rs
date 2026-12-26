@@ -590,3 +590,40 @@ fn old_and_rare_forms() {
         &["typedef f_t", "function f declared", "variable g"],
     );
 }
+
+/// Each branch follows what is before the `#if`, not the other branches.
+#[test]
+fn branches_in_an_enum() {
+    let expected = [
+        "enum e",
+        "enumvalue A",
+        "enumvalue B when defined(X)",
+        "enumvalue C when !defined(X)",
+    ];
+    check(
+        "enum e { A,\n#ifdef X\n B\n#else\n C\n#endif\n};",
+        &expected,
+    );
+    check(
+        "enum e { A,\n#ifdef X\n B = 1\n#else\n C = 2\n#endif\n};",
+        &expected,
+    );
+    check(
+        "enum e { A\n#ifdef X\n , B\n#else\n , C\n#endif\n};",
+        &expected,
+    );
+    // `LIST` is a macro: a name follows it in both branches, or after them.
+    check(
+        "enum e {\nLIST\n#ifdef X\n B,\n#else\n C,\n#endif\n D };",
+        &[
+            "enum e",
+            "enumvalue B when defined(X)",
+            "enumvalue C when !defined(X)",
+            "enumvalue D",
+        ],
+    );
+    check(
+        "enum e { A,\n#ifdef X\n LIST_X\n#else\n LIST_Y\n#endif\n D };",
+        &["enum e", "enumvalue A", "enumvalue D"],
+    );
+}

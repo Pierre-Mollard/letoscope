@@ -90,12 +90,28 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
                 }
             }
         }
-        // The last recipe is the good one. With `::`, all of them are.
         let mut left = when;
+        let is_double = |walk: &Self, found: &Match| walk.all.rules.all[found.rule].is_double;
+        // With `::`, all the recipes are the good ones, in order.
+        let mut made = When::NEVER;
+        for found in &explicit {
+            if !is_double(self, found) {
+                continue;
+            }
+            let has_recipe = self.has_recipe(found);
+            let here = self.all.conditions.and(when, has_recipe);
+            if here != When::NEVER {
+                made = self.all.conditions.or(made, has_recipe);
+                let prerequisites = self.all.rules.prerequisites(found);
+                self.run(found, here, target, &prerequisites, scope);
+            }
+        }
+        left = self.all.conditions.without(left, made);
+        // Without, only the last one is.
         for found in explicit.iter().rev() {
             let has_recipe = self.has_recipe(found);
             let here = self.all.conditions.and(left, has_recipe);
-            if here == When::NEVER {
+            if here == When::NEVER || is_double(self, found) {
                 continue;
             }
             left = self.all.conditions.without(left, has_recipe);

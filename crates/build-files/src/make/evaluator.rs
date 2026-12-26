@@ -822,6 +822,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     fn rule(&mut self, code: &str, colon: usize, raw: &str, now: When) {
         self.close_rules(now);
         let (targets, rest) = code.split_at(colon);
+        let is_double = rest.starts_with("::");
         let rest = rest.trim_start_matches(':');
         let targets = self.expand(&Template::read(targets.trim_end_matches('&')), now);
         let targets = self.words(&targets);
@@ -900,6 +901,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             pattern: pattern.map(|pattern| simple_path(&pattern.text)),
             prerequisites: usual,
             recipe,
+            is_double,
             is_usual: false,
         };
         let number = self.rules.add(rule);

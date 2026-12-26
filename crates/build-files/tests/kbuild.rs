@@ -480,3 +480,88 @@ fn impossible_together() {
     let found = build.not_allowed(&without("CONFIG_PCI"));
     assert_eq!(found, ["CONFIG_USB", "CONFIG_USB_COMMON"]);
 }
+
+/// The folders of the headers, with a `?` when they are not always there: one list for each architecture.
+fn searches(build: &mut Kbuild, file: &str) -> Vec<String> {
+    let searches = build.searches();
+    let mut files = searches.files.iter();
+    let (_, ways) = files.find(|(path, _)| **path == *file).expect("compiled");
+    let ways = ways.iter().map(|&way| {
+        let folders = searches.all[way].folders.iter().map(|one| {
+            let path = one.path.as_deref().unwrap_or("outside");
+            format!("{path}{}", if one.is_always { "" } else { "?" })
+        });
+        let folders: Vec<_> = folders.collect();
+        folders.join(" ")
+    });
+    ways.collect()
+}
+
+#[test]
+fn folders_of_headers() {
+    let mut build = build(&[
+        (
+            "Makefile",
+            "LINUXINCLUDE := -Iarch/$(SRCARCH)/include -Iinclude\n\
+             LINUXINCLUDE += $(if $(CONFIG_NET),-Inet/include)\nexport LINUXINCLUDE",
+        ),
+        ("Kbuild", "obj-y += lib/\nobj-$(CONFIG_GPIO) += gpio/"),
+        (
+            "Kconfig",
+            "source \"arch/$(SRCARCH)/Kconfig\"\n\
+             config NET\n\tbool \"n\"\nconfig GPIO\n\tbool \"g\"\n\tdepends on ARM && NET",
+        ),
+        ("arch/arm/Kconfig", "config ARM\n\tdef_bool y"),
+        ("arch/x86/Kconfig", "config X86\n\tdef_bool y"),
+        ("arch/arm/Makefile", ""),
+        ("arch/x86/Makefile", ""),
+        ("lib/Makefile", "obj-y += a.o b.o\nCFLAGS_b.o := -Ilib/own"),
+        ("lib/a.c", ""),
+        ("lib/b.c", ""),
+        (
+            "gpio/Makefile",
+            "ccflags-y := -Igpio/include\nobj-y += pin.o",
+        ),
+        ("gpio/pin.c", ""),
+    ]);
+    // One list for each architecture. The one of the file itself, `lib`, is left out.
+    let expected = [
+        "arch/arm/include include net/include?",
+        "arch/x86/include include net/include?",
+    ];
+    assert_eq!(searches(&mut build, "lib/a.c"), expected);
+    let own = searches(&mut build, "lib/b.c");
+    assert!(own.len() == 2 && own.iter().all(|way| way.ends_with("lib/own")));
+    // Its option needs ARM and NET.
+    let expected = ["arch/arm/include include net/include gpio/include"];
+    assert_eq!(searches(&mut build, "gpio/pin.c"), expected);
+}
+
+#[test]
+fn macros() {
+    let mut build = build(&[
+        (
+            "Makefile",
+            "KBUILD_CPPFLAGS := -D__KERNEL__ -DOLD\nKBUILD_CPPFLAGS += $(if $(CONFIG_SMP),-DSMP)\n\
+             export KBUILD_CPPFLAGS",
+        ),
+        ("Kbuild", "obj-$(CONFIG_USB) += usb/"),
+        (
+            "usb/Makefile",
+            "ccflags-y := -DUSB -UOLD\nobj-$(CONFIG_HUB) += hub.o\nCFLAGS_hub.o := -DHUB=1",
+        ),
+        ("usb/hub.c", ""),
+    ]);
+    let macros = build.macros();
+    assert_eq!(macros.len(), 1);
+    let (file, macros) = &macros[0];
+    let has = |name: &str| {
+        let found = macros.iter().find(|one| *one.name == *name);
+        found.map(|one| one.is_always)
+    };
+    assert_eq!(&**file, "usb/hub.c");
+    let always = ["__KERNEL__", "USB", "HUB", "KBUILD_BASENAME"];
+    assert!(always.iter().all(|name| has(name) == Some(true)));
+    assert_eq!((has("SMP"), has("MODULE")), (Some(false), Some(false)));
+    assert_eq!(has("OLD"), None);
+}

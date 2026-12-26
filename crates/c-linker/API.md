@@ -109,4 +109,5 @@ For each `#include`, an `IncludeUse` with its `usefulness`, the `names` that nee
 | `Outside` | the header is not in the project |
 
 Each `#include` is looked at alone: when two of them give the same thing, both are `Useless`, and
-`if_stays` gives the other one, which has to stay: its number in `File::includes()`.
+`if_stays` gives the other one, which has to stay: where it starts. There are several of them when no
+other line gives everything.

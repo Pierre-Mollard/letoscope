@@ -7,11 +7,11 @@
 //! tree, the last case being "any other value". The same tree is only stored once, and the unknowns
 //! are always looked at in the same order, so two equal conditions have the same number.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::ops::Bound;
+use std::hash::{Hash, Hasher};
 
-use crate::hash::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet, NameHasher};
 
 /// Only the start of a long command is shown.
 const MOST_SHOWN: usize = 80;
@@ -289,7 +289,8 @@ pub(crate) struct Conditions<'c> {
     /// When only one configuration is read, nothing is unknown.
     configuration: Option<&'c dyn Configuration>,
     nodes: Vec<Node>,
-    numbers: HashMap<Node, When>,
+    /// The number of each node, from its hash, or from the next one that is free.
+    numbers: HashMap<u64, When>,
     unknowns: Vec<Unknown>,
     unknown_ids: HashMap<Unknown, UnknownId>,
     values: Vec<Box<str>>,
@@ -414,12 +415,18 @@ impl<'c> Conditions<'c> {
             cases: cases.into(),
             other,
         };
-        if let Some(&known) = self.numbers.get(&node) {
-            return known;
+        let mut hasher = NameHasher::default();
+        node.hash(&mut hasher);
+        let mut hash = hasher.finish();
+        while let Some(&known) = self.numbers.get(&hash) {
+            if *self.at(known) == node {
+                return known;
+            }
+            hash = hash.wrapping_add(1);
         }
         let number = When(self.nodes.len() as u32);
-        self.nodes.push(node.clone());
-        self.numbers.insert(node, number);
+        self.nodes.push(node);
+        self.numbers.insert(hash, number);
         number
     }
 
@@ -472,56 +479,77 @@ impl<'c> Conditions<'c> {
         if !self.can_be(when, known, &mut can) {
             return None;
         }
-        let mut order: Vec<When> = can
-            .iter()
-            .filter(|(_, can)| **can)
-            .map(|(when, _)| *when)
+        let possible = can.iter().filter(|(_, can)| **can);
+        let mut order: Vec<_> = possible
+            .filter(|(when, _)| **when != When::ALWAYS)
+            .map(|(when, _)| (self.at(*when).unknown, *when))
             .collect();
-        order.retain(|when| *when != When::ALWAYS);
+        order.sort_unstable();
         // Only the nodes that a path from the first one reaches.
         let mut seen: HashSet<When> = HashSet::from_iter([when]);
-        order.sort_by_key(|when| self.at(*when).unknown);
-        let mut found: BTreeMap<UnknownId, Option<Allowed>> = BTreeMap::new();
-        // The steps from one unknown to a later one: those between can have any value.
-        let mut steps: BTreeSet<(UnknownId, UnknownId)> = BTreeSet::new();
-        let last = UnknownId(u32::MAX);
-        for when in order {
-            if !seen.contains(&when) {
-                continue;
-            }
-            let node = self.at(when);
-            let mut allowed = found.remove(&node.unknown).flatten();
-            for (value, then) in self.ways(node, known.get(&node.unknown)) {
-                if !can[&then] {
+        let mut changed = Vec::new();
+        // The last unknown that a step from an earlier one leads to: those between can have any value.
+        let mut reached = UnknownId(0);
+        let mut left = &order[..];
+        while let Some(&(unknown, _)) = left.first() {
+            let count = left.partition_point(|(other, _)| *other == unknown);
+            let (nodes, others) = left.split_at(count);
+            left = others;
+            let before = known.get(&unknown);
+            let mut is_limited = reached <= unknown;
+            let mut allowed: Option<Allowed> = None;
+            for &(_, when) in nodes {
+                if !seen.contains(&when) {
                     continue;
                 }
-                seen.insert(then);
-                let to = match then {
-                    When::ALWAYS => last,
-                    then => self.at(then).unknown,
-                };
-                steps.insert((node.unknown, to));
-                allowed = Some(match allowed {
-                    Some(allowed) => allowed.or(value),
-                    None => value,
-                });
-            }
-            found.insert(node.unknown, allowed);
-        }
-        for (from, to) in steps {
-            let skipped = (Bound::Excluded(from), Bound::Excluded(to));
-            if from < to {
-                for (_, allowed) in found.range_mut(skipped) {
-                    *allowed = None;
+                let node = self.at(when);
+                let mut is_whole = true;
+                for then in self.next(node, before) {
+                    if !can[&then] {
+                        is_whole = false;
+                        continue;
+                    }
+                    seen.insert(then);
+                    reached = reached.max(match then {
+                        When::ALWAYS => UnknownId(u32::MAX),
+                        then => self.at(then).unknown,
+                    });
+                }
+                is_limited &= !is_whole;
+                if is_limited {
+                    let ways = self.ways(node, before).into_iter();
+                    for (value, _) in ways.filter(|(_, then)| can[then]) {
+                        allowed = Some(match allowed {
+                            Some(allowed) => allowed.or(value),
+                            None => value,
+                        });
+                    }
                 }
             }
+            changed.extend(
+                allowed
+                    .filter(|allowed| is_limited && before != Some(allowed) && !allowed.is_any())
+                    .map(|allowed| (unknown, allowed)),
+            );
         }
-        let found = found
-            .into_iter()
-            .filter_map(|(id, allowed)| Some((id, allowed?)));
-        let changed =
-            found.filter(|(id, allowed)| known.get(id) != Some(allowed) && !allowed.is_any());
-        Some(changed.collect())
+        Some(changed)
+    }
+
+    /// Where the ways out of a node lead: the same as `ways`.
+    fn next(&self, node: &Node, known: Option<&Allowed>) -> impl Iterator<Item = When> {
+        let is_known = move |value| known.is_none_or(|known| known.has(value));
+        let cases = node.cases.iter();
+        let cases = cases.filter(move |(value, _)| is_known(*value));
+        let has_others = match known {
+            Some(Allowed::Only(values)) => {
+                let is_case = |value| node.cases.binary_search_by_key(value, |(case, _)| *case);
+                values.iter().any(|value| is_case(value).is_err())
+            }
+            _ => true,
+        };
+        cases
+            .map(|(_, then)| *then)
+            .chain(has_others.then_some(node.other))
     }
 
     fn can_be(&self, when: When, known: &Values, can: &mut HashMap<When, bool>) -> bool {
@@ -530,7 +558,7 @@ impl<'c> Conditions<'c> {
         }
         let node = self.at(when);
         let mut found = false;
-        for (_, then) in self.ways(node, known.get(&node.unknown)) {
+        for then in self.next(node, known.get(&node.unknown)) {
             // All of them: `narrow` reads the answers.
             found |= self.can_be(then, known, can);
         }

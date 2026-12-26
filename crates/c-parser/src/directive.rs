@@ -153,8 +153,8 @@ impl Directives {
 struct OpenIf {
     start: usize,
     branch: BranchId,
-    /// The conditions of the previous sides, refused.
-    refused: Vec<Condition>,
+    /// When none of the previous sides is there.
+    refused: Condition,
     has_else: bool,
 }
 
@@ -215,7 +215,7 @@ impl Reader<'_, '_> {
     fn close_branch(&mut self, last: &OpenIf, end: usize) {
         let branch = &mut self.found.branches[last.branch.0];
         branch.content.end = end;
-        branch.otherwise = Condition::all(last.refused.iter().cloned());
+        branch.otherwise = last.refused.clone();
     }
 
     fn is_hash(&self, index: usize) -> bool {
@@ -241,7 +241,7 @@ impl Reader<'_, '_> {
         let kind = match name.as_str() {
             "if" | "ifdef" | "ifndef" => {
                 let condition = self.condition(&name, rest);
-                let refused = vec![condition.clone().negated()];
+                let refused = Condition::all([condition.clone().negated()]);
                 self.guard.if_at(start, &condition);
                 let parent = self.current_branch();
                 let branch = self.add_branch(parent, condition, next_line);
@@ -366,14 +366,13 @@ impl Reader<'_, '_> {
         };
 
         let mut open = self.open.pop().expect("checked above");
-        let refused = open.refused.iter().cloned();
-        let condition = Condition::all(refused.chain([own.clone()]));
+        let condition = Condition::all([open.refused.clone(), own.clone()]);
         self.found.branches[open.branch.0].content.end = start;
         let parent = self.found.branch(open.branch).parent;
         let branch = self.add_branch(parent, condition, next_line);
 
         open.branch = branch;
-        open.refused.push(own.negated());
+        open.refused = Condition::all([open.refused, own.negated()]);
         open.has_else = name == "else";
         self.guard.other_side(open.start);
         self.open.push(open);

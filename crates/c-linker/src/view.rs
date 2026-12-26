@@ -712,20 +712,9 @@ impl<'p> View<'p> {
 
     /// The functions stored in a field with this name, anywhere in the project.
     fn stored_in(&self, field: NameId) -> Links {
-        let mut views: HashMap<FileId, View> = HashMap::new();
-        let mut list: Vec<Link> = Vec::new();
-        for &(file, number) in self.project.stored_in(field) {
-            let view = views
-                .entry(file)
-                .or_insert_with(|| View::new(self.project, file));
-            let links = view.links(&view.file.uses[number as usize]);
-            for link in links.iter().flat_map(|links| &links.list) {
-                let is_function = self.project.declared(link.place).kind == Kind::Function;
-                if is_function && !list.iter().any(|known| known.place == link.place) {
-                    list.push(link.clone());
-                }
-            }
-        }
+        let project = self.project;
+        let found = project.stored_functions(field, || find_stored(project, field));
+        let mut list = found.to_vec();
         self.sort(&mut list);
         Links {
             kind: LinkKind::CantTell,
@@ -1564,6 +1553,12 @@ impl<'p> Search<'_, 'p> {
         self.name_templates(&mut list);
         for link in &mut list {
             link.condition = Project::without_marks(&link.condition);
+            // `A || !A`, when a header is included on both sides of an `#ifdef`.
+            if matches!(link.condition, Condition::Any(_))
+                && cover(&Condition::Always, &[&link.condition])
+            {
+                link.condition = Condition::Always;
+            }
             // `#ifndef A` around `#define A` says nothing when no other file defines it.
             if are_in_one_file && tests(&link.condition, name) {
                 let condition = replace_test(&link.condition, name, &Condition::Never);
@@ -1586,6 +1581,24 @@ impl<'p> Search<'_, 'p> {
         self.view.project.declared(link.place).kind == Kind::Macro
             && link.condition == Condition::Always
     }
+}
+
+fn find_stored(project: &Project, field: NameId) -> Vec<Link> {
+    let mut views: HashMap<FileId, View> = HashMap::new();
+    let mut list: Vec<Link> = Vec::new();
+    for &(file, number) in project.stored_in(field) {
+        let view = views
+            .entry(file)
+            .or_insert_with(|| View::new(project, file));
+        let links = view.links(&view.file.uses[number as usize]);
+        for link in links.iter().flat_map(|links| &links.list) {
+            let is_function = project.declared(link.place).kind == Kind::Function;
+            if is_function && !list.iter().any(|known| known.place == link.place) {
+                list.push(link.clone());
+            }
+        }
+    }
+    list
 }
 
 /// Removes the tests whose result is which header an `#include` is: nothing says it. Returns whether

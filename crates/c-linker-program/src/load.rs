@@ -6,6 +6,7 @@ pub mod files;
 mod together;
 
 pub use together::Built;
+use together::Reading;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use build_files::{Build, Compiled, Condition, FolderKind, Unknown};
+use build_files::{Build, Compiled, Condition, FolderKind, KbuildMacro, KbuildSearches, Unknown};
 use c_linker::{FileContent, GivenMacro, Project};
 use c_parser::{IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template};
 
@@ -36,6 +37,10 @@ pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> 
     let build = read_build(folder, &paths);
     let built = Built::start(folder.to_owned(), &paths, &build);
     let mut searched = search_paths(&build, &paths);
+    // What Kbuild compiles is only known later.
+    let has_kbuild = built.as_ref().is_some_and(Reading::has_searches);
+    let is_compiled =
+        |path: &str| searched.contains_key(path) || has_kbuild && path.ends_with(".c");
     let read = |path: &str| {
         let path = folder.join(path);
         with_path(&path, fs::read(&path))
@@ -59,11 +64,12 @@ pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> 
         }
         included.add(path, &bytes);
         // What a compiled file includes says who sees each header.
-        let own = searched
-            .contains_key(path.as_str())
-            .then(|| Includes::find(path, &bytes));
+        let own = is_compiled(path).then(|| Includes::find(path, &bytes));
         Ok(Ok((included, own)))
     })?;
+    if let Some(built) = &built {
+        add_kbuild(&mut searched, &built.searches(), &paths);
+    }
     let mut included = IncludedFiles::default();
     let mut others = Vec::new();
     let mut compiled = Vec::new();
@@ -77,6 +83,7 @@ pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> 
                 };
                 match searched.remove(&*includes.path) {
                     Some(ways) => compiled.push((includes, ways)),
+                    None if includes.path.ends_with(".c") => {}
                     None => others.push(includes),
                 }
             }
@@ -108,8 +115,13 @@ pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> 
         ))
     })?;
     let mut project = Project::new(macros, contents);
-    project.set_given_macros(given_macros(&build, &paths));
-    let built = built.and_then(|thread| thread.join().expect("Kbuild is always read to the end"));
+    let mut given = given_macros(&build, &paths);
+    let built = built.and_then(Reading::end);
+    let of_kbuild = built.iter().flat_map(|built| built.macros.iter());
+    for (file, macros) in of_kbuild {
+        add_given(&mut given, file, macros);
+    }
+    project.set_given_macros(given);
     if let Some(built) = built.clone() {
         project.set_apart(move |one, other| built.is_never(one, other));
     }
@@ -165,21 +177,82 @@ pub fn given_macros<'b>(build: &'b Build, paths: &[String]) -> HashMap<&'b str, 
     given.collect()
 }
 
+/// Adds the macros that Kbuild gives to a file. When a Makefile also compiles it, only what both always give is
+/// always there.
+fn add_given<'b>(
+    given: &mut HashMap<&'b str, Vec<GivenMacro>>,
+    file: &'b str,
+    macros: &[KbuildMacro],
+) {
+    let macros = macros.iter().map(|one| GivenMacro {
+        name: one.name.clone(),
+        is_always: one.is_always,
+    });
+    let macros: Vec<_> = macros.collect();
+    let Some(known) = given.get_mut(file) else {
+        given.insert(file, macros);
+        return;
+    };
+    let is_always_in = |list: &[GivenMacro], name: &str| {
+        let mut list = list.iter();
+        list.any(|one| one.is_always && *one.name == *name)
+    };
+    let mut all = known.clone();
+    all.extend(macros.iter().cloned());
+    for one in &mut all {
+        one.is_always = is_always_in(known, &one.name) && is_always_in(&macros, &one.name);
+    }
+    *known = all;
+}
+
+/// Whether a folder contains a file of the project. Otherwise, it is made by the build.
+fn has_files(paths: &[String], folder: &str) -> bool {
+    let inside = format!("{folder}/");
+    let start = paths.partition_point(|path| *path < inside);
+    let is_inside = |path: &String| path.starts_with(&inside);
+    folder.is_empty() || paths.get(start).is_some_and(is_inside)
+}
+
+/// Adds where the headers of the files that Kbuild compiles are. One that is not there is made by the build:
+/// it isn't in the project.
+fn add_kbuild<'b>(
+    searched: &mut HashMap<&'b str, Vec<SearchPath>>,
+    searches: &KbuildSearches,
+    paths: &'b [String],
+) {
+    let ways = searches.all.iter().map(|search| {
+        let mut folders: Vec<_> = search.folders.iter().collect();
+        folders.sort_by_key(|folder| folder.kind);
+        let folders = folders.into_iter().filter_map(|folder| {
+            let path = folder.path.as_ref()?;
+            has_files(paths, path).then(|| SearchFolder {
+                path: path.clone(),
+                is_always: folder.is_always,
+                is_quoted: folder.kind == FolderKind::Quoted,
+            })
+        });
+        SearchPath {
+            folders: folders.collect(),
+            is_open: false,
+            is_unknown: false,
+        }
+    });
+    let ways: Vec<_> = ways.collect();
+    for (file, numbers) in &searches.files {
+        // The path of the project: it lives longer.
+        let Ok(at) = paths.binary_search_by(|path| path.as_str().cmp(file)) else {
+            continue;
+        };
+        let known = searched.entry(&paths[at]).or_default();
+        known.extend(numbers.iter().map(|&number| ways[number].clone()));
+    }
+}
+
 /// Where the compiler looks for the headers of each C file, for all the ways to compile it.
 pub fn search_paths<'b>(
     build: &'b Build,
     paths: &'b [String],
 ) -> HashMap<&'b str, Vec<SearchPath>> {
-    // A folder that has no file of the project is made by the build.
-    let has_files = |folder: &str| {
-        let start = paths.partition_point(|path| path.as_str() < folder);
-        let mut after = paths[start..].iter();
-        let inside = after.find_map(|path| {
-            let rest = path.strip_prefix(folder)?;
-            Some(rest.starts_with('/')).filter(|is_inside| *is_inside)
-        });
-        folder.is_empty() || inside.is_some()
-    };
     let has_other_tool = other_tools(paths);
     let unknown = || SearchPath {
         is_unknown: true,
@@ -205,7 +278,7 @@ pub fn search_paths<'b>(
             let Some(path) = &folder.path else {
                 continue;
             };
-            if has_files(path) {
+            if has_files(paths, path) {
                 way.folders.push(SearchFolder {
                     path: path.clone(),
                     is_always: folder.when == Condition::Always,

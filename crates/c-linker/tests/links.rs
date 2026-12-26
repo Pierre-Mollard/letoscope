@@ -1399,3 +1399,14 @@ fn a_type_that_only_one_choice_can_leave_out() {
     assert!(found.contains("int.h typedef"), "{found}");
     assert!(found.contains("long.h typedef"), "{found}");
 }
+
+#[test]
+fn included_on_both_sides() {
+    let main = (
+        "m.c",
+        "#ifdef A\n#include \"a.h\"\n#else\n#include \"a.h\"\n#endif\nvoid g(void) { f(); }",
+    );
+    let header = ("a.h", "static inline void f(void) {}");
+    // Not `when defined(A) || !defined(A)`.
+    check(&[main, header], "f", "certain: a.h function");
+}

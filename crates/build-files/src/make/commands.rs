@@ -400,12 +400,8 @@ impl Compile {
 
     /// Adds the options of another command after its own, in some configurations.
     pub fn extend(&mut self, conditions: &mut Conditions, other: &Self, when: When) {
+        self.extend_folders(conditions, other, when);
         let mut and = |list: &When| conditions.and(*list, when);
-        self.folders
-            .extend(other.folders.iter().map(|one| FolderOption {
-                when: and(&one.when),
-                ..one.clone()
-            }));
         self.macros
             .extend(other.macros.iter().map(|one| MacroOption {
                 when: and(&one.when),
@@ -414,6 +410,15 @@ impl Compile {
         let included = other.included.iter();
         self.included
             .extend(included.map(|one| Word::new(and(&one.when), one.text.clone())));
+    }
+
+    /// The same for the folders only.
+    pub fn extend_folders(&mut self, conditions: &mut Conditions, other: &Self, when: When) {
+        let folders = other.folders.iter().map(|one| FolderOption {
+            when: conditions.and(one.when, when),
+            ..one.clone()
+        });
+        self.folders.extend(folders);
     }
 
     /// The same for only one of its files.

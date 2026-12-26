@@ -46,6 +46,8 @@ impl Condition {
             match part {
                 Self::Always => {}
                 Self::Never => return Self::Never,
+                // Its parts are already different.
+                Self::All(inner) if kept.is_empty() => kept = inner,
                 Self::All(inner) => inner.into_iter().for_each(|part| add(&mut kept, part)),
                 other => add(&mut kept, other),
             }
@@ -64,6 +66,7 @@ impl Condition {
             match part {
                 Self::Never => {}
                 Self::Always => return Self::Always,
+                Self::Any(inner) if kept.is_empty() => kept = inner,
                 Self::Any(inner) => inner.into_iter().for_each(|part| add(&mut kept, part)),
                 other => add(&mut kept, other),
             }

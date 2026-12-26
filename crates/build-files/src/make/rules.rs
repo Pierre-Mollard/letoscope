@@ -43,6 +43,8 @@ pub(crate) struct Rule {
     pub recipe: Vec<Recipe>,
     /// Make knows it by itself.
     pub is_usual: bool,
+    /// `all::`: each rule of the target is made on its own, with only what it needs itself.
+    pub is_double: bool,
 }
 
 /// A line of commands.
@@ -126,7 +128,9 @@ impl Rules {
                 let rules = self.explicit.entry(target.text.clone()).or_default();
                 rules.push(number);
             }
-            if !rule.is_usual && !rule.targets[0].text.starts_with('.') {
+            // `../out/prog` can be the first one, not `.config`.
+            let first = &rule.targets[0].text;
+            if !rule.is_usual && (!first.starts_with('.') || first.contains('/')) {
                 self.first.push(rule.targets[0].clone());
             }
         }

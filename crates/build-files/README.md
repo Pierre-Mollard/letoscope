@@ -115,6 +115,9 @@ only gives lists, such as `obj-$(CONFIG_USB) += usbcore.o`.
 3. **Products** (`kbuild/products.rs`): each file goes in the kernel, a module, a library or an image.
 4. **Options** (`kconfig.rs`): what each option needs, and what turns it on. It says that two files are
    never in the same build: `Kbuild::together`. When it isn't sure, they can be.
+5. **Folders of the headers** (`kbuild/search.rs`): `Kbuild::searches` gives one list for each architecture
+   that the options of a file allow. Most files share the same few hundred lists. The one of the file itself is
+   left out: only a build outside of the sources gives it. `Kbuild::macros` gives the names of the macros.
 
 The options are the unknowns: `CONFIG_USB = y`, and `SRCARCH = arm` for the architecture. A text has no
 quotes: `CONFIG_SYS_CPU = armv8`. In U-Boot, `CONFIG_SPL_BUILD = y` is the first stage.
@@ -152,6 +155,9 @@ For Makefiles:
   same thing.
 - An option that adds folders, `CFLAGS=-Iextra`, is not known: it is in `unknown`.
 - With more than 64 different values, a word of a command is left out, and reported.
+- When a variable that the user can give is compared with many words that depend on other options, in
+  `$(filter-out $(COMPAT),$(OBJS))`, the condition is only one question: `$(OBJS) is in ...`.
+- A Makefile with hundreds of optional files is slow to read: 26 s for the one of git.
 - The name of a product can contain an unknown: `redis-server$(PROG_SUFFIX)`. The same path is there
   twice when it is an image in some configurations, and a program in the others.
 - An option is taken as one word: `$(words $(OPTION))` is 1, or 0 when nobody gives it.

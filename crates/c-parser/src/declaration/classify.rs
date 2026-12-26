@@ -64,6 +64,31 @@ pub(super) struct Classifier<'s, 'a> {
     pub code: Code<'s, 'a>,
 }
 
+/// What is open at one place inside an enum.
+#[derive(Clone, Default)]
+struct InEnum {
+    /// For each open brace, whether it is the one of an enum.
+    braces: Vec<bool>,
+    parentheses: usize,
+    after_enum: bool,
+    /// Whether the next word is a name.
+    is_expected: bool,
+    /// `NAMES(a)`, without a comma after it.
+    in_macro: bool,
+    /// The last names, while nothing follows them: one for each branch of an `#if`.
+    lone: Vec<usize>,
+    /// Whether a line ended since.
+    is_new_line: bool,
+}
+
+/// An `#if` inside an enum.
+struct Branches {
+    before: InEnum,
+    /// The end of each branch.
+    ends: Vec<InEnum>,
+    has_else: bool,
+}
+
 impl Classifier<'_, '_> {
     pub fn classify(&self, parts: &[Part]) -> Verdict {
         let code = self.code;
@@ -418,76 +443,104 @@ impl Classifier<'_, '_> {
     /// The names of the values of an enum, or of all the enums inside a struct.
     pub fn enum_values(&self, open: usize, close: usize, is_enum: bool) -> Vec<usize> {
         let mut names = Vec::new();
-        // For each open brace, whether it is the one of an enum.
-        let mut braces = vec![is_enum];
-        let mut parentheses = 0usize;
-        let mut after_enum = false;
-        let mut is_expected = is_enum;
         let mut in_directive = false;
-        // `NAMES(a)`, without a comma after it.
-        let mut in_macro = false;
-        // The last name, while nothing follows it, and whether a line ended since.
-        let mut lone_name = false;
-        let mut is_new_line = false;
+        let mut now = InEnum {
+            braces: vec![is_enum],
+            is_expected: is_enum,
+            ..InEnum::default()
+        };
+        // The `#if`s that are open.
+        let mut branches: Vec<Branches> = Vec::new();
         for index in open + 1..close {
             let token = &self.code.tokens[index];
             if token.kind == TokenKind::Newline {
                 in_directive = false;
-                is_new_line = true;
+                now.is_new_line = true;
             }
             if !token.kind.is_significant() || in_directive {
                 continue;
             }
             if self.code.is_in(index, &["#", "%:"]) {
                 in_directive = true;
+                let name = self.code.significant(index + 1..close).next();
+                name.inspect(|&name| self.follow_branch(name, &mut now, &mut branches));
                 continue;
             }
-            let was_lone_name = std::mem::take(&mut lone_name);
+            let lone = std::mem::take(&mut now.lone);
             match self.code.bracket(index) {
                 Some(Bracket::Open(Shape::Curly)) => {
-                    is_expected = std::mem::take(&mut after_enum);
-                    braces.push(is_expected);
+                    now.is_expected = std::mem::take(&mut now.after_enum);
+                    now.braces.push(now.is_expected);
                 }
                 Some(Bracket::Close(Shape::Curly)) => {
-                    braces.pop();
-                    is_expected = false;
+                    now.braces.pop();
+                    now.is_expected = false;
                 }
                 Some(Bracket::Open(_)) => {
                     // `NAME(a)`: the macro gives the name, but not in `NAME [[attribute]]`.
                     let is_call = self.code.bracket(index) == Some(Bracket::Open(Shape::Round));
-                    if parentheses == 0 && was_lone_name && is_call {
-                        names.pop();
-                        in_macro = true;
+                    if now.parentheses == 0 && !lone.is_empty() && is_call {
+                        names.retain(|name| !lone.contains(name));
+                        now.in_macro = true;
                     }
-                    parentheses += 1;
+                    now.parentheses += 1;
                 }
                 Some(Bracket::Close(_)) => {
-                    parentheses = parentheses.saturating_sub(1);
-                    if parentheses == 0 && std::mem::take(&mut in_macro) {
-                        is_expected = true;
+                    now.parentheses = now.parentheses.saturating_sub(1);
+                    if now.parentheses == 0 && std::mem::take(&mut now.in_macro) {
+                        now.is_expected = true;
                     }
                 }
                 None if self.code.is_word(index) => {
                     // `NAMES`, then `a,` on the next line: the first one is a macro.
-                    if was_lone_name && is_new_line && !self.code.is_reserved(index) {
-                        names.pop();
-                        is_expected = true;
+                    if !lone.is_empty() && now.is_new_line && !self.code.is_reserved(index) {
+                        names.retain(|name| !lone.contains(name));
+                        now.is_expected = true;
                     }
-                    if std::mem::take(&mut is_expected) {
+                    if std::mem::take(&mut now.is_expected) {
                         names.push(index);
-                        lone_name = true;
-                        is_new_line = false;
+                        now.lone.push(index);
+                        now.is_new_line = false;
                     }
-                    after_enum |= self.code.is(index, "enum");
+                    now.after_enum |= self.code.is(index, "enum");
                 }
-                None if self.code.is(index, ";") => after_enum = false,
-                None if parentheses == 0 && self.code.is(index, ",") => {
-                    is_expected = braces.last() == Some(&true);
+                None if self.code.is(index, ";") => now.after_enum = false,
+                None if now.parentheses == 0 && self.code.is(index, ",") => {
+                    now.is_expected = now.braces.last() == Some(&true);
                 }
                 None => {}
             }
         }
         names
+    }
+
+    /// Reads an `#if`, or one of its branches: each one follows what is before the `#if`, not the other ones.
+    fn follow_branch(&self, name: usize, now: &mut InEnum, branches: &mut Vec<Branches>) {
+        if self.code.is_in(name, &["if", "ifdef", "ifndef"]) {
+            branches.push(Branches {
+                before: now.clone(),
+                ends: Vec::new(),
+                has_else: false,
+            });
+        } else if self
+            .code
+            .is_in(name, &["else", "elif", "elifdef", "elifndef"])
+        {
+            if let Some(open) = branches.last_mut() {
+                open.has_else |= self.code.is(name, "else");
+                open.ends.push(std::mem::replace(now, open.before.clone()));
+            }
+        } else if self.code.is(name, "endif")
+            && let Some(mut open) = branches.pop()
+        {
+            if !open.has_else {
+                open.ends.push(open.before);
+            }
+            for end in open.ends {
+                now.is_expected |= end.is_expected;
+                now.lone.extend(end.lone);
+            }
+        }
     }
 
     /// The names declared after the type: `*b` and `c[2]` in `int *b, c[2];`. False when they

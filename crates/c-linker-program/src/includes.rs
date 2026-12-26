@@ -86,8 +86,16 @@ fn add_line(asked: &Asked, out: &mut String, file: FileId, one: &IncludeUse) -> 
         text.line(line),
         usefulness_name(one.usefulness)
     );
-    if let Some(other) = one.if_stays {
-        let _ = write!(out, ", if line {} stays", text.position(other).0);
+    let lines = one.if_stays.iter();
+    let lines: Vec<_> = lines
+        .map(|&start| text.position(start).0.to_string())
+        .collect();
+    match &lines[..] {
+        [] => {}
+        [line] => _ = write!(out, ", if line {line} stays"),
+        [first @ .., last] => {
+            let _ = write!(out, ", if lines {} and {last} stay", first.join(", "));
+        }
     }
     let shown = one.names.iter().take(SHOWN);
     let shown: Vec<_> = shown.map(|&name| project.name(name)).collect();

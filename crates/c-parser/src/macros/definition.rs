@@ -249,13 +249,18 @@ impl Definition {
         let mut out: Vec<Piece> = Vec::with_capacity(self.body.len());
         // After `##`, the length of what is before it.
         let mut paste_after = None;
+        // Whether the last part gave nothing, with what `##` joins to it: `a##b` when both are empty.
+        let mut is_nothing = false;
         // The parentheses of `__VA_OPT__(...)`, to remove or with all their content.
         let mut optional: Option<(usize, bool)> = None;
+        // Whether nothing of this content is used so far.
+        let mut is_group_empty = false;
         for (at, part) in self.body.iter().enumerate() {
-            let is = |text: &str| match part {
+            let is_text = |part: &Part, text: &str| match part {
                 Part::Token(_, _, known) => **known == *text.as_bytes(),
                 _ => false,
             };
+            let is = |text: &str| is_text(part, text);
             if let Some((depth, is_kept)) = &mut optional {
                 if is("(") {
                     *depth += 1;
@@ -266,15 +271,23 @@ impl Definition {
                     *depth -= 1;
                     if *depth == 0 {
                         optional = None;
+                        if is_group_empty {
+                            // Like an empty argument.
+                            is_nothing |= paste_after.take().is_none();
+                        }
                         continue;
                     }
                 }
                 if !*is_kept {
                     continue;
                 }
-            } else if self.is_variadic && is("__VA_OPT__") {
+            } else if self.is_variadic
+                && is("__VA_OPT__")
+                && self.body.get(at + 1).is_some_and(|next| is_text(next, "("))
+            {
                 let has_arguments = arguments.last().is_some_and(|last| !last.is_empty());
                 optional = Some((0, has_arguments));
+                is_group_empty = true;
                 continue;
             }
             let start = out.len();
@@ -304,6 +317,9 @@ impl Definition {
                     }
                 }
             }
+            is_group_empty = false;
+            let was_nothing = is_nothing;
+            is_nothing = out.len() == start && (paste_after.is_none() || was_nothing);
             let Some(left) = paste_after.take().filter(|&left| left > 0) else {
                 continue;
             };
@@ -314,20 +330,13 @@ impl Definition {
                 if out.len() == start {
                     out.pop();
                 }
-            } else if out.len() > start && !self.is_nothing_before(at, arguments) {
+            } else if out.len() > start && !was_nothing {
                 let right = out.remove(left);
                 let pasted = paste(&out[left - 1], &right, self.context, hidden);
                 out[left - 1] = pasted;
             }
         }
         out
-    }
-
-    /// Whether what is before the `##` that precedes a part is an empty argument.
-    fn is_nothing_before(&self, at: usize, arguments: &Arguments) -> bool {
-        at >= 2
-            && matches!(&self.body[at - 2],
-                Part::Parameter(number) if arguments[*number].is_empty())
     }
 }
 

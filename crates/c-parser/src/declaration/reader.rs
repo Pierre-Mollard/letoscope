@@ -338,9 +338,11 @@ impl<'s> Reader<'s, '_> {
         let braces = Part::Braces(index, close.index);
         let mut after = self.flow.first_path(close.after);
         // `int a[] { 1, 2 };`
-        let is_old_value = after
-            .next()
-            .is_some_and(|next| self.code.is_in(next, &[";", ","]))
+        // Inside parentheses, all the parts would be read again for each brace: `M({1}, {2})`.
+        let is_old_value = now.depth == 0
+            && after
+                .next()
+                .is_some_and(|next| self.code.is_in(next, &[";", ","]))
             && self.classifier.is_old_value(&now.parts, braces);
         let is_last = now.depth == 0 && !is_old_value && self.classifier.is_last_brace(&now.parts);
         now.parts.push(braces);

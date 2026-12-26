@@ -334,3 +334,71 @@ fn which_rule_wins() {
     // Without a command, it cancels the one of Make.
     check("all: a.o\n%.o: %.c", &[]);
 }
+
+/// With `::`, all the recipes are used, each one with what its own rule needs.
+#[test]
+fn double_colons() {
+    let files = [
+        (
+            "Makefile",
+            "all:: x.c\n\tcc -c $<\nall:: y.c\n\tcc -DY -c $^\n\
+             ifdef OPT\nall::\n\tcc -DOPT -c z.c\nendif",
+        ),
+        ("x.c", ""),
+        ("y.c", ""),
+        ("z.c", ""),
+    ];
+    let expected = ["x.c", "y.c: -DY=1", "z.c when OPT is not empty: -DOPT=1"];
+    check_all(&files, &expected);
+}
+
+#[test]
+fn subst_across_variables() {
+    let files = [
+        (
+            "Makefile",
+            "D = src\nP = $(D)/x.c\nifdef OPT\nE = src\nelse\nE = lib\nendif\n\
+             all:\n\tcc -DA -c $(subst src/,build/,$(P))\n\tcc -DB -c $(subst src/,build/,$(E)/x.c)",
+        ),
+        ("src/x.c", ""),
+        ("lib/x.c", ""),
+        ("build/x.c", ""),
+    ];
+    let expected = [
+        "build/x.c: -DA=1",
+        "build/x.c when OPT is not empty: -DB=1",
+        "lib/x.c when OPT is empty: -DB=1",
+    ];
+    check_all(&files, &expected);
+}
+
+/// A variable that the user can give is compared with many words, and each one depends on another option:
+/// it is only one question.
+#[test]
+fn filter_with_many_options() {
+    let blocks = (0..40).map(|at| {
+        format!("ifdef A{at}\nCOMPAT += c$(V{at}).o d{at}.o\nelse\nOBJS += o{at}.o\nendif\n")
+    });
+    let blocks: String = blocks.collect();
+    let makefile = format!(
+        "{blocks}USERS := $(filter-out $(COMPAT),$(OBJS))\nall: a.o\n\t@echo $(USERS)\n\
+         a.o: a.c\n\tcc -DN=$(words $(filter d1.o d2.o,$(LAST))) -c $<"
+    );
+    let build = build(&[("Makefile", &makefile), ("a.c", "")]);
+    assert!(build.compiled.iter().all(|one| &*one.file == "a.c"));
+    assert!(!build.compiled.is_empty());
+}
+
+/// Without a target, Make takes the first one, also when it is in the folder above.
+#[test]
+fn first_target() {
+    let files = [
+        (
+            "sub/Makefile",
+            ".hidden:\n\tcc -DH -c a.c\n../out/prog:\n\tcc -DP -c a.c\nother:\n\tcc -DO -c a.c",
+        ),
+        ("sub/a.c", ""),
+        ("Makefile", "all:\n\t$(MAKE) -C sub"),
+    ];
+    check_all(&files, &["sub/a.c: -DP=1"]);
+}

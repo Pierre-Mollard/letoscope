@@ -789,3 +789,28 @@ fn macro_of_an_included_c_file() {
     );
     assert_eq!(declarations(&[call, call, debug]), ["variable one"]);
 }
+
+#[test]
+fn empty_arguments_between_pastes() {
+    let define = "#define N(a,b) pre_##a##b\n#define T(a,b,c) a##b##c\n";
+    check(
+        &format!("{define}int N(,foo) = 1;\nint N(x,foo) = 2;\nint T(p,,q);"),
+        &["variable pre_foo", "variable pre_xfoo", "variable pq"],
+    );
+    check_uses(
+        define,
+        "g(T(,,r), T(,s,), T(,,));",
+        &["call g", "call t", "value r", "call t", "value s", "call t"],
+    );
+}
+
+#[test]
+fn pastes_around_va_opt() {
+    let define =
+        "#define F(a,...) a##__VA_OPT__(b) + c\n#define G(a,b,...) a##b##__VA_OPT__(z)##b\n";
+    check_uses(define, "F(x);", &["call f", "value x"]);
+    check_uses(define, "F(x, 1);", &["call f", "value xb"]);
+    check_uses(define, "G(x,y);", &["call g", "value xyy"]);
+    // Without a parenthesis, it is not C: nothing is removed.
+    check_uses("#define H(...) g(__VA_OPT__)", "H(1);", &["call h"]);
+}

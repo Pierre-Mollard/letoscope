@@ -8,6 +8,7 @@
 
 mod follow;
 mod products;
+mod search;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -21,8 +22,9 @@ use crate::make::template::Template;
 use crate::make::variables::Body;
 use crate::make::{Compile, FolderOption, MacroOption, Product, options};
 use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown, unknown_of};
-use crate::{FolderKind, NotRead, Place};
+use crate::{FolderKind, KbuildMacro, NotRead, Place};
 use follow::Followed;
+pub(crate) use search::Searches;
 
 /// The script that says that a folder is the one of a project made with Kbuild.
 pub(crate) const SCRIPT: &str = "scripts/Makefile.build";
@@ -111,6 +113,8 @@ pub(crate) struct Found {
     /// The folder of the project, and the options that all the files have.
     top: String,
     common: Rc<Compile>,
+    /// When each architecture is the one of the build.
+    architectures: Vec<When>,
 }
 
 /// Where an object goes.
@@ -888,8 +892,10 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
                 known.push((name.clone(), inner.when));
             }
         }
+        let architectures = self.architecture.pieces.iter().map(|piece| piece.when);
         let mut found = Found {
             compiled,
+            architectures: architectures.collect(),
             products: Vec::new(),
             not_read: self.not_read,
             lost: all_lost,
@@ -966,6 +972,55 @@ impl Found {
         all
     }
 
+    /// The names of the macros that a file gets. `known` keeps those that all the files of a folder get.
+    pub fn macros(
+        &self,
+        conditions: &mut Conditions,
+        compiled: &Compiled,
+        known: &mut HashMap<Rc<str>, Rc<[KbuildMacro]>>,
+    ) -> Vec<KbuildMacro> {
+        let folder = &self.folders[&compiled.folder];
+        let of_folder = known.entry(compiled.folder.clone()).or_insert_with(|| {
+            let common = folder.options.as_ref().unwrap_or(&self.common);
+            let mut all = Compile::new(Place::default());
+            all.extend(conditions, common, When::ALWAYS);
+            let name = &compiled.folder;
+            self.add_inherited(conditions, name, When::ALWAYS, &mut Vec::new(), &mut all);
+            let mut macros: Vec<KbuildMacro> = Vec::new();
+            for one in &all.macros {
+                add_macro(&mut macros, one, one.when == When::ALWAYS);
+            }
+            macros.into()
+        });
+        let mut macros: Option<Vec<KbuildMacro>> = None;
+        for &part in &compiled.parts {
+            let object = &folder.files[part].object;
+            let mut own = of_folder.to_vec();
+            if let Some(options) = folder.of_objects.get(&object.name.text) {
+                for one in &options.macros {
+                    add_macro(&mut own, one, one.when == When::ALWAYS);
+                }
+            }
+            let is_module = matches!(object.goes, Goes::Module(_));
+            let given = [
+                ("KBUILD_BASENAME", true),
+                ("MODULE", is_module),
+                ("KBUILD_MODNAME", is_module),
+            ];
+            for (name, _) in given.into_iter().filter(|(_, is_given)| *is_given) {
+                own.push(KbuildMacro {
+                    name: name.into(),
+                    is_always: true,
+                });
+            }
+            macros = Some(match macros {
+                Some(known) => KbuildMacro::join(known, own),
+                None => own,
+            });
+        }
+        macros.unwrap_or_default()
+    }
+
     /// The `subdir-ccflags-y` of the folders above.
     fn add_inherited(
         &self,
@@ -990,6 +1045,21 @@ impl Found {
             }
         }
         seen.pop();
+    }
+}
+
+/// Adds the macro of an option. `-UNAME` removes it, maybe only in some builds.
+fn add_macro(macros: &mut Vec<KbuildMacro>, option: &MacroOption, is_always: bool) {
+    let known = macros.iter().position(|one| *one.name == *option.name);
+    match (known, &option.value) {
+        (Some(at), Some(_)) => macros[at].is_always |= is_always,
+        (Some(at), None) if is_always => _ = macros.remove(at),
+        (Some(at), None) => macros[at].is_always = false,
+        (None, Some(_)) => macros.push(KbuildMacro {
+            name: option.name.as_str().into(),
+            is_always,
+        }),
+        (None, None) => {}
     }
 }
 

@@ -46,9 +46,9 @@ pub struct IncludeUse {
     /// The headers that contain them, for [`Usefulness::ForItsIncludes`]. For
     /// [`Usefulness::ForOthers`], the first file found that relies on it.
     pub from: Vec<FileId>,
-    /// For [`Usefulness::Useless`], another `#include` that gives the same thing: one of them has
-    /// to stay.
-    pub if_stays: Option<usize>,
+    /// For [`Usefulness::Useless`], the other `#include`s that give the same things, and that have to stay
+    /// then: where they start, in the order of the file.
+    pub if_stays: Vec<usize>,
 }
 
 /// An `#include` line.
@@ -101,7 +101,7 @@ impl<'p> Line<'p> {
             usefulness,
             names: Vec::new(),
             from: Vec::new(),
-            if_stays: None,
+            if_stays: Vec::new(),
         }
     }
 
@@ -371,7 +371,7 @@ impl<'p> View<'p> {
                 );
                 if is_useless {
                     answers[number] = IncludeUse {
-                        if_stays: Some(same.start),
+                        if_stays: vec![same.start],
                         ..line.answer(Usefulness::Useless)
                     };
                 }
@@ -380,21 +380,30 @@ impl<'p> View<'p> {
         let is_useless = |one: &IncludeUse| one.usefulness == Usefulness::Useless;
         let useless: Vec<_> = answers.iter().map(is_useless).collect();
         for number in 0..lines.len() {
-            if !useless[number] || answers[number].if_stays.is_some() {
+            if !useless[number] || !answers[number].if_stays.is_empty() {
                 continue;
             }
             let needed = given.names.keys().copied();
             let needed = needed.filter(|&file| lines[number].gives(project, file));
-            let others = |file: FileId| {
-                let others = lines.iter().enumerate();
-                others.filter(move |(other, line)| *other != number && line.gives(project, file))
-            };
-            let mut only_useless =
-                needed.filter(|&file| others(file).all(|(other, _)| useless[other]));
-            if let Some(file) = only_useless.next() {
-                let other = others(file).next().map(|(_, line)| line.start);
-                answers[number].if_stays = other;
+            // For each file, the other lines that give it, when all of them are useless too.
+            let others = needed.filter_map(|file| {
+                let lines = lines.iter().enumerate();
+                let others =
+                    lines.filter(|(other, line)| *other != number && line.gives(project, file));
+                let others: Vec<_> = others.map(|(other, _)| other).collect();
+                others.iter().all(|&other| useless[other]).then_some(others)
+            });
+            let mut others: Vec<_> = others.filter(|others| !others.is_empty()).collect();
+            // First the files that only one line gives: this line can also give the others.
+            others.sort_by(|one, other| (one.len(), one).cmp(&(other.len(), other)));
+            let mut stay: Vec<usize> = Vec::new();
+            for others in others {
+                if !others.iter().any(|other| stay.contains(other)) {
+                    stay.push(others[0]);
+                }
             }
+            stay.sort_unstable();
+            answers[number].if_stays = stay.into_iter().map(|line| lines[line].start).collect();
         }
     }
 

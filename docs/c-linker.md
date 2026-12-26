@@ -143,8 +143,13 @@ In this order, stopping at the first step that finds something:
   - (+) The condition shown with such a link is still the one of its `#if`s. What the file needs is given
     by `build-files kbuild`.
   - (+) It says nothing of a `.c` file that another one includes, or that a plain Makefile also compiles.
-  - (+) The folders and the macros that Kbuild gives are not used yet by the linker: only the options.
-  - Later: the headers of `-include`, and the macros that are only given in some builds.
+  - (+) In U-Boot, the include folders that Kbuild gives are used, for each architecture that the options of
+    the file allow. A header that is in none of them is made by the build: it is outside the project.
+  - (+) In Linux, these folders are not used: most files can be compiled for every architecture, so they settle
+    nothing, and reading the project takes twice the time.
+  - (+) The macros that Kbuild gives, such as `__KERNEL__`, are used in both, as those of the Makefiles.
+  - Later: the headers of `-include`.
+- (+) A condition that is always true, `defined(A) || !defined(A)`, is not shown.
 - (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
 - (+) In `(push)(1)`, the parentheses prevent a macro `push` from being used. The linker doesn't know
   it, and answers with the macro.
@@ -194,12 +199,14 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake, which
 is not read yet.
 
-Measured on 2026-12-26, with the options that Kbuild gives for each file:
+Measured on 2026-12-26, with what Kbuild gives for each file:
 
-| Calls | Before | With the options |
-| --- | --- | --- |
-| U-Boot | 62.1 / 12.4 / 23.9 / 1.6 | 62.6 / 15.0 / 20.8 / 1.6 |
-| Linux | 82.8 / 9.4 / 7.2 / 0.6 | 82.8 / 9.5 / 7.1 / 0.6 |
+| | Before | With the options | With the folders (U-Boot) and the macros |
+| --- | --- | --- | --- |
+| U-Boot, calls | 62.1 / 12.4 / 23.9 / 1.6 | 62.6 / 15.0 / 20.8 / 1.6 | 63.7 / 16.1 / 18.6 / 1.6 |
+| U-Boot, types | | 57.0 / 14.8 / 23.7 / 4.4 | 64.6 / 14.5 / 16.5 / 4.5 |
+| Linux, calls | 82.8 / 9.4 / 7.2 / 0.6 | 82.8 / 9.5 / 7.1 / 0.6 | 82.9 / 9.4 / 7.1 / 0.6 |
+| Linux, types | | 91.4 / 3.7 / 4.2 / 0.7 | 91.9 / 3.5 / 4.0 / 0.7 |
 
 In a real build of Linux, of the functions that a file takes from another one, 22% of the "can't tell" are
 settled, and none is wrong.
@@ -229,7 +236,7 @@ Each answer comes with its kind of link and its `#ifdef` condition.
 | Outside the project | nothing is known about it |
 
 Each `#include` is looked at alone. (+) When two of them give the same thing, the answer says which one
-has to stay: "useless, if line 16 stays".
+has to stay: "useless, if line 16 stays", or "if lines 16 and 18 stay" when neither gives everything.
 
 ## When a file changes
 
