@@ -150,7 +150,7 @@ impl Folders {
         known.entry(question).or_insert(found).clone()
     }
 
-    fn condition(&self, when: BuildWhen) -> Option<&Condition> {
+    pub fn condition(&self, when: BuildWhen) -> Option<&Condition> {
         match when {
             BuildWhen::Always => Some(&Condition::Always),
             BuildWhen::If(number) => self.conditions.get(number as usize),

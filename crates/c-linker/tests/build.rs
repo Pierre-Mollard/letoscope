@@ -1,6 +1,6 @@
 //! What the build files say: where the compiler looks for the headers, and the macros that it gets.
 
-use c_linker::{FileContent, GivenMacro, LinkKind, Project, View};
+use c_linker::{FileContent, GivenMacro, LinkKind, Part, Program, Project, View};
 use std::collections::HashMap;
 
 use c_parser::{BuildWhen, Condition, Includes, Macros, SearchFolder, SearchPath, Source};
@@ -479,4 +479,219 @@ fn a_macro_that_hides_a_function() {
     let expected = "DependsOnBuild: one/os.h when defined(SAFE) && !(SMP is on), \
                     one/os.c when !defined(SAFE) && !(SMP is on), smp/os.c when SMP is on";
     assert_eq!(definitions(&project, &files, "main.c", "wait"), expected);
+}
+
+/// The programs are written `app: main.c log.c?A +low.a =high.so`: `?A` is a condition, `+` is for a static library,
+/// and `=` for a shared one.
+fn project_of_programs(files: &[(&str, &str)], programs: &[&str], unknown: &str) -> Project {
+    let mut conditions = Vec::new();
+    let mut read = |text: &str| {
+        let (path, when) = text.split_once('?').unwrap_or((text, ""));
+        let when = match when {
+            "" => BuildWhen::Always,
+            when => {
+                let test = Condition::Test(format!("{} is on", when.trim_start_matches('!')));
+                conditions.push(match when.starts_with('!') {
+                    true => test.negated(),
+                    false => test,
+                });
+                BuildWhen::If(conditions.len() as u32 - 1)
+            }
+        };
+        Part {
+            path: path.into(),
+            when,
+        }
+    };
+    let programs = programs.iter().map(|text| {
+        let (name, parts) = text.split_once(": ").unwrap();
+        let Part { path: name, when } = read(name);
+        let mut parts = |start: &str| {
+            let own = parts.split(' ').filter(|part| match start {
+                "" => !part.starts_with(['+', '=']),
+                _ => part.starts_with(start),
+            });
+            let own = own.map(|part| read(part.trim_start_matches(start)));
+            own.collect()
+        };
+        Program {
+            when,
+            is_static: name.ends_with(".a"),
+            files: parts(""),
+            static_libraries: parts("+"),
+            shared_libraries: parts("="),
+            name,
+        }
+    });
+    let programs: Vec<_> = programs.collect();
+    let mut project = project_with(files, &[]);
+    project.set_folder_conditions(conditions, &HashMap::new());
+    project.set_programs(&programs, |path| path != unknown);
+    project
+}
+
+/// Two programs have their own function with the same name.
+#[test]
+fn programs() {
+    let files = [
+        ("log.h", "void log(void);"),
+        ("main.c", "#include \"log.h\"\nvoid f(void) { log(); }"),
+        ("both.c", "#include \"log.h\"\nvoid g(void) { log(); }"),
+        ("a/log.c", "#include \"../log.h\"\nvoid log(void) {}"),
+        ("b/log.c", "#include \"../log.h\"\nvoid log(void) {}"),
+    ];
+    let of = |programs: &[&str], path| {
+        let project = project_of_programs(&files, programs, "");
+        definitions(&project, &files, path, "log")
+    };
+    let apart = ["app: main.c both.c a/log.c", "tool: both.c b/log.c"];
+    assert_eq!(of(&apart, "main.c"), "Certain: a/log.c");
+    let expected = "DependsOnBuild: a/log.c when in app, b/log.c when in tool";
+    assert_eq!(of(&apart, "both.c"), expected);
+    // The files of a library are in the programs that use it, after their own ones.
+    let library = ["app: main.c both.c a/log.c +low.a", "low.a: b/log.c"];
+    assert_eq!(of(&library, "main.c"), "Certain: a/log.c");
+    let library = [
+        "app: main.c +low.a",
+        "low.a: both.c +deep.a",
+        "deep.a: b/log.c",
+    ];
+    assert_eq!(of(&library, "main.c"), "Certain: b/log.c");
+    assert_eq!(of(&library, "both.c"), "Certain: b/log.c");
+    // The function of the program is only there in some builds.
+    let some = ["app: main.c a/log.c?A +low.a", "low.a: b/log.c"];
+    assert_eq!(of(&some, "main.c"), "CantTell: a/log.c, b/log.c");
+    // A shared library takes from its programs what it doesn't have.
+    let shared = [
+        "app: main.c a/log.c =low.so",
+        "low.so: both.c",
+        "tool: b/log.c",
+    ];
+    assert_eq!(of(&shared, "both.c"), "Certain: a/log.c");
+}
+
+/// What the programs don't say stays as without them.
+#[test]
+fn programs_that_are_not_known() {
+    let files = [
+        ("main.c", "void log(void);\nvoid f(void) { log(); }"),
+        ("a/log.c", "void log(void) {}"),
+        ("b/log.c", "void log(void) {}"),
+    ];
+    let of = |programs: &[&str], unknown| {
+        let project = project_of_programs(&files, programs, unknown);
+        definitions(&project, &files, "main.c", "log")
+    };
+    let nothing = "CantTell: a/log.c, b/log.c";
+    assert_eq!(of(&["app: main.c a/log.c"], ""), "Certain: a/log.c");
+    assert_eq!(of(&["app: a/log.c", "tool: b/log.c"], ""), nothing);
+    // Another tool also compiles this file.
+    assert_eq!(of(&["app: main.c a/log.c"], "main.c"), nothing);
+    // One of its programs has none of them.
+    assert_eq!(of(&["app: main.c a/log.c", "tool: main.c"], ""), nothing);
+}
+
+/// A definition usually sees the header that announces it, but not always.
+#[test]
+fn programs_and_headers() {
+    let files = [
+        ("log.h", "void log(void);"),
+        ("low.c", "#include \"log.h\"\nvoid f(void) { log(); }"),
+        ("a/log.c", "void log(void) {}"),
+        ("b/log.c", "#include \"../log.h\"\nvoid log(void) {}"),
+    ];
+    let of = |programs: &[&str]| {
+        let project = project_of_programs(&files, programs, "");
+        definitions(&project, &files, "low.c", "log")
+    };
+    assert_eq!(of(&[]), "Certain: b/log.c");
+    assert_eq!(of(&["app: low.c a/log.c"]), "Certain: a/log.c");
+    let programs = [
+        "app: a/log.c +low.a",
+        "tool: b/log.c +low.a",
+        "low.a: low.c",
+    ];
+    let expected = "DependsOnBuild: a/log.c when in app, b/log.c when in tool";
+    assert_eq!(of(&programs), expected);
+    // The programs with this library are not known.
+    assert_eq!(
+        of(&["low.a: low.c", "tool: b/log.c", "app: a/log.c"]),
+        "Certain: b/log.c"
+    );
+    // The program of a library decides, and not the other libraries.
+    let programs = [
+        "app: a/log.c +low.a",
+        "low.a: low.c +deep.a",
+        "deep.a: b/log.c",
+    ];
+    assert_eq!(of(&programs), "Certain: a/log.c");
+}
+
+/// A definition is always there when it is in all the builds of the program with this file.
+#[test]
+fn programs_with_conditions() {
+    let files = [
+        ("main.c", "void log(void);\nvoid f(void) { log(); }"),
+        ("a/log.c", "void log(void) {}"),
+        // It is in no program.
+        ("b/log.c", "void log(void) {}"),
+        ("c/log.c", "#ifdef C\nvoid log(void) {}\n#endif"),
+    ];
+    let of = |programs: &[&str]| {
+        let project = project_of_programs(&files, programs, "");
+        definitions(&project, &files, "main.c", "log")
+    };
+    let certain = "Certain: a/log.c";
+    let nothing = "CantTell: a/log.c, b/log.c";
+    let start = |text: &str, expected: &str| assert!(text.starts_with(expected), "{text}");
+    start(&of(&["app: main.c a/log.c?A"]), nothing);
+    assert_eq!(of(&["app?A: main.c a/log.c?A"]), certain);
+    assert_eq!(of(&["app: main.c?A a/log.c?A"]), certain);
+    let library = ["app: +low.a?A", "low.a: main.c a/log.c"];
+    assert_eq!(of(&library), certain);
+    // The library is made in two ways.
+    let ways = [
+        "app: main.c +low.a",
+        "low.a?A: a/log.c",
+        "low.a?!A: a/log.c",
+    ];
+    assert_eq!(of(&ways), certain);
+    let ways = [
+        "app: main.c +low.a",
+        "low.a?A: a/log.c",
+        "low.a?!A: other.c",
+    ];
+    start(&of(&ways), nothing);
+    // Two ways to get the same library, which has both files.
+    let library = [
+        "app: +low.a?A +mid.a?B",
+        "mid.a: +low.a",
+        "low.a: main.c a/log.c",
+    ];
+    assert_eq!(of(&library), certain);
+    // Its file is always there, but not this function.
+    let both = of(&["app: main.c c/log.c +low.a", "low.a: a/log.c"]);
+    start(&both, "CantTell: a/log.c, c/log.c when defined(C)");
+}
+
+/// Another file replaces a weak function, even for the calls of its own file.
+#[test]
+fn programs_with_a_weak_function() {
+    let files = [
+        (
+            "low.c",
+            "__attribute__((weak)) void init(void) {}\nvoid f(void) { init(); }",
+        ),
+        ("board.c", "void init(void) {}"),
+    ];
+    let of = |programs: &[&str]| {
+        let project = project_of_programs(&files, programs, "");
+        definitions(&project, &files, "low.c", "init")
+    };
+    assert_eq!(of(&["app: low.c board.c"]), "Certain: board.c");
+    assert_eq!(of(&["app: low.c", "other: board.c"]), "Certain: low.c");
+    let expected = "DependsOnBuild: low.c when in tool, board.c when in app";
+    assert_eq!(of(&["app: low.c board.c", "tool: low.c"]), expected);
+    // Without the programs, both can be the one.
+    assert_eq!(of(&[]), "CantTell: low.c, board.c");
 }

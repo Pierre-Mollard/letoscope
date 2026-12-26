@@ -17,6 +17,7 @@ use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
 use crate::logic::{BUILD, CHOICE, MARK, OPTION, any_text, shown_option, tests, words};
 use crate::names::{NameId, Names};
+use crate::programs::{Program, Programs};
 use crate::view::Link;
 
 /// The number of a file in a [`Project`].
@@ -97,6 +98,7 @@ pub struct Project {
     build_folders: Folders,
     /// See [`Self::compiled`].
     compiled: PerFile<Option<Compiled>>,
+    pub(crate) programs: Programs,
 }
 
 /// See [`Project::replaced_headers`].
@@ -261,6 +263,7 @@ impl Project {
             apart: Apart::default(),
             build_folders: Folders::default(),
             compiled: PerFile::new(count),
+            programs: Programs::default(),
         };
         project.index();
         project
@@ -470,13 +473,47 @@ impl Project {
         Some(written)
     }
 
-    fn is_code(&self, file: FileId) -> bool {
+    pub(crate) fn is_code(&self, file: FileId) -> bool {
         self.file(file).path().ends_with(".c")
     }
 
     /// Whether this is a `.c` file that no other one includes: it would also be built with this one.
     fn is_only_compiled(&self, file: FileId) -> bool {
         self.is_code(file) && self.included_by(file).is_empty()
+    }
+
+    /// Gives the files that are linked together: the programs and the libraries of the project. A function is then
+    /// the one of the same program. `is_known` says whether all the programs of a file are there, from its path. The
+    /// files that are not in the project are ignored. The conditions are those of
+    /// [`Self::set_folder_conditions`], which must be called before.
+    pub fn set_programs(&mut self, programs: &[Program], is_known: impl Fn(&str) -> bool) {
+        let find = |path: &str| {
+            let mut found: Vec<_> = self.find_file(path).into_iter().collect();
+            let mut at = 0;
+            // What a `.c` file includes is compiled with it.
+            while let Some(&file) = found.get(at) {
+                at += 1;
+                let included = self.included_in(file).flat_map(|(_, files)| files);
+                for file in included.filter(|&file| self.is_code(file)) {
+                    if !found.contains(&file) {
+                        found.push(file);
+                    }
+                }
+            }
+            found
+        };
+        let unknown = self
+            .files()
+            .filter(|&file| !is_known(self.file(file).path()));
+        let mut count = 0;
+        let mut condition = |when| {
+            let known = self.build_folders.condition(when).cloned();
+            known.unwrap_or_else(|| {
+                count += 1;
+                Condition::Test(format!("{OPTION}unknown {count}"))
+            })
+        };
+        self.programs = Programs::new(programs, &mut condition, find, unknown.collect());
     }
 
     /// Whether two files are never compiled for the same build, or never read when they are headers.

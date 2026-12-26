@@ -79,6 +79,7 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
    The macros of the build (`given.rs`) decide the `#ifdef`s of the files that always get them.
    The conditions of the folders and of the files (`folders.rs`) say which header an `#include` is in each build, and
    which files are never read in the same build.
+   The programs (`programs.rs`) say which definitions are linked with a file.
 4. **Questions** (`uses.rs`, `includes.rs`): the links in the other direction, and the useful
    `#include`s.
 5. **Changes** (`project/update.rs`): the parser says which macros now mean something else, and only
@@ -88,7 +89,8 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 
 - The type of `a` in `a->read()` is not known: a call through a field gives all the functions that
   are stored in a field with this name.
-- Without the programs of the project, two functions with the same name are often "can't tell".
+- Without the programs of the project, two functions with the same name are often "can't tell". The programs come
+  from Makefiles and CMake, not yet from Kbuild nor from the projects of ESP-IDF.
 - A header made by the build is not there, so what it defines isn't either, unless the project has
   its template: `config.h.in` for `config.h`. What `./configure` puts in it is then an option of the
   project, whose result is not known. When another folder has

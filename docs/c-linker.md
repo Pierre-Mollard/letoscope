@@ -16,8 +16,8 @@ reads what it found in all the files, and says that this `push` is the one of `q
 - When a header is missing, usually because the build makes it, the names that could come from it
   are "can't tell", and the missing header is reported.
 - Two programs of the same project often have functions with the same name, `main` for a start.
-  Until the build files are read, "can't tell" is enough: there is no list of programs to write by
-  hand.
+  The build files say which files are linked together. Without them, "can't tell" is enough: there is no
+  list of programs to write by hand.
 
 ## Boundary
 
@@ -25,8 +25,8 @@ reads what it found in all the files, and says that this `push` is the one of `q
 - Input: the files with their paths. The caller reads them, the linker never reads the disk.
 - Input from the build files, when they can be read (see [spec.md](spec.md)): for each compiled
   file, its include folders and its macros, as plain lists, when each folder is there, and a function that says
-  whether two files are never built together. The linker never sees a Makefile. Later: the programs of the project, to choose
-  between two functions with the same name.
+  whether two files are never built together. The linker never sees a Makefile. Also the programs of the project, with
+  their files and their libraries, to choose between two functions with the same name.
 - No thread inside. The caller can read the files with several threads, then join the results.
 - It keeps the names, places and conditions, not the text: Linux has about 16 million uses and
   2.5 million declarations, which must fit in memory.
@@ -151,6 +151,19 @@ In this order, stopping at the first step that finds something:
     can still be shown as "can't tell", but this doesn't say that it is read there.
   - (+) When the build says exactly when the header of a macro is read, a function with the same name is for the other
     builds: `vTaskDelay` in FreeRTOS is a macro with `portUSING_MPU_WRAPPERS`, and a function without it.
+  - (+) When the programs are known, a function or a global variable is the one of the programs with this file. As for a
+    real linker, the files of the program come first, then its static libraries, then the shared ones. With one
+    function in `app` and another one in `tool`, a file of both "depends on the build": `when in app`, `when in tool`.
+    Three programs are named at most, and none when the conditions already say everything.
+    - A normal function replaces a weak one, even for the calls in the file of the weak one. Without the programs, both
+      are then given.
+    - A function that is not there in all the builds of the program, such as in an `#if`, doesn't hide the others.
+    - When one of the programs has none of the definitions, or when nobody links a library that has none of them,
+      something is not known: the programs then say nothing.
+    - The programs come before the guess with the headers: "the one that includes the same declaration".
+    - A shared library uses its own function first, as on Windows and macOS. On Linux, the one of the program can
+      replace it.
+    - The programs of Kbuild and the `.elf` of the projects of ESP-IDF are not given yet.
   - (+) When a file gets `<stdint.h>` from the system, the names of the project's own `stdint.h` are
     "outside the project" for this file.
   - (+) A macro that the build gives, `-DUSE_JEMALLOC`, "depends on the build", and is never certain,
@@ -189,7 +202,7 @@ They come from the audit of 2026-12-25 (LETO-39). What is written now:
   such as `esp_http_server.h` were "can't tell" too.
 - (+) **`"string.h"` between quotes** is the one of the system when there is none next to the file.
   `<time.h>` can be the one next to the file, or the one of the system.
-- (+) **A weak function and a normal one** with the same name stay "can't tell" until the programs are
+- (+) **A weak function and a normal one** with the same name stay "can't tell" when the programs are not
   known, and the weak one is shown as `weak`.
 
 ## Kinds of links
@@ -233,6 +246,17 @@ functions, which were not read yet. With them, on the same day, without its subm
 
 For six chips, each `#include` that depends on the build was compared with the folders of this chip alone: none is
 wrong. Most of the `#include`s that are still "can't tell" are `sdkconfig.h`, which the build makes.
+
+With the programs, for the calls, on 2026-12-26. In the other projects tried, this changes almost nothing:
+
+| | Before | With the programs |
+| --- | --- | --- |
+| Mosquitto | 48.4 / 3.7 / 9.2 / 38.8 | 52.4 / 5.1 / 3.8 / 38.8 |
+| libuv | 62.0 / 18.5 / 1.7 / 17.9 | 62.9 / 18.6 / 0.7 / 17.9 |
+| ESP-IDF | 41.9 / 35.1 / 14.1 / 8.9 | 41.9 / 35.2 / 14.0 / 8.9 |
+
+The choice was compared with the real `gcc` and `make`, on about 400 small projects made at random, with libraries,
+weak functions and options: each program says which function it really calls. None of the 2,200 answers is wrong.
 
 Measured on 2026-12-26, with what Kbuild gives for each file:
 
@@ -299,7 +323,7 @@ Projects: Redis first, then ESP-IDF, which has the most doubtful names, then Lin
 
 ## Later
 
-- The programs, from the build files
+- The programs of Kbuild, and those of ESP-IDF
 - Fields, and calls through pointers chosen by their type
 - Functions defined in assembly. Until then, they are "outside the project"
 - The headers and libraries of the system, or of a cross compiler

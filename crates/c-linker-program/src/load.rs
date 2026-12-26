@@ -23,9 +23,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use build_files::{
-    Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, Unknown,
+    Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, Library,
+    ProductKind, Unknown,
 };
-use c_linker::{FileContent, GivenMacro, Project};
+use c_linker::{FileContent, GivenMacro, Part, Program, Project};
 use c_parser::{
     BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template,
 };
@@ -139,14 +140,54 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
         add_given(&mut given, file, macros);
     }
     project.set_given_macros(given);
+    let programs = programs(&build, &mut conditions);
     let (conditions, counts) = conditions.end();
     project.set_folder_conditions(conditions, &counts);
+    // Another tool can put a file in programs that nobody knows.
+    let has_other_tool = other_tools(&build, &paths);
+    project.set_programs(&programs, |path| !has_other_tool(path));
     if let Some(built) = built.clone() {
         project.set_apart(move |one, other| built.is_never(one, other));
     }
     project.add_others(others);
     project.add_unused_templates(included.unused_templates(&headers));
     Ok((project, built))
+}
+
+/// What the build files link together.
+fn programs<'b>(build: &'b Build, conditions: &mut FolderConditions<'b>) -> Vec<Program> {
+    let products = build.products.iter();
+    let statics = products
+        .clone()
+        .filter(|one| one.kind == ProductKind::StaticLibrary);
+    let statics: HashSet<&str> = statics.map(|one| &*one.path).collect();
+    // An image has the same files as its program.
+    let linked = products.filter(|one| one.kind != ProductKind::Image);
+    let programs = linked.map(|one| {
+        let inside = one.libraries.iter().filter(|library| library.is_inside);
+        let (contained, used): (Vec<_>, Vec<_>) =
+            inside.partition(|library| statics.contains(&*library.name));
+        let mut part = |when: &'b Condition, path: &str| Part {
+            path: path.into(),
+            when: conditions.when(when),
+        };
+        let files = one.files.iter();
+        let files = files.map(|(when, path)| part(when, path)).collect();
+        let mut parts = |libraries: Vec<&'b Library>| {
+            let parts = libraries.into_iter();
+            parts.map(|one| part(&one.when, &one.name)).collect()
+        };
+        let (static_libraries, shared_libraries) = (parts(contained), parts(used));
+        Program {
+            name: one.path.clone(),
+            when: conditions.when(&one.when),
+            is_static: one.kind == ProductKind::StaticLibrary,
+            files,
+            static_libraries,
+            shared_libraries,
+        }
+    });
+    programs.collect()
 }
 
 /// Reads the Makefiles of a project, without running them.
