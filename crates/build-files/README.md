@@ -62,7 +62,8 @@ For plain Makefiles, with values at the end, only one configuration is read: `BU
 `"uname -s=Linux"` for what a command prints (a part of the command is enough).
 
 What git doesn't track is ignored: it can be what a build left behind. Without git, all the files
-are read.
+are read, except the headers and the Makefiles that `./configure` made from a template of the project: it says
+it at their start.
 
 ## What it gives
 

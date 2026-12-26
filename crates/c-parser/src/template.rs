@@ -21,33 +21,6 @@ pub fn is_header(path: &str) -> bool {
     header_name(path).ends_with(".h")
 }
 
-/// Whether `./configure` made this header from a template. It says it in a comment:
-/// `config.h.  Generated from config.h.in by configure.`
-pub fn is_configured(template: &str, header: &[u8]) -> bool {
-    let source = Source::new(header);
-    let tokens = source.tokens();
-    let is_comment =
-        |token: &&Token| matches!(token.kind, TokenKind::BlockComment | TokenKind::LineComment);
-    let mut comments = tokens.iter().filter(is_comment);
-    let name = template.rsplit('/').next().unwrap_or(template);
-    comments.any(|comment| {
-        let text = source.text(comment);
-        let text = String::from_utf8_lossy(&text);
-        text.lines().any(|line| {
-            // The way of Autoconf before 2.50.
-            let is_old = line.contains("Generated automatically by configure");
-            let from = line.split_once("Generated from ");
-            let names = from.and_then(|(_, rest)| rest.split_once(" by configure"));
-            let is_name = |other: &str| other.rsplit('/').next() == Some(name);
-            // There can be several: `a.h.in, b.h.in`.
-            let mut names = names
-                .into_iter()
-                .flat_map(|(names, _)| names.split([' ', ',']));
-            is_old || names.any(is_name)
-        })
-    })
-}
-
 /// `config.h` for `config.h.in`: what the `#include`s contain.
 pub(crate) fn header_name(path: &str) -> &str {
     if is_template(path) {

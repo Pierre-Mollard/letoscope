@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::ask::Asked;
+use crate::load::files::is_configured;
 use crate::load::{Modes, project_and_build};
 use crate::name::name;
 
@@ -67,6 +68,75 @@ fn header_made_by_configure() {
     // Nothing says that `./configure` made this one.
     let folder = configured("written", "#define SIZE 8\n");
     assert_eq!(folder.files(modes), ["a.c", "config.h"]);
+}
+
+#[test]
+fn makefile_made_by_configure() {
+    let signed =
+        "# Makefile.  Generated from Makefile.in by configure.\na.o: a.c\n\tcc -DOLD -c a.c\n";
+    let files = [
+        ("Makefile", signed),
+        (
+            "Makefile.in",
+            "a.o: a.c\n\tcc -DNEW -c a.c\ninclude rules.mk\n",
+        ),
+        (
+            "rules.mk",
+            "# Generated from rules.mk.in by configure.\nb.o: b.c\n\tcc -DOLD -c b.c\n",
+        ),
+        ("rules.mk.in", "b.o: b.c\n\tcc -DNEW -c b.c\n"),
+        ("a.c", "int a = OLD + NEW;\n"),
+        ("b.c", "int b = OLD + NEW;\n"),
+        // Nobody reads its template.
+        ("c.c", "/* Generated from c.c.in by configure. */\nint c;\n"),
+        ("c.c.in", "int @c@;\n"),
+    ];
+    let folder = Folder::new("makefile", &files);
+    let answer = |modes, place| {
+        let (project, built) = project_and_build(&folder.0, modes).unwrap();
+        name(&Asked::new(&project, &folder.0, built.as_ref()), place).unwrap()
+    };
+    let modes = Modes::default();
+    for place in ["a.c:1", "b.c:1"] {
+        let found = answer(modes, place);
+        assert!(found.contains("OLD, value: outside the project"), "{found}");
+        assert!(
+            found.contains("NEW, value: depends on the build"),
+            "{found}"
+        );
+    }
+    let real_first = Modes {
+        templates_first: false,
+        ..modes
+    };
+    let found = answer(real_first, "a.c:1");
+    assert!(
+        found.contains("OLD, value: depends on the build"),
+        "{found}"
+    );
+    assert_eq!(folder.files(modes), ["a.c", "b.c", "c.c"]);
+}
+
+#[test]
+fn what_configure_says() {
+    let is_made = |text: &str| is_configured("config.h.in", text.as_bytes());
+    for text in [
+        "/* src/config.h.  Generated from config.h.in by configure.  */",
+        "/* A license.\n * config.h.  Generated from a.h.in, config.h.in by configure. */\nint a;",
+        "# Generated from src/config.h.in by configure.",
+        "/* config.h.  Generated automatically by configure.  */",
+    ] {
+        assert!(is_made(text), "{text}");
+    }
+    for text in [
+        "/* config.h.in.  Generated from configure.ac by autoheader.  */",
+        "/* other.h.  Generated from other.h.in by configure.  */",
+        "/* Generated from config.h.in by hand */",
+        "char *a = \"Generated from config.h.in by configure.\";",
+        "#define SIZE 8",
+    ] {
+        assert!(!is_made(text), "{text}");
+    }
 }
 
 #[test]

@@ -134,8 +134,16 @@ impl Configuration for Values {
     }
 }
 
+fn paths_of(folder: &Path) -> io::Result<Vec<String>> {
+    let (mut paths, is_tracked) = files::of_project(folder, true)?;
+    if !is_tracked {
+        files::remove_configured(folder, &mut paths);
+    }
+    Ok(paths)
+}
+
 fn read(folder: &Path, values: &[&str]) -> io::Result<(Vec<String>, Build)> {
-    let (paths, _) = files::of_project(folder, true)?;
+    let paths = paths_of(folder)?;
     let read = |path: &str| {
         let bytes = std::fs::read(folder.join(path)).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -277,7 +285,7 @@ fn one_file(folder: &Path, file: &str, values: &[&str]) -> io::Result<String> {
 }
 
 fn read_with_kbuild(folder: &Path) -> io::Result<Kbuild> {
-    let (paths, _) = files::of_project(folder, true)?;
+    let paths = paths_of(folder)?;
     let read = |path: &str| {
         let bytes = std::fs::read(folder.join(path)).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())

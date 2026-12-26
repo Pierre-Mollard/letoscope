@@ -7,8 +7,8 @@ pub struct Modes {
     /// Only the files that git tracks. What a build left behind is then not seen, nor a new file before
     /// `git add`. Where git knows nothing, all the files are read.
     pub only_tracked: bool,
-    /// Without git, a header that `./configure` made is left out when its template is there. It only shows one
-    /// compilation path, and the template shows them all.
+    /// Without git, a header or a Makefile that `./configure` made is left out when its template is there. It
+    /// only shows one compilation path, and the template shows them all.
     pub templates_first: bool,
     /// The Makefiles and Kbuild say where the headers of each file are, which macros it gets, and which files
     /// are never built together.

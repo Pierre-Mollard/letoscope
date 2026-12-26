@@ -20,9 +20,7 @@ use std::thread;
 
 use build_files::{Build, Compiled, Condition, FolderKind, KbuildMacro, KbuildSearches, Unknown};
 use c_linker::{FileContent, GivenMacro, Project};
-use c_parser::{
-    IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_configured, is_template,
-};
+use c_parser::{IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template};
 
 /// Files in other languages that can include a C header.
 const OTHERS: [&str; 10] = [
@@ -40,7 +38,7 @@ pub fn project(folder: &Path) -> io::Result<Project> {
 pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Option<Built>)> {
     let (mut paths, is_tracked) = files::of_project(folder, modes.only_tracked)?;
     if modes.templates_first && !is_tracked {
-        remove_configured(folder, &mut paths);
+        files::remove_configured(folder, &mut paths);
     }
     // Without them, nothing is known of the build.
     let made: &[String] = if modes.build_files { &paths } else { &[] };
@@ -138,21 +136,6 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
     project.add_others(others);
     project.add_unused_templates(included.unused_templates(&headers));
     Ok((project, built))
-}
-
-/// Removes the headers that `./configure` made from a template of the project.
-fn remove_configured(folder: &Path, paths: &mut Vec<String>) {
-    let templates = paths.iter().filter(|path| is_template(path));
-    let made = templates.filter_map(|template| {
-        let header = template.strip_suffix(".in")?;
-        paths
-            .binary_search_by(|path| path.as_str().cmp(header))
-            .ok()?;
-        let text = fs::read(folder.join(header)).ok()?;
-        is_configured(template, &text).then(|| header.to_owned())
-    });
-    let made: HashSet<_> = made.collect();
-    paths.retain(|path| !made.contains(path));
 }
 
 /// Reads the Makefiles of a project, without running them.

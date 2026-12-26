@@ -60,7 +60,6 @@ The end of a range is always excluded.
 | `Source::new(&[u8])` | the source. Bytes, because old files are not always in UTF-8 |
 | `Source::of_file(path, &[u8])` | the same for a file of a project: `config.h.in` is read as a template, from its path |
 | `is_template()` | whether it is one: `./configure` makes the real file from it |
-| `is_configured()` | whether `./configure` made a header from a template: it says it in a comment |
 | `bytes()` | the whole file |
 | `tokens()` | the tokens alone, without the other steps |
 | `position(offset)` | `Position { line, column }`, both from 1, the column in bytes |
