@@ -194,6 +194,8 @@ struct Written {
 #[derive(Debug)]
 struct Way {
     folders: Vec<WayFolder>,
+    /// The places of each folder in `folders`, in order. There can be hundreds of them.
+    places: Vec<(FolderId, u32)>,
     is_open: bool,
     is_unknown: bool,
 }
@@ -1155,6 +1157,7 @@ impl Links {
             let unknown = unknown.unwrap_or_else(|| {
                 self.ways.push(Way {
                     folders: Vec::new(),
+                    places: Vec::new(),
                     is_open: false,
                     is_unknown: true,
                 });
@@ -1232,8 +1235,13 @@ impl Links {
                 is_quoted: one.is_quoted,
             })
         });
+        let folders: Vec<_> = folders.collect();
+        let places = folders.iter().zip(0..).map(|(one, at)| (one.folder, at));
+        let mut places: Vec<_> = places.collect();
+        places.sort_unstable();
         Way {
-            folders: folders.collect(),
+            folders,
+            places,
             is_open: path.is_open,
             is_unknown: path.is_unknown,
         }
@@ -1293,26 +1301,41 @@ impl Links {
         // Without build files, the closest header is the good one, except for some.
         let is_usual = |id: &HeaderId| !kind.is_from_system && !self.is_far_test(*id, kind, around);
         let (mut is_always_sure, mut is_never_there) = (true, true);
+        // The folder where each candidate must be searched.
+        let others = candidates.iter().filter(|id| Some(**id) != from);
+        let roots = others.map(|&id| {
+            let folder = self.folder_of[id as usize];
+            let parent = |folder, _| self.folders[folder as usize].parent;
+            ((0..kind.depth).fold(folder, parent), id)
+        });
+        let roots: Vec<(FolderId, HeaderId)> = roots.collect();
+        let mut inside: Vec<(u32, HeaderId)> = Vec::new();
         for &way in &self.sets[set as usize] {
             let way = &self.ways[way as usize];
             let mut is_sure = false;
             let mut is_there = false;
-            for one in way.folders.iter().filter(|one| is_local || !one.is_quoted) {
-                let is_inside = |id: &&HeaderId| {
-                    let folder = self.folder_of[**id as usize];
-                    let root = (0..kind.depth)
-                        .fold(folder, |folder, _| self.folders[folder as usize].parent);
-                    root == one.folder && Some(**id) != from
-                };
-                if let Some(&id) = candidates.iter().find(is_inside) {
-                    is_there = true;
-                    if !found.headers.contains(&id) {
-                        found.headers.push(id);
-                    }
-                    if one.is_always {
-                        is_sure = true;
-                        break;
-                    }
+            inside.clear();
+            for &(root, id) in &roots {
+                let start = way.places.partition_point(|(folder, _)| *folder < root);
+                let places = way.places[start..].iter();
+                let places = places.take_while(|(folder, _)| *folder == root);
+                inside.extend(places.map(|&(_, place)| (place, id)));
+            }
+            // In the order of the folders. In the same one, the first candidate is the good one.
+            inside.sort_by_key(|(place, _)| *place);
+            inside.dedup_by_key(|(place, _)| *place);
+            for &(place, id) in &inside {
+                let one = &way.folders[place as usize];
+                if one.is_quoted && !is_local {
+                    continue;
+                }
+                is_there = true;
+                if !found.headers.contains(&id) {
+                    found.headers.push(id);
+                }
+                if one.is_always {
+                    is_sure = true;
+                    break;
                 }
             }
             // The folder depends on an option, but nobody compiles a file without its headers. Without
