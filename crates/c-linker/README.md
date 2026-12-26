@@ -8,8 +8,8 @@ linked, each link with its condition. When nothing says which definition is the 
 gives all of them and says "can't tell".
 
 It works better when it knows what the build files say: `Macros::set_search_paths` for the folders
-where the compiler looks for headers, and `Project::set_given_macros` for the macros of `-D`. It
-doesn't read these files itself.
+where the compiler looks for headers, `Project::set_folder_conditions` for when each one is there, and
+`Project::set_given_macros` for the macros of `-D`. It doesn't read these files itself.
 
 It uses `c-parser` to read the files, never reads the disk itself, and has no other dependency.
 The specification is in `docs/c-linker.md`.
@@ -76,6 +76,8 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
    When a header removes a macro, or when several headers define it, the `#define`, `#undef` and
    `#include` lines are read again in their order (`order.rs`).
    The macros of the build (`given.rs`) decide the `#ifdef`s of the files that always get them.
+   The conditions of the folders (`folders.rs`) say which header an `#include` is in each build, and so when a name
+   comes from this header.
 4. **Questions** (`uses.rs`, `includes.rs`): the links in the other direction, and the useful
    `#include`s.
 5. **Changes** (`project/update.rs`): the parser says which macros now mean something else, and only

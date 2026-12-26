@@ -6,13 +6,14 @@
 //! header whose path ends like this, or the closest ones when some are closer to the file. When the
 //! build files say these folders, it is the first one in them (see `search_path.rs`).
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::directive::{self, DirectiveKind, Directives};
 use crate::hash::{HashMap, HashSet};
-use crate::search_path::{Compiled, SearchPath, WayId};
+use crate::search_path::{BuildWhen, Compiled, InFolder, InWay, SearchPath, WayId};
 use crate::source::Source;
 use crate::system::is_system_header;
 use crate::template::{header_name, is_template};
@@ -196,6 +197,10 @@ struct Way {
     folders: Vec<WayFolder>,
     /// The places of each folder in `folders`, in order. There can be hundreds of them.
     places: Vec<(FolderId, u32)>,
+    /// Where each folder starts in `places`.
+    starts: HashMap<FolderId, u32>,
+    /// When its files are compiled in this way: each different condition.
+    whens: Vec<BuildWhen>,
     is_open: bool,
     is_unknown: bool,
 }
@@ -203,8 +208,39 @@ struct Way {
 #[derive(Debug)]
 struct WayFolder {
     folder: FolderId,
-    is_always: bool,
+    when: BuildWhen,
     is_quoted: bool,
+}
+
+impl Way {
+    /// The headers of these folders that the compiler can take, in the order of its folders. What comes after a
+    /// folder that is always there is never taken.
+    fn find(&self, roots: &[(FolderId, HeaderId)], is_local: bool) -> Vec<InFolder> {
+        let mut inside: Vec<(u32, HeaderId)> = Vec::new();
+        for &(root, id) in roots {
+            let Some(&start) = self.starts.get(&root) else {
+                continue;
+            };
+            let places = self.places[start as usize..].iter();
+            let places = places.take_while(|(folder, _)| *folder == root);
+            inside.extend(places.map(|&(_, place)| (place, id)));
+        }
+        // In the same folder, the first candidate is the good one.
+        inside.sort_by_key(|(place, _)| *place);
+        inside.dedup_by_key(|(place, _)| *place);
+        let mut found = Vec::new();
+        for (place, id) in inside {
+            let one = &self.folders[place as usize];
+            if one.is_quoted && !is_local {
+                continue;
+            }
+            found.push((id, one.when));
+            if one.when == BuildWhen::Always {
+                break;
+            }
+        }
+        found
+    }
 }
 
 /// What an `#include` is, from the folders where the compiler looks.
@@ -900,9 +936,10 @@ impl Headers {
     /// Replaces what a compiled file includes. `false` when some headers then have other folders:
     /// all the files that see them can change.
     pub(crate) fn replace_file(&mut self, includes: &Includes) -> bool {
-        let Some((known, _)) = self.compiled.files.get(&includes.path) else {
+        let Some(known) = self.compiled.files.get(&includes.path) else {
             return true;
         };
+        let known = &known.includes;
         let is_same = known.list.len() == includes.list.len()
             && known
                 .list
@@ -913,8 +950,8 @@ impl Headers {
             return true;
         }
         let mut compiled = self.compiled.clone();
-        if let Some((known, _)) = compiled.files.get_mut(&includes.path) {
-            known.clone_from(includes);
+        if let Some(known) = compiled.files.get_mut(&includes.path) {
+            known.includes.clone_from(includes);
         }
         let links = Links::new(&self.files, &compiled);
         let is_right = links.has_same_sets(self.links());
@@ -936,6 +973,61 @@ impl Headers {
         let (around, _) = links.around_file(&compiled.path);
         around.set.is_some_and(|set| !links.is_open(set))
             && links.candidates(include, file, around).headers.is_empty()
+    }
+
+    /// What an `#include` of `from` is in each way to compile `file`, which leads to it. The ways that say the same
+    /// are only there once. `has_whens` is to know when the file is compiled in each way. For a header, it is when
+    /// each file that sees it is.
+    ///
+    /// `None` when the folders don't decide, or when some of them are not known.
+    pub fn in_folders(
+        &self,
+        file: &Includes,
+        from: &Includes,
+        include: &IncludedPath,
+        has_whens: bool,
+    ) -> Option<Vec<InWay>> {
+        let links = self.links();
+        let (around, _) = links.around_file(&file.path);
+        let set = around.set?;
+        if links.exact(include, from).is_some() {
+            return None;
+        }
+        let candidates = links.with_path(&include.path);
+        let own = links.find(&from.path);
+        let roots = links.roots(&candidates, TargetKind::new(include), own);
+        // A `.c` file that another one includes is also compiled with this one.
+        let is_alone = links.find(&file.path).is_none();
+        let compiled = self.compiled.files.get(&file.path).filter(|_| is_alone);
+        let mut all: Vec<InWay> = Vec::new();
+        for &number in &links.sets[set as usize] {
+            let way = &links.ways[number as usize];
+            let headers = way.find(&roots, include.is_local);
+            if way.is_unknown || way.is_open && headers.is_empty() {
+                return None;
+            }
+            let mut add = |when| {
+                let known = all
+                    .iter()
+                    .any(|one| (one.when, &one.headers) == (when, &headers));
+                if !known {
+                    all.push(InWay {
+                        when,
+                        headers: headers.clone(),
+                    });
+                }
+            };
+            match compiled {
+                _ if !has_whens => add(BuildWhen::Always),
+                Some(file) => {
+                    let whens = file.ways.iter().filter(|(way, _)| *way == number);
+                    whens.for_each(|&(_, when)| add(when));
+                }
+                None => way.whens.iter().for_each(|&when| add(when)),
+            }
+        }
+        all.sort();
+        Some(all)
     }
 
     /// The headers that a file includes, and those that they include.
@@ -1125,10 +1217,17 @@ impl Links {
         self.set_of = vec![None; self.folder_of.len()];
         self.ways = compiled.ways.iter().map(|way| self.way(way)).collect();
         let mut files_of = vec![Vec::new(); self.ways.len()];
-        for (file, ways) in compiled.files.values() {
-            for &way in ways {
-                files_of[way as usize].push(file);
+        for file in compiled.files.values() {
+            for way in file.numbers() {
+                files_of[way as usize].push(&file.includes);
             }
+            for &(way, when) in &file.ways {
+                self.ways[way as usize].whens.push(when);
+            }
+        }
+        for way in &mut self.ways {
+            way.whens.sort();
+            way.whens.dedup();
         }
         let mut ways_of: Vec<Vec<WayId>> = vec![Vec::new(); self.folder_of.len()];
         let mut guessed = Seen::with_room_for(self.folder_of.len());
@@ -1158,6 +1257,8 @@ impl Links {
                 self.ways.push(Way {
                     folders: Vec::new(),
                     places: Vec::new(),
+                    starts: HashMap::default(),
+                    whens: Vec::new(),
                     is_open: false,
                     is_unknown: true,
                 });
@@ -1186,8 +1287,8 @@ impl Links {
                 self.set_of[id] = Some(number(&mut self.sets, ways));
             }
         }
-        for (path, (_, ways)) in &compiled.files {
-            let mut ways = ways.clone();
+        for (path, file) in &compiled.files {
+            let mut ways = file.numbers();
             // A `.c` file that another one also includes.
             if let Some(id) = self.find(path) {
                 ways.extend(&ways_of[id as usize]);
@@ -1231,7 +1332,7 @@ impl Links {
             }
             Some(WayFolder {
                 folder,
-                is_always: one.is_always,
+                when: one.when,
                 is_quoted: one.is_quoted,
             })
         });
@@ -1239,9 +1340,15 @@ impl Links {
         let places = folders.iter().zip(0..).map(|(one, at)| (one.folder, at));
         let mut places: Vec<_> = places.collect();
         places.sort_unstable();
+        let mut starts = HashMap::default();
+        for (&(folder, _), start) in places.iter().zip(0..) {
+            starts.entry(folder).or_insert(start);
+        }
         Way {
             folders,
             places,
+            starts,
+            whens: Vec::new(),
             is_open: path.is_open,
             is_unknown: path.is_unknown,
         }
@@ -1301,43 +1408,17 @@ impl Links {
         // Without build files, the closest header is the good one, except for some.
         let is_usual = |id: &HeaderId| !kind.is_from_system && !self.is_far_test(*id, kind, around);
         let (mut is_always_sure, mut is_never_there) = (true, true);
-        // The folder where each candidate must be searched.
-        let others = candidates.iter().filter(|id| Some(**id) != from);
-        let roots = others.map(|&id| {
-            let folder = self.folder_of[id as usize];
-            let parent = |folder, _| self.folders[folder as usize].parent;
-            ((0..kind.depth).fold(folder, parent), id)
-        });
-        let roots: Vec<(FolderId, HeaderId)> = roots.collect();
-        let mut inside: Vec<(u32, HeaderId)> = Vec::new();
+        let roots = self.roots(candidates, kind, from);
         for &way in &self.sets[set as usize] {
             let way = &self.ways[way as usize];
-            let mut is_sure = false;
-            let mut is_there = false;
-            inside.clear();
-            for &(root, id) in &roots {
-                let start = way.places.partition_point(|(folder, _)| *folder < root);
-                let places = way.places[start..].iter();
-                let places = places.take_while(|(folder, _)| *folder == root);
-                inside.extend(places.map(|&(_, place)| (place, id)));
-            }
-            // In the order of the folders. In the same one, the first candidate is the good one.
-            inside.sort_by_key(|(place, _)| *place);
-            inside.dedup_by_key(|(place, _)| *place);
-            for &(place, id) in &inside {
-                let one = &way.folders[place as usize];
-                if one.is_quoted && !is_local {
-                    continue;
-                }
-                is_there = true;
+            let inside = way.find(&roots, is_local);
+            let mut is_there = !inside.is_empty();
+            for &(id, _) in &inside {
                 if !found.headers.contains(&id) {
                     found.headers.push(id);
                 }
-                if one.is_always {
-                    is_sure = true;
-                    break;
-                }
             }
+            let mut is_sure = matches!(inside.last(), Some((_, BuildWhen::Always)));
             // The folder depends on an option, but nobody compiles a file without its headers. Without
             // this folder, only `<jemalloc.h>` can be the one of the system.
             is_sure |= is_there && is_local;
@@ -1362,6 +1443,30 @@ impl Links {
         found.can_be_missing = !is_always_sure || is_never_there;
         found.headers.sort();
         found
+    }
+
+    /// All the headers whose path ends like this.
+    fn with_path(&self, path: &str) -> Cow<'_, [HeaderId]> {
+        match self.targets.get(path) {
+            Some(&target) => self.candidates.get(target).into(),
+            None => self.ending_with(path).into(),
+        }
+    }
+
+    /// The folder where each candidate must be searched. `from` is not one of them.
+    fn roots(
+        &self,
+        candidates: &[HeaderId],
+        kind: TargetKind,
+        from: Option<HeaderId>,
+    ) -> Vec<(FolderId, HeaderId)> {
+        let others = candidates.iter().filter(|id| Some(**id) != from);
+        let roots = others.map(|&id| {
+            let folder = self.folder_of[id as usize];
+            let parent = |folder, _| self.folders[folder as usize].parent;
+            ((0..kind.depth).fold(folder, parent), id)
+        });
+        roots.collect()
     }
 
     /// Whether a header is in a folder made for the tests of something else.
@@ -1395,38 +1500,24 @@ impl Links {
             return self.known(include, file, set, around).headers;
         }
         let folder = around.folder;
-        let searched;
-        let candidates = match self.targets.get(&include.path) {
-            Some(&target) => self.candidates.get(target),
-            None => {
-                searched = self.ending_with(&include.path);
-                &searched
-            }
-        };
+        let candidates = self.with_path(&include.path);
         let kind = TargetKind::new(include);
         let own_name = names(header_name(&file.path)).next_back();
         let has_same_name = names(&include.path).next_back() == own_name;
         if has_same_name && let Some(own) = self.find(&file.path) {
-            let mut others = candidates.to_vec();
+            let mut others = candidates.into_owned();
             others.retain(|&header| header != own);
             return self.closest(&others, kind, folder, None);
         }
-        self.closest(candidates, kind, folder, None)
+        self.closest(&candidates, kind, folder, None)
     }
 
     /// The same, from the folders where the compiler looks.
     fn known(&self, include: &IncludedPath, file: &Includes, set: SetId, around: Around) -> Found {
         let from = self.find(&file.path);
-        let searched;
-        let candidates = match self.targets.get(&include.path) {
-            Some(&target) => self.candidates.get(target),
-            None => {
-                searched = self.ending_with(&include.path);
-                &searched
-            }
-        };
+        let candidates = self.with_path(&include.path);
         let kind = TargetKind::new(include);
-        self.found_in(set, candidates, kind, include.is_local, from, around)
+        self.found_in(set, &candidates, kind, include.is_local, from, around)
     }
 
     /// The same, and how sure it is.

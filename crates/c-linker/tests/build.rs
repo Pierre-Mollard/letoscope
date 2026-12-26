@@ -1,7 +1,9 @@
 //! What the build files say: where the compiler looks for the headers, and the macros that it gets.
 
 use c_linker::{FileContent, GivenMacro, LinkKind, Project, View};
-use c_parser::{Includes, Macros, SearchFolder, SearchPath, Source};
+use std::collections::HashMap;
+
+use c_parser::{BuildWhen, Condition, Includes, Macros, SearchFolder, SearchPath, Source};
 
 /// A file that is compiled with `-I` and `-D`: `inc? X` is a folder and a macro, and `?` says that they
 /// are not always given.
@@ -25,7 +27,10 @@ fn project(files: &[(&str, &str)], compiled: &[Compiled]) -> Project {
     let known = compiled.iter().map(|(path, folders, _)| {
         let folders = folders.iter().map(|folder| SearchFolder {
             path: folder.trim_end_matches('?').into(),
-            is_always: is_always(folder),
+            when: match is_always(folder) {
+                true => BuildWhen::Always,
+                false => BuildWhen::Sometimes,
+            },
             is_quoted: false,
         });
         let way = SearchPath {
@@ -237,4 +242,150 @@ fn included_file_is_not_apart() {
     // It isn't compiled alone: what is said of it is wrong for the file that includes it.
     project.set_apart(|one, other| [one, other].contains(&"arm/start.c"));
     assert_eq!(link(&project, &files, "x86/all.c", "setup"), before);
+}
+
+/// The same, where each folder has a condition: `inc/a CHIP = a`. `CHIP` can only be `a` or `b`.
+fn project_with(files: &[(&str, &str)], compiled: &[(&str, &str, &[&str])]) -> Project {
+    let mut conditions: Vec<Condition> = Vec::new();
+    let mut when = |text: &str| {
+        if text.is_empty() {
+            return BuildWhen::Always;
+        }
+        let test = |text: &str| Condition::Test(text.into());
+        let condition = match text.strip_prefix('!') {
+            Some(text) => test(text).negated(),
+            None => test(text),
+        };
+        let known = conditions.iter().position(|known| *known == condition);
+        BuildWhen::If(known.unwrap_or_else(|| {
+            conditions.push(condition);
+            conditions.len() - 1
+        }) as u32)
+    };
+    let mut macros = Macros::default();
+    for (path, code) in files.iter().filter(|(path, _)| path.ends_with(".h")) {
+        macros.add(path, &Source::of_file(path, code.as_bytes()));
+    }
+    let known = compiled.iter().map(|(path, way, folders)| {
+        let code = files.iter().find(|(other, _)| other == path).unwrap().1;
+        let folders = folders.iter().map(|folder| {
+            let (path, text) = folder.split_once(' ').unwrap_or((folder, ""));
+            SearchFolder {
+                path: path.into(),
+                when: when(text),
+                is_quoted: false,
+            }
+        });
+        let folders = folders.collect();
+        let way = SearchPath {
+            folders,
+            when: when(way),
+            ..SearchPath::default()
+        };
+        (Includes::find(path, code.as_bytes()), vec![way])
+    });
+    let known: Vec<_> = known.collect();
+    macros.set_search_paths(known);
+    let contents = files.iter().map(|(path, code)| {
+        let source = Source::of_file(path, code.as_bytes());
+        FileContent::read(path, &source, &macros)
+    });
+    let contents = contents.collect();
+    let mut project = Project::new(macros, contents);
+    project.set_folder_conditions(conditions, &HashMap::from([("CHIP".to_owned(), 2)]));
+    project
+}
+
+/// What the first `#include` of a file is: `depends: a/x.h when CHIP = a`.
+fn include(project: &Project, path: &str) -> String {
+    let view = View::new(project, project.find_file(path).unwrap());
+    let start = view.file().includes()[0].start;
+    let (kind, list) = view.include_at(start).unwrap();
+    let list = list.iter().map(|(file, when)| {
+        let path = project.file(*file).path();
+        match when {
+            Condition::Always => path.to_owned(),
+            when => format!("{path} when {when}"),
+        }
+    });
+    let list: Vec<_> = list.collect();
+    format!("{kind:?}: {}", list.join(", "))
+}
+
+#[test]
+fn folders_with_a_condition() {
+    let files = [
+        ("a.c", "#include \"x.h\"\nint a = SIZE;"),
+        ("b.c", "#include <x.h>"),
+        ("a/x.h", "#define SIZE 1"),
+        ("b/x.h", "#define SIZE 2"),
+        ("c/x.h", "#define SIZE 3"),
+    ];
+    let of = |folders: &[&str]| {
+        let project = project_with(&files, &[("a.c", "", folders), ("b.c", "", folders)]);
+        let size = link(&project, &files, "a.c", "SIZE");
+        [include(&project, "a.c"), include(&project, "b.c"), size]
+    };
+    // One header for each chip.
+    let expected = "DependsOnBuild: a/x.h when CHIP = a, b/x.h when CHIP = b";
+    let found = of(&["a CHIP = a", "b CHIP = b"]);
+    assert_eq!(found, [expected, expected, "depends a/x.h b/x.h"]);
+    // The first folder wins. The last one is never needed.
+    let expected = "DependsOnBuild: a/x.h when SMP is on, b/x.h when !(SMP is on)";
+    let found = of(&["a SMP is on", "b", "c"]);
+    assert_eq!(found, [expected, expected, "depends a/x.h b/x.h"]);
+    let expected = "DependsOnBuild: a/x.h when CHIP = a, b/x.h when CHIP != a";
+    assert_eq!(
+        of(&["a CHIP = a", "b CHIP = b", "c"])[0],
+        "DependsOnBuild: a/x.h when CHIP = a, b/x.h when CHIP = b"
+    );
+    assert_eq!(of(&["a CHIP = a", "b"])[0], expected);
+    // Nobody compiles a file without `"x.h"`, but `<x.h>` can be the one of the system.
+    let found = of(&["a SMP is on"]);
+    let expected = "DependsOnBuild: a/x.h when SMP is on";
+    assert_eq!(found, ["Certain: a/x.h", expected, "certain a/x.h"]);
+    // Nothing says that these two are never together, but the first one wins.
+    let expected = "DependsOnBuild: a/x.h when A is on, b/x.h when B is on && !(A is on)";
+    assert_eq!(of(&["a A is on", "b B is on"])[0], expected);
+}
+
+/// What a header includes depends on the files that include it.
+#[test]
+fn folders_of_several_files() {
+    let files = [
+        ("a.c", "#include \"all.h\"\nint a = SIZE;"),
+        ("b.c", "#include \"all.h\"\nint b = SIZE;"),
+        ("inc/all.h", "#include \"x.h\"\nint c = SIZE;"),
+        ("a/x.h", "#define SIZE 1"),
+        ("b/x.h", "#define SIZE 2"),
+    ];
+    let of = |compiled: &[(&str, &str, &[&str])]| {
+        let project = project_with(&files, compiled);
+        let size = |path| link(&project, &files, path, "SIZE");
+        [
+            include(&project, "inc/all.h"),
+            size("inc/all.h"),
+            size("a.c"),
+        ]
+    };
+    // The folders say when.
+    let both: &[&str] = &["inc", "a CHIP = a", "b CHIP = b"];
+    let depends = "DependsOnBuild: a/x.h when CHIP = a, b/x.h when CHIP = b";
+    let expected = [depends, "depends a/x.h b/x.h", "depends a/x.h b/x.h"];
+    assert_eq!(of(&[("a.c", "", both), ("b.c", "", both)]), expected);
+    // Each file is only for one chip.
+    let found = of(&[
+        ("a.c", "CHIP = a", &["inc", "a"]),
+        ("b.c", "CHIP = b", &["inc", "b"]),
+    ]);
+    let expected = [depends, "depends a/x.h b/x.h", "certain a/x.h"];
+    assert_eq!(found, expected);
+    // Both files can be in the same build, each with its own header.
+    let found = of(&[("a.c", "", &["inc", "a"]), ("b.c", "", &["inc", "b"])]);
+    let expected = [
+        "CantTell: a/x.h, b/x.h",
+        "can't tell a/x.h b/x.h",
+        "certain a/x.h",
+    ];
+    assert_eq!(found, expected);
 }

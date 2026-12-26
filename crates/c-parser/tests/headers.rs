@@ -1,6 +1,6 @@
 use c_parser::{
-    Candidates, Directives, Headers, IncludedFiles, Includes, Macros, SearchFolder, SearchPath,
-    Source,
+    BuildWhen, Candidates, Directives, Headers, IncludedFiles, Includes, Macros, SearchFolder,
+    SearchPath, Source,
 };
 
 fn includes(path: &str, code: &str) -> Includes {
@@ -231,7 +231,10 @@ fn header_with_the_name_of_what_it_includes() {
 fn way(folders: &[&str]) -> SearchPath {
     let folders = folders.iter().map(|path| SearchFolder {
         path: path.trim_end_matches('?').into(),
-        is_always: !path.ends_with('?'),
+        when: match path.ends_with('?') {
+            true => BuildWhen::Sometimes,
+            false => BuildWhen::Always,
+        },
         is_quoted: false,
     });
     SearchPath {

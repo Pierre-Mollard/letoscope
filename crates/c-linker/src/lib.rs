@@ -4,6 +4,7 @@ mod apart;
 mod condition;
 mod fields;
 mod file;
+mod folders;
 mod given;
 mod includes;
 mod lists;

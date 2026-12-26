@@ -12,9 +12,10 @@ use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, See
 use crate::apart::Apart;
 use crate::condition::{ConditionId, Conditions};
 use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
+use crate::folders::{Choice, Folders};
 use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
-use crate::logic::{BUILD, CHOICE, MARK, any_text, tests, words};
+use crate::logic::{BUILD, CHOICE, MARK, OPTION, any_text, shown_option, tests, words};
 use crate::names::{NameId, Names};
 use crate::view::Link;
 
@@ -93,6 +94,7 @@ pub struct Project {
     seen_by_others: OnceLock<Files>,
     given: Given,
     apart: Apart,
+    build_folders: Folders,
 }
 
 /// See [`Project::replaced_headers`].
@@ -251,6 +253,7 @@ impl Project {
             seen_by_others: OnceLock::new(),
             given: Given::default(),
             apart: Apart::default(),
+            build_folders: Folders::default(),
         };
         project.index();
         project
@@ -382,6 +385,37 @@ impl Project {
     /// built with it, and two definitions that are never together "depend on the build".
     pub fn set_apart(&mut self, are_apart: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
         self.apart = Apart::new(are_apart);
+    }
+
+    /// Gives the condition of each number of [`BuildWhen::If`]. A test is a text: `SMP is on`, or `CHIP = esp32`
+    /// for the value of an option. An option has only one value in a build. `counts` has the number of values of
+    /// the options that can't have another one than those of the conditions.
+    ///
+    /// [`BuildWhen::If`]: c_parser::BuildWhen::If
+    pub fn set_folder_conditions(
+        &mut self,
+        conditions: Vec<Condition>,
+        counts: &HashMap<String, usize>,
+    ) {
+        self.build_folders = Folders::new(conditions, counts);
+    }
+
+    pub(crate) fn has_folder_conditions(&self) -> bool {
+        !self.build_folders.is_empty()
+    }
+
+    /// Which header an `#include` of `from` is in each build, when `file` leads to it. `None` when nothing says it.
+    pub(crate) fn choice(&self, file: FileId, from: FileId, number: usize) -> Option<Arc<Choice>> {
+        let from = &self.file(from).includes;
+        let include = &from.list[number];
+        let choice = |has_whens| {
+            let file = &self.file(file).includes;
+            let ways = self.headers().in_folders(file, from, include, has_whens)?;
+            self.build_folders.choice(ways, include)
+        };
+        // When each file is compiled makes the conditions longer, and is rarely needed: two files that need two
+        // chips never take their headers in the same build.
+        choice(false).or_else(|| choice(true))
     }
 
     /// Whether two files are never compiled for the same build.
@@ -697,8 +731,15 @@ impl Project {
         match condition {
             Condition::Always | Condition::Never => condition.clone(),
             Condition::Defined(name) => Condition::Defined(clean(name)),
-            Condition::Test(text) => Condition::Test(clean(text)),
-            Condition::Not(inner) => Self::without_marks(inner).negated(),
+            Condition::Test(text) => {
+                shown_option(text, false).unwrap_or_else(|| Condition::Test(clean(text)))
+            }
+            Condition::Not(inner) => match &**inner {
+                Condition::Test(text) if text.starts_with(OPTION) => {
+                    shown_option(text, true).unwrap_or(Condition::Always)
+                }
+                inner => Self::without_marks(inner).negated(),
+            },
             Condition::All(parts) => Condition::all(list(parts)),
             Condition::Any(parts) => Condition::any(list(parts)),
         }

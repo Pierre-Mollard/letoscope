@@ -66,8 +66,10 @@ pub fn name(asked: &Asked, place: &str) -> io::Result<String> {
             && let Some((kind, files)) = view.include_at(include.start)
         {
             let mut out = format!("{line}  #include {}: {}\n", include.path, kind_name(kind));
-            for file in files.iter().take(SHOWN) {
-                let _ = writeln!(out, "    {}", asked.path(*file));
+            for (file, when) in files.iter().take(SHOWN) {
+                let _ = write!(out, "    {}", asked.path(*file));
+                add_condition(&mut out, when);
+                out.push('\n');
             }
             add_rest(&mut out, files.len());
             answers.push((include.start, out));

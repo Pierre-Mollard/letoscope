@@ -19,6 +19,11 @@ pub(crate) const CHOICE: char = '?';
 /// one has its own `./configure`.
 pub(crate) const BUILD: char = '%';
 
+/// The start of a test of the build files: this mark, then `CHIP = esp32`. Its name is never the one of a
+/// macro. When all the values of the option are known, their number is between two of these marks: a value is
+/// then always one of them.
+pub(crate) const OPTION: char = '&';
+
 /// `defined(A)`, or a test such as `A` or `A >= 3`.
 #[derive(Clone, Copy, PartialEq)]
 struct Test<'c> {
@@ -216,7 +221,7 @@ impl<'c> Search<'c> {
             let before = self.known.len();
             self.choose(test, value);
             let is_possible = self.can_be_true(expected);
-            self.chosen -= 1;
+            self.chosen -= self.cost(test, value);
             for test in self.known.drain(before..) {
                 self.values[test as usize] = None;
             }
@@ -224,9 +229,41 @@ impl<'c> Search<'c> {
         })
     }
 
+    /// The option of a test of the build files, and how many values it can have when they are known.
+    fn option(&self, test: u32) -> Option<(&'c str, Option<usize>)> {
+        let (name, _) = option_value(self.tests[test as usize].text)?;
+        let count = name[OPTION.len_utf8()..].split_once(OPTION);
+        Some((name, count.and_then(|(count, _)| count.parse().ok())))
+    }
+
+    /// How much a result makes the search longer. An option has only one value: without this one, only the
+    /// others are left.
+    fn cost(&self, test: u32, value: bool) -> usize {
+        usize::from(value || self.option(test).is_none())
+    }
+
+    /// When an option has none of its other values, it has the last one.
+    fn choose_last(&mut self, test: u32) {
+        let Some((name, Some(count))) = self.option(test) else {
+            return;
+        };
+        let same = (0..).zip(&self.macros).filter(|(_, other)| **other == name);
+        let same: Vec<u32> = same.map(|(test, _)| test).collect();
+        let mut left = same
+            .iter()
+            .filter(|&&test| self.values[test as usize] != Some(false));
+        if let (Some(&last), None) = (left.next(), left.next())
+            && same.len() == count
+            && self.values[last as usize].is_none()
+        {
+            self.values[last as usize] = Some(true);
+            self.known.push(last);
+        }
+    }
+
     /// Gives a result to a test, and to those that it is enough to know.
     fn choose(&mut self, test: u32, value: bool) {
-        self.chosen += 1;
+        self.chosen += self.cost(test, value);
         self.values[test as usize] = Some(value);
         self.known.push(test);
         let related = self.related[test as usize].get_or_insert_with(|| {
@@ -247,6 +284,9 @@ impl<'c> Search<'c> {
                 self.values[other as usize] = Some(value);
                 self.known.push(other);
             }
+        }
+        if !value {
+            self.choose_last(test);
         }
     }
 
@@ -321,6 +361,12 @@ impl Range {
 impl<'c> Test<'c> {
     /// `A` in `A >= 3`. Tests of different macros say nothing about each other.
     fn macro_name(self) -> &'c str {
+        if let Some((name, _)) = option_value(self.text) {
+            return name;
+        }
+        if self.text.starts_with(OPTION) {
+            return self.text;
+        }
         let mut bytes = self.text.bytes();
         match bytes.position(|byte| byte == b' ') {
             Some(end) if !self.is_defined => &self.text[..end],
@@ -330,6 +376,10 @@ impl<'c> Test<'c> {
 
     /// The result of another test, when the one of this test is enough to know it.
     fn says(self, value: bool, other: Self) -> Option<bool> {
+        if self.text.starts_with(OPTION) {
+            // Two values of the same option.
+            return value.then_some(false);
+        }
         // `A` is a number, or 0 when it is not defined.
         let (left, values) = self.values(value)?;
         let (other_left, other_values) = other.values(true)?;
@@ -397,6 +447,39 @@ impl<'c> Test<'c> {
         }
         Some((left, Values::Numbers(ranges)))
     }
+}
+
+/// The option and its value in `CHIP = esp32`, for a test of the build files.
+fn option_value(text: &str) -> Option<(&str, &str)> {
+    text.starts_with(OPTION).then(|| text.split_once(" = "))?
+}
+
+/// A test of the build files, or its opposite, as it is shown. `None` for a test of the code.
+pub(crate) fn shown_option(text: &str, is_opposite: bool) -> Option<Condition> {
+    let text = text.strip_prefix(OPTION)?;
+    let text = text.split_once(OPTION).map_or(text, |(_, text)| text);
+    let not = if is_opposite { "not " } else { "" };
+    let shown = match text.split_once(" = ") {
+        Some((name, "")) => format!("{name} is {not}empty"),
+        Some((name, value)) if is_opposite => format!("{name} != {value}"),
+        Some(_) => text.to_owned(),
+        None if is_opposite => match text.strip_suffix(" is given") {
+            Some(name) => format!("{name} is not given"),
+            None => return Some(Condition::Test(text.to_owned()).negated()),
+        },
+        None => text.to_owned(),
+    };
+    Some(Condition::Test(shown))
+}
+
+/// When one of them is true. The conditions of the build files often cover all the builds together.
+pub(crate) fn any_of(all: Vec<Condition>) -> Condition {
+    let is_option = |text: &str| text.starts_with(OPTION);
+    let have_options = all.len() > 1 && all.iter().any(|one| any_text(one, &is_option));
+    if have_options && cover(&Condition::Always, &all.iter().collect::<Vec<_>>()) {
+        return Condition::Always;
+    }
+    Condition::any(all)
 }
 
 fn is_name(text: &str) -> bool {
@@ -518,6 +601,7 @@ fn read_without_test(
     let read = |part| read_without_test(part, is_name, is_negated);
     match condition {
         Condition::Defined(text) if is_name(text) => Condition::Always,
+        Condition::Test(text) if text.starts_with(OPTION) && is_name(text) => Condition::Always,
         Condition::Not(inner) => read_without_test(inner, is_name, !is_negated),
         Condition::All(parts) if !is_negated => Condition::all(parts.iter().map(read)),
         Condition::Any(parts) if is_negated => Condition::all(parts.iter().map(read)),
@@ -549,6 +633,34 @@ mod tests {
         let either = Condition::any([defined("A"), defined("B")]);
         assert_eq!(without(either.negated()), defined("A").negated());
         assert_eq!(without(both.negated()), Condition::Always);
+    }
+
+    #[test]
+    fn options_of_the_build() {
+        let is = |value: &str| test(&format!("&CHIP = {value}"));
+        let of_three = |value: &str| test(&format!("&3&CHIP = {value}"));
+        assert!(are_opposite(&is("a"), &is("b")));
+        assert!(!are_opposite(&is("a"), &test("&SMP is on")));
+        // A macro of the code can have the same name.
+        assert!(!are_opposite(&is("a"), &test("CHIP == 3")));
+        let all = [is("a"), is("b"), is("c")];
+        assert!(!cover(&Condition::Always, &all.each_ref()));
+        let all = [of_three("a"), of_three("b"), of_three("c")];
+        assert!(cover(&Condition::Always, &all.each_ref()));
+        assert!(!cover(&Condition::Always, &[&all[0], &all[1]]));
+        assert!(cover(&all[0].clone().negated(), &[&all[1], &all[2]]));
+        // With many values too.
+        let all: Vec<_> = (0..30).map(|n| test(&format!("&30&CHIP = {n}"))).collect();
+        assert!(cover(&Condition::Always, &all.iter().collect::<Vec<_>>()));
+        assert!(!cover(
+            &Condition::Always,
+            &all[1..].iter().collect::<Vec<_>>()
+        ));
+        let shown = |text, is_opposite| shown_option(text, is_opposite).unwrap().to_string();
+        assert_eq!(shown("&30&CHIP = 4", false), "CHIP = 4");
+        assert_eq!(shown("&30&CHIP = 4", true), "CHIP != 4");
+        assert_eq!(shown("&CHIP = ", false), "CHIP is empty");
+        assert_eq!(shown("&SMP is on", true), "!(SMP is on)");
     }
 
     fn defined(name: &str) -> Condition {

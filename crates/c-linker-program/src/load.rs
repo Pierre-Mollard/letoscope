@@ -2,11 +2,14 @@
 
 #[path = "../../build-files/src/bin/build-files/files.rs"]
 pub mod files;
+#[path = "folders.rs"]
+mod folders;
 #[path = "modes.rs"]
 mod modes;
 #[path = "together.rs"]
 mod together;
 
+use folders::FolderConditions;
 pub use modes::Modes;
 pub use together::Built;
 use together::Reading;
@@ -15,12 +18,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use build_files::{Build, Compiled, Condition, FolderKind, KbuildMacro, KbuildSearches, Unknown};
+use build_files::{
+    Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, Unknown,
+};
 use c_linker::{FileContent, GivenMacro, Project};
-use c_parser::{IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template};
+use c_parser::{
+    BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template,
+};
 
 /// Files in other languages that can include a C header.
 const OTHERS: [&str; 10] = [
@@ -44,7 +52,8 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
     let made: &[String] = if modes.build_files { &paths } else { &[] };
     let build = read_build(folder, made);
     let built = Built::start(folder.to_owned(), made, &build);
-    let mut searched = search_paths(&build, &paths);
+    let mut conditions = FolderConditions::new(&build);
+    let mut searched = search_paths(&build, &paths, &mut conditions);
     // What Kbuild compiles is only known later.
     let has_kbuild = built.as_ref().is_some_and(Reading::has_searches);
     let is_compiled =
@@ -130,6 +139,8 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
         add_given(&mut given, file, macros);
     }
     project.set_given_macros(given);
+    let (conditions, counts) = conditions.end();
+    project.set_folder_conditions(conditions, &counts);
     if let Some(built) = built.clone() {
         project.set_apart(move |one, other| built.is_never(one, other));
     }
@@ -249,12 +260,16 @@ fn add_kbuild<'b>(
             let path = folder.path.as_ref()?;
             has_files(paths, path).then(|| SearchFolder {
                 path: path.clone(),
-                is_always: folder.is_always,
+                when: match folder.is_always {
+                    true => BuildWhen::Always,
+                    false => BuildWhen::Sometimes,
+                },
                 is_quoted: folder.kind == FolderKind::Quoted,
             })
         });
         SearchPath {
             folders: folders.collect(),
+            when: BuildWhen::Sometimes,
             is_open: false,
             is_unknown: false,
         }
@@ -271,10 +286,11 @@ fn add_kbuild<'b>(
 }
 
 /// Where the compiler looks for the headers of each C file, for all the ways to compile it.
-pub fn search_paths<'b>(
+fn search_paths<'f, 'b: 'f>(
     build: &'b Build,
-    paths: &'b [String],
-) -> HashMap<&'b str, Vec<SearchPath>> {
+    paths: &'f [String],
+    conditions: &mut FolderConditions<'b>,
+) -> HashMap<&'f str, Vec<SearchPath>> {
     let has_other_tool = other_tools(build, paths);
     let unknown = || SearchPath {
         is_unknown: true,
@@ -291,25 +307,15 @@ pub fn search_paths<'b>(
         .iter()
         .filter(|path| path.ends_with(".c") && has_other_tool(path));
     found.extend(others.map(|path| (path.as_str(), vec![unknown()])));
+    let mut known = HashMap::new();
     for one in compiled {
-        let mut way = SearchPath::default();
-        // First those that are only for `#include "a.h"`.
-        let mut folders: Vec<_> = one.folders.iter().collect();
-        folders.sort_by_key(|folder| folder.kind);
-        for folder in folders {
-            let Some(path) = &folder.path else {
-                continue;
-            };
-            if has_files(paths, path) {
-                way.folders.push(SearchFolder {
-                    path: path.clone(),
-                    is_always: folder.when == Condition::Always,
-                    is_quoted: folder.kind == FolderKind::Quoted,
-                });
-            } else {
-                way.is_open = true;
-            }
-        }
+        // The files of a program often share the same list, and it can have hundreds of folders.
+        let list = Arc::as_ptr(&one.folders);
+        let known = known.entry(list);
+        let mut way = known
+            .or_insert_with(|| search_path(&one.folders, paths, conditions))
+            .clone();
+        way.when = conditions.when(&one.when);
         // `./configure` can add folders of the project. The options of the user usually don't.
         let is_configured = |unknown: &Unknown| matches!(unknown, Unknown::Configure(_));
         way.is_open |= one
@@ -319,6 +325,29 @@ pub fn search_paths<'b>(
         found.entry(&one.file).or_default().push(way);
     }
     found
+}
+
+/// The folders of a command that are in the project.
+fn search_path<'b>(
+    folders: &'b [Folder],
+    paths: &[String],
+    conditions: &mut FolderConditions<'b>,
+) -> SearchPath {
+    let mut way = SearchPath::default();
+    // First those that are only for `#include "a.h"`.
+    let mut folders: Vec<_> = folders.iter().collect();
+    folders.sort_by_key(|folder| folder.kind);
+    for folder in folders {
+        let Some(folder) = conditions.folder(folder) else {
+            continue;
+        };
+        if has_files(paths, &folder.path) {
+            way.folders.push(folder);
+        } else {
+            way.is_open = true;
+        }
+    }
+    way
 }
 
 /// Reads a file of a project again after a change, and those that depend on it. Gives their number,

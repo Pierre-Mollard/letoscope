@@ -24,8 +24,8 @@ reads what it found in all the files, and says that this `push` is the one of `q
 - It knows C, but no graph, no page, no editor and no build tool.
 - Input: the files with their paths. The caller reads them, the linker never reads the disk.
 - Input from the build files, when they can be read (see [spec.md](spec.md)): for each compiled
-  file, its include folders and its macros, as plain lists, and a function that says whether two files are
-  never built together. The linker never sees a Makefile. Later: the programs of the project, to choose
+  file, its include folders and its macros, as plain lists, when each folder is there, and a function that says
+  whether two files are never built together. The linker never sees a Makefile. Later: the programs of the project, to choose
   between two functions with the same name.
 - No thread inside. The caller can read the files with several threads, then join the results.
 - It keeps the names, places and conditions, not the text: Linux has about 16 million uses and
@@ -128,6 +128,18 @@ In this order, stopping at the first step that finds something:
     taken, as well.
   - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
     compiles a file without its headers. `<a.h>` can also be the one of the system: jemalloc in Redis.
+  - (+) When the condition of each folder is known, it says which header an `#include` is: it "depends on the
+    build". The first folder that has the header wins, as for the compiler: `FreeRTOS.h` is the one of `SMP` when
+    `CONFIG_FREERTOS_SMP is on`, and the other one when it isn't. Without a header in the project, it is the one of
+    the system.
+  - (+) The names of these headers have the same condition: `when IDF_TARGET = esp32`. An option has only one value in
+    a build, so two chips are never there together. When the build files only accept some values, one of them is
+    always there.
+  - (+) An option of the build files and a macro of the code with the same name are two different things: nothing says
+    that `CONFIG_A is on` in CMake is `defined(CONFIG_A)`.
+  - (+) A header is compiled with several files. When two of them can take another `a.h` in the same build, it is still
+    "can't tell".
+  - (+) A part of a condition with more than 30 tests is only "a long condition", which is not compared.
   - (+) When a file gets `<stdint.h>` from the system, the names of the project's own `stdint.h` are
     "outside the project" for this file.
   - (+) A macro that the build gives, `-DUSE_JEMALLOC`, "depends on the build", and is never certain,
@@ -201,14 +213,15 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake with its own
 functions, which were not read yet. With them, on the same day, without its submodules (11,233 files):
 
-| | Before | With its components |
-| --- | --- | --- |
-| Calls | 37.5 / 22.4 / 31.2 / 8.9 | 38.5 / 22.5 / 30.2 / 8.9 |
-| Types | 37.6 / 2.0 / 22.4 / 38.1 | 37.4 / 2.0 / 24.0 / 36.6 |
-| `#include` | 53.8 / 0.0 / 20.4 / 25.8 | 54.4 / 0.0 / 25.6 / 20.0 |
+| | Before | With its components | With the condition of each folder |
+| --- | --- | --- | --- |
+| Calls | 37.5 / 22.4 / 31.2 / 8.9 | 38.5 / 22.5 / 30.2 / 8.9 | 38.5 / 27.3 / 25.2 / 8.9 |
+| Types | 37.6 / 2.0 / 22.4 / 38.1 | 37.4 / 2.0 / 24.0 / 36.6 | 37.5 / 5.7 / 20.2 / 36.6 |
+| Values | 75.4 / 3.1 / 12.6 / 8.9 | 73.7 / 2.9 / 14.6 / 8.9 | 73.6 / 8.3 / 9.2 / 8.9 |
+| `#include` | 53.8 / 0.0 / 20.4 / 25.8 | 54.4 / 0.0 / 25.6 / 20.0 | 54.4 / 18.6 / 7.0 / 20.0 |
 
-More headers are found, but most of them have one version for each chip, and the linker doesn't use the condition of a
-folder: it says "can't tell" where it could say "depends on the build".
+For six chips, each `#include` that depends on the build was compared with the folders of this chip alone: none is
+wrong. Most of the `#include`s that are still "can't tell" are `sdkconfig.h`, which the build makes.
 
 Measured on 2026-12-26, with what Kbuild gives for each file:
 

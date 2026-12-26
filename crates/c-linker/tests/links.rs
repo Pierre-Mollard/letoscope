@@ -576,7 +576,7 @@ fn include_lines() {
     let view = View::new(&project, project.find_file("main.c").unwrap());
     let at = |text: &str| {
         let (kind, files) = view.include_at(code.find(text).unwrap()).unwrap();
-        let paths = files.iter().map(|&file| project.file(file).path());
+        let paths = files.iter().map(|(file, _)| project.file(*file).path());
         (kind, paths.collect::<Vec<_>>())
     };
     assert_eq!(at("#include \"a.h"), (LinkKind::Certain, vec!["a.h"]));
