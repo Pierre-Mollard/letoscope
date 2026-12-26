@@ -389,3 +389,94 @@ fn folders_of_several_files() {
     ];
     assert_eq!(found, expected);
 }
+
+/// What a name refers to, with the conditions: `depends: a.c when CHIP = a, b.c when CHIP = b`.
+fn definitions(project: &Project, files: &[(&str, &str)], path: &str, name: &str) -> String {
+    let file = project.find_file(path).unwrap();
+    let code = files.iter().find(|(other, _)| *other == path).unwrap().1;
+    let start = code.rfind(name).unwrap();
+    let mut uses = project.file(file).uses().iter();
+    let used = uses.rfind(|used| used.start() == start).unwrap();
+    let links = View::new(project, file).links(used).unwrap();
+    let list = links.list.iter().map(|link| {
+        let path = project.file(link.place.file).path();
+        match &link.condition {
+            Condition::Always => path.to_owned(),
+            when => format!("{path} when {when}"),
+        }
+    });
+    let list: Vec<_> = list.collect();
+    format!("{:?}: {}", links.kind, list.join(", "))
+}
+
+/// Two files that the build never compiles together.
+#[test]
+fn files_with_a_condition() {
+    let files = [
+        ("main.c", "void setup(void);\nvoid f(void) { setup(); }"),
+        ("a/cpu.c", "void setup(void);\nvoid g(void) { setup(); }"),
+        ("a/setup.c", "void setup(void) {}"),
+        ("b/setup.c", "void setup(void) {}"),
+    ];
+    let of = |ways: [&str; 4], path| {
+        let compiled = files.iter().zip(ways);
+        let compiled = compiled.map(|(&(path, _), way)| (path, way, &[][..]));
+        let project = project_with(&files, &compiled.collect::<Vec<_>>());
+        definitions(&project, &files, path, "setup")
+    };
+    let ways = ["", "CHIP = a", "CHIP = a", "CHIP = b"];
+    let expected = "DependsOnBuild: a/setup.c when CHIP = a, b/setup.c when CHIP = b";
+    assert_eq!(of(ways, "main.c"), expected);
+    // This file is only for one of them.
+    assert_eq!(of(ways, "a/cpu.c"), "Certain: a/setup.c");
+    // Nothing says that they are never together.
+    let expected = "CantTell: a/setup.c when A is on, b/setup.c when B is on";
+    assert_eq!(of(["", "", "A is on", "B is on"], "main.c"), expected);
+}
+
+/// A header of a chip is never read with the one of another chip, even when a third one is read with both.
+#[test]
+fn headers_with_a_condition() {
+    let files = [
+        (
+            "main.c",
+            "#include \"reg.h\"\n#include \"rom.h\"\n#include \"bits.h\"\nint a = REG;",
+        ),
+        ("a/reg.h", "#define REG BIT(1)"),
+        ("b/reg.h", "#define REG BIT(2)"),
+        // Only read by its neighbour.
+        ("a/rom.h", "#include \"cache.h\""),
+        ("a/cache.h", "#define BIT(n) (2 << (n))"),
+        ("inc/bits.h", "#define BIT(n) (1 << (n))"),
+    ];
+    let folders: &[&str] = &["inc", "a CHIP = a", "b CHIP = b"];
+    let project = project_with(&files, &[("main.c", "", folders)]);
+    let of = |path| definitions(&project, &files, path, "BIT");
+    assert_eq!(of("b/reg.h"), "Certain: inc/bits.h");
+    assert!(of("a/reg.h").contains("a/cache.h"), "{}", of("a/reg.h"));
+}
+
+/// The build says when a macro is there: the function is for the other builds.
+#[test]
+fn a_macro_that_hides_a_function() {
+    let files = [
+        ("main.c", "#include \"os.h\"\nvoid f(void) { wait(1); }"),
+        (
+            "one/os.h",
+            "void wait(int a);\n#ifdef SAFE\n#define wait safe_wait\n#endif",
+        ),
+        ("smp/os.h", "void wait(int a);"),
+        ("one/os.c", "void wait(int a) {}"),
+        ("smp/os.c", "void wait(int a) {}"),
+    ];
+    let (one, smp) = ("!SMP is on", "SMP is on");
+    let compiled: &[(&str, &str, &[&str])] = &[
+        ("main.c", "", &["smp SMP is on", "one"]),
+        ("one/os.c", one, &[]),
+        ("smp/os.c", smp, &[]),
+    ];
+    let project = project_with(&files, compiled);
+    let expected = "DependsOnBuild: one/os.h when defined(SAFE) && !(SMP is on), \
+                    one/os.c when !defined(SAFE) && !(SMP is on), smp/os.c when SMP is on";
+    assert_eq!(definitions(&project, &files, "main.c", "wait"), expected);
+}

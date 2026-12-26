@@ -453,6 +453,18 @@ impl<'p> View<'p> {
         }
     }
 
+    /// Whether the build files say when each of these files is read: their conditions then say when what is in them is
+    /// not there.
+    fn are_known(&self, places: &[Place]) -> bool {
+        let is_known = |place: &Place| {
+            let reached = self.reached(place.file);
+            any_text(&reached, &|text| text.starts_with(OPTION))
+                && !any_text(&reached, &|text| text.starts_with(CHOICE))
+                && self.doubt(place.file) != Doubt::Unknown
+        };
+        !places.is_empty() && places.iter().all(is_known)
+    }
+
     /// The files that it sees through the `#include`s that can't be missing, and those that are accepted for what the
     /// build says of them.
     fn seen_through(&self, accepts: impl Fn(&KnownChoice) -> bool) -> Files {
@@ -926,7 +938,7 @@ impl<'p> Search<'_, 'p> {
             is_order_unknown && removed_in.any(|&file| file == view.id || view.sees(file));
         for (seen, are_always_there) in [(&always, true), (&possible, false)] {
             let hiding = self.hiding;
-            let are_sure = are_always_there || are_in_one_file;
+            let are_sure = are_always_there || are_in_one_file || view.are_known(seen);
             if !are_removed && !is_order_unknown {
                 self.add_macros(seen);
             }
@@ -1568,6 +1580,23 @@ impl<'p> Search<'_, 'p> {
         }
     }
 
+    /// Adds when the file of each definition is compiled, except what is already true for the file that uses it.
+    fn add_files(&self, list: &mut [Link]) {
+        let (view, project) = (self.view, self.view.project);
+        let own = project.compiled(view.id).map(|own| &own.condition);
+        for link in list.iter_mut().filter(|link| link.place.file != view.id) {
+            let Some(compiled) = project.compiled(link.place.file) else {
+                continue;
+            };
+            let known = own.into_iter().chain([&link.condition]).cloned();
+            let when = when_known(&compiled.condition, &Condition::all(known));
+            if when != Condition::Always {
+                let condition = when_known(&link.condition, &compiled.condition);
+                link.condition = Condition::all([condition, when]);
+            }
+        }
+    }
+
     fn links(&mut self, declared: Vec<Place>, is_sure: bool) -> Links {
         let mut list = std::mem::take(&mut self.found);
         list.append(&mut self.unordered);
@@ -1588,6 +1617,9 @@ impl<'p> Search<'_, 'p> {
         let is_together = |link: &Link| !project.are_apart(self.view.id, link.place.file);
         if list.len() > 1 && list.iter().any(is_together) {
             list.retain(is_together);
+        }
+        if list.len() > 1 {
+            self.add_files(&mut list);
         }
         let has_choice = without_choices(&mut list);
         // Which header an `#include` is changes nothing for definitions that are never together.
@@ -1682,6 +1714,23 @@ fn find_stored(project: &Project, field: NameId) -> Vec<Link> {
         }
     }
     list
+}
+
+/// The same condition where another one is `known` to be true, without what it already says: `!A` for `!(A && B)` when
+/// `B` is known.
+fn when_known(condition: &Condition, known: &Condition) -> Condition {
+    let list = |parts: &[Condition]| {
+        let parts = parts.iter().map(|part| when_known(part, known));
+        parts.collect::<Vec<_>>()
+    };
+    match condition {
+        condition if cover(known, &[condition]) => Condition::Always,
+        condition if are_opposite(known, condition) => Condition::Never,
+        Condition::Not(inner) => when_known(inner, known).negated(),
+        Condition::All(parts) => Condition::all(list(parts)),
+        Condition::Any(parts) => Condition::any(list(parts)),
+        other => other.clone(),
+    }
 }
 
 /// Whether the build files say that it is a header of the project in all the builds.

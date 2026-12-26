@@ -1,4 +1,5 @@
-//! Which header an `#include` is, when the folders where the compiler looks depend on the build.
+//! What depends on the build: which header an `#include` is, when the folders where the compiler looks are not always
+//! the same, and when each file is compiled.
 //!
 //! The compiler takes the first folder that has the header. So the header of the second folder is there when its
 //! folder is, and the first one isn't.
@@ -6,13 +7,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use c_parser::{BuildWhen, Condition, HeaderId, InWay, IncludedPath};
+use c_parser::{BuildWhen, Condition, HeaderId, InWay, IncludedPath, ReadWhen};
 
-use crate::logic::{OPTION, are_opposite, can_be_true, cover};
+use crate::logic::{OPTION, any_of, are_opposite, can_be_true, cover};
 
 const NO_CRASH: &str = "no thread stops here";
 
-/// More cases than this for one header are not compared.
+/// More cases than this for one header, or for one file, are not compared.
 const MAX_CASES: usize = 16;
 
 /// The headers that an `#include` can be, each with its condition. Two of them are never there in the same build.
@@ -22,7 +23,16 @@ pub(crate) struct Choice {
     list: Vec<(Option<HeaderId>, Condition)>,
 }
 
-/// What the build says of the folders.
+/// When a file is compiled, or can be read when it is a header.
+#[derive(Debug)]
+pub(crate) struct Compiled {
+    /// The numbers of the cases.
+    cases: Vec<(u32, Arc<Condition>)>,
+    /// When at least one of them is true.
+    pub condition: Condition,
+}
+
+/// What the build says of the folders and of the files.
 #[derive(Debug, Default)]
 pub(crate) struct Folders {
     /// The condition of each number of [`BuildWhen::If`].
@@ -31,6 +41,10 @@ pub(crate) struct Folders {
     known: RwLock<HashMap<Question, Option<Arc<Choice>>>>,
     /// Whether two of the conditions are never true together.
     opposite: RwLock<HashMap<(BuildWhen, BuildWhen), bool>>,
+    /// The cases of the files, each one once.
+    cases: RwLock<HashMap<Arc<Condition>, u32>>,
+    /// Whether two of them are never true together.
+    opposite_cases: RwLock<HashMap<(u32, u32), bool>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -50,14 +64,75 @@ impl Folders {
         let conditions = conditions.iter().map(|one| mark(one, counts));
         Self {
             conditions: conditions.collect(),
-            known: RwLock::default(),
-            opposite: RwLock::default(),
+            ..Self::default()
         }
     }
 
     /// Whether nothing is known.
     pub fn is_empty(&self) -> bool {
         self.conditions.is_empty()
+    }
+
+    /// `None` when there is nothing, when one of the conditions is not known, or when there are too many of them.
+    pub fn compiled(&self, whens: &[ReadWhen]) -> Option<Compiled> {
+        let mut cases = Vec::new();
+        for one in whens {
+            let folder = self.condition(one.folder)?;
+            if cases.iter().any(|known| cover(folder, &[known])) {
+                continue;
+            }
+            let before = cases.clone();
+            let is_short = one.files.iter().try_for_each(|&file| {
+                let parts = [self.condition(file)?.clone(), folder.clone()];
+                add_case(&mut cases, Condition::all(parts))
+            });
+            if is_short.is_none() {
+                // Without the condition of the files, there are more builds, never less.
+                cases = before;
+                add_case(&mut cases, folder.clone())?;
+            }
+        }
+        if cases.is_empty() {
+            return None;
+        }
+        let numbered = cases.iter().map(|case| {
+            let mut known = self.cases.write().expect(NO_CRASH);
+            if let Some((case, &number)) = known.get_key_value(case) {
+                return (number, case.clone());
+            }
+            let (number, case) = (known.len() as u32, Arc::new(case.clone()));
+            known.insert(case.clone(), number);
+            (number, case)
+        });
+        Some(Compiled {
+            cases: numbered.collect(),
+            condition: any_of(cases),
+        })
+    }
+
+    /// Whether two files are never read in the same build.
+    pub fn are_apart(&self, one: &Compiled, other: &Compiled) -> bool {
+        one.cases.iter().all(|one| {
+            other
+                .cases
+                .iter()
+                .all(|other| self.are_cases_apart(one, other))
+        })
+    }
+
+    fn are_cases_apart(
+        &self,
+        (one_number, one): &(u32, Arc<Condition>),
+        (other_number, other): &(u32, Arc<Condition>),
+    ) -> bool {
+        let key = (*one_number.min(other_number), *one_number.max(other_number));
+        if let Some(known) = self.opposite_cases.read().expect(NO_CRASH).get(&key) {
+            return *known;
+        }
+        let found = are_opposite(one, other);
+        let mut known = self.opposite_cases.write().expect(NO_CRASH);
+        known.insert(key, found);
+        found
     }
 
     /// `None` when nothing says which header it is.
@@ -134,14 +209,7 @@ impl Folders {
                     cases.len() - 1
                 });
                 let known = &mut cases[at].1;
-                // Only those that say something more.
-                if !known.iter().any(|known| cover(&condition, &[known])) {
-                    known.retain(|known| !cover(known, &[&condition]));
-                    known.push(condition);
-                }
-                if known.len() > MAX_CASES {
-                    return None;
-                }
+                add_case(known, condition)?;
             }
         }
         // Two ways to compile can take two headers in the same build: nothing then says which one it is. In only
@@ -179,6 +247,15 @@ impl Choice {
     pub fn is_inside(&self) -> bool {
         self.list.iter().all(|(header, _)| header.is_some())
     }
+}
+
+/// Adds a case, only when it says something more than the others. `None` when there are too many of them.
+fn add_case(cases: &mut Vec<Condition>, new: Condition) -> Option<()> {
+    if !cases.iter().any(|known| cover(&new, &[known])) {
+        cases.retain(|known| !cover(known, &[&new]));
+        cases.push(new);
+    }
+    (cases.len() <= MAX_CASES).then_some(())
 }
 
 /// Says that these tests are those of the build, not of the code.

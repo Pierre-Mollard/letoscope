@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::directive::{self, DirectiveKind, Directives};
 use crate::hash::{HashMap, HashSet};
-use crate::search_path::{BuildWhen, Compiled, InFolder, InWay, SearchPath, WayId};
+use crate::search_path::{BuildWhen, Compiled, InFolder, InWay, ReadWhen, SearchPath, WayId};
 use crate::source::Source;
 use crate::system::is_system_header;
 use crate::template::{header_name, is_template};
@@ -180,6 +180,8 @@ struct Links {
     sets: Vec<Vec<WayId>>,
     /// The ways to compile the files that include each header.
     set_of: Vec<Option<SetId>>,
+    /// The same, without those that only have it in a folder made by the build: a file of the project is not there.
+    readers_of: Vec<Option<SetId>>,
     set_of_file: HashMap<Box<str>, SetId>,
 }
 
@@ -213,6 +215,14 @@ struct WayFolder {
 }
 
 impl Way {
+    /// When a folder is there.
+    fn whens_of(&self, folder: FolderId) -> impl Iterator<Item = BuildWhen> {
+        let start = self.starts.get(&folder).copied();
+        let places = start.map_or(&[][..], |start| &self.places[start as usize..]);
+        let places = places.iter().take_while(move |(known, _)| *known == folder);
+        places.map(|&(_, place)| self.folders[place as usize].when)
+    }
+
     /// The headers of these folders that the compiler can take, in the order of its folders. What comes after a
     /// folder that is always there is never taken.
     fn find(&self, roots: &[(FolderId, HeaderId)], is_local: bool) -> Vec<InFolder> {
@@ -975,6 +985,65 @@ impl Headers {
             && links.candidates(include, file, around).headers.is_empty()
     }
 
+    /// When a file is compiled, or can be read when it is a header. `None` when the build files don't say it for all
+    /// the ways. For a header, each way needs its folder.
+    ///
+    /// `written` is how the `#include`s of a header are written, such as `asm/page.h`: they say in which folders it is
+    /// looked for. A header can also be read without them: see [`Self::is_next_to`].
+    pub fn read_when<'i>(
+        &self,
+        file: &Includes,
+        written: impl IntoIterator<Item = &'i str>,
+    ) -> Option<Vec<ReadWhen>> {
+        if let Some(compiled) = self.compiled.files.get(&file.path) {
+            let is_known = |way: WayId| !self.compiled.ways[way as usize].is_unknown;
+            let are_known = compiled.ways.iter().all(|&(way, _)| is_known(way));
+            let mut files: Vec<_> = compiled.ways.iter().map(|&(_, when)| when).collect();
+            files.sort();
+            files.dedup();
+            let folder = BuildWhen::Always;
+            return are_known.then(|| vec![ReadWhen { folder, files }]);
+        }
+        let links = self.links();
+        let header = links.find(&file.path)?;
+        let mut around = Vec::new();
+        for path in written {
+            if names(path).any(|name| name == "..") {
+                return None;
+            }
+            let folder = links.folder_of[header as usize];
+            let parent = |folder, _| links.folders[folder as usize].parent;
+            let folder = folders_in(path).fold(folder, parent);
+            if !around.contains(&folder) {
+                around.push(folder);
+            }
+        }
+        let set = links.readers_of[header as usize]?;
+        let mut found: HashMap<BuildWhen, Vec<BuildWhen>> = HashMap::default();
+        for &way in &links.sets[set as usize] {
+            let way = &links.ways[way as usize];
+            if way.is_unknown {
+                return None;
+            }
+            for when in around.iter().flat_map(|folder| way.whens_of(*folder)) {
+                found.entry(when).or_default().extend(&way.whens);
+            }
+        }
+        let found = found.into_iter().map(|(folder, mut files)| {
+            files.sort();
+            files.dedup();
+            ReadWhen { folder, files }
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by_key(|one| (std::cmp::Reverse(one.files.len()), one.folder));
+        Some(found)
+    }
+
+    /// Whether an `#include` is a header next to the file, whatever the folders are.
+    pub fn is_next_to(&self, file: &Includes, include: &IncludedPath) -> bool {
+        self.links().exact(include, file).is_some()
+    }
+
     /// What an `#include` of `from` is in each way to compile `file`, which leads to it. The ways that say the same
     /// are only there once. `has_whens` is to know when the file is compiled in each way. For a header, it is when
     /// each file that sees it is.
@@ -1231,6 +1300,8 @@ impl Links {
         }
         let mut ways_of: Vec<Vec<WayId>> = vec![Vec::new(); self.folder_of.len()];
         let mut guessed = Seen::with_room_for(self.folder_of.len());
+        // Those that can really be read there.
+        let mut possible = Seen::with_room_for(self.folder_of.len());
         for (way, files) in (0..).zip(files_of) {
             let number = way as usize;
             let (is_open, is_unknown) = (self.ways[number].is_open, self.ways[number].is_unknown);
@@ -1245,12 +1316,17 @@ impl Links {
             self.ways[number].is_unknown = is_unknown;
             if is_open || is_unknown {
                 let seen = self.seen_with(way, &files);
-                seen.iter()
-                    .filter(|&id| !known.contains(id))
-                    .for_each(|id| _ = guessed.insert(id));
+                let is_possible = is_unknown || compiled.ways[number].has_unknown_folder;
+                for id in seen.iter().filter(|&id| !known.contains(id)) {
+                    guessed.insert(id);
+                    if is_possible {
+                        possible.insert(id);
+                    }
+                }
             }
         }
         // For the others, nothing says that it is this header: what it includes is not known.
+        let mut readers_of = Vec::new();
         if guessed.len() > 0 {
             let unknown = self.ways.iter().position(|way| way.is_unknown);
             let unknown = unknown.unwrap_or_else(|| {
@@ -1264,6 +1340,10 @@ impl Links {
                 });
                 self.ways.len() - 1
             });
+            readers_of = ways_of.clone();
+            for id in possible.iter() {
+                readers_of[id as usize].push(unknown as WayId);
+            }
             for id in guessed.iter() {
                 let ways = &mut ways_of[id as usize];
                 if let Err(at) = ways.binary_search(&(unknown as WayId)) {
@@ -1286,6 +1366,11 @@ impl Links {
             if !are_unknown(ways, self) {
                 self.set_of[id] = Some(number(&mut self.sets, ways));
             }
+        }
+        self.readers_of = self.set_of.clone();
+        for (id, ways) in readers_of.iter().enumerate() {
+            let is_known = !are_unknown(ways, self);
+            self.readers_of[id] = is_known.then(|| number(&mut self.sets, ways));
         }
         for (path, file) in &compiled.files {
             let mut ways = file.numbers();

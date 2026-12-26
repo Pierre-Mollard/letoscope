@@ -270,8 +270,7 @@ fn add_kbuild<'b>(
         SearchPath {
             folders: folders.collect(),
             when: BuildWhen::Sometimes,
-            is_open: false,
-            is_unknown: false,
+            ..SearchPath::default()
         }
     });
     let ways: Vec<_> = ways.collect();
@@ -318,10 +317,8 @@ fn search_paths<'f, 'b: 'f>(
         way.when = conditions.when(&one.when);
         // `./configure` can add folders of the project. The options of the user usually don't.
         let is_configured = |unknown: &Unknown| matches!(unknown, Unknown::Configure(_));
-        way.is_open |= one
-            .unknown
-            .iter()
-            .any(|(_, unknown)| is_configured(unknown));
+        way.has_unknown_folder = one.unknown.iter().any(|(_, one)| is_configured(one));
+        way.is_open |= way.has_unknown_folder;
         found.entry(&one.file).or_default().push(way);
     }
     found

@@ -18,6 +18,9 @@ pub struct SearchPath {
     /// Some folders are not known, or their files are made by the build. When a header is not in the
     /// others, it can then be any one with its name.
     pub is_open: bool,
+    /// One of these folders is not known, so it can be in the project. Otherwise, a header of the project is only read
+    /// from the others.
+    pub has_unknown_folder: bool,
     /// Nothing is known: another tool also compiles the file, and its build files are not read. The
     /// headers are the closest ones, as for a file that is not given.
     pub is_unknown: bool,
@@ -54,6 +57,15 @@ pub struct InWay {
     /// When the file is compiled in this way.
     pub when: BuildWhen,
     pub headers: Vec<InFolder>,
+}
+
+/// When a header can be read: its folder has this condition for some files, which are only compiled in some builds.
+/// The condition of the folder says nothing of the other builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadWhen {
+    pub folder: BuildWhen,
+    /// Each different condition of the files.
+    pub files: Vec<BuildWhen>,
 }
 
 /// The number of a [`SearchPath`].

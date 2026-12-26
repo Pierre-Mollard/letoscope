@@ -140,6 +140,17 @@ In this order, stopping at the first step that finds something:
   - (+) A header is compiled with several files. When two of them can take another `a.h` in the same build, it is still
     "can't tell".
   - (+) A part of a condition with more than 30 tests is only "a long condition", which is not compared.
+  - (+) When each `.c` file is compiled is also known. Two functions with the same name, in files that are never
+    compiled in the same build, "depend on the build", each with the condition of its file: `uv_mutex_init` in libuv is
+    the one of `src/win/thread.c` when `WIN32 is on`. What is already true for the file that uses it is not shown.
+  - (+) The same for the headers: one that is only in a folder of the ESP32-S3 is never read with one of the ESP32-C6,
+    even if a third file is read with both.
+  - (+) A header next to the file that includes it doesn't need its folder. When this file is a header of the same
+    folder, both are read in the same builds. Otherwise, nothing is said.
+  - (+) A folder that the build makes doesn't contain a file of the project. A header that is not in the other folders
+    can still be shown as "can't tell", but this doesn't say that it is read there.
+  - (+) When the build says exactly when the header of a macro is read, a function with the same name is for the other
+    builds: `vTaskDelay` in FreeRTOS is a macro with `portUSING_MPU_WRAPPERS`, and a function without it.
   - (+) When a file gets `<stdint.h>` from the system, the names of the project's own `stdint.h` are
     "outside the project" for this file.
   - (+) A macro that the build gives, `-DUSE_JEMALLOC`, "depends on the build", and is never certain,
@@ -213,12 +224,12 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake with its own
 functions, which were not read yet. With them, on the same day, without its submodules (11,233 files):
 
-| | Before | With its components | With the condition of each folder |
-| --- | --- | --- | --- |
-| Calls | 37.5 / 22.4 / 31.2 / 8.9 | 38.5 / 22.5 / 30.2 / 8.9 | 38.5 / 27.3 / 25.2 / 8.9 |
-| Types | 37.6 / 2.0 / 22.4 / 38.1 | 37.4 / 2.0 / 24.0 / 36.6 | 37.5 / 5.7 / 20.2 / 36.6 |
-| Values | 75.4 / 3.1 / 12.6 / 8.9 | 73.7 / 2.9 / 14.6 / 8.9 | 73.6 / 8.3 / 9.2 / 8.9 |
-| `#include` | 53.8 / 0.0 / 20.4 / 25.8 | 54.4 / 0.0 / 25.6 / 20.0 | 54.4 / 18.6 / 7.0 / 20.0 |
+| | Before | With its components | With the condition of each folder | And of each file |
+| --- | --- | --- | --- | --- |
+| Calls | 37.5 / 22.4 / 31.2 / 8.9 | 38.5 / 22.5 / 30.2 / 8.9 | 38.5 / 27.3 / 25.2 / 8.9 | 41.9 / 35.1 / 14.1 / 8.9 |
+| Types | 37.6 / 2.0 / 22.4 / 38.1 | 37.4 / 2.0 / 24.0 / 36.6 | 37.5 / 5.7 / 20.2 / 36.6 | 39.7 / 4.3 / 19.4 / 36.6 |
+| Values | 75.4 / 3.1 / 12.6 / 8.9 | 73.7 / 2.9 / 14.6 / 8.9 | 73.6 / 8.3 / 9.2 / 8.9 | 75.2 / 7.5 / 8.4 / 8.9 |
+| `#include` | 53.8 / 0.0 / 20.4 / 25.8 | 54.4 / 0.0 / 25.6 / 20.0 | 54.4 / 18.6 / 7.0 / 20.0 | the same |
 
 For six chips, each `#include` that depends on the build was compared with the folders of this chip alone: none is
 wrong. Most of the `#include`s that are still "can't tell" are `sdkconfig.h`, which the build makes.

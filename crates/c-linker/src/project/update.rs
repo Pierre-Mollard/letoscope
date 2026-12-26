@@ -207,6 +207,7 @@ impl Project {
         self.sure_includes = OnceLock::new();
         self.undefined_in = OnceLock::new();
         self.seen = PerFile::new(self.files.len());
+        self.compiled = PerFile::new(self.files.len());
         self.are_outside = RwLock::default();
         self.stored_functions = RwLock::default();
         self.needs = RwLock::default();
