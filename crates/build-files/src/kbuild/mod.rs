@@ -945,7 +945,7 @@ impl Found {
                 all.macros.push(MacroOption {
                     when: file.when,
                     name: name.into(),
-                    value: Some(value),
+                    value: Some(value.into()),
                 });
             };
             add("KBUILD_BASENAME", format!("\"{}\"", name.replace('-', "_")));
@@ -965,7 +965,7 @@ impl Found {
             when: When::ALWAYS,
             kind: FolderKind::Usual,
             text: if here.is_empty() { "." } else { here }.into(),
-            path: Some(path.trim_end_matches('/').to_owned()),
+            path: Some(path.trim_end_matches('/').into()),
         });
         all.merge(conditions);
         all.simplify(conditions, When::ALWAYS);
@@ -1056,7 +1056,7 @@ fn add_macro(macros: &mut Vec<KbuildMacro>, option: &MacroOption, is_always: boo
         (Some(at), None) if is_always => _ = macros.remove(at),
         (Some(at), None) => macros[at].is_always = false,
         (None, Some(_)) => macros.push(KbuildMacro {
-            name: option.name.as_str().into(),
+            name: (*option.name).into(),
             is_always,
         }),
         (None, None) => {}

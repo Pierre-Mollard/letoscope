@@ -405,9 +405,13 @@ fn is_name(text: &str) -> bool {
     text.chars().all(is_part) && !text.starts_with(|first: char| first.is_ascii_digit())
 }
 
-/// `10`, `0xA`, `012` or `10UL`.
+/// `10`, `0xA`, `012`, `10UL` or `1'000`.
 fn number(text: &str) -> Option<i128> {
-    let text = text.to_ascii_lowercase();
+    // `'1'` is a character.
+    if text.starts_with('\'') {
+        return None;
+    }
+    let text = text.to_ascii_lowercase().replace('\'', "");
     let digits = text.trim_end_matches(['u', 'l']);
     let (digits, base) = match digits.strip_prefix("0x") {
         Some(digits) => (digits, 16),
@@ -523,10 +527,12 @@ fn read_without_test(
     }
 }
 
-/// The names in a test: `A` and `B` in `A >= B(3)`.
+/// The names in a test: `A` and `B` in `A >= B(3)`. There is none in `0xFF'FF` or in `'a'`.
 pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|character: char| !character.is_alphanumeric() && character != '_')
-        .filter(|word| !word.is_empty() && !word.starts_with(|first: char| first.is_ascii_digit()))
+    let is_part = |one: char| one.is_alphanumeric() || matches!(one, '_' | '\'');
+    text.split(move |character| !is_part(character))
+        .filter(|word| !word.is_empty() && !word.contains('\''))
+        .filter(|word| !word.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -593,10 +599,22 @@ mod tests {
         check(&test("A >= 4"), &test("A < 3"), true);
         check(&test("A == 1"), &test("A == 0x1"), false);
         check(&test("A == 1"), &test("A == 1UL"), false);
+        check(&test("A == 1'000"), &test("A == 1000"), false);
+        check(&test("A == 1'000"), &test("A == 2'000"), true);
+        check(&test("A == 0xF'F"), &test("A > 0xFE"), false);
+        // The character `0` is worth 48.
+        check(&test("A == '0'"), &test("A == 48"), false);
         check(&test("A != 1"), &test("A == 1"), true);
         check(&test("A == ONE"), &test("A != ONE"), true);
         check(&test("A >= 0x500"), &test("A < 0x300"), true);
         check(&test("A(3) == 1"), &a.clone().negated(), false);
+    }
+
+    #[test]
+    fn names_in_a_test() {
+        let names = |text| words(text).collect::<Vec<_>>();
+        assert_eq!(names("A >= B ( 3 )"), ["A", "B"]);
+        assert_eq!(names("A == 0xFF'FF || B == 'a'"), ["A", "B"]);
     }
 
     #[test]

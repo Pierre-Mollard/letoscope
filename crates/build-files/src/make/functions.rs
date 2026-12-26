@@ -213,6 +213,7 @@ impl Evaluator<'_, '_> {
 
     /// Whether a text has a variable that is only there for a time, such as `$(1)` or `$@`.
     fn uses_scope(&self, written: &str) -> bool {
+        self.inherited.reads_all_of(written);
         let mut names = self.scopes.iter().flat_map(|scope| scope.keys());
         names.any(|name| {
             let forms = [

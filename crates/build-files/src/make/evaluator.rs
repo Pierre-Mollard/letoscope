@@ -1,8 +1,10 @@
 //! Reads the lines of a Makefile in order, as Make does, but for all the configurations at once: both
 //! sides of an `ifeq` are read, each with its condition.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
+use super::inherited::{Inherited, Names};
 use super::lines::{Line, joined as joined_lines, lines};
 use super::rules::{Recipe, Rule, Rules, TargetVariable};
 use super::template::{Part, Template, find_outside};
@@ -10,7 +12,9 @@ use super::variables::{Body, Origin, Raw, Stored, Variable};
 use crate::conditions::{Conditions, Test, Unknown, UnknownId, When};
 use crate::files::{Files, joined};
 use crate::hash::{HashMap, HashSet};
-use crate::text::{Text, Word, are_same, describe, has_unknown, mark, text_of, unknown_of};
+use crate::text::{
+    Text, Word, are_same, describe, has_unknown, mark, only_unknown, text_of, unknown_of,
+};
 use crate::{NotRead, Place};
 
 /// Beyond this, something calls itself.
@@ -66,6 +70,30 @@ pub(crate) struct Evaluator<'p, 'c> {
     pub doubts: Option<Vec<(When, NotRead)>>,
     /// The name of a variable is being replaced.
     is_name: bool,
+    /// The number of the variables that the target of a recipe has, when a recipe is read. Those that come
+    /// with the target, such as `$@`, are then in the second scope.
+    pub recipe: Option<usize>,
+    /// Whether `$@`, `$<` or another one was read.
+    uses_target: Cell<bool>,
+    /// How many problems were found, even those that are already reported.
+    problems: usize,
+    /// The options that are a folder of the project: `$(SRC_PATH)`.
+    sources: HashMap<UnknownId, Rc<str>>,
+    /// What the targets give to those that they need, and what is read of it.
+    pub inherited: Inherited,
+    /// The values already found for the recipes, by name.
+    values: HashMap<Rc<str>, Vec<KnownValue>>,
+}
+
+/// The value of a variable in a recipe. The variables don't change any more there, so it is the same for all
+/// the targets, unless it uses the name of the target, or something else that a target gives.
+struct KnownValue {
+    now: When,
+    recipe: usize,
+    read: Names,
+    value: Text,
+    /// How many variables it needs.
+    work: usize,
 }
 
 /// See [`Evaluator::in_names`].
@@ -157,11 +185,18 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             in_names: None,
             doubts: None,
             is_name: false,
+            recipe: None,
+            uses_target: Cell::new(false),
+            problems: 0,
+            sources: HashMap::default(),
+            inherited: Inherited::default(),
+            values: HashMap::default(),
         }
     }
 
     /// Reports something that can't be read without running it.
     pub fn report(&mut self, reason: impl Into<String>) {
+        self.problems += 1;
         let found = NotRead {
             place: self.place.clone(),
             reason: reason.into(),
@@ -690,9 +725,16 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     pub fn find(&self, name: &str) -> Option<&Variable> {
-        let mut scopes = self.scopes.iter().rev();
-        let found = scopes.find_map(|scope| scope.get(name));
-        found.or_else(|| self.variables.get(name))
+        self.inherited.reads(name);
+        let mut scopes = self.scopes.iter().enumerate().rev();
+        let found = scopes.find_map(|(at, scope)| Some((at, scope.get(name)?)));
+        if let Some((at, found)) = found {
+            if at == 1 {
+                self.uses_target.set(true);
+            }
+            return Some(found);
+        }
+        self.variables.get(name)
     }
 
     /// `define NAME`, until its `endef`.
@@ -753,6 +795,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             if when == When::NEVER {
                 continue;
             }
+            self.find_sources(&name.text);
             let is_found = self.path(&name.text).is_some_and(|path| {
                 if path.contains(['*', '?', '[']) {
                     let mut is_found = false;
@@ -767,6 +810,43 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             if !is_found && is_needed {
                 self.report_path("a file that is not in the project", &name.text, when);
             }
+        }
+    }
+
+    /// `include $(SRC_PATH)/ffbuild/common.mak`: when this file is in the project, the option is the folder of
+    /// the project. A file without its folder says nothing: `$(ARCH)/Makefile` is not the first Makefile.
+    fn find_sources(&mut self, path: &str) {
+        let Some((first, inside)) = path.split_once('/') else {
+            return;
+        };
+        let Some(unknown) = only_unknown(first) else {
+            return;
+        };
+        let is_option = matches!(
+            self.conditions.get(unknown),
+            Unknown::Option(name) if !is_installed(name)
+        );
+        if !is_option || !inside.contains('/') || self.sources.contains_key(&unknown) {
+            return;
+        }
+        // Usually, a project is built in its own folder.
+        let folders = [self.folder.clone(), "".into()];
+        let mut folders = folders.into_iter();
+        let is_there = |folder: &Rc<str>| {
+            let path = joined(folder, inside);
+            path.is_some_and(|path| self.files.has(&path))
+        };
+        if let Some(folder) = folders.find(is_there) {
+            self.sources.insert(unknown, folder);
+        }
+    }
+
+    /// The folder that an unknown is, for a command that runs in another one.
+    fn source_folder<'a>(&'a self, unknown: UnknownId, folder: &'a str) -> Option<&'a str> {
+        match self.conditions.get(unknown) {
+            // `@srcdir@`: usually, the project is built in its own folder.
+            Unknown::Configure(name) if !is_installed(name) => Some(folder),
+            _ => self.sources.get(&unknown).map(|folder| &**folder),
         }
     }
 
@@ -945,14 +1025,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         if !has_unknown(path) {
             return joined(folder, path);
         }
-        // `@srcdir@/a.c`: usually, the project is built in its own folder.
+        // `@srcdir@/a.c`
         let first = path.chars().next()?;
         let inside = path[first.len_utf8()..].trim_start_matches('/');
-        let is_folder = matches!(
-            self.conditions.get(unknown_of(first)?),
-            Unknown::Configure(name) if !is_installed(name)
-        );
-        if !is_folder || has_unknown(inside) {
+        let folder = self.source_folder(unknown_of(first)?, folder)?;
+        if has_unknown(inside) {
             return None;
         }
         let found = joined(folder, inside)?;
@@ -969,10 +1046,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let Some(unknown) = unknown_of(first) else {
             return joined(folder, path);
         };
-        let unknown = self.conditions.get(unknown);
-        let is_folder = matches!(unknown, Unknown::Configure(name) if !is_installed(name));
+        let folder = self.source_folder(unknown, folder)?;
         let inside = path[first.len_utf8()..].trim_start_matches('/');
-        is_folder.then(|| joined(folder, inside)).flatten()
+        joined(folder, inside)
     }
 
     /// When a variable has some text, for `ifdef`: `A = $(NOTHING)` has some.
@@ -1082,7 +1158,44 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     pub fn value(&mut self, name: &str, now: When) -> Text {
-        self.value_of(name, now, false)
+        // Inside another value, one that needs itself has to be found.
+        let is_first = self.scopes.len() == 2 && self.depth == 0 && self.expanding.is_empty();
+        let Some(recipe) = self.recipe.filter(|_| is_first) else {
+            return self.value_of(name, now, false);
+        };
+        let known = self.values.get(name).into_iter().flatten();
+        let mut known = known.filter(|known| {
+            let is_same = |recipe| (self.inherited).are_same(known.recipe, recipe, known.read);
+            known.now == now && is_same(recipe)
+        });
+        if let Some(known) = known.next()
+            && self.work + known.work <= MAX_WORK
+        {
+            self.work += known.work;
+            self.inherited.add_read(known.read);
+            return known.value.clone();
+        }
+        let (work, problems) = (self.work, self.problems);
+        let around = self.uses_target.replace(false);
+        let read_around = self.inherited.replace_read(0);
+        let value = self.value_of(name, now, false);
+        let read = self.inherited.replace_read(read_around);
+        self.inherited.add_read(read);
+        let uses_target = self.uses_target.replace(around);
+        self.uses_target.set(around || uses_target);
+        if !uses_target && self.problems == problems {
+            self.values
+                .entry(name.into())
+                .or_default()
+                .push(KnownValue {
+                    now,
+                    recipe,
+                    read,
+                    value: value.clone(),
+                    work: self.work - work,
+                });
+        }
+        value
     }
 
     /// In a call, a function can use itself.

@@ -466,6 +466,48 @@ fn names_that_look_like_macros() {
     check("typedef t (CDECL * a) (int);", &["typedef a"]);
 }
 
+/// `enum e : int`, since C23.
+#[test]
+fn type_of_the_values_of_an_enum() {
+    check("enum e : int;\nint z;", &["enum e declared", "variable z"]);
+    check(
+        "enum [[deprecated]] e : unsigned long;\nenum f : u8 { A } g;",
+        &["enum e declared", "enum f", "variable g", "enumvalue A"],
+    );
+    check(
+        "struct s { enum e : int { A } a; struct t { enum f : u8 { B } b; } c; };",
+        &[
+            "struct s",
+            "enum e",
+            "enumvalue A",
+            "struct t",
+            "enum f",
+            "enumvalue B",
+        ],
+    );
+    // The size of a field.
+    check(
+        "struct s { enum e a : 3; enum e : 2; enum e : SIZE; struct t { int b; } c; };",
+        &["struct s", "struct t"],
+    );
+}
+
+#[test]
+fn attributes_before_the_name_of_a_type() {
+    check(
+        "struct s { struct [[gnu::packed]] t { int a[2]; } b; union [[deprecated(\"}{\")]] u { int c; } d; };",
+        &["struct s", "struct t", "union u"],
+    );
+}
+
+#[test]
+fn separators_in_an_enum() {
+    check(
+        "enum e { A = 1'000, B };\nint z;",
+        &["enum e", "enumvalue A", "enumvalue B", "variable z"],
+    );
+}
+
 #[test]
 fn macros_in_an_enum() {
     check(

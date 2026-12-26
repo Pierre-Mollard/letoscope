@@ -354,7 +354,19 @@ impl Classifier<'_, '_> {
                 end: keyword + 1 + brace + 1,
             };
         }
+        let is_enum =
+            matches!(nodes[keyword], Node::Word(keyword) if self.code.is(keyword, "enum"));
+        let is_type = |node: &Node| node.is_word() || node.is_round();
         let (name, length) = match rest {
+            // `enum color : int;`
+            [Node::Word(name), colon, values @ ..]
+                if is_enum
+                    && self.code.node_is(colon, ":")
+                    && values.first().is_some_and(Node::is_word)
+                    && values.iter().all(is_type) =>
+            {
+                (Some(*name), rest.len())
+            }
             // `struct NAME(1) a;`
             [Node::Word(name), Node::Round(..), Node::Word(_), ..] if self.code.is_upper(*name) => {
                 (Some(*name), 2)
@@ -405,7 +417,24 @@ impl Classifier<'_, '_> {
         // `struct __attribute__((packed)) a {`
         let mut after_attribute = false;
         let mut parentheses = 0usize;
-        for index in self.code.significant(range) {
+        // How many `[` are open, in `struct [[deprecated]] a {`.
+        let mut squares = 0usize;
+        // In `int`, for `enum a : int {`.
+        let mut in_values = false;
+        let is_square = |index| self.code.bracket(index) == Some(Bracket::Open(Shape::Square));
+        let mut indexes = self.code.significant(range).peekable();
+        while let Some(index) = indexes.next() {
+            let is_attribute = !words.is_empty()
+                && is_square(index)
+                && indexes.peek().is_some_and(|&next| is_square(next));
+            if is_attribute || squares > 0 {
+                match self.code.bracket(index) {
+                    Some(Bracket::Open(Shape::Square)) => squares += 1,
+                    Some(Bracket::Close(Shape::Square)) => squares -= 1,
+                    _ => {}
+                }
+                continue;
+            }
             if self.code.is(index, "(") && (after_attribute || parentheses > 0) {
                 parentheses += 1;
                 after_attribute = false;
@@ -423,9 +452,15 @@ impl Classifier<'_, '_> {
                 if self.code.mark(index) == Mark::Tag {
                     words.clear();
                     words.push(index);
-                } else if !words.is_empty() {
+                    in_values = false;
+                } else if !words.is_empty() && !in_values {
                     words.push(index);
                 }
+                continue;
+            }
+            let is_before_values = words.len() > 1 && !in_values && self.code.is(index, ":");
+            if is_before_values && self.code.is(words[0], "enum") {
+                in_values = true;
                 continue;
             }
             if words.len() > 1 && self.code.bracket(index) == Some(Bracket::Open(Shape::Curly)) {
@@ -436,6 +471,7 @@ impl Classifier<'_, '_> {
                 });
             }
             words.clear();
+            in_values = false;
         }
         types
     }

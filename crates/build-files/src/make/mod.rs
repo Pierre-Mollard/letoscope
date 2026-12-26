@@ -3,6 +3,7 @@
 mod commands;
 pub(crate) mod evaluator;
 mod functions;
+mod inherited;
 mod lines;
 mod products;
 pub(crate) mod rules;
@@ -14,7 +15,7 @@ mod walk;
 use std::rc::Rc;
 
 pub(crate) use commands::{Compile, FolderOption, MacroOption, options};
-use commands::{Done, SubMake};
+use commands::{Done, Known, SubMake};
 use evaluator::{Evaluator, Given};
 pub(crate) use products::Product;
 use products::{Step, Steps};
@@ -255,8 +256,9 @@ impl Makefiles<'_, '_> {
         }
         let ran = std::mem::take(&mut walk.found);
         let mut done = Done::default();
+        let mut known = Known::default();
         for ran in ran {
-            commands::read(&mut all, ran, &mut done);
+            commands::read(&mut all, ran, &mut known, &mut done);
         }
         Read {
             done,

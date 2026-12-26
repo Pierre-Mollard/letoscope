@@ -111,15 +111,17 @@ pub(crate) fn read(
             continue;
         }
         left = all.conditions.without(left, first.when);
-        let mut words = command.words[at..].to_vec();
-        words.retain(|word| all.conditions.and(word.when, here) != When::NEVER);
-        let command = Command {
-            when: command.when,
-            words,
-            depth: command.depth,
-        };
         let when = all.conditions.and(when, here);
-        if when != When::NEVER {
+        if at == 0 && here == When::ALWAYS {
+            one(all, command, target, when, folder, steps);
+        } else if when != When::NEVER {
+            let mut words = command.words[at..].to_vec();
+            words.retain(|word| !all.conditions.are_never_both(word.when, here));
+            let command = Command {
+                when: command.when,
+                words,
+                depth: command.depth,
+            };
             one(all, &command, target, when, folder, steps);
         }
         if left == When::NEVER {

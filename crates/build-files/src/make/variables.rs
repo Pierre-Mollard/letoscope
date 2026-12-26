@@ -22,7 +22,7 @@ pub(crate) struct Variable {
 }
 
 /// Where a value comes from, when no Makefile gives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Origin {
     /// Make knows it by itself: `cc` for `CC`.
     Usual,

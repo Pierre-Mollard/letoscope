@@ -131,6 +131,10 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) An image to write in a device, made with `objcopy`, is a product, with the files of its program.
 - (+) What a program contains and that isn't in the project, such as a file that the build writes,
   is given apart.
+- (+) An option is the folder of the project when an `include` of the Makefile proves it:
+  `include $(SRC_PATH)/ffbuild/common.mak`, when `ffbuild/common.mak` is in the project. `./configure`
+  often writes this option in a file that is not there. Without this proof, such as in
+  `-I$(ZLIB_PATH)/include`, it is another folder.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 Kbuild and Kconfig are written (LETO-35). The precisions added while writing it, to be reviewed:

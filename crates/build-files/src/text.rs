@@ -85,7 +85,7 @@ pub(crate) fn only_unknown(text: &str) -> Option<UnknownId> {
 }
 
 /// A word of a list, or a whole text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Word {
     pub when: When,
     pub text: Rc<str>,
@@ -100,7 +100,7 @@ impl Word {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Text {
     /// Without empty ones.
     pub pieces: Vec<Word>,
@@ -210,18 +210,28 @@ impl Text {
     /// The words of a list, in order. A word can be made of several pieces: it is then given once
     /// for each different text. `None` when there are too many of them.
     pub fn words(&self, conditions: &mut Conditions) -> Option<Vec<Word>> {
-        let mut words = Vec::new();
+        let mut words = Vec::with_capacity(self.pieces.len() / 2 + 1);
         // The words that are not finished, for different configurations.
-        let mut open: Vec<(When, String)> = Vec::new();
+        let mut open: Vec<(When, Made)> = Vec::new();
         for piece in &self.pieces {
             let mut rest = &*piece.text;
             while !rest.is_empty() {
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                let end = word_end(rest);
                 let (part, after) = rest.split_at(end);
                 if !part.is_empty() {
                     // The usual case: the whole word is there.
-                    if open.is_empty() && !after.is_empty() {
-                        words.push(Word::new(piece.when, part));
+                    if open.is_empty() {
+                        let is_whole = part.len() == piece.text.len();
+                        let part = if is_whole {
+                            piece.text.clone()
+                        } else {
+                            part.into()
+                        };
+                        if after.is_empty() {
+                            open.push((piece.when, Made::One(part)));
+                        } else {
+                            words.push(Word::new(piece.when, part));
+                        }
                     } else {
                         open = extended(conditions, open, piece.when, part);
                         if open.len() > MAX_OPEN {
@@ -233,11 +243,16 @@ impl Text {
                 if after.is_empty() || open.is_empty() {
                     continue;
                 }
+                if piece.when == When::ALWAYS {
+                    let ended = open.drain(..);
+                    words.extend(ended.map(|(when, text)| Word::new(when, text)));
+                    continue;
+                }
                 let mut left = Vec::new();
                 for (when, text) in open {
                     let ended = conditions.and(when, piece.when);
                     if ended != When::NEVER {
-                        words.push(Word::new(ended, text.as_str()));
+                        words.push(Word::new(ended, text.clone()));
                     }
                     let when = conditions.without(when, piece.when);
                     if when != When::NEVER {
@@ -259,32 +274,59 @@ impl Text {
             let words: Vec<_> = text.split_whitespace().collect();
             return Some(vec![Word::new(When::ALWAYS, words.join(" "))]);
         }
-        let mut open = vec![(When::ALWAYS, String::new())];
+        // Each text is a number: the one of the text without its last word, and this word. Two texts are then
+        // compared without reading them.
+        let mut texts: Vec<(usize, Rc<str>)> = vec![(0, "".into())];
+        let mut numbers: HashMap<(usize, Rc<str>), usize> = HashMap::default();
+        let mut open = vec![(When::ALWAYS, 0)];
         for word in self.words(conditions)? {
-            let mut next = Vec::with_capacity(open.len() * 2);
+            let mut next: Vec<(When, usize)> = Vec::with_capacity(open.len() * 2);
+            let mut add = |conditions: &mut Conditions, when, text| {
+                if when == When::NEVER {
+                    return;
+                }
+                match next.iter_mut().find(|(_, other)| *other == text) {
+                    Some((known, _)) => *known = conditions.or(*known, when),
+                    None => next.push((when, text)),
+                }
+            };
             for (when, text) in open {
                 let with = conditions.and(when, word.when);
                 let without = conditions.without(when, word.when);
-                if without != When::NEVER {
-                    next.push((without, text.clone()));
-                }
+                add(conditions, without, text);
                 if with != When::NEVER {
-                    let between = if text.is_empty() { "" } else { " " };
-                    next.push((with, text + between + &word.text));
+                    let longer = (text, word.text.clone());
+                    let number = *numbers.entry(longer).or_insert_with_key(|longer| {
+                        texts.push(longer.clone());
+                        texts.len() - 1
+                    });
+                    add(conditions, with, number);
                 }
             }
-            open = merged(conditions, next);
+            open = next;
             if open.len() > MAX_CHOICES {
                 return None;
             }
         }
+        let whole = |mut text: usize| {
+            let mut words = Vec::new();
+            while text != 0 {
+                words.push(&*texts[text].1);
+                text = texts[text].0;
+            }
+            words.reverse();
+            words.join(" ")
+        };
         let open = open.into_iter();
-        Some(open.map(|(when, text)| Word::new(when, text)).collect())
+        Some(
+            open.map(|(when, text)| Word::new(when, whole(text)))
+                .collect(),
+        )
     }
 
     /// The same with the spaces and the ends of lines as they are.
     pub fn exact_choices(&self, conditions: &mut Conditions) -> Option<Vec<Word>> {
-        let mut open = vec![(When::ALWAYS, String::new())];
+        let mut open = vec![(When::ALWAYS, Made::Several(String::new()))];
         for piece in &self.pieces {
             open = extended(conditions, open, piece.when, &piece.text);
             if open.len() > MAX_CHOICES {
@@ -414,13 +456,64 @@ fn is_space(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
 
+/// Where the first space is, or the end.
+fn word_end(text: &str) -> usize {
+    let is_end = |byte: u8| !byte.is_ascii() || matches!(byte, b' ' | b'\t'..=b'\r');
+    match text.bytes().position(is_end) {
+        // There are also spaces that are not in ASCII.
+        Some(at) if !text.as_bytes()[at].is_ascii() => {
+            let end = text[at..].find(char::is_whitespace);
+            end.map_or(text.len(), |end| at + end)
+        }
+        end => end.unwrap_or(text.len()),
+    }
+}
+
+/// A text that is being made. Most of them have only one piece, which is not copied.
+#[derive(Clone)]
+enum Made {
+    One(Rc<str>),
+    Several(String),
+}
+
+impl Made {
+    fn with(self, part: &str) -> Self {
+        Self::Several(match self {
+            Self::One(first) => {
+                let mut text = String::with_capacity(first.len() + part.len());
+                text.push_str(&first);
+                text.push_str(part);
+                text
+            }
+            Self::Several(text) => text + part,
+        })
+    }
+}
+
+impl From<Made> for Rc<str> {
+    fn from(made: Made) -> Self {
+        match made {
+            Made::One(text) => text,
+            Made::Several(text) => text.into(),
+        }
+    }
+}
+
 /// Adds a text at the end of those of the configurations where it is there.
 fn extended(
     conditions: &mut Conditions,
-    open: Vec<(When, String)>,
+    mut open: Vec<(When, Made)>,
     when: When,
     part: &str,
-) -> Vec<(When, String)> {
+) -> Vec<(When, Made)> {
+    // The usual case: all of them are for the same configurations.
+    if let [(known, _)] = open[..]
+        && known == when
+    {
+        let one = open.pop();
+        open.extend(one.map(|(when, text)| (when, text.with(part))));
+        return open;
+    }
     let mut extended = Vec::with_capacity(open.len() + 1);
     let mut left = when;
     for (known, text) in open {
@@ -431,29 +524,13 @@ fn extended(
             extended.push((without, text.clone()));
         }
         if with != When::NEVER {
-            extended.push((with, text + part));
+            extended.push((with, text.with(part)));
         }
     }
     if left != When::NEVER {
-        extended.push((left, part.to_owned()));
+        extended.push((left, Made::One(part.into())));
     }
     extended
-}
-
-/// Puts the same texts together.
-fn merged(conditions: &mut Conditions, list: Vec<(When, String)>) -> Vec<(When, String)> {
-    let mut places: HashMap<String, usize> = HashMap::default();
-    let mut merged: Vec<(When, String)> = Vec::with_capacity(list.len());
-    for (when, text) in list {
-        match places.get(&text) {
-            Some(&at) => merged[at].0 = conditions.or(merged[at].0, when),
-            None => {
-                places.insert(text.clone(), merged.len());
-                merged.push((when, text));
-            }
-        }
-    }
-    merged
 }
 
 /// When a text contains something else than spaces.

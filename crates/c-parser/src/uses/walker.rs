@@ -778,6 +778,16 @@ impl<'s, 'a> Walker<'s, 'a> {
             state.after_value = true;
             return;
         }
+        // `enum a : foo_t;` is read as `enum a : foo_t {`. In a struct, it is the size of a field.
+        if matches!(state.tag, Some(Tag::Used(UseKind::Enum)))
+            && matches!(state.kind(), Kind::File | Kind::Block)
+            && self.next_is(place, &[":"])
+        {
+            state.tag = Some(Tag::Defined {
+                kind: UseKind::Enum,
+                name: Some(index),
+            });
+        }
         if let Some(tag) = state.tag {
             match tag {
                 // `struct a;`, or a type of the function.

@@ -22,7 +22,7 @@ pub(crate) struct Rules {
     pub variables: Vec<TargetVariable>,
     /// Those of each target, and those for a pattern.
     variables_of: HashMap<Rc<str>, Vec<usize>>,
-    pattern_variables: Vec<usize>,
+    pattern_variables: HashMap<Rc<str>, Vec<usize>>,
     /// Where `vpath` looks for the files of each pattern.
     pub folders: Vec<(Rc<str>, Word)>,
     /// When a target is not a file.
@@ -164,24 +164,25 @@ impl Rules {
     pub fn add_variable(&mut self, variable: TargetVariable) {
         let number = self.variables.len();
         let target = &variable.target.text;
-        if target.contains('%') {
-            self.pattern_variables.push(number);
-        } else {
-            let known = self.variables_of.entry(target.clone()).or_default();
-            known.push(number);
-        }
+        let variables = match target.contains('%') {
+            true => &mut self.pattern_variables,
+            false => &mut self.variables_of,
+        };
+        variables.entry(target.clone()).or_default().push(number);
         self.variables.push(variable);
     }
 
     /// The variables that come with a target. Those of the patterns come first, from the least precise
     /// one, then those of the target itself.
     pub fn variables_of(&self, target: &str) -> Vec<usize> {
-        let patterns = self.pattern_variables.iter().filter_map(|&number| {
-            let pattern = &self.variables[number].target.text;
-            Some((number, stem(pattern, target)?.len()))
-        });
-        let mut patterns: Vec<_> = patterns.collect();
-        patterns.sort_by_key(|(_, stem)| std::cmp::Reverse(*stem));
+        let mut patterns = Vec::new();
+        for (pattern, numbers) in &self.pattern_variables {
+            if let Some(stem) = stem(pattern, target) {
+                patterns.extend(numbers.iter().map(|&number| (number, stem.len())));
+            }
+        }
+        // In the order of the file for those that are as precise.
+        patterns.sort_by_key(|&(number, stem)| (std::cmp::Reverse(stem), number));
         let own = self.variables_of.get(target).into_iter().flatten();
         let patterns = patterns.into_iter().map(|(number, _)| number);
         patterns.chain(own.copied()).collect()

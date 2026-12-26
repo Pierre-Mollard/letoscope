@@ -306,6 +306,104 @@ fn circles() {
     assert!(found.contains(&"a.c: -DA=1".into()) && found.contains(&"b.c: -DB=1".into()));
 }
 
+/// A target gives its variables to all that it needs.
+#[test]
+fn inherited_variables() {
+    let rules =
+        "all: one two\none: lib.a\ntwo: lib.a\nlib.a: a.o\na.o: a.c\n\tcc $(FLAGS) -c a.c\n";
+    check(
+        &format!("FLAGS = -DN\none: FLAGS = -DONE\n{rules}"),
+        &["a.c: -DONE=1", "a.c: -DN=1"],
+    );
+    // Through another variable, and through `+=`.
+    check(
+        &format!("FLAGS = $(MORE)\nMORE = -DN\none: MORE = -DONE\n{rules}"),
+        &["a.c: -DONE=1", "a.c: -DN=1"],
+    );
+    check(
+        &format!("FLAGS = -DN\none: FLAGS = -DONE\nlib.a: FLAGS += -DL\n{rules}"),
+        &["a.c: -DL=1, -DONE=1", "a.c: -DL=1, -DN=1", "a.c: -DN=1"],
+    );
+    // What the commands don't use changes nothing.
+    check(
+        &format!("FLAGS = -DN\none: LIBS = -lm\ntwo: LIBS = -lz\n{rules}"),
+        &["a.c: -DN=1"],
+    );
+    check(
+        &format!("FLAGS = -DN\none: LIBS = -lm\nifdef A\none: FLAGS = -DA\nendif\n{rules}"),
+        &[
+            "a.c: -DA=1 when A is not empty, -DN=1 when A is empty",
+            "a.c: -DN=1",
+        ],
+    );
+}
+
+/// A file that thousands of targets need, through others, is only read once.
+#[test]
+fn many_targets_around() {
+    let mut makefile = String::from("V39 = none\nall: a0 b0\n");
+    for number in 0..40 {
+        let next = number + 1;
+        makefile += &format!("a{number} b{number}: a{next} b{next}\n");
+        makefile += &format!("a{number}: V{number} = a\nb{number}: V{number} = b\n");
+    }
+    makefile += "a40 b40: a.o\na.o: a.c\n\tcc -DV=$(V39) -c a.c";
+    check(&makefile, &["a.c: -DV=a", "a.c: -DV=b", "a.c: -DV=none"]);
+}
+
+/// `a.o` needs `prog`, which needs it. Make ignores the second time, but `make prog` gives its variable.
+#[test]
+fn circle_with_a_variable() {
+    let makefile = "W =\nall: one lib.a\none: a.o\n\tcc -o $@ $^\nlib.a: a.o\n\tar rcs $@ $^\n\
+        prog: a.o\n\tcc -o $@ $^\na.o: prog\na.o: a.c\n\tcc $(W) -c a.c\n\
+        prog: W = -DW\none: LIBS = -lm\n";
+    check(makefile, &["a.c", "a.c: -DW=1"]);
+}
+
+/// `./configure` writes the folder of the project in a file that is not there.
+#[test]
+fn folder_of_the_project() {
+    let rules = "a.o:\n\tcc -I$(SRC)/inc -I$(LIB)/inc -I$(SRC)/other -c $(SRC)/a.c\n";
+    let files = |makefile| {
+        [
+            ("Makefile", makefile),
+            ("a.c", ""),
+            ("build/rules.mak", rules),
+            ("inc/a.h", ""),
+        ]
+    };
+    let expected = ["a.c: -Iinc, -I($(LIB)/inc), -I($(SRC)/other)"];
+    check_all(
+        &files("include config.mak\ninclude $(SRC)/build/rules.mak\n"),
+        &expected,
+    );
+    // The file has to be there, with its folder: the option can be anything else.
+    check_all(&files("include $(SRC)/build/other.mak\n"), &[]);
+    check_all(
+        &files("-include $(ARCH)/Makefile\nb.o:\n\tcc -I$(ARCH)/inc -c a.c\n"),
+        &["a.c: -I($(ARCH)/inc)"],
+    );
+    // From another folder, and for a project inside another one.
+    let top = "include $(TOP)/build/rules.mak\n";
+    let rules = "a.o:\n\tcc -c $(TOP)/lib/a.c\n";
+    check_all(
+        &[
+            ("lib/Makefile", top),
+            ("lib/a.c", ""),
+            ("build/rules.mak", rules),
+        ],
+        &["lib/a.c"],
+    );
+    check_all(
+        &[
+            ("in/Makefile", top),
+            ("in/lib/a.c", ""),
+            ("in/build/rules.mak", rules),
+        ],
+        &["in/lib/a.c"],
+    );
+}
+
 #[test]
 fn exports() {
     let of = |top: &str| {
