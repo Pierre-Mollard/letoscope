@@ -141,7 +141,7 @@ impl<'f> Searches<'f> {
             let when = conditions.simplify(when, file.when);
             all.extend_folders(conditions, own, when);
         }
-        all.merge(conditions);
+        all.merge(conditions, |_| Rc::new([]));
         // The folder is built when its files are.
         let around = self.found.reached.get(&file.folder);
         let around = around.map_or(When::ALWAYS, |one| one.when);

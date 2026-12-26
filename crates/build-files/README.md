@@ -206,6 +206,8 @@ For Makefiles:
 - `$(MAKE)` in its own folder is not followed: `$(MAKE) CFLAGS=-g all` is another way to start the
   same thing.
 - An option that adds folders, `CFLAGS=-Iextra`, is not known: it is in `unknown`.
+- A folder can be there twice, each time with a condition: the compiler ignores the second one when it has the first
+  one. This is only shown when a folder between them has a header with the same path.
 - With more than 64 different values, a word of a command is left out, and reported.
 - When a variable that the user can give is compared with many words that depend on other options, in
   `$(filter-out $(COMPAT),$(OBJS))`, the condition is only one question: `$(OBJS) is in ...`.

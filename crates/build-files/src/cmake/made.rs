@@ -118,7 +118,7 @@ impl Evaluator<'_, '_> {
             }
             if !options.contains_key(language) {
                 let mut known = self.options_of(number, &links, language);
-                known.merge(self.conditions);
+                known.merge(self.conditions, |folder| self.files.rivals(folder));
                 options.insert(language, known);
             }
             let mut one = options[language].clone();
@@ -132,7 +132,7 @@ impl Evaluator<'_, '_> {
                 let used = self.add_options_of_file(&file.text, around, &mut one);
                 one.when = self.conditions.and(one.when, used);
             }
-            one.merge(self.conditions);
+            one.merge(self.conditions, |folder| self.files.rivals(folder));
             one.simplify(self.conditions, self.valid);
             if one.when == When::NEVER {
                 continue;

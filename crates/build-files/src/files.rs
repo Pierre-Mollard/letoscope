@@ -1,6 +1,6 @@
 //! The files of the project, as the caller gives them: nothing here reads the disk.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::rc::Rc;
@@ -12,7 +12,16 @@ pub(crate) struct Files<'f> {
     folders: HashSet<&'f str>,
     read: &'f dyn Fn(&str) -> Option<String>,
     texts: RefCell<HashMap<Box<str>, Option<Rc<str>>>>,
+    /// The headers with each name, found when somebody asks for the rivals of a folder.
+    headers: OnceCell<HashMap<Box<str>, Vec<Box<str>>>>,
+    rivals: RefCell<HashMap<Box<str>, Rivals>>,
 }
+
+/// Some folders, from the one of the project, in order.
+pub(crate) type Rivals = Rc<[Box<str>]>;
+
+/// The files that a compiler searches in its folders.
+const HEADERS: [&str; 5] = [".h", ".hpp", ".hh", ".hxx", ".inc"];
 
 impl<'f> Files<'f> {
     pub fn new(
@@ -35,6 +44,8 @@ impl<'f> Files<'f> {
             folders,
             read,
             texts: RefCell::default(),
+            headers: OnceCell::new(),
+            rivals: RefCell::default(),
         }
     }
 
@@ -48,6 +59,47 @@ impl<'f> Files<'f> {
 
     pub fn has_folder(&self, path: &str) -> bool {
         self.folders.contains(path)
+    }
+
+    /// The folders with a header that this one also has, at the same path inside: which one is first then matters.
+    pub fn rivals(&self, folder: &str) -> Rivals {
+        if let Some(known) = self.rivals.borrow().get(folder) {
+            return known.clone();
+        }
+        let is_header = |path: &&str| HEADERS.iter().any(|end| path.ends_with(end));
+        fn name_of(path: &str) -> &str {
+            path.rsplit('/').next().unwrap_or(path)
+        }
+        let headers = self.headers.get_or_init(|| {
+            let mut found: HashMap<Box<str>, Vec<Box<str>>> = HashMap::default();
+            for path in self.paths().filter(is_header) {
+                let same_name = found.entry(name_of(path).into()).or_default();
+                same_name.push(path.into());
+            }
+            found
+        });
+        let start = match folder {
+            "" => String::new(),
+            _ => format!("{folder}/"),
+        };
+        let from = (Bound::Included(&*start), Bound::Unbounded);
+        let own = self.paths.range::<str, _>(from).copied();
+        let own = own.take_while(|path| path.starts_with(&start));
+        let mut found = BTreeSet::new();
+        for path in own.filter(is_header) {
+            let inside = &path[start.len()..];
+            let others = headers.get(name_of(path)).into_iter().flatten();
+            found.extend(others.filter_map(|other| {
+                let other = other.strip_suffix(inside)?;
+                let other = other.strip_suffix('/').or(other.is_empty().then_some(""))?;
+                (other != folder).then(|| other.into())
+            }));
+        }
+        let found: Rivals = found.into_iter().collect();
+        self.rivals
+            .borrow_mut()
+            .insert(folder.into(), found.clone());
+        found
     }
 
     /// The text of a file of the project.
@@ -194,6 +246,24 @@ mod tests {
         assert_eq!(files.matching("src"), ["src"]);
         assert!(files.matching("*.c").is_empty());
         assert!(files.has_folder("src/sub") && files.has_folder("") && !files.has_folder("sub"));
+    }
+
+    #[test]
+    fn folders_with_the_same_header() {
+        let paths = [
+            "a/hal/x.h",
+            "b/hal/x.h",
+            "b/y.h",
+            "c/x.h",
+            "hal/x.h",
+            "d/y.c",
+            "e/y.c",
+        ];
+        let files = Files::new(paths, &|_| None);
+        let rivals = |folder| files.rivals(folder).join(" ");
+        assert_eq!(rivals("a"), " b");
+        assert_eq!(rivals("c"), "a/hal b/hal hal");
+        assert!(files.rivals("d").is_empty());
     }
 
     #[test]

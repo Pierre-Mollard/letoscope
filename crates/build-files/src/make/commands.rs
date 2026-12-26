@@ -7,6 +7,7 @@ use super::products::{self, Step};
 use super::shell::{Command, Commands, has_quoted};
 use super::walk::Ran;
 use crate::conditions::{Conditions, When};
+use crate::files::Rivals;
 use crate::hash::HashMap;
 use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown};
 use crate::{FolderKind, Place};
@@ -382,7 +383,7 @@ fn compile(
                 Some(options) => options.clone(),
                 None => {
                     let mut options = options(all, &key.1, folder);
-                    options.merge(all.conditions);
+                    options.merge(all.conditions, |folder| all.files.rivals(folder));
                     known.compiles.entry(key).or_insert(options).clone()
                 }
             };
@@ -394,7 +395,7 @@ fn compile(
         }
         None => {
             let mut found = options(all, words, folder);
-            found.merge(all.conditions);
+            found.merge(all.conditions, |folder| all.files.rivals(folder));
             found
         }
     };
@@ -560,17 +561,46 @@ impl Compile {
     }
 
     /// Puts together the same options for different configurations.
-    pub fn merge(&mut self, conditions: &mut Conditions) {
+    ///
+    /// The compiler ignores a folder that it already has. In the builds that don't have the first one, the second one
+    /// comes after those between them. This only matters when one of these is a rival: it has a header with the same
+    /// path. `rivals` gives those of a folder.
+    pub fn merge(&mut self, conditions: &mut Conditions, rivals: impl Fn(&str) -> Rivals) {
         let mut folders: Vec<FolderOption> = Vec::with_capacity(self.folders.len());
-        for one in std::mem::take(&mut self.folders) {
-            let same = |other: &&mut FolderOption| {
-                let is_same_text = one.path.is_some() || other.text == one.text;
-                (other.kind, &other.path) == (one.kind, &one.path) && is_same_text
-            };
-            match folders.iter_mut().find(same) {
-                Some(known) => known.when = conditions.or(known.when, one.when),
-                None => folders.push(one),
+        // Where each folder of the project is, and each one that is only a text.
+        let mut places: HashMap<(FolderKind, bool, Rc<str>), Vec<usize>> = HashMap::default();
+        let mut inside: HashMap<Rc<str>, Vec<usize>> = HashMap::default();
+        for mut one in std::mem::take(&mut self.folders) {
+            let name = one.path.as_ref().unwrap_or(&one.text).clone();
+            let known = places.entry((one.kind, one.path.is_some(), name.clone()));
+            let known = known.or_default();
+            if let Some(&last) = known.last() {
+                for &at in &*known {
+                    one.when = conditions.without(one.when, folders[at].when);
+                }
+                let is_known = one.when == When::NEVER;
+                let mut is_after = || {
+                    let rivals = one.path.as_deref().map(&rivals);
+                    let mut others = rivals.iter().flat_map(|rivals| rivals.iter());
+                    others.any(|rival| {
+                        let mut others = inside.get(&**rival).into_iter().flatten();
+                        others.any(|&other| {
+                            other > last
+                                && !conditions.are_never_both(folders[other].when, one.when)
+                        })
+                    })
+                };
+                if is_known || !is_after() {
+                    let known = &mut folders[last];
+                    known.when = conditions.or(known.when, one.when);
+                    continue;
+                }
             }
+            known.push(folders.len());
+            if one.path.is_some() {
+                inside.entry(name).or_default().push(folders.len());
+            }
+            folders.push(one);
         }
         self.folders = folders;
         let mut macros: Vec<MacroOption> = Vec::with_capacity(self.macros.len());

@@ -500,3 +500,20 @@ fn first_target() {
     ];
     check_all(&files, &["sub/a.c: -DP=1"]);
 }
+
+/// The compiler ignores a folder that it already has. Its other place only matters when a folder between them has a
+/// header with the same path.
+#[test]
+fn a_folder_that_is_given_twice() {
+    let makefile =
+        "FLAGS =\nifdef A\nFLAGS += -Ione\nendif\nall: a.c\n\tcc $(FLAGS) -Itwo -Ione -c a.c";
+    let files = |headers: [&'static str; 2]| {
+        let [one, two] = headers.map(|path| (path, ""));
+        [("Makefile", makefile), ("a.c", ""), one, two]
+    };
+    let expected = "a.c: -Ione when A is not empty, -Itwo, -Ione when A is empty";
+    let rivals = files(["one/sub/x.h", "two/sub/x.h"]);
+    check_all(&rivals, &[expected]);
+    agrees(&rivals, &[&[], &[("A", "1")]]);
+    check_all(&files(["one/sub/x.h", "two/x.h"]), &["a.c: -Ione, -Itwo"]);
+}
