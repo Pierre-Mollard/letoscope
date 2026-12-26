@@ -88,6 +88,20 @@ fn add_links(asked: &Asked, out: &mut String, links: &Links) -> io::Result<()> {
     }
     let list = links.list.iter();
     asked.definitions(out, list.map(|link| (link.place, &link.condition)))?;
+    if links.kind == LinkKind::DependsOnBuild {
+        let mut files: Vec<_> = links.list.iter().map(|link| link.place.file).collect();
+        files.dedup();
+        for file in files.into_iter().take(SHOWN) {
+            if let Some(when) = asked.built_when(file) {
+                let _ = writeln!(
+                    out,
+                    "    {} is built when {}",
+                    asked.path(file),
+                    shortened(&when)
+                );
+            }
+        }
+    }
     // `lockdep_is_held` is a macro in some builds, and only declared in the others.
     let is_macro = |link: &Link| asked.project().declared(link.place).kind == Kind::Macro;
     let are_macros = links.kind != LinkKind::Certain && links.list.iter().all(is_macro);
@@ -98,6 +112,16 @@ fn add_links(asked: &Asked, out: &mut String, links: &Links) -> io::Result<()> {
         add_rest(out, links.declared.len());
     }
     Ok(())
+}
+
+/// The options of a file can take pages.
+fn shortened(text: &str) -> String {
+    const MOST: usize = 300;
+    let mut short: String = text.chars().take(MOST).collect();
+    if short.len() < text.len() {
+        short += "...";
+    }
+    short
 }
 
 /// Where something is defined, declared and used.

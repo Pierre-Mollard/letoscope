@@ -71,8 +71,8 @@ fn check(folder: &Path) -> io::Result<()> {
 }
 
 fn answer(folder: &Path, question: &str, about: &str) -> io::Result<()> {
-    let project = load::project(folder)?;
-    let asked = Asked::new(&project, folder);
+    let (project, built) = load::project_and_build(folder)?;
+    let asked = Asked::new(&project, folder, built.as_ref());
     io::stdout().write_all(answer_to(&asked, question, about)?.as_bytes())
 }
 
@@ -89,11 +89,11 @@ fn answer_to(asked: &Asked, question: &str, about: &str) -> io::Result<String> {
 }
 
 fn ask(folder: &Path) -> io::Result<()> {
-    let mut project = read(folder)?;
+    let (mut project, mut built) = read(folder)?;
     let mut lines = io::stdin().lock().lines();
     loop {
         // Each change of the project needs a new one: it keeps the lines of the files.
-        let asked = Asked::new(&project, folder);
+        let asked = Asked::new(&project, folder, built.as_ref());
         let changed = loop {
             let Some(line) = lines.next() else {
                 return Ok(());
@@ -116,18 +116,18 @@ fn ask(folder: &Path) -> io::Result<()> {
                 let (count, time) = (ask::count(count, "file"), start.elapsed().as_secs_f32());
                 println!("{count} read again in {time:.2} s");
             }
-            Ok(None) => project = read(folder)?,
+            Ok(None) => (project, built) = read(folder)?,
             Err(error) => println!("{error}"),
         }
     }
 }
 
 /// Reads the project, and says how long it took.
-fn read(folder: &Path) -> io::Result<Project> {
+fn read(folder: &Path) -> io::Result<(Project, Option<load::Built>)> {
     let start = Instant::now();
-    let project = load::project(folder)?;
+    let (project, built) = load::project_and_build(folder)?;
     let count = project.files().count();
     let time = start.elapsed().as_secs_f32();
     eprintln!("{count} files read in {time:.1} s. Ask a question, such as: name src/main.c:12");
-    Ok(project)
+    Ok((project, built))
 }

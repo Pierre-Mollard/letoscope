@@ -6,9 +6,9 @@ compiled, with which folders and macros, and which programs and libraries they g
 A build only shows one configuration. Here, all of them are read at once, and each answer has its
 condition: `tls.c` is in `prog` when `BUILD_TLS = yes`.
 
-Plain Makefiles are read. Kbuild, which Linux and U-Boot use, and CMake are not yet: a folder with
-Kbuild is left alone, and reported. It never reads the disk itself, and has no dependency. The
-specification is the part "Build files" of `docs/spec.md`.
+Plain Makefiles are read, and Kbuild with its Kconfig files, which Linux and U-Boot use. CMake is not
+yet. It never reads the disk itself, and has no dependency. The specification is the part "Build files"
+of `docs/spec.md`.
 
 ```rust
 use build_files::Build;
@@ -48,7 +48,17 @@ assert_eq!((&**file, when.to_string()), ("tls.c", "BUILD_TLS = yes".to_string())
 | `file <folder> <file>` | how a file is compiled: its folders and its macros |
 | `all <folder>` | the same for all the files, on one line each |
 
-With values at the end, only one configuration is read: `BUILD_TLS=yes` for an option, or
+For Linux, U-Boot, and the other projects made with Kbuild:
+
+| Command | Shows |
+|---|---|
+| `kbuild <folder>` | how many files are compiled, and what can't be read |
+| `kbuild <folder> <file or folder>` | the options that each file needs. For one file, also its folders and its macros. `.` is everything |
+| `kbuild <folder> --config <.config>` | the files that are compiled with the options of a build. In U-Boot, also those of its first stages |
+| `kbuild-products <folder> [name]` | the kernel, its modules, its libraries and its images, or the files of one of them |
+| `kbuild-option <folder> <CONFIG_NAME>` | what an option needs, what turns it on, and the others of the same choice |
+
+For plain Makefiles, with values at the end, only one configuration is read: `BUILD_TLS=yes` for an option, or
 `"uname -s=Linux"` for what a command prints (a part of the command is enough).
 
 What git doesn't track is ignored: it can be what a build left behind. Without git, all the files
@@ -92,12 +102,46 @@ this one. Both must agree: the tests check it.
 6. **Products** (`make/products.rs`): what `cc -o`, `ar`, `ld`, `objcopy`, `cp`, `ln` and `mv` make, joined by
    the paths of the files, also between Makefiles.
 
+### Kbuild
+
+`Kbuild::read` gives the files, the products, and what is not read. In each folder of Linux, a Makefile
+only gives lists, such as `obj-$(CONFIG_USB) += usbcore.o`.
+
+1. **Folders** (`kbuild/mod.rs`): the lists are read by the same evaluator, once for all the options and
+   all the architectures. What `scripts/Makefile.build` does with them is known by the code. When each
+   folder is built is found after, from the top one.
+2. **Rules** (`kbuild/follow.rs`): what no list says is found from the rules, such as the files of
+   `bzImage` or of the vDSO.
+3. **Products** (`kbuild/products.rs`): each file goes in the kernel, a module, a library or an image.
+4. **Options** (`kconfig.rs`): what each option needs, and what turns it on. It says that two files are
+   never in the same build: `Kbuild::together`. When it isn't sure, they can be.
+
+The options are the unknowns: `CONFIG_USB = y`, and `SRCARCH = arm` for the architecture. A text has no
+quotes: `CONFIG_SYS_CPU = armv8`. In U-Boot, `CONFIG_SPL_BUILD = y` is the first stage.
+
 Each Makefile is also read from its own folder, since a script can start it. When another one
 starts it, only what this one says is kept. In the configurations where it compiles nothing from its
 own folder, it is read as if it was started from a folder `build` inside it, or from the one that
 another Makefile gives: some are made for `make -f ../Makefile`.
 
 ## Known limits
+
+For Kbuild:
+
+- `Build::read` doesn't give the files of Kbuild: they are in `Kbuild`.
+- The macros and the folders that a rule only gives to its own target, `$(vobjs): KBUILD_CFLAGS += -DA`,
+  are not known: in Linux, it is the vDSO of x86.
+- What depends on the compiler, such as `-DCONFIG_CC_HAS_K_CONSTRAINT`, is not known.
+- The programs that the build runs (`hostprogs`), and modules outside of the project, are not given.
+- The objects of a `lib.a` are given to this library. The kernel only takes those that it needs.
+- The options that the user gives to Make, `KCFLAGS=-DA`, are supposed to be empty.
+- A condition that would be too long is "a condition that is too long": nobody can say if it is true.
+- An option that more than 12 others turn on is supposed to be possible everywhere.
+- Two files are compared from what each one needs, alone. When one needs an option that several others
+  turn on, and none of these goes with the other file, they are still said to be possible together:
+  `clock_sun4i.c` and `clock_sun6i.c` in U-Boot.
+
+For Makefiles:
 
 - A new file is not seen before `git add`.
 - Only the commands that compile, link, copy or start Make are read. What a script does is not

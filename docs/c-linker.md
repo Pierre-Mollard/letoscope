@@ -24,8 +24,9 @@ reads what it found in all the files, and says that this `push` is the one of `q
 - It knows C, but no graph, no page, no editor and no build tool.
 - Input: the files with their paths. The caller reads them, the linker never reads the disk.
 - Input from the build files, when they can be read (see [spec.md](spec.md)): for each compiled
-  file, its include folders and its macros, as plain lists. The linker never sees a Makefile. Later:
-  the programs of the project, to choose between two functions with the same name.
+  file, its include folders and its macros, as plain lists, and a function that says whether two files are
+  never built together. The linker never sees a Makefile. Later: the programs of the project, to choose
+  between two functions with the same name.
 - No thread inside. The caller can read the files with several threads, then join the results.
 - It keeps the names, places and conditions, not the text: Linux has about 16 million uses and
   2.5 million declarations, which must fit in memory.
@@ -134,6 +135,15 @@ In this order, stopping at the first step that finds something:
     includes this one, or when something in the project changes the macro.
   - (+) The options that the user can give, `CFLAGS=-Iextra`, are supposed to add no folder of the
     project.
+- **The options of Linux and U-Boot** (LETO-35). The caller says which `.c` files are never compiled for the
+  same build, from Kbuild and Kconfig. When it isn't sure, they can be.
+  - Two functions with the same name, in files that are never built together, "depend on the build".
+  - (+) A function of a file that is never built with the one that uses it is not given, when there is
+    another one: a file of `arch/arm` never calls the `setup_arch` of x86.
+  - (+) The condition shown with such a link is still the one of its `#if`s. What the file needs is given
+    by `build-files kbuild`.
+  - (+) It says nothing of a `.c` file that another one includes, or that a plain Makefile also compiles.
+  - (+) The folders and the macros that Kbuild gives are not used yet by the linker: only the options.
   - Later: the headers of `-include`, and the macros that are only given in some builds.
 - (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
 - (+) In `(push)(1)`, the parentheses prevent a macro `push` from being used. The linker doesn't know
@@ -181,8 +191,18 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 | Tests in `#if` | 10 / 13 / 34 / 44 | 12 / 20 / 26 / 42 | 13 / 3 / 14 / 70 |
 | `#include` | 59 / 0 / 0 / 41 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
 
-Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake and
-Linux uses Kbuild, which are not read yet.
+Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake, which
+is not read yet.
+
+Measured on 2026-12-26, with the options that Kbuild gives for each file:
+
+| Calls | Before | With the options |
+| --- | --- | --- |
+| U-Boot | 62.1 / 12.4 / 23.9 / 1.6 | 62.6 / 15.0 / 20.8 / 1.6 |
+| Linux | 82.8 / 9.4 / 7.2 / 0.6 | 82.8 / 9.5 / 7.1 / 0.6 |
+
+In a real build of Linux, of the functions that a file takes from another one, 22% of the "can't tell" are
+settled, and none is wrong.
 
 ## Questions it answers
 

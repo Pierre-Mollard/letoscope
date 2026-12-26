@@ -1,19 +1,19 @@
 //! Reads Makefiles. What is only true for a tool built on Make, such as Kbuild, has no place here.
 
 mod commands;
-mod evaluator;
+pub(crate) mod evaluator;
 mod functions;
 mod lines;
 mod products;
-mod rules;
-mod shell;
-mod template;
-mod variables;
+pub(crate) mod rules;
+pub(crate) mod shell;
+pub(crate) mod template;
+pub(crate) mod variables;
 mod walk;
 
 use std::rc::Rc;
 
-pub(crate) use commands::Compile;
+pub(crate) use commands::{Compile, FolderOption, MacroOption, options};
 use commands::{Done, SubMake};
 use evaluator::{Evaluator, Given};
 pub(crate) use products::Product;

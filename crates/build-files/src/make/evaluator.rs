@@ -9,7 +9,7 @@ use super::template::{Part, Template, find_outside};
 use super::variables::{Body, Origin, Raw, Stored, Variable};
 use crate::conditions::{Conditions, Test, Unknown, UnknownId, When};
 use crate::files::{Files, joined};
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::text::{Text, Word, are_same, describe, has_unknown, mark, text_of, unknown_of};
 use crate::{NotRead, Place};
 
@@ -59,6 +59,24 @@ pub(crate) struct Evaluator<'p, 'c> {
     pub work: usize,
     /// In a recipe, `$(eval)` comes too late to change what is compiled.
     pub is_recipe: bool,
+    /// The options that have only a few useful values in the name of a variable: `obj-$(CONFIG_A)` is
+    /// then `obj-y`, `obj-m` or `obj-`. The other options are then empty in a name.
+    pub in_names: Option<InNames>,
+    /// The files that are missing in some configurations, for those who know which ones really count.
+    pub doubts: Option<Vec<(When, NotRead)>>,
+    /// The name of a variable is being replaced.
+    is_name: bool,
+}
+
+/// See [`Evaluator::in_names`].
+#[derive(Clone, Debug)]
+pub(crate) struct InNames {
+    /// How these options start.
+    pub start: &'static str,
+    /// Any other value is taken as empty.
+    pub values: &'static [&'static str],
+    /// The options that can only have the first one.
+    pub switches: Rc<HashSet<Box<str>>>,
 }
 
 /// A variable that comes from outside of the Makefile.
@@ -136,6 +154,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             expanding: Vec::new(),
             work: 0,
             is_recipe: false,
+            in_names: None,
+            doubts: None,
+            is_name: false,
         }
     }
 
@@ -152,12 +173,17 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     /// The same for a path that is not known. When the user chooses it with an option, there is nothing
     /// to say: what the Makefiles use without this option is read.
-    pub fn report_path(&mut self, reason: &str, path: &str) {
+    pub fn report_path(&mut self, reason: &str, path: &str, when: When) {
         let first = path.chars().find_map(unknown_of);
         let first = first.map(|unknown| self.conditions.get(unknown));
         if !matches!(first, Some(Unknown::Option(_))) {
             let shown = describe(self.conditions, path);
-            self.report(format!("{reason}: {shown}"));
+            let reason = format!("{reason}: {shown}");
+            let place = self.place.clone();
+            match &mut self.doubts {
+                Some(doubts) => doubts.push((when, NotRead { place, reason })),
+                None => self.report(reason),
+            }
         }
     }
 
@@ -274,17 +300,33 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         }
         let is_true = match word {
             "ifdef" | "ifndef" => {
-                let name = self.expand(&Template::read(rest), now);
-                let name = name.always().unwrap_or_default();
-                self.has_text(name.trim(), now)
+                let name = self.expand_name(&Template::read(rest), now);
+                let mut found = When::NEVER;
+                for name in self.words(&name) {
+                    let when = self.conditions.and(name.when, now);
+                    if when != When::NEVER {
+                        let has_text = self.has_text(&name.text, when);
+                        let has_text = self.conditions.and(has_text, name.when);
+                        found = self.conditions.or(found, has_text);
+                    }
+                }
+                found
             }
             _ => {
                 let Some((one, other)) = compared(rest) else {
                     self.report(format!("a test that is not understood: {word} {rest}"));
                     return self.conditions.test(Test::Other(rest.into()));
                 };
-                let one = self.expand(&Template::read(one), now);
-                let other = self.expand(&Template::read(other), now);
+                let mut one = self.expand(&Template::read(one), now);
+                let mut other = self.expand(&Template::read(other), now);
+                if self.in_names.is_some() {
+                    // `ifeq ($(CONFIG_CPU),"armv8")`: here, the text of an option has no quotes.
+                    for piece in one.pieces.iter_mut().chain(&mut other.pieces) {
+                        if piece.text.contains('"') {
+                            piece.text = piece.text.replace('"', "").into();
+                        }
+                    }
+                }
                 self.are_equal(&one, &other, now)
             }
         };
@@ -399,7 +441,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     fn assign_line(&mut self, found: &Assignment, now: When) {
-        let name = self.expand(&Template::read(found.name), now);
+        let name = self.expand_name(&Template::read(found.name), now);
         for name in self.words(&name) {
             let when = self.conditions.and(name.when, now);
             if when == When::NEVER {
@@ -449,7 +491,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     /// Gives an empty value to a variable, where nothing gives it.
     fn assign_empty(&mut self, name: &Rc<str>, when: When) {
         let option = self.option_id(name);
-        let given = self.conditions.is_set(option);
+        let given = match self.in_names {
+            // The options are known: it isn't one.
+            Some(_) => When::NEVER,
+            None => self.conditions.is_set(option),
+        };
         let variable = self.variables.entry(name.clone()).or_default();
         let missing = self.conditions.without(when, variable.defined.0);
         let without = self.conditions.without(missing, given);
@@ -547,7 +593,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             }
             Assign::Append => {
                 let missing = self.conditions.without(when, variable.defined.0);
-                if missing != When::NEVER && !variable.is_assigned {
+                // With known options, the other names are only used by the Makefiles.
+                let can_be_given = self.in_names.is_none();
+                if missing != When::NEVER && !variable.is_assigned && can_be_given {
                     let given = self.option(name);
                     variable.add_text(self.conditions, missing, given);
                 }
@@ -568,12 +616,18 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             Assign::Default => {
                 let missing = self.conditions.without(when, variable.defined.0);
                 let option = self.option_id(name);
-                let given = self.conditions.is_set(option);
+                let given = match self.in_names {
+                    // The options are known: it isn't one.
+                    Some(_) => When::NEVER,
+                    None => self.conditions.is_set(option),
+                };
                 let without = self.conditions.without(missing, given);
                 let given = self.conditions.and(missing, given);
                 variable.add(without, Body::Raw(Raw::new(value)));
-                variable.add(given, Body::Done(text_of(self.conditions, option).into()));
-                variable.origins.push((given, Origin::User));
+                if given != When::NEVER {
+                    variable.add(given, Body::Done(text_of(self.conditions, option).into()));
+                    variable.origins.push((given, Origin::User));
+                }
                 variable.define(self.conditions, missing, false);
             }
         }
@@ -610,7 +664,29 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             return Text::default();
         }
         let option = self.option_id(name);
+        if let Some(known) = self.in_names.as_ref().filter(|_| self.is_name) {
+            let mut found = Text::default();
+            // Without a value, nobody can say which variable it is.
+            let is_known = name.starts_with(known.start);
+            let count = match known.switches.contains(name) {
+                true => 1,
+                false => known.values.len(),
+            };
+            for value in known.values[..count].iter().filter(|_| is_known) {
+                let when = self.conditions.is(option, value);
+                found.push(when, *value);
+            }
+            return found;
+        }
         Text::unknown(self.conditions, option)
+    }
+
+    /// The name of a variable, which can contain others.
+    fn expand_name(&mut self, name: &Template, now: When) -> Text {
+        let around = std::mem::replace(&mut self.is_name, true);
+        let found = self.expand(name, now);
+        self.is_name = around;
+        found
     }
 
     pub fn find(&self, name: &str) -> Option<&Variable> {
@@ -689,7 +765,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 self.read_file(&path, when) || self.read_file(&format!("{path}.in"), when)
             });
             if !is_found && is_needed {
-                self.report_path("a file that is not in the project", &name.text);
+                self.report_path("a file that is not in the project", &name.text, when);
             }
         }
     }
@@ -968,7 +1044,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         if let Some(name) = name.literal() {
             return self.value(&name, now);
         }
-        let name = self.expand(name, now);
+        let name = self.expand_name(name, now);
         let Some(names) = name.choices(self.conditions) else {
             let shown = name.describe(self.conditions);
             return Text::literal(self.unknown_text(format!("$({shown})")));
@@ -1065,7 +1141,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             self.expanding.pop();
         }
         let missing = self.conditions.without(now, defined);
-        if missing != When::NEVER && !is_assigned {
+        // With known options, a variable that some Makefile gives is not one of them.
+        let can_be_given = !is_assigned && self.in_names.is_none();
+        if missing != When::NEVER && can_be_given {
             let given = self.option(name).when(self.conditions, missing);
             found.append(given);
         }

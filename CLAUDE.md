@@ -3,7 +3,7 @@
 A tool to understand, see and navigate huge codebases: it maps a codebase (C first, other
 languages later) to an interactive graph in a web page.
 
-**Status: the C parser, the C linker and the reading of plain Makefiles are written, and Pierre is
+**Status: the C parser, the C linker and the reading of plain Makefiles and of Kbuild are written, and Pierre is
 testing them. The rest is still being specified.** The specs are `docs/c-parser.md`, `docs/c-linker.md` and, for the rest,
 `docs/spec.md`. Don't implement the rest until Pierre says it is ready.
 

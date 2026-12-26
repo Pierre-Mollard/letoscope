@@ -116,6 +116,7 @@ fn show(one: &Product) -> String {
         ProductKind::StaticLibrary => "static",
         ProductKind::SharedLibrary => "shared",
         ProductKind::Image => "image",
+        ProductKind::Module => "module",
     };
     let files = one.files.iter();
     let files = files.map(|(when, path)| with(path.to_string(), when));

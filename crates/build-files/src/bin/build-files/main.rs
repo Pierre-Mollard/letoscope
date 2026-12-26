@@ -4,13 +4,15 @@ mod files;
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use build_files::{Build, Compiled, Condition, Configuration, FolderKind, Product, ProductKind};
+use build_files::{
+    Build, Compiled, Condition, Configuration, FolderKind, Kbuild, OptionKind, Product, ProductKind,
+};
 
 /// The folders shown, from the one with the most files.
 const SHOWN: usize = 10;
@@ -30,6 +32,19 @@ Usage:
   build-files product <folder> <name> [NAME=value]...
                                        print the files and the libraries of one of them
 
+    build-files kbuild <folder>          for Linux and U-Boot, made with Kbuild: print how many files
+                                       are compiled, and what can't be read
+  build-files kbuild <folder> <file or folder>
+                                                                              print the options that each file needs. `.` is everything. For
+                                       one file, also its folders and its macros
+      build-files kbuild-option <folder> <CONFIG_NAME>
+                                       print what an option needs, and what turns it on
+  build-files kbuild-products <folder> [name]
+                                       print the kernel, its modules, its libraries and its images,
+                                       or the files of one of them
+  build-files kbuild <folder> --config <.config>
+                                       print the files that are compiled with the options of a build
+
 Without any value, all the configurations are read at once, and each answer has its condition. With
 some values, only one is read. A value can be an option, `BUILD_TLS=yes`, or what a command prints,
 `uname -s=Linux`: a part of the command is enough. The options that are not given are empty, as for
@@ -43,6 +58,12 @@ fn main() -> ExitCode {
         ["check", folder, ref values @ ..] => check(Path::new(folder), values),
         ["file", folder, file, ref values @ ..] => one_file(Path::new(folder), file, values),
         ["all", folder, ref values @ ..] => every_file(Path::new(folder), values),
+        ["kbuild", folder] => kbuild(Path::new(folder), ""),
+        ["kbuild", folder, "--config", config] => kbuild_with(Path::new(folder), Path::new(config)),
+        ["kbuild", folder, about] => kbuild(Path::new(folder), about),
+        ["kbuild-option", folder, name] => kbuild_option(Path::new(folder), name),
+        ["kbuild-products", folder] => kbuild_products(Path::new(folder), None),
+        ["kbuild-products", folder, name] => kbuild_products(Path::new(folder), Some(name)),
         ["products", folder, ref values @ ..] => products(Path::new(folder), values),
         ["product", folder, name, ref values @ ..] => one_product(Path::new(folder), name, values),
         _ => {
@@ -255,6 +276,226 @@ fn one_file(folder: &Path, file: &str, values: &[&str]) -> io::Result<String> {
     Ok(out)
 }
 
+fn read_with_kbuild(folder: &Path) -> io::Result<Kbuild> {
+    let paths = files::of_project(folder)?;
+    let read = |path: &str| {
+        let bytes = std::fs::read(folder.join(path)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let found = Kbuild::read(paths.iter().map(String::as_str), &read);
+    found.ok_or_else(|| {
+        let message = "this project isn't made with Kbuild: scripts/Makefile.build is not there";
+        io::Error::other(message)
+    })
+}
+
+/// `about` is a file or a folder of the project. Without it, only the totals are shown.
+fn kbuild(folder: &Path, about: &str) -> io::Result<String> {
+    let mut build = read_with_kbuild(folder)?;
+    let mut out = String::new();
+    if about.is_empty() {
+        let files: BTreeSet<_> = build.files.iter().map(|one| &one.file).collect();
+        let _ = writeln!(out, "{} are compiled", count(files.len(), "file"));
+        let is_module = |one: &&Product| one.kind == ProductKind::Module;
+        let modules = build.products.iter().filter(is_module).count();
+        let _ = writeln!(out, "{}", count(modules, "module"));
+        let others = build.products.len() - modules;
+        let _ = writeln!(out, "{others} kernels, images and libraries");
+        let _ = writeln!(
+            out,
+            "\n{} can't be read:",
+            count(build.not_read.len(), "thing")
+        );
+        for one in &build.not_read {
+            let _ = writeln!(out, "  {}: {}", one.place.file, one.reason);
+        }
+        return Ok(out);
+    }
+    let about = about.trim_end_matches('/');
+    let is_asked = |path: &str| {
+        let rest = path.strip_prefix(about);
+        about == "." || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let asked: Vec<_> = build
+        .files
+        .iter()
+        .filter(|one| is_asked(&one.file))
+        .cloned()
+        .collect();
+    // Alone, a file is shown with its folders and its macros.
+    let is_one = asked.iter().all(|one| *one.file == *about);
+    for one in &asked {
+        if is_one {
+            let mut options = String::new();
+            describe(&mut options, &build.options(one));
+            // The Makefile only lists it: the rule is the one of Kbuild.
+            out += &options.replacen(", with a usual rule of Make", "", 1);
+            continue;
+        }
+        let _ = write!(out, "{}", one.file);
+        add_condition(&mut out, &one.when);
+    }
+    if out.is_empty() {
+        out = format!("Kbuild compiles nothing there: {about}\n");
+    }
+    for one in build
+        .not_read
+        .iter()
+        .filter(|one| is_asked(&one.place.file))
+    {
+        let _ = writeln!(out, "not read: {}: {}", one.place.file, one.reason);
+    }
+    Ok(out)
+}
+
+/// What the Kconfig files say of an option.
+fn kbuild_option(folder: &Path, name: &str) -> io::Result<String> {
+    let mut build = read_with_kbuild(folder)?;
+    let Some(option) = build.option(name) else {
+        return Ok(format!("no Kconfig file describes {name}\n"));
+    };
+    let mut out = String::new();
+    let kind = match option.kind {
+        OptionKind::Bool => "y or nothing",
+        OptionKind::Tristate => "y, m for a module, or nothing",
+        OptionKind::Text => "a text or a number",
+    };
+    let _ = writeln!(out, "{}  {kind}", option.name);
+    for place in &option.places {
+        let _ = writeln!(out, "  in {}:{}", place.file, place.line);
+    }
+    let _ = write!(out, "  allowed");
+    add_condition(&mut out, &option.needs);
+    let lists = [
+        ("turned on by", &option.selected_by),
+        ("only one of it and", &option.instead_of),
+    ];
+    for (title, names) in lists.iter().filter(|(_, names)| !names.is_empty()) {
+        let _ = writeln!(out, "  {title} {}", names.join(", "));
+    }
+    Ok(out)
+}
+
+/// The kernel, its modules, its libraries and its images, or only one with its files.
+fn kbuild_products(folder: &Path, name: Option<&str>) -> io::Result<String> {
+    let build = read_with_kbuild(folder)?;
+    let mut out = String::new();
+    for one in &build.products {
+        let is_asked = name.is_none_or(|name| {
+            let before = one.path.strip_suffix(name);
+            before.is_some_and(|before| before.is_empty() || before.ends_with('/'))
+        });
+        if !is_asked {
+            continue;
+        }
+        let files = count(one.files.len(), "file");
+        let _ = write!(out, "{}  {}, {files}", one.path, kind_name(one.kind));
+        add_condition(&mut out, &one.when);
+        if name.is_some() {
+            for (when, file) in &one.files {
+                let _ = write!(out, "  {file}");
+                add_condition(&mut out, when);
+            }
+        }
+    }
+    if out.is_empty() {
+        out = "no kernel, module, library or image has this name\n".into();
+    }
+    Ok(out)
+}
+
+/// The options of a real build of Linux or U-Boot.
+struct Options {
+    all: HashMap<String, String>,
+    architecture: String,
+}
+
+impl Options {
+    fn read(config: &Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(config)?;
+        let options = text.lines().filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let is_option = name.starts_with("CONFIG_");
+            is_option.then(|| (name.to_owned(), value.trim_matches('"').to_owned()))
+        });
+        let all: HashMap<_, _> = options.collect();
+        // `# Linux/x86 7.0.0 Kernel Configuration`. U-Boot has an option for it.
+        let mut titles = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# Linux/"));
+        let title = titles.next().and_then(|title| title.split(' ').next());
+        let name = title.or_else(|| all.get("CONFIG_SYS_ARCH").map(String::as_str));
+        let Some(name) = name else {
+            let message = format!("{}: the architecture is not there", config.display());
+            return Err(io::Error::other(message));
+        };
+        // Both have only one folder for the 32 and 64 bits.
+        let architecture = match name {
+            "x86_64" | "i386" => "x86",
+            "sparc64" => "sparc",
+            "parisc64" => "parisc",
+            _ => name,
+        };
+        let architecture = architecture.to_owned();
+        Ok(Self { all, architecture })
+    }
+}
+
+impl Configuration for Options {
+    fn option(&self, name: &str) -> Option<String> {
+        match name {
+            "ARCH" | "SRCARCH" => Some(self.architecture.clone()),
+            _ => self.all.get(name).cloned(),
+        }
+    }
+
+    fn shell(&self, _: &str) -> String {
+        String::new()
+    }
+
+    fn configure(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+/// The files that a build compiles, from its `.config`. In U-Boot, also those of its first stages.
+fn kbuild_with(folder: &Path, config: &Path) -> io::Result<String> {
+    let mut options = Options::read(config)?;
+    let compiled = read_with_kbuild(folder)?.files;
+    let mut out = String::new();
+    let stages = ["SPL", "TPL", "VPL"].into_iter();
+    let has_stage = |stage: &&str| options.all.contains_key(&format!("CONFIG_{stage}"));
+    let stages: Vec<_> = stages.filter(has_stage).map(Some).collect();
+    for stage in [None].into_iter().chain(stages) {
+        let option = stage.map(|stage| format!("CONFIG_{stage}_BUILD"));
+        if let Some(option) = &option {
+            options.all.insert(option.clone(), "y".into());
+            let _ = writeln!(out);
+        }
+        let mut files = BTreeSet::new();
+        let mut unclear = BTreeSet::new();
+        for one in &compiled {
+            match one.when.holds(&options) {
+                Ok(true) => files.insert(&one.file),
+                Ok(false) => false,
+                Err(_) => unclear.insert(&one.file),
+            };
+        }
+        for file in &files {
+            let _ = writeln!(out, "{file}");
+        }
+        for file in unclear.difference(&files) {
+            let _ = writeln!(out, "{file}   can't tell");
+        }
+        let place = stage.map_or(String::new(), |stage| format!(" in the stage {stage}"));
+        let _ = writeln!(out, "{} are compiled{place}", count(files.len(), "file"));
+        if let Some(option) = option {
+            options.all.remove(&option);
+        }
+    }
+    Ok(out)
+}
+
 fn products(folder: &Path, values: &[&str]) -> io::Result<String> {
     let (_, build) = read(folder, values)?;
     let mut out = String::new();
@@ -328,6 +569,7 @@ fn kind_name(kind: ProductKind) -> &'static str {
         ProductKind::StaticLibrary => "static library",
         ProductKind::SharedLibrary => "shared library",
         ProductKind::Image => "image",
+        ProductKind::Module => "module",
     }
 }
 

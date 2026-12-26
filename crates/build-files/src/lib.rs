@@ -3,11 +3,18 @@
 mod conditions;
 mod files;
 mod hash;
+mod kbuild;
+mod kconfig;
 mod make;
 mod text;
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use conditions::Conditions;
 use files::Files;
+use hash::HashMap;
+use kconfig::{Case, Kconfig, can_be_together};
 use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
@@ -20,6 +27,7 @@ pub struct Build {
     pub compiled: Vec<Compiled>,
     /// The programs and the libraries, in the order of the paths.
     pub products: Vec<Product>,
+
     /// The configurations that a Makefile refuses, with `$(error)`. What is compiled says nothing of
     /// them.
     pub refused: Vec<(Box<str>, Condition)>,
@@ -76,6 +84,18 @@ pub struct Macro {
     pub value: Option<Box<str>>,
 }
 
+/// A file that Kbuild compiles. In its condition, a text has no quotes: `CONFIG_SYS_CPU = armv8`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KbuildFile {
+    /// From the folder of the project.
+    pub file: Box<str>,
+    /// The Makefile that lists it.
+    pub place: Place,
+    pub when: Condition,
+    /// The project, and the number of the file in it.
+    number: (usize, usize),
+}
+
 /// What a build makes, and its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Product {
@@ -101,6 +121,8 @@ pub enum ProductKind {
     SharedLibrary,
     /// What is written in the memory of a device: `objcopy -O binary`.
     Image,
+    /// What a kernel can load: `usbcore.ko`.
+    Module,
 }
 
 /// A library that a product uses.
@@ -168,6 +190,204 @@ impl Build {
             refused: refused.map(|(file, when)| ((*file).into(), when)).collect(),
             not_read: found.not_read,
         }
+    }
+}
+
+/// Linux, U-Boot, or another project made with Kbuild, for all the architectures and all the options.
+pub struct Kbuild {
+    /// The files that it compiles, in alphabetical order. A file is there once for each Makefile.
+    pub files: Vec<KbuildFile>,
+    /// The kernel, its modules, its libraries and its images.
+    pub products: Vec<Product>,
+    pub not_read: Vec<NotRead>,
+    conditions: Conditions<'static>,
+    /// One for each project in the folder.
+    found: Vec<kbuild::Found>,
+    options: Vec<Option<Kconfig>>,
+}
+
+/// The options that each file needs, once the Kconfig files are read too.
+#[derive(Debug)]
+pub struct Together {
+    files: HashMap<Box<str>, Vec<Arc<[Case]>>>,
+}
+
+impl Together {
+    /// Whether two files can be compiled for the same build. When it isn't sure, they can: only what the
+    /// options never allow is said to be impossible. A file that Kbuild doesn't compile can be anywhere.
+    pub fn can_be(&self, one: &str, other: &str) -> bool {
+        let (Some(one), Some(other)) = (self.files.get(one), self.files.get(other)) else {
+            return true;
+        };
+        let mut pairs = one
+            .iter()
+            .flat_map(|one| other.iter().map(move |other| (one, other)));
+        pairs.any(|(one, other)| can_be_together(one, other))
+    }
+}
+
+/// An option of a project made with Kbuild, as its Kconfig files describe it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KbuildOption {
+    /// `CONFIG_USB`
+    pub name: Box<str>,
+    pub kind: OptionKind,
+    /// Where it is described.
+    pub places: Vec<Place>,
+    /// What it depends on.
+    pub needs: Condition,
+    /// The options that turn it on.
+    pub selected_by: Vec<Box<str>>,
+    /// The others of the same choice: only one of them is `y`.
+    pub instead_of: Vec<Box<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionKind {
+    /// `y`, or nothing.
+    Bool,
+    /// `y`, `m` for a module, or nothing.
+    Tristate,
+    /// A text or a number.
+    Text,
+}
+
+impl Kbuild {
+    /// `None` when there is no project made with Kbuild: `scripts/Makefile.build` is not there. How a file
+    /// is compiled is only known by [`Kbuild::options`], and [`Build::read`] doesn't use Kbuild yet.
+    pub fn read<'p>(
+        paths: impl IntoIterator<Item = &'p str>,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let paths: Vec<&str> = paths.into_iter().collect();
+        let tops = paths.iter().filter_map(|path| {
+            let top = path.strip_suffix(kbuild::SCRIPT)?;
+            (top.is_empty() || top.ends_with('/')).then_some(top)
+        });
+        let tops: Vec<&str> = tops.collect();
+        if tops.is_empty() {
+            return None;
+        }
+        let made = tops.iter();
+        let made = made.flat_map(|top| kbuild::MADE.map(|name| format!("{top}{name}")));
+        let made: Vec<String> = made.collect();
+        let read = |path: &str| match made.iter().any(|other| other == path) {
+            true => Some(String::new()),
+            false => read(path),
+        };
+        let all = paths.iter().copied().chain(made.iter().map(String::as_str));
+        let files = Files::new(all, &read);
+        let mut conditions = Conditions::new(None);
+        let options = tops.iter();
+        let options =
+            options.map(|top| kconfig::read(&files, top, kbuild::has_stages(&files, top)));
+        let mut options: Vec<_> = options.collect();
+        let found = tops.iter().zip(&options).map(|(top, options)| {
+            let switches = options.as_ref().map(Kconfig::switches);
+            kbuild::read(&mut conditions, &files, top, switches.unwrap_or_default())
+        });
+        let mut found: Vec<_> = found.collect();
+        let mut compiled = Vec::new();
+        let mut products = Vec::new();
+        let mut not_read = Vec::new();
+        for (project, one) in found.iter_mut().enumerate() {
+            let files = one.compiled.iter().enumerate();
+            compiled.extend(files.map(|(number, file)| KbuildFile {
+                file: (*file.file).into(),
+                place: file.place.clone(),
+                when: conditions.describe(file.when),
+                number: (project, number),
+            }));
+            products.extend(one.products.iter().map(|one| product(&conditions, one)));
+            not_read.append(&mut one.not_read);
+            for (when, lost) in std::mem::take(&mut one.lost) {
+                let options = options[project].as_mut();
+                if options.is_none_or(|options| options.is_possible(&mut conditions, when)) {
+                    not_read.push(lost);
+                }
+            }
+        }
+        compiled.sort_by(|one, other| (&one.file, &one.place).cmp(&(&other.file, &other.place)));
+        not_read.sort();
+        not_read.dedup();
+        Some(Self {
+            files: compiled,
+            products,
+            not_read,
+            conditions,
+            found,
+            options,
+        })
+    }
+
+    /// What the files of a build have in common, to compare them. It can be used by several threads.
+    pub fn together(&mut self) -> Together {
+        let mut files: HashMap<Box<str>, Vec<Arc<[Case]>>> = HashMap::default();
+        for file in &self.files {
+            let (project, number) = file.number;
+            let Some(options) = &mut self.options[project] else {
+                // Without the options, anything is possible.
+                continue;
+            };
+            let when = self.found[project].compiled[number].when;
+            let ways = files.entry(file.file.clone()).or_default();
+            ways.push(options.cases(&mut self.conditions, when));
+        }
+        Together { files }
+    }
+
+    /// The names of all the options: `CONFIG_USB`.
+    pub fn option_names(&self) -> Vec<String> {
+        let names = self.options.iter().flatten().flat_map(Kconfig::names);
+        names.map(|name| format!("CONFIG_{name}")).collect()
+    }
+
+    /// An option, from its name with or without `CONFIG_`.
+    pub fn option(&mut self, name: &str) -> Option<KbuildOption> {
+        let name = name.strip_prefix("CONFIG_").unwrap_or(name);
+        let mut all = self.options.iter().flatten();
+        let found = all.find_map(|options| options.show(&mut self.conditions, name))?;
+        let names = |names: Vec<Rc<str>>| {
+            let names = names.iter().map(|name| format!("CONFIG_{name}").into());
+            names.collect()
+        };
+        Some(KbuildOption {
+            name: format!("CONFIG_{name}").into(),
+            kind: match found.kind {
+                kconfig::Kind::Bool => OptionKind::Bool,
+                kconfig::Kind::Tristate => OptionKind::Tristate,
+                kconfig::Kind::Text => OptionKind::Text,
+            },
+            places: found.places,
+            needs: self.conditions.describe(found.needs),
+            selected_by: names(found.selected),
+            instead_of: names(found.choice),
+        })
+    }
+
+    /// The options whose value is not allowed by the Kconfig files in this configuration: none in a real
+    /// one, and it is how this crate is checked.
+    pub fn not_allowed(&mut self, configuration: &dyn Configuration) -> Vec<String> {
+        let mut found = Vec::new();
+        for options in self.options.iter_mut().flatten() {
+            for name in options.names() {
+                let name = format!("CONFIG_{name}");
+                let limit = options.limit_of(&mut self.conditions, &name);
+                let mut limit = limit.iter().flat_map(|limit| limit.iter());
+                if limit.any(|limit| !self.conditions.can_hold(*limit, configuration)) {
+                    found.push(name);
+                }
+            }
+        }
+        found
+    }
+
+    /// How a C file is compiled: its folders and its macros.
+    pub fn options(&mut self, file: &KbuildFile) -> Compiled {
+        let (project, number) = file.number;
+        let found = &self.found[project];
+        let options = found.options(&mut self.conditions, &found.compiled[number]);
+        compiled(&self.conditions, &options)
     }
 }
 

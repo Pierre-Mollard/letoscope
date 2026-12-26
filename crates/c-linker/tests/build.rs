@@ -176,3 +176,65 @@ fn compiled_file_that_another_one_includes() {
     assert_eq!(of(&[("expr.c", expr)]), 1);
     assert_eq!(of(&[("expr.c", expr), ("main.c", main)]), 2);
 }
+
+/// The files that are never built together, as the options of Kbuild say it.
+#[test]
+fn files_never_built_together() {
+    let files = [
+        ("a.h", "void setup(void);\nvoid both(void);"),
+        (
+            "main.c",
+            "#include \"a.h\"\nvoid start(void) { both(); setup(); }",
+        ),
+        (
+            "arm/setup.c",
+            "#include \"a.h\"\nvoid setup(void) {}\nvoid both(void) {}",
+        ),
+        ("x86/setup.c", "#include \"a.h\"\nvoid setup(void) {}"),
+        ("x86/cpu.c", "#include \"a.h\"\nvoid cpu(void) { setup(); }"),
+        ("x86/both.c", "#include \"a.h\"\nvoid both(void) {}"),
+        ("lib/both.c", "#include \"a.h\"\nvoid both(void) {}"),
+    ];
+    let of = |project: &Project, path, name| link(project, &files, path, name);
+    let mut project = project(&files, &[]);
+    assert_eq!(
+        of(&project, "main.c", "setup"),
+        "can't tell arm/setup.c x86/setup.c"
+    );
+    project.set_apart(|one, other| {
+        let is_arm = |path: &str| path.starts_with("arm/");
+        let is_x86 = |path: &str| path.starts_with("x86/");
+        is_arm(one) && is_x86(other) || is_x86(one) && is_arm(other)
+    });
+    assert_eq!(
+        of(&project, "main.c", "setup"),
+        "depends arm/setup.c x86/setup.c"
+    );
+    // The one of ARM is never built with this file.
+    assert_eq!(of(&project, "x86/cpu.c", "setup"), "certain x86/setup.c");
+    // Nothing says that the one of `lib` isn't built with the others.
+    let both = of(&project, "main.c", "both");
+    assert!(
+        both.starts_with("can't tell") && both.contains("lib/both.c"),
+        "{both}"
+    );
+}
+
+/// A `.c` file that another one includes is also built with this one.
+#[test]
+fn included_file_is_not_apart() {
+    let files = [
+        ("arm/start.c", "void setup(void) {}"),
+        ("x86/setup.c", "void setup(void) {}"),
+        (
+            "x86/all.c",
+            "#include \"start.c\"\nvoid all(void) { setup(); }",
+        ),
+    ];
+    let mut project = project(&files, &[]);
+    let before = link(&project, &files, "x86/all.c", "setup");
+    assert!(before.contains("arm/start.c"), "{before}");
+    // It isn't compiled alone: what is said of it is wrong for the file that includes it.
+    project.set_apart(|one, other| [one, other].contains(&"arm/start.c"));
+    assert_eq!(link(&project, &files, "x86/all.c", "setup"), before);
+}

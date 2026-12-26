@@ -1514,10 +1514,16 @@ impl<'p> Search<'_, 'p> {
                 link.condition = without_test(&link.condition, &|text| self.is_name(text));
             }
         }
+        // What is never built with this file is for other builds.
+        let project = self.view.project;
+        let is_together = |link: &Link| !project.are_apart(self.view.id, link.place.file);
+        if list.len() > 1 && list.iter().any(is_together) {
+            list.retain(is_together);
+        }
         let has_choice = without_choices(&mut list);
         // Which header an `#include` is changes nothing for definitions that are never together.
         let is_sure =
-            is_sure && !(has_choice && list.len() > 1 && !have_opposite_conditions(&list));
+            is_sure && !(has_choice && list.len() > 1 && !have_opposite_conditions(project, &list));
         // `strlcpy` can come from the project, or from the system when it has one.
         let can_be_outside = declared.is_empty()
             && matches!(&list[..], [link] if !cover(&self.around, &[&link.condition]))
@@ -1535,7 +1541,7 @@ impl<'p> Search<'_, 'p> {
             [] => LinkKind::Outside,
             _ if !is_sure || !is_possible => LinkKind::CantTell,
             [_] if !can_be_outside => LinkKind::Certain,
-            list if have_opposite_conditions(list) => LinkKind::DependsOnBuild,
+            list if have_opposite_conditions(project, list) => LinkKind::DependsOnBuild,
             _ => LinkKind::CantTell,
         };
         if kind == LinkKind::Certain {
@@ -1596,9 +1602,17 @@ fn without_choices(list: &mut [Link]) -> bool {
     has_choice
 }
 
-fn have_opposite_conditions(list: &[Link]) -> bool {
-    let conditions = || list.iter().map(|link| link.condition.clone());
-    list.len() <= MAX_COMPARED && are_all_opposite(&conditions().collect::<Vec<_>>())
+/// Whether two of these definitions are never in the same build: their conditions say it, or their
+/// files are never compiled together.
+fn have_opposite_conditions(project: &Project, list: &[Link]) -> bool {
+    list.len() <= MAX_COMPARED
+        && list.iter().enumerate().all(|(at, one)| {
+            let mut others = list[at + 1..].iter();
+            others.all(|other| {
+                are_opposite(&one.condition, &other.condition)
+                    || project.are_apart(one.place.file, other.place.file)
+            })
+        })
 }
 
 /// Whether two of these conditions are never true together.

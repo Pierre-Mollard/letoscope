@@ -279,7 +279,11 @@ fn sub_make(
         };
         if let Some(folder) = value("-C").or_else(|| value("--directory=")) {
             let Some(path) = all.path_from(&found.folder, &folder) else {
-                return all.report_path("a Make in a folder that is not known", &folder);
+                return all.report_path(
+                    "a Make in a folder that is not known",
+                    &folder,
+                    When::ALWAYS,
+                );
             };
             found.folder = path;
         } else if let Some(file) = value("-f").or_else(|| value("--file=")) {
@@ -332,18 +336,21 @@ fn compile(all: &mut Evaluator, command: &Command, when: When, folder: &str) -> 
     if is_only_read || !(is_compiler || has("-c") && !is_other_program(command)) {
         return None;
     }
-    let mut found = Compile {
-        place: all.place.clone(),
-        when,
-        files: Vec::new(),
-        folders: Vec::new(),
-        macros: Vec::new(),
-        included: Vec::new(),
-        unknown: Vec::new(),
-    };
+    let mut found = options(all, &command.words[1..], folder);
+    found.when = when;
+    if found.files.is_empty() {
+        return None;
+    }
+    found.merge(all.conditions);
+    Some(found)
+}
+
+/// The files and the options of a command, without its first word.
+pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Compile {
+    let mut found = Compile::new(all.place.clone());
     // An option whose value is the next word.
     let mut open: Vec<(&str, When)> = Vec::new();
-    for word in command.words.iter().skip(1) {
+    for word in words {
         let mut left = word.when;
         for (option, there) in std::mem::take(&mut open) {
             let here = all.conditions.and(left, there);
@@ -370,14 +377,45 @@ fn compile(all: &mut Evaluator, command: &Command, when: When, folder: &str) -> 
             add_sources(all, &mut found, text, left, folder);
         }
     }
-    if found.files.is_empty() {
-        return None;
-    }
-    found.merge(all.conditions);
-    Some(found)
+    found
 }
 
 impl Compile {
+    /// Whether there is no option.
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty() && self.macros.is_empty() && self.included.is_empty()
+    }
+
+    pub fn new(place: Place) -> Self {
+        Self {
+            place,
+            when: When::ALWAYS,
+            files: Vec::new(),
+            folders: Vec::new(),
+            macros: Vec::new(),
+            included: Vec::new(),
+            unknown: Vec::new(),
+        }
+    }
+
+    /// Adds the options of another command after its own, in some configurations.
+    pub fn extend(&mut self, conditions: &mut Conditions, other: &Self, when: When) {
+        let mut and = |list: &When| conditions.and(*list, when);
+        self.folders
+            .extend(other.folders.iter().map(|one| FolderOption {
+                when: and(&one.when),
+                ..one.clone()
+            }));
+        self.macros
+            .extend(other.macros.iter().map(|one| MacroOption {
+                when: and(&one.when),
+                ..one.clone()
+            }));
+        let included = other.included.iter();
+        self.included
+            .extend(included.map(|one| Word::new(and(&one.when), one.text.clone())));
+    }
+
     /// The same for only one of its files.
     pub fn for_file(&self, conditions: &mut Conditions, file: &Word, around: When) -> Self {
         let when = conditions.and(self.when, around);
@@ -420,7 +458,7 @@ impl Compile {
     }
 
     /// Puts together the same options for different configurations.
-    fn merge(&mut self, conditions: &mut Conditions) {
+    pub fn merge(&mut self, conditions: &mut Conditions) {
         let mut folders: Vec<FolderOption> = Vec::with_capacity(self.folders.len());
         for one in std::mem::take(&mut self.folders) {
             let same = |other: &&mut FolderOption| {
@@ -593,7 +631,11 @@ fn add_option(
 
 fn add_sources(all: &mut Evaluator, found: &mut Compile, text: &str, when: When, folder: &str) {
     let Some(path) = all.path_from(folder, text) else {
-        return all.report_path("a compiled file whose path is not known", text);
+        return all.report_path(
+            "a compiled file whose path is not known",
+            text,
+            When::ALWAYS,
+        );
     };
     // The shell replaces `*.c`.
     for file in all.files.matching(&path) {

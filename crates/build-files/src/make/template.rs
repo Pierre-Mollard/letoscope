@@ -139,6 +139,21 @@ impl Template {
             _ => None,
         }
     }
+
+    /// Whether the text itself uses this variable. What its variables contain isn't looked at.
+    pub fn mentions(&self, variable: &str) -> bool {
+        self.parts.iter().any(|part| match part {
+            Part::Literal(_) => false,
+            Part::Variable(name) => {
+                name.literal().is_some_and(|name| &*name == variable) || name.mentions(variable)
+            }
+            Part::Replaced { name, from, to } => {
+                name.literal().is_some_and(|name| &*name == variable)
+                    || [name, from, to].iter().any(|one| one.mentions(variable))
+            }
+            Part::Call { arguments, .. } => arguments.iter().any(|one| one.mentions(variable)),
+        })
+    }
 }
 
 impl Part {

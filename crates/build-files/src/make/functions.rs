@@ -42,10 +42,12 @@ impl Evaluator<'_, '_> {
             Function::Call => self.call(&given, now),
             Function::Eval => {
                 if !self.is_recipe {
-                    for choice in self.exact_choices(first) {
-                        let when = self.conditions.and(choice.when, now);
-                        if when != When::NEVER {
-                            self.read(&choice.text, 0, when);
+                    for block in first.blocks() {
+                        for choice in self.exact_choices(&block) {
+                            let when = self.conditions.and(choice.when, now);
+                            if when != When::NEVER {
+                                self.read(&choice.text, 0, when);
+                            }
                         }
                     }
                 }
@@ -176,6 +178,19 @@ impl Evaluator<'_, '_> {
     /// variables are replaced.
     pub fn shell(&mut self, command: &Text, written: &str) -> Text {
         let choices = command.choices(self.conditions).unwrap_or_default();
+        let echoed = choices.iter().map(|choice| {
+            let text = echoed(&choice.text)?;
+            Some(Word::new(choice.when, text))
+        });
+        if !choices.is_empty()
+            && let Some(echoed) = echoed.collect::<Option<Vec<_>>>()
+        {
+            let mut found = Text::default();
+            for word in echoed {
+                found.push(word.when, word.text);
+            }
+            return found;
+        }
         let name = match &choices[..] {
             [only] if matches!(&*only.text, "pwd" | "pwd -P" | "/bin/pwd") => {
                 return Text::literal(self.absolute(&self.folder));
@@ -397,6 +412,12 @@ impl Evaluator<'_, '_> {
     fn subst(&mut self, from: &Text, to: &Text, text: &Text) -> Text {
         let (Some(from), Some(to)) = (from.always(), to.always()) else {
             let given = [from.clone(), to.clone(), text.clone()];
+            // `$(subst $(CC_FLAGS_FTRACE),,$(CFLAGS))` removes options, which depend on others.
+            let is_removed = to.pieces.iter().all(|piece| piece.text.trim().is_empty());
+            let mut options = self.words(from).into_iter();
+            if is_removed && options.all(|word| word.text.starts_with('-')) {
+                return self.filter(from, text, false);
+            }
             return self.unknown_call(Function::Subst, &given);
         };
         if from.is_empty() {
@@ -435,7 +456,13 @@ impl Evaluator<'_, '_> {
     fn replaced(&mut self, from: &str, to: &str, text: &Text) -> Text {
         let has_pattern = from.contains('%');
         let mut words = self.words(text);
+        // `$(NAME:"%"=%)` only removes the quotes of a text: an option is then the same one.
+        let removes_quotes = from == "\"%\"" && to == "%";
         for word in &mut words {
+            if removes_quotes && only_unknown(&word.text).is_some() {
+                word.when = self.is_there(word);
+                continue;
+            }
             if let Some(stem) = stem(from, &word.text) {
                 word.when = self.is_there(word);
                 word.text = match has_pattern {
@@ -788,4 +815,13 @@ pub(crate) fn stem<'w>(pattern: &str, word: &'w str) -> Option<&'w str> {
 /// Puts a stem in place of the first `%`.
 pub(crate) fn with_stem(pattern: &str, stem: &str) -> String {
     pattern.replacen('%', stem, 1)
+}
+
+/// What `echo a b` writes, when the shell has nothing to replace in it.
+fn echoed(command: &str) -> Option<String> {
+    const SPECIAL: &str = "|&;<>()$`\\\"'*?[]#~{}!\n";
+    let text = command.trim().strip_prefix("echo ")?;
+    let words: Vec<_> = text.split_whitespace().collect();
+    let is_option = words.first().is_some_and(|word| word.starts_with('-'));
+    (!is_option && !text.contains(|one| SPECIAL.contains(one))).then(|| words.join(" "))
 }

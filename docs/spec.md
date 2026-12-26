@@ -112,6 +112,9 @@ Decided:
 - An option is a variable that no Makefile sets, or that is set with `?=`: the user can choose it.
 - For plain Makefiles, the include folders and the macros come first, connected to the linker, then
   the programs.
+- Kconfig is read with Kbuild: it says which options exist and what they need.
+- The linker uses the options that a file needs to choose between two definitions: two functions with
+  the same name, in files that are never built together, "depend on the build".
 
 Plain Makefiles are written (LETO-34). The precisions added while writing it, to be reviewed:
 
@@ -130,9 +133,24 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
   is given apart.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
+Kbuild and Kconfig are written (LETO-35). The precisions added while writing it, to be reviewed:
+
+- (+) The architecture and the stage of U-Boot are options like the others: `SRCARCH = arm`,
+  `CONFIG_SPL_BUILD = y`. All of them are read at once.
+- (+) `CONFIG_USB = m` in a folder's name only builds the modules of this folder, not its `obj-y`, as
+  Kbuild does.
+- (+) What no list says, but that the rules need, is given too: the boot images, the vDSO, the EFI stub.
+- (+) A source that the build makes, such as `x509.asn1.c`, is in "not read", with this reason.
+- (+) A module, `usbcore.ko`, is a new kind of product. Each stage of U-Boot is a program:
+  `spl/u-boot-spl`. An image is what the top Makefile starts Kbuild for, such as `bzImage`.
+- (+) The user is supposed to give no other variable to Make than the options: `KCFLAGS` is empty.
+- (+) Kconfig is only used to say what is impossible. When it isn't sure, a combination is possible. An
+  option that is only `y` or nothing is never shown with `m`. The rest of the conditions is shown as the
+  Makefiles say it, without what Kconfig adds.
+- (+) A `.config` can be given: it says which files this build compiles.
+
 Proposed:
 
-- Kconfig is read with Kbuild: it says which options exist and what they need.
 - Later: use what a real build says, when there is one, such as `compile_commands.json`.
 - For a BSP, linker scripts, device trees and assembly say more about the links than the shell
   scripts, so they come before them.
@@ -141,7 +159,7 @@ Proposed:
 
 | | Content |
 | --- | --- |
-| Product | its name, its kind (program, static library, shared library, image), its files and its libraries, each with its condition |
+| Product | its name, its kind (program, static library, shared library, image, module), its files and its libraries, each with its condition |
 | Compiled file | its condition, its include folders and its macros. The same file can be compiled several times, in different ways |
 | Not read | the file, the line and the reason |
 

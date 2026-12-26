@@ -7,12 +7,18 @@
 //! tree, the last case being "any other value". The same tree is only stored once, and the unknowns
 //! are always looked at in the same order, so two equal conditions have the same number.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 
 /// Only the start of a long command is shown.
 const MOST_SHOWN: usize = 80;
+
+/// How many nodes one operation can add. `A` is one of 60 optional words: with `A` at the end of the
+/// tree, there would be one node for each group of words. Such a condition becomes a single unknown.
+const MOST_NEW_NODES: usize = 20_000;
 
 /// The number of a condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,7 +35,7 @@ pub(crate) struct UnknownId(pub u32);
 
 /// The number of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct ValueId(u32);
+pub(crate) struct ValueId(u32);
 
 /// An option that nobody gives. `$(A)` is then empty, but `A ?= b` can tell the difference.
 const UNSET: ValueId = ValueId(0);
@@ -214,6 +220,70 @@ struct Node {
     other: When,
 }
 
+/// The values that an unknown can still have.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Allowed {
+    Only(BTreeSet<ValueId>),
+    Not(BTreeSet<ValueId>),
+}
+
+pub(crate) type Values = HashMap<UnknownId, Allowed>;
+
+impl Allowed {
+    fn has(&self, value: ValueId) -> bool {
+        match self {
+            Self::Only(values) => values.contains(&value),
+            Self::Not(values) => !values.contains(&value),
+        }
+    }
+
+    fn is_any(&self) -> bool {
+        matches!(self, Self::Not(values) if values.is_empty())
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::Only(values) if values.is_empty())
+    }
+
+    /// The only value that is left.
+    fn only(&self) -> Option<ValueId> {
+        match self {
+            Self::Only(values) if values.len() == 1 => values.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether a value is in both.
+    pub fn can_be(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Only(values), other) | (other, Self::Only(values)) => {
+                values.iter().any(|value| other.has(*value))
+            }
+            (Self::Not(_), Self::Not(_)) => true,
+        }
+    }
+
+    pub fn and(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Only(values), other) | (other, Self::Only(values)) => {
+                let values = values.iter().copied();
+                Self::Only(values.filter(|value| other.has(*value)).collect())
+            }
+            (Self::Not(one), Self::Not(other)) => Self::Not(one | other),
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Only(one), Self::Only(other)) => Self::Only(&one | &other),
+            (Self::Only(only), Self::Not(not)) | (Self::Not(not), Self::Only(only)) => {
+                Self::Not(&not - &only)
+            }
+            (Self::Not(one), Self::Not(other)) => Self::Not(&one & &other),
+        }
+    }
+}
+
 /// All the conditions.
 pub(crate) struct Conditions<'c> {
     /// When only one configuration is read, nothing is unknown.
@@ -227,6 +297,8 @@ pub(crate) struct Conditions<'c> {
     both: HashMap<(When, When), When>,
     opposites: HashMap<When, When>,
     simplified: HashMap<(When, When), When>,
+    /// How many conditions became a single unknown.
+    too_long: usize,
 }
 
 impl<'c> Conditions<'c> {
@@ -249,6 +321,7 @@ impl<'c> Conditions<'c> {
             both: HashMap::default(),
             opposites: HashMap::default(),
             simplified: HashMap::default(),
+            too_long: 0,
         };
         assert_eq!(conditions.value(""), EMPTY);
         assert_eq!(conditions.value("\0true"), TRUE);
@@ -263,6 +336,14 @@ impl<'c> Conditions<'c> {
         self.unknowns.push(unknown.clone());
         self.unknown_ids.insert(unknown, id);
         id
+    }
+
+    /// Those that say whether a file is there, when its name is not known: `$(wildcard $(A)/b)`.
+    pub fn tests_of_files(&self) -> Vec<UnknownId> {
+        let is_file = |unknown: &Unknown| matches!(unknown, Unknown::Text(text) if text.starts_with("$(wildcard "));
+        let numbers = (0..).zip(&self.unknowns);
+        let files = numbers.filter(|(_, unknown)| is_file(unknown));
+        files.map(|(number, _)| UnknownId(number)).collect()
     }
 
     pub fn get(&self, id: UnknownId) -> &Unknown {
@@ -342,6 +423,182 @@ impl<'c> Conditions<'c> {
         number
     }
 
+    /// Whether a condition can be true in one configuration: what nobody knows can have any value.
+    pub fn can_hold(&self, when: When, configuration: &dyn Configuration) -> bool {
+        let mut seen: HashSet<When> = HashSet::default();
+        let mut left = vec![when];
+        while let Some(when) = left.pop() {
+            if when == When::ALWAYS {
+                return true;
+            }
+            if when == When::NEVER || !seen.insert(when) {
+                continue;
+            }
+            let node = self.at(when);
+            let unknown = self.get(node.unknown);
+            let Ok(value) = unknown.value(configuration) else {
+                left.push(node.other);
+                left.extend(node.cases.iter().map(|(_, then)| *then));
+                continue;
+            };
+            let value = match (unknown, value) {
+                (_, None) => Some(UNSET),
+                (Unknown::Test(_), _) => Some(TRUE),
+                (_, Some(text)) => self.value_ids.get(&*text).copied(),
+            };
+            left.push(self.then(when, node.unknown, value));
+        }
+        false
+    }
+
+    /// What a condition says of the values, when some are already limited: only what changes. `None` when it
+    /// can't be true. A tree is only read once, whatever its number of paths is.
+    pub fn narrow(&self, when: When, known: &Values) -> Option<Vec<(UnknownId, Allowed)>> {
+        // The usual case: the values that are known already lead to an end.
+        let mut when = when;
+        while !matches!(when, When::ALWAYS | When::NEVER) {
+            let node = self.at(when);
+            let Some(value) = known.get(&node.unknown).and_then(Allowed::only) else {
+                break;
+            };
+            when = self.then(when, node.unknown, Some(value));
+        }
+        match when {
+            When::ALWAYS => return Some(Vec::new()),
+            When::NEVER => return None,
+            _ => {}
+        }
+        let mut can = HashMap::from_iter([(When::ALWAYS, true), (When::NEVER, false)]);
+        if !self.can_be(when, known, &mut can) {
+            return None;
+        }
+        let mut order: Vec<When> = can
+            .iter()
+            .filter(|(_, can)| **can)
+            .map(|(when, _)| *when)
+            .collect();
+        order.retain(|when| *when != When::ALWAYS);
+        // Only the nodes that a path from the first one reaches.
+        let mut seen: HashSet<When> = HashSet::from_iter([when]);
+        order.sort_by_key(|when| self.at(*when).unknown);
+        let mut found: BTreeMap<UnknownId, Option<Allowed>> = BTreeMap::new();
+        // The steps from one unknown to a later one: those between can have any value.
+        let mut steps: BTreeSet<(UnknownId, UnknownId)> = BTreeSet::new();
+        let last = UnknownId(u32::MAX);
+        for when in order {
+            if !seen.contains(&when) {
+                continue;
+            }
+            let node = self.at(when);
+            let mut allowed = found.remove(&node.unknown).flatten();
+            for (value, then) in self.ways(node, known.get(&node.unknown)) {
+                if !can[&then] {
+                    continue;
+                }
+                seen.insert(then);
+                let to = match then {
+                    When::ALWAYS => last,
+                    then => self.at(then).unknown,
+                };
+                steps.insert((node.unknown, to));
+                allowed = Some(match allowed {
+                    Some(allowed) => allowed.or(value),
+                    None => value,
+                });
+            }
+            found.insert(node.unknown, allowed);
+        }
+        for (from, to) in steps {
+            let skipped = (Bound::Excluded(from), Bound::Excluded(to));
+            if from < to {
+                for (_, allowed) in found.range_mut(skipped) {
+                    *allowed = None;
+                }
+            }
+        }
+        let found = found
+            .into_iter()
+            .filter_map(|(id, allowed)| Some((id, allowed?)));
+        let changed =
+            found.filter(|(id, allowed)| known.get(id) != Some(allowed) && !allowed.is_any());
+        Some(changed.collect())
+    }
+
+    fn can_be(&self, when: When, known: &Values, can: &mut HashMap<When, bool>) -> bool {
+        if let Some(&found) = can.get(&when) {
+            return found;
+        }
+        let node = self.at(when);
+        let mut found = false;
+        for (_, then) in self.ways(node, known.get(&node.unknown)) {
+            // All of them: `narrow` reads the answers.
+            found |= self.can_be(then, known, can);
+        }
+        can.insert(when, found);
+        found
+    }
+
+    /// The ways out of a node that the known values leave, with the values of each one.
+    fn ways(&self, node: &Node, known: Option<&Allowed>) -> Vec<(Allowed, When)> {
+        let mut ways = Vec::with_capacity(node.cases.len() + 1);
+        for &(value, then) in &node.cases {
+            if known.is_none_or(|known| known.has(value)) {
+                ways.push((Allowed::Only(BTreeSet::from([value])), then));
+            }
+        }
+        let others = Allowed::Not(node.cases.iter().map(|(value, _)| *value).collect());
+        let others = match known {
+            Some(known) => known.and(&others),
+            None => others,
+        };
+        if others != Allowed::Only(BTreeSet::new()) {
+            ways.push((others, node.other));
+        }
+        ways
+    }
+
+    /// The first unknown of a condition that still has several ways to make it true, with each one.
+    pub fn split(&self, when: When, known: &Values) -> Option<(UnknownId, Vec<Allowed>)> {
+        let mut can = HashMap::from_iter([(When::ALWAYS, true), (When::NEVER, false)]);
+        self.can_be(when, known, &mut can);
+        let mut now = when;
+        while !matches!(now, When::ALWAYS | When::NEVER) {
+            let node = self.at(now);
+            let mut ways = self.ways(node, known.get(&node.unknown));
+            ways.retain(|(_, then)| can[then]);
+            match &ways[..] {
+                [] => return None,
+                [(_, only)] => now = *only,
+                _ => {
+                    // `y` and `m` often lead to the same.
+                    let mut groups: Vec<(Allowed, When)> = Vec::new();
+                    for (value, then) in ways {
+                        match groups.iter_mut().find(|(_, other)| *other == then) {
+                            Some((known, _)) => {
+                                let before =
+                                    std::mem::replace(known, Allowed::Not(BTreeSet::new()));
+                                *known = before.or(value);
+                            }
+                            None => groups.push((value, then)),
+                        }
+                    }
+                    if let [(_, only)] = &groups[..] {
+                        now = *only;
+                        continue;
+                    }
+                    let ways = groups.into_iter().map(|(value, _)| value);
+                    return Some((node.unknown, ways.collect()));
+                }
+            }
+        }
+        None
+    }
+
+    /// The text of the only value that is left.
+    pub fn text_of(&self, allowed: &Allowed) -> Option<&str> {
+        Some(&*self.values[allowed.only()?.0 as usize])
+    }
+
     fn at(&self, when: When) -> &Node {
         &self.nodes[when.0 as usize]
     }
@@ -380,22 +637,45 @@ impl<'c> Conditions<'c> {
             _ if one == other => return one,
             _ => {}
         }
+        let most = self.nodes.len() + MOST_NEW_NODES;
+        self.and_until(one, other, most).unwrap_or_else(|| {
+            self.too_long += 1;
+            let name = format!("a condition that is too long ({})", self.too_long);
+            let found = self.test(Test::Other(name.into()));
+            self.both.insert((one.min(other), one.max(other)), found);
+            found
+        })
+    }
+
+    /// `None` when there are more nodes than `most`.
+    fn and_until(&mut self, one: When, other: When, most: usize) -> Option<When> {
+        match (one, other) {
+            (When::NEVER, _) | (_, When::NEVER) => return Some(When::NEVER),
+            (When::ALWAYS, when) | (when, When::ALWAYS) => return Some(when),
+            _ if one == other => return Some(one),
+            _ => {}
+        }
         let key = (one.min(other), one.max(other));
         if let Some(&known) = self.both.get(&key) {
-            return known;
+            return Some(known);
+        }
+        if self.nodes.len() > most {
+            return None;
         }
         let (unknown, values) = self.first(one, other);
         let mut then = |value| {
             let one = self.then(one, unknown, value);
             let other = self.then(other, unknown, value);
-            self.and(one, other)
+            self.and_until(one, other, most)
         };
-        let cases = values.into_iter().map(|value| (value, then(Some(value))));
-        let cases = cases.collect();
-        let other = then(None);
+        let mut cases = Vec::with_capacity(values.len());
+        for value in values {
+            cases.push((value, then(Some(value))?));
+        }
+        let other = then(None)?;
         let found = self.node(unknown, cases, other);
         self.both.insert(key, found);
-        found
+        Some(found)
     }
 
     pub fn not(&mut self, when: When) -> When {
@@ -513,6 +793,9 @@ impl<'c> Conditions<'c> {
             When::NEVER => return Condition::Never,
             _ => {}
         }
+        if let Some(found) = self.describe_same(when) {
+            return found;
+        }
         let node = self.at(when);
         // `A = 1 or A = 2` lead to the same.
         let mut thens: Vec<When> = Vec::new();
@@ -549,6 +832,39 @@ impl<'c> Conditions<'c> {
         let mut parts: Vec<_> = cases.collect();
         parts.push(Condition::all(vec![is_left, other]));
         Condition::any(parts)
+    }
+
+    /// `(A = 1 or B = 1) and c`, when several unknowns in a row lead to the same condition. Written one
+    /// after the other, each of them would repeat it.
+    fn describe_same(&self, when: When) -> Option<Condition> {
+        let mut parts = Vec::new();
+        let mut same = None;
+        let mut left = when;
+        while !matches!(left, When::ALWAYS | When::NEVER) {
+            let node = self.at(left);
+            let then = node.cases.first()?.1;
+            let is_same = node.cases.iter().all(|(_, other)| *other == then);
+            if !is_same || same.is_some_and(|same| same != then) {
+                break;
+            }
+            same = Some(then);
+            let values = node.cases.iter().map(|(value, _)| *value);
+            parts.push(self.describe_values(node.unknown, values.collect()));
+            left = node.other;
+        }
+        let same = same.filter(|same| !matches!(*same, When::ALWAYS | When::NEVER))?;
+        if parts.len() < 2 {
+            return None;
+        }
+        let any = Condition::any(parts);
+        let first = Condition::all(vec![any.clone(), self.describe(same)]);
+        Some(match left {
+            When::NEVER => first,
+            _ => Condition::any(vec![
+                first,
+                Condition::all(vec![any.negated(), self.describe(left)]),
+            ]),
+        })
     }
 
     fn describe_values(&self, unknown: UnknownId, mut values: Vec<ValueId>) -> Condition {
@@ -762,6 +1078,32 @@ mod tests {
         let not_yes = all.not(yes);
         assert_eq!(all.simplify(both, not_yes), When::NEVER);
         assert_eq!(all.simplify(yes, both), When::ALWAYS);
+    }
+
+    /// `A` is one of 40 optional words: a tree that ends with `A` would need 2^40 nodes.
+    #[test]
+    fn too_long() {
+        let mut conditions = Conditions::new(None);
+        let options = 0..40;
+        let options = options.map(|number| option(&mut conditions, &format!("O{number}")));
+        let options: Vec<_> = options.collect();
+        let word = option(&mut conditions, "A");
+        let mut any = When::NEVER;
+        for (number, option) in options.iter().enumerate() {
+            let there = conditions.is(*option, "y");
+            let same = conditions.is(word, &format!("name{number}"));
+            let both = conditions.and(there, same);
+            any = conditions.or(any, both);
+        }
+        assert!(conditions.nodes.len() < 40 * 4 * MOST_NEW_NODES);
+        // Nobody can say it is true, but it isn't said to be false either.
+        assert!(!matches!(any, When::ALWAYS | When::NEVER));
+        assert!(
+            conditions
+                .describe(any)
+                .holds(&One(Some("y".into())))
+                .is_err()
+        );
     }
 
     #[test]

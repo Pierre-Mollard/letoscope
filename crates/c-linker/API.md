@@ -35,6 +35,7 @@ All the offsets are in bytes from the start of a file. `c_parser::Source::positi
 | `used_in(name)` | the files that use a name, whatever it means there |
 | `headers()`, `macros()` | those of `c-parser` |
 | `set_given_macros(files)` | says which macros the build gives to some files: for each path, some `GivenMacro`, with a `name`, and `is_always` when the file gets it in all the builds |
+| `set_apart(function)` | gives a function that says, from two paths, whether two `.c` files are never compiled for the same build. It is asked very often, by several threads: it must be quick. When it isn't sure, it says `false` |
 | `add_unused_templates(paths)` | the templates such as `config.h.in` that are not read, given by `c_parser::IncludedFiles::unused_templates`: `change` then knows that a new `#include` needs one of them |
 | `add_others(includes)` | adds what the files in other languages include, read with `c_parser::Includes::find`: a header that they need is not useless |
 

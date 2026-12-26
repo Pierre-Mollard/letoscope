@@ -2,6 +2,10 @@
 
 #[path = "../../build-files/src/bin/build-files/files.rs"]
 pub mod files;
+#[path = "together.rs"]
+mod together;
+
+pub use together::Built;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -22,8 +26,15 @@ const OTHERS: [&str; 10] = [
 /// Reads every `.c` and `.h` file of a folder, and the other files that they include. Those that
 /// can't be read are reported and left out.
 pub fn project(folder: &Path) -> io::Result<Project> {
+    let (project, _) = project_and_build(folder)?;
+    Ok(project)
+}
+
+/// The same, with what Kbuild says of the files, for Linux and U-Boot.
+pub fn project_and_build(folder: &Path) -> io::Result<(Project, Option<Built>)> {
     let mut paths = files::of_project(folder)?;
     let build = read_build(folder, &paths);
+    let built = Built::start(folder.to_owned(), &paths, &build);
     let mut searched = search_paths(&build, &paths);
     let read = |path: &str| {
         let path = folder.join(path);
@@ -98,9 +109,13 @@ pub fn project(folder: &Path) -> io::Result<Project> {
     })?;
     let mut project = Project::new(macros, contents);
     project.set_given_macros(given_macros(&build, &paths));
+    let built = built.and_then(|thread| thread.join().expect("Kbuild is always read to the end"));
+    if let Some(built) = built.clone() {
+        project.set_apart(move |one, other| built.is_never(one, other));
+    }
     project.add_others(others);
     project.add_unused_templates(included.unused_templates(&headers));
-    Ok(project)
+    Ok((project, built))
 }
 
 /// Reads the Makefiles of a project, without running them.

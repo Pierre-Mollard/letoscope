@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, Seen};
 
+use crate::apart::Apart;
 use crate::condition::{ConditionId, Conditions};
 use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
 use crate::given::{Given, GivenMacro};
@@ -88,6 +89,7 @@ pub struct Project {
     /// The headers that they see.
     seen_by_others: OnceLock<Files>,
     given: Given,
+    apart: Apart,
 }
 
 /// See [`Project::replaced_headers`].
@@ -244,6 +246,7 @@ impl Project {
             unused_templates: HashSet::new(),
             seen_by_others: OnceLock::new(),
             given: Given::default(),
+            apart: Apart::default(),
         };
         project.index();
         project
@@ -368,6 +371,28 @@ impl Project {
         let files = files.into_iter();
         self.given =
             Given::new(files.filter_map(|(path, macros)| Some((self.find_file(path)?, macros))));
+    }
+
+    /// Gives what says whether two `.c` files are never compiled for the same build, from their paths.
+    /// When it isn't sure, it says `false`. It is asked very often, so it must be quick. A definition is then never the one of a file that is not
+    /// built with it, and two definitions that are never together "depend on the build".
+    pub fn set_apart(&mut self, are_apart: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
+        self.apart = Apart::new(are_apart);
+    }
+
+    /// Whether two files are never compiled for the same build.
+    pub(crate) fn are_apart(&self, one: FileId, other: FileId) -> bool {
+        if one == other || !self.apart.is_known() {
+            return false;
+        }
+        let paths = (self.file(one).path(), self.file(other).path());
+        let is_code = |path: &str| path.ends_with(".c");
+        // A `.c` file that another one includes is also built with this one.
+        is_code(paths.0)
+            && is_code(paths.1)
+            && self.included_by(one).is_empty()
+            && self.included_by(other).is_empty()
+            && self.apart.are_apart(paths.0, paths.1)
     }
 
     /// Whether the build gives a macro to a file, or to one that includes it.

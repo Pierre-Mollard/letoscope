@@ -18,6 +18,10 @@ const LAST_UNKNOWN: u32 = 0x10_FFFD;
 /// With more different texts than this, a value is only an unknown.
 const MAX_CHOICES: usize = 64;
 
+/// The same for the words of a list that are not finished. There can be one for each architecture and each
+/// processor: only one of them is there at a time, so they don't multiply.
+const MAX_OPEN: usize = 512;
+
 /// The character of an unknown. After the last one, they all share the same: they are then never
 /// known, but nothing is wrong.
 pub(crate) fn mark(unknown: UnknownId) -> char {
@@ -219,7 +223,7 @@ impl Text {
                         words.push(Word::new(piece.when, part));
                     } else {
                         open = extended(conditions, open, piece.when, part);
-                        if open.len() > MAX_CHOICES {
+                        if open.len() > MAX_OPEN {
                             return None;
                         }
                     }
@@ -288,6 +292,48 @@ impl Text {
         }
         let open = open.into_iter();
         Some(open.map(|(when, text)| Word::new(when, text)).collect())
+    }
+
+    /// Cuts the lines of a Makefile where the rest doesn't depend on what comes before. Six optional blocks
+    /// are then read one by one, and not as 64 different texts.
+    pub fn blocks(&self) -> Vec<Self> {
+        const INSIDE: [&str; 8] = [
+            "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "define", "endef",
+        ];
+        let first_words = |text: &str| {
+            let mut words = text
+                .lines()
+                .filter_map(|line| line.split_whitespace().next());
+            words.any(|word| INSIDE.contains(&word))
+        };
+        if self.pieces.iter().any(|piece| first_words(&piece.text)) {
+            return vec![self.clone()];
+        }
+        let mut found: Vec<Self> = Vec::new();
+        let mut open = Self::default();
+        for piece in &self.pieces {
+            if open.pieces.is_empty() && piece.text.chars().all(|one| one == ' ') {
+                continue;
+            }
+            // A command belongs to the rule before.
+            if open.pieces.is_empty()
+                && piece.text.starts_with('\t')
+                && let Some(last) = found.pop()
+            {
+                open = last;
+            }
+            open.pieces.push(piece.clone());
+            let is_line = piece.text.ends_with('\n') && !piece.text.ends_with("\\\n");
+            let is_whole = piece.when == When::ALWAYS
+                || open.pieces.iter().all(|other| other.when == piece.when);
+            if is_line && is_whole {
+                found.push(std::mem::take(&mut open));
+            }
+        }
+        if !open.pieces.is_empty() {
+            found.push(open);
+        }
+        found
     }
 
     /// To show it, or to give a name to what it makes.

@@ -753,7 +753,11 @@ fn located(all: &mut Evaluator, words: Vec<Word>, folder: &str) -> Vec<Word> {
         match path(all, folder, &word.text) {
             Some(path) => found.push(Word::new(word.when, path)),
             None if has_unknown(&word.text) && !is_object(&word.text) => {
-                all.report_path("a program or a library whose path is not known", &word.text);
+                all.report_path(
+                    "a program or a library whose path is not known",
+                    &word.text,
+                    word.when,
+                );
             }
             None => {}
         }

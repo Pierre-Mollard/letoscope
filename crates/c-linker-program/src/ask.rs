@@ -12,7 +12,7 @@ use c_linker::{
 };
 use c_parser::Condition;
 
-use crate::load::{in_parallel, with_path};
+use crate::load::{Built, in_parallel, with_path};
 
 /// How many definitions are printed for one name.
 pub const SHOWN: usize = 10;
@@ -20,6 +20,8 @@ pub const SHOWN: usize = 10;
 pub struct Asked<'p> {
     project: &'p Project,
     folder: &'p Path,
+    /// What Kbuild says, for Linux and U-Boot.
+    built: Option<&'p Built>,
     /// The files that were read again, to print their lines.
     texts: Mutex<HashMap<FileId, Arc<Text>>>,
 }
@@ -83,10 +85,11 @@ impl Text {
 }
 
 impl<'p> Asked<'p> {
-    pub fn new(project: &'p Project, folder: &'p Path) -> Self {
+    pub fn new(project: &'p Project, folder: &'p Path, built: Option<&'p Built>) -> Self {
         Self {
             project,
             folder,
+            built,
             texts: Mutex::default(),
         }
     }
@@ -120,6 +123,11 @@ impl<'p> Asked<'p> {
         let line = self.line(place)?;
         let text = self.text(place.file)?.line(line);
         Ok(format!("{}:{line}  {text}", self.path(place.file)))
+    }
+
+    /// The options that a file needs, when Kbuild compiles it.
+    pub fn built_when(&self, file: FileId) -> Option<String> {
+        self.built?.when(self.path(file))
     }
 
     /// The definitions, one on each line, with what is special about them.
