@@ -74,6 +74,10 @@ impl Names {
     /// a name takes most of its time to wait for the memory. Each simple loop here asks for all
     /// the names at once, which the processor does in parallel.
     pub fn join(&mut self, other: &Self) -> Vec<NameId> {
+        // A file without any name, maybe before the table has any room.
+        if other.len() == 0 {
+            return Vec::new();
+        }
         self.make_room(other.len());
         let mut hashes = vec![0; other.len()];
         for slot in &other.table {
