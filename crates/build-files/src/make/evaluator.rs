@@ -12,7 +12,9 @@ use super::variables::{Body, Origin, Raw, Stored, Variable};
 use crate::conditions::{Conditions, Test, Unknown, UnknownId, When};
 use crate::files::{Files, joined};
 use crate::hash::{HashMap, HashSet};
-use crate::text::{Text, Word, are_same, describe, has_unknown, mark, text_of, unknown_of};
+use crate::text::{
+    Text, Word, are_same, describe, has_unknown, mark, only_unknown, text_of, unknown_of,
+};
 use crate::{NotRead, Place};
 
 /// Beyond this, something calls itself.
@@ -75,6 +77,8 @@ pub(crate) struct Evaluator<'p, 'c> {
     uses_target: Cell<bool>,
     /// How many problems were found, even those that are already reported.
     problems: usize,
+    /// The options that are a folder of the project: `$(SRC_PATH)`.
+    sources: HashMap<UnknownId, Rc<str>>,
     /// What the targets give to those that they need, and what is read of it.
     pub inherited: Inherited,
     /// The values already found for the recipes, by name.
@@ -184,6 +188,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             recipe: None,
             uses_target: Cell::new(false),
             problems: 0,
+            sources: HashMap::default(),
             inherited: Inherited::default(),
             values: HashMap::default(),
         }
@@ -790,6 +795,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             if when == When::NEVER {
                 continue;
             }
+            self.find_sources(&name.text);
             let is_found = self.path(&name.text).is_some_and(|path| {
                 if path.contains(['*', '?', '[']) {
                     let mut is_found = false;
@@ -804,6 +810,43 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             if !is_found && is_needed {
                 self.report_path("a file that is not in the project", &name.text, when);
             }
+        }
+    }
+
+    /// `include $(SRC_PATH)/ffbuild/common.mak`: when this file is in the project, the option is the folder of
+    /// the project. A file without its folder says nothing: `$(ARCH)/Makefile` is not the first Makefile.
+    fn find_sources(&mut self, path: &str) {
+        let Some((first, inside)) = path.split_once('/') else {
+            return;
+        };
+        let Some(unknown) = only_unknown(first) else {
+            return;
+        };
+        let is_option = matches!(
+            self.conditions.get(unknown),
+            Unknown::Option(name) if !is_installed(name)
+        );
+        if !is_option || !inside.contains('/') || self.sources.contains_key(&unknown) {
+            return;
+        }
+        // Usually, a project is built in its own folder.
+        let folders = [self.folder.clone(), "".into()];
+        let mut folders = folders.into_iter();
+        let is_there = |folder: &Rc<str>| {
+            let path = joined(folder, inside);
+            path.is_some_and(|path| self.files.has(&path))
+        };
+        if let Some(folder) = folders.find(is_there) {
+            self.sources.insert(unknown, folder);
+        }
+    }
+
+    /// The folder that an unknown is, for a command that runs in another one.
+    fn source_folder<'a>(&'a self, unknown: UnknownId, folder: &'a str) -> Option<&'a str> {
+        match self.conditions.get(unknown) {
+            // `@srcdir@`: usually, the project is built in its own folder.
+            Unknown::Configure(name) if !is_installed(name) => Some(folder),
+            _ => self.sources.get(&unknown).map(|folder| &**folder),
         }
     }
 
@@ -982,14 +1025,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         if !has_unknown(path) {
             return joined(folder, path);
         }
-        // `@srcdir@/a.c`: usually, the project is built in its own folder.
+        // `@srcdir@/a.c`
         let first = path.chars().next()?;
         let inside = path[first.len_utf8()..].trim_start_matches('/');
-        let is_folder = matches!(
-            self.conditions.get(unknown_of(first)?),
-            Unknown::Configure(name) if !is_installed(name)
-        );
-        if !is_folder || has_unknown(inside) {
+        let folder = self.source_folder(unknown_of(first)?, folder)?;
+        if has_unknown(inside) {
             return None;
         }
         let found = joined(folder, inside)?;
@@ -1006,10 +1046,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let Some(unknown) = unknown_of(first) else {
             return joined(folder, path);
         };
-        let unknown = self.conditions.get(unknown);
-        let is_folder = matches!(unknown, Unknown::Configure(name) if !is_installed(name));
+        let folder = self.source_folder(unknown, folder)?;
         let inside = path[first.len_utf8()..].trim_start_matches('/');
-        is_folder.then(|| joined(folder, inside)).flatten()
+        joined(folder, inside)
     }
 
     /// When a variable has some text, for `ifdef`: `A = $(NOTHING)` has some.

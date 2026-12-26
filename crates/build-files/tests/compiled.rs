@@ -360,6 +360,50 @@ fn circle_with_a_variable() {
     check(makefile, &["a.c", "a.c: -DW=1"]);
 }
 
+/// `./configure` writes the folder of the project in a file that is not there.
+#[test]
+fn folder_of_the_project() {
+    let rules = "a.o:\n\tcc -I$(SRC)/inc -I$(LIB)/inc -I$(SRC)/other -c $(SRC)/a.c\n";
+    let files = |makefile| {
+        [
+            ("Makefile", makefile),
+            ("a.c", ""),
+            ("build/rules.mak", rules),
+            ("inc/a.h", ""),
+        ]
+    };
+    let expected = ["a.c: -Iinc, -I($(LIB)/inc), -I($(SRC)/other)"];
+    check_all(
+        &files("include config.mak\ninclude $(SRC)/build/rules.mak\n"),
+        &expected,
+    );
+    // The file has to be there, with its folder: the option can be anything else.
+    check_all(&files("include $(SRC)/build/other.mak\n"), &[]);
+    check_all(
+        &files("-include $(ARCH)/Makefile\nb.o:\n\tcc -I$(ARCH)/inc -c a.c\n"),
+        &["a.c: -I($(ARCH)/inc)"],
+    );
+    // From another folder, and for a project inside another one.
+    let top = "include $(TOP)/build/rules.mak\n";
+    let rules = "a.o:\n\tcc -c $(TOP)/lib/a.c\n";
+    check_all(
+        &[
+            ("lib/Makefile", top),
+            ("lib/a.c", ""),
+            ("build/rules.mak", rules),
+        ],
+        &["lib/a.c"],
+    );
+    check_all(
+        &[
+            ("in/Makefile", top),
+            ("in/lib/a.c", ""),
+            ("in/build/rules.mak", rules),
+        ],
+        &["in/lib/a.c"],
+    );
+}
+
 #[test]
 fn exports() {
     let of = |top: &str| {
