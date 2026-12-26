@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use super::inherited::{Inherited, Names};
 use super::lines::{Line, joined as joined_lines, lines};
 use super::rules::{Recipe, Rule, Rules, TargetVariable};
 use super::template::{Part, Template, find_outside};
@@ -74,15 +75,18 @@ pub(crate) struct Evaluator<'p, 'c> {
     uses_target: Cell<bool>,
     /// How many problems were found, even those that are already reported.
     problems: usize,
+    /// What the targets give to those that they need, and what is read of it.
+    pub inherited: Inherited,
     /// The values already found for the recipes, by name.
     values: HashMap<Rc<str>, Vec<KnownValue>>,
 }
 
 /// The value of a variable in a recipe. The variables don't change any more there, so it is the same for all
-/// the targets, unless it uses the name of the target.
+/// the targets, unless it uses the name of the target, or something else that a target gives.
 struct KnownValue {
     now: When,
     recipe: usize,
+    read: Names,
     value: Text,
     /// How many variables it needs.
     work: usize,
@@ -180,6 +184,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             recipe: None,
             uses_target: Cell::new(false),
             problems: 0,
+            inherited: Inherited::default(),
             values: HashMap::default(),
         }
     }
@@ -715,6 +720,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     pub fn find(&self, name: &str) -> Option<&Variable> {
+        self.inherited.reads(name);
         let mut scopes = self.scopes.iter().enumerate().rev();
         let found = scopes.find_map(|(at, scope)| Some((at, scope.get(name)?)));
         if let Some((at, found)) = found {
@@ -1119,16 +1125,23 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             return self.value_of(name, now, false);
         };
         let known = self.values.get(name).into_iter().flatten();
-        let mut known = known.filter(|known| (known.now, known.recipe) == (now, recipe));
+        let mut known = known.filter(|known| {
+            let is_same = |recipe| (self.inherited).are_same(known.recipe, recipe, known.read);
+            known.now == now && is_same(recipe)
+        });
         if let Some(known) = known.next()
             && self.work + known.work <= MAX_WORK
         {
             self.work += known.work;
+            self.inherited.add_read(known.read);
             return known.value.clone();
         }
         let (work, problems) = (self.work, self.problems);
         let around = self.uses_target.replace(false);
+        let read_around = self.inherited.replace_read(0);
         let value = self.value_of(name, now, false);
+        let read = self.inherited.replace_read(read_around);
+        self.inherited.add_read(read);
         let uses_target = self.uses_target.replace(around);
         self.uses_target.set(around || uses_target);
         if !uses_target && self.problems == problems {
@@ -1138,6 +1151,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 .push(KnownValue {
                     now,
                     recipe,
+                    read,
                     value: value.clone(),
                     work: self.work - work,
                 });

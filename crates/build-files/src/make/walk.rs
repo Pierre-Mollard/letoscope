@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use super::evaluator::{Evaluator, Scope};
+use super::inherited::{Inherited, Names};
 use super::rules::{Match, Recipe};
 use super::shell::{self, Commands};
 use super::variables::Variable;
@@ -20,22 +21,40 @@ const MAX_DEPTH: usize = 400;
 
 pub(crate) struct Walk<'e, 'p, 'c> {
     pub all: &'e mut Evaluator<'p, 'c>,
-    /// When each target is already done, for the variables that come with it.
-    done: HashMap<(Rc<str>, usize), When>,
+    /// What is already done for each target.
+    done: HashMap<Rc<str>, Vec<Visit>>,
     only_files: HashMap<Rc<str>, bool>,
     /// The variables that some targets have, and that those they need also have.
     scopes: Vec<Rc<Scope>>,
-    scope_numbers: HashMap<(usize, Vec<(usize, When)>), usize>,
+    /// The number of each one, and what was read of those around to make it.
+    scope_numbers: HashMap<(usize, Vec<Given>), (usize, Names)>,
     /// The commands of all the targets.
     pub found: Vec<Ran>,
-    /// The targets that need the one that is read: Make ignores a target that needs itself.
-    open: HashSet<Rc<str>>,
+    /// The targets that need the one that is read, with how many there are around each one. Make ignores a
+    /// target that needs itself.
+    open: HashMap<Rc<str>, usize>,
+    /// The first target of `open` that was needed again, and then ignored, by its number.
+    ignored: usize,
     /// Where `vpath` looks for the files, once it is known.
     folders: Option<Rc<[Searched]>>,
 }
 
+/// A line that gives a variable to a target, and when.
+type Given = (usize, When);
+
 /// A folder of `vpath`, with the pattern of the files that are looked for there.
 type Searched = (Rc<str>, Word);
+
+/// A target that is done, with all that it needs.
+#[derive(Clone, Copy)]
+struct Visit {
+    when: When,
+    /// The variables that come with it.
+    scope: usize,
+    /// Those that were read: with others that have the same values, all the commands are the same. `None`
+    /// when a part of what it needs was ignored, because of the targets around.
+    read: Option<Names>,
+}
 
 /// The commands of a line.
 pub(crate) struct Ran {
@@ -58,6 +77,8 @@ struct Automatic<'a> {
 impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
     pub fn new(all: &'e mut Evaluator<'p, 'c>) -> Self {
         all.is_recipe = true;
+        let variables = all.rules.variables.iter();
+        all.inherited = Inherited::new(variables.map(|variable| variable.name.clone()));
         Self {
             all,
             done: HashMap::default(),
@@ -65,7 +86,8 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             scopes: vec![Rc::default()],
             scope_numbers: HashMap::default(),
             found: Vec::new(),
-            open: HashSet::default(),
+            open: HashMap::default(),
+            ignored: usize::MAX,
             folders: None,
         }
     }
@@ -75,15 +97,69 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         if self.is_only_file(target) {
             return;
         }
-        let known = self.done.get(&(target.clone(), scope)).copied();
-        let known = known.unwrap_or(When::NEVER);
-        let when = self.all.conditions.without(when, known);
-        if when == When::NEVER || self.open.len() > MAX_DEPTH || self.open.contains(target) {
+        let when = self.not_done(target, when, scope);
+        if when == When::NEVER {
             return;
         }
-        let known = self.all.conditions.or(known, when);
-        self.done.insert((target.clone(), scope), known);
-        self.open.insert(target.clone());
+        let depth = self.open.len();
+        if let Some(&other) = self.open.get(target) {
+            self.ignored = self.ignored.min(other);
+            return;
+        }
+        if depth > MAX_DEPTH {
+            self.ignored = 0;
+            return;
+        }
+        self.open.insert(target.clone(), depth);
+        let read_around = self.all.inherited.replace_read(0);
+        let ignored_around = std::mem::replace(&mut self.ignored, usize::MAX);
+        self.read(target, when, scope);
+        self.open.remove(target);
+        // A target that needs itself is always ignored, whatever is around.
+        let is_whole = self.ignored >= depth;
+        let read = self.all.inherited.replace_read(read_around);
+        self.all.inherited.add_read(read);
+        self.ignored = match is_whole {
+            true => ignored_around,
+            false => ignored_around.min(self.ignored),
+        };
+        let read = is_whole.then_some(read);
+        let visits = self.done.entry(target.clone()).or_default();
+        match visits.iter_mut().find(|visit| visit.scope == scope) {
+            Some(known) => {
+                known.when = self.all.conditions.or(known.when, when);
+                known.read = known.read.zip(read).map(|(one, other)| one | other);
+            }
+            None => visits.push(Visit { when, scope, read }),
+        }
+    }
+
+    /// The configurations where a target is not done yet with some variables, or with others that change
+    /// nothing for it.
+    fn not_done(&mut self, target: &str, when: When, scope: usize) -> When {
+        let mut left = when;
+        for visit in self.done.get(target).into_iter().flatten() {
+            let inherited = &self.all.inherited;
+            let is_same = visit.scope == scope
+                || (visit.read).is_some_and(|read| inherited.are_same(visit.scope, scope, read));
+            if !is_same {
+                continue;
+            }
+            let after = self.all.conditions.without(left, visit.when);
+            if after == left {
+                continue;
+            }
+            left = after;
+            match visit.read {
+                Some(read) => self.all.inherited.add_read(read),
+                None => self.ignored = 0,
+            }
+        }
+        left
+    }
+
+    /// Reads the rules of a target, and all that it needs.
+    fn read(&mut self, target: &Rc<str>, when: When, scope: usize) {
         let scope = self.scope(target, scope);
         let explicit = self.all.rules.explicit(self.all.conditions, target);
         // With the rule that says it.
@@ -140,7 +216,6 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         for (_, word, _) in &needed {
             self.need(word, when, scope);
         }
-        self.open.remove(target);
     }
 
     /// Whether a target is a file of the project that no rule makes.
@@ -319,9 +394,11 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             (variable.line, variable.target.when)
         });
         let key = (around, key.collect());
-        if let Some(&known) = self.scope_numbers.get(&key) {
+        if let Some(&(known, read)) = self.scope_numbers.get(&key) {
+            self.all.inherited.add_read(read);
             return known;
         }
+        let read_around = self.all.inherited.replace_read(0);
         self.all.scopes.push(self.scopes[around].clone());
         for &number in &own {
             let variable = &self.all.rules.variables[number];
@@ -333,9 +410,14 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             }
         }
         let scope = self.all.scopes.pop().unwrap_or_default();
+        let variables = &self.all.rules.variables;
+        let changed = own.iter().map(|&number| &variables[number].name);
+        self.all.inherited.add(around, &scope, changed);
         self.scopes.push(scope);
         let number = self.scopes.len() - 1;
-        self.scope_numbers.insert(key, number);
+        let read = self.all.inherited.replace_read(read_around);
+        self.all.inherited.add_read(read);
+        self.scope_numbers.insert(key, (number, read));
         number
     }
 

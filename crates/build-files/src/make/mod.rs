@@ -3,6 +3,7 @@
 mod commands;
 pub(crate) mod evaluator;
 mod functions;
+mod inherited;
 mod lines;
 mod products;
 pub(crate) mod rules;
