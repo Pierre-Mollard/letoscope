@@ -65,6 +65,24 @@ local ok, wrong = pcall(function()
     return ""
   end
   check(vim.wait(5000, function() return shown():find("void push(int a)", 1, true) end, 5), "K shows nothing")
+  -- The other places of the name under the cursor.
+  vim.cmd("silent! close")
+  edit("main.c")
+  vim.fn.search("\\<count\\>", "bw")
+  vim.api.nvim_exec_autocmds("CursorHold", {})
+  local space = vim.api.nvim_create_namespace("nvim.lsp.references")
+  local function lit() return #vim.api.nvim_buf_get_extmarks(0, space, 0, -1, {}) end
+  check(vim.wait(5000, function() return lit() == 3 end, 5), "the places of count don't light up: " .. lit())
+  -- The condition of a far `#endif`.
+  vim.cmd("new far.c")
+  vim.fn.setline(1, vim.list_extend(vim.list_extend({ "#ifdef FAST" }, vim.fn["repeat"]({ "int a;" }, 30)), { "#endif" }))
+  vim.bo.filetype = "c"
+  local function hints()
+    return vim.tbl_map(function(one) return one.inlay_hint.label end, vim.lsp.inlay_hint.get({ bufnr = 0 }))
+  end
+  local has_hint = function() return vim.deep_equal(hints(), { "FAST" }) end
+  check(vim.wait(5000, has_hint, 5), "no hint after #endif: " .. vim.inspect(hints()))
+  vim.cmd("bwipeout!")
   -- From a file to its header, and back.
   for _, file in ipairs({ "queue.h", "queue.c", "queue.h" }) do
     if vim.fs.basename(vim.fn.bufname()) == "main.c" then edit("queue.c") end

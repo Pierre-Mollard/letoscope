@@ -305,6 +305,14 @@ Proposed, and already done, to be reviewed by Pierre:
   more than 200 of them, or when nothing is found, a message says that some files are not read yet.
 - (+) What was there before stays while the user writes: the lines that are not finished and hide the rest, such as `/*`
   or `{`, are left out until they are. Saving the file reads them as they are, and so does a question about them.
+- A coding agent can use the server: `editors/claude-code` is a plugin for Claude Code. (+) It says that it is an agent when it
+  starts the server. Its questions then wait until the project is read, and a missing answer is an error with its reason, as
+  an agent doesn't see the messages.
+- After an `#else` or an `#endif` that is far from its `#if`, a condition is shown in grey. (+) After an `#else`, it is the one
+  of the code below it. After an `#endif`, it is the one of the `#if`, as most people write it in Linux and ESP-IDF. Far is
+  20 lines. Nothing is shown when the line has a comment, nor for the guard of a header.
+- When the cursor stays on a name, its other places in the file light up. (+) It is the same thing on all the `#if` sides,
+  and another word for it, such as `s_malloc`, is left out.
 - (+) A key goes from a `.c` file to its header, and back: to the file with the same name, or else to the one that shares the
   most names with it. When several are at the same level, the user picks one. The message is the one of clangd.
 - (+) For now, the program `letoscope` is in `c-lsp`. It will move once it has a second command.

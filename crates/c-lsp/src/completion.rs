@@ -9,7 +9,7 @@ use gen_lsp_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::hover::shortened;
+use crate::hover::{MOST_SHOWN, shortened};
 
 /// After each of them, the editor asks without any letter: `a->`, `#include <sys/`.
 const TRIGGERS: [&str; 5] = [".", ">", "<", "\"", "/"];
@@ -76,7 +76,7 @@ fn to_item(
     let when = one
         .when
         .as_ref()
-        .map(|when| format!("when {}", shortened(when)));
+        .map(|when| format!("when {}", shortened(when, MOST_SHOWN)));
     let description = missing().or(when);
     CompletionItem {
         kind: Some(kind_of(one.kind)),

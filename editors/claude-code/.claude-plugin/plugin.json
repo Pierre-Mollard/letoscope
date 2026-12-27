@@ -1,0 +1,4 @@
+{
+  "name": "letoscope",
+  "description": "C code navigation without a build, on all the #if sides"
+}

@@ -1,0 +1,9 @@
+{
+  "letoscope": {
+    "command": "letoscope",
+    "args": ["lsp"],
+    "extensionToLanguage": { ".c": "c", ".h": "c" },
+    "initializationOptions": { "agent": true },
+    "requestTimeout": 300000
+  }
+}

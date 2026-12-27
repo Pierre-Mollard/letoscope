@@ -36,6 +36,20 @@ vim.keymap.set("n", "gH", function()
   end)
 end)
 
+-- In grey, the condition of an `#else` or an `#endif` that is far from its `#if`.
+vim.lsp.inlay_hint.enable()
+
+-- The other places of the name under the cursor light up, when it stops for a moment.
+vim.o.updatetime = 300
+vim.api.nvim_create_autocmd("CursorHold", {
+  callback = function()
+    if #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/documentHighlight" }) > 0 then
+      vim.lsp.buf.document_highlight()
+    end
+  end,
+})
+vim.api.nvim_create_autocmd({ "CursorMoved", "InsertEnter" }, { callback = function() vim.lsp.buf.clear_references() end })
+
 -- Neovim only completes after `->` and what looks like it. This is for each letter; a plugin such as blink.cmp does it alone.
 vim.o.completeopt = "menuone,noselect,popup,fuzzy"
 vim.api.nvim_create_autocmd("LspAttach", {

@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod at;
+mod branch;
 mod cache;
 mod calls;
 mod complete;
@@ -22,6 +23,7 @@ mod types;
 mod typing;
 mod uses;
 
+pub use branch::{FarBranch, far_branches};
 pub use cache::Cache;
 pub use calls::{Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls};
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
@@ -35,7 +37,7 @@ pub use search::{FoundName, Match, NameSearch, search};
 pub use signature::{Signature, signatures};
 pub use system::{Framework, System};
 pub use typing::{HalfWritten, Written, written};
-pub use uses::{FileUses, Search, Use, uses};
+pub use uses::{FileUses, Search, Use, highlights, uses};
 
 use std::sync::Arc;
 

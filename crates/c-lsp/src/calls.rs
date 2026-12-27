@@ -6,7 +6,7 @@ use std::sync::Arc;
 use c_ide::{Call, Callable, Calls, Sure};
 use gen_lsp_types::{self as lsp, CallHierarchyItem};
 
-use crate::hover::shortened;
+use crate::hover::{MOST_SHOWN, shortened};
 use crate::symbols::kind_of;
 use crate::text::{Encoding, Text};
 use crate::uri;
@@ -38,7 +38,9 @@ impl<F: Fn(&str) -> Option<Arc<Text>>> Places<'_, F> {
     /// A function, with what to know about it.
     fn item(&self, one: Callable, about: Option<String>) -> Option<CallHierarchyItem> {
         let text = (self.text)(&one.path)?;
-        let when = one.when.map(|when| format!("when {}", shortened(&when)));
+        let when = one
+            .when
+            .map(|when| format!("when {}", shortened(&when, MOST_SHOWN)));
         let detail: Vec<String> = about.into_iter().chain(when).collect();
         let is_callable = one.kind.is_some_and(|kind| {
             matches!(

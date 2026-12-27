@@ -260,6 +260,7 @@ An `#include` gives the name as written: finding the file is not the work of the
 | `otherwise` | `Condition` | for the last side: what must be true for no side to be taken |
 | `guard` | `Option<String>` | the macro, when the `#if` only prevents double inclusion. The condition is then `Always` |
 | `content` | `Range<usize>` | the lines inside |
+| `is_first` | `bool` | it is the side of the `#if` itself, and not of an `#elif` or an `#else` |
 
 ### `Condition`: when some code is compiled
 

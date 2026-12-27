@@ -32,7 +32,7 @@ use serde_json::Value;
 use crate::calls;
 use crate::client::{Choice, Client};
 use crate::completion;
-use crate::hover::{self, shortened};
+use crate::hover::{self, MOST_SHOWN, shortened};
 use crate::signature;
 use crate::symbols;
 use crate::text::{Encoding, Text};
@@ -130,6 +130,8 @@ pub enum Asked {
     },
     /// The parameters of the function that is being called.
     Signature,
+    /// The other places of the name in the file.
+    Highlights,
     /// What the file declares.
     Outline,
     /// The file that goes with this one: a header and its source file.
@@ -147,7 +149,7 @@ impl Asked {
     pub fn is_quiet(&self) -> bool {
         matches!(
             self,
-            Self::Completion { .. } | Self::Signature | Self::Outline
+            Self::Completion { .. } | Self::Signature | Self::Highlights | Self::Outline
         )
     }
 }
@@ -315,6 +317,8 @@ struct Owner {
     disk: Disk,
     /// To send tasks to itself, from another thread.
     tasks: Sender<Task>,
+    /// The questions that wait until the project is read again.
+    later: Mutex<Vec<Task>>,
 }
 
 impl Worker {
@@ -340,6 +344,7 @@ impl Worker {
             is_saved: false,
             disk: Disk::default(),
             tasks: tasks.clone(),
+            later: Mutex::default(),
         };
         let thread = thread::Builder::new().stack_size(STACK);
         let started = thread.spawn(move || owner.run(&receiver));
@@ -428,7 +433,18 @@ impl Owner {
             if self.disk.has_new_index() || self.disk.has_new_build(&self.folder) {
                 self.look();
             }
+            if !self.is_renewed() {
+                continue;
+            }
+            for task in std::mem::take(self.later.get_mut().expect(NO_CRASH)) {
+                let _ = self.tasks.send(task);
+            }
         }
+    }
+
+    /// Whether the project has all that is known to have changed on the disk.
+    fn is_renewed(&self) -> bool {
+        !self.disk.is_behind && !self.disk.is_looking
     }
 
     /// How long to wait for a message before doing something else.
@@ -811,19 +827,28 @@ impl Owner {
         let opened = self.open.get(&question.path);
         let half = opened.and_then(|opened| opened.half.as_ref());
         match half {
-            Some((_, lines)) if lines.contains(&question.offset) => self.accept(&question.path),
+            Some((_, lines)) if lines.contains(&question.offset) => {
+                // This one comes by itself, when the cursor stops for a moment while the line is being written.
+                if matches!(question.asked, Asked::Highlights) {
+                    return self.client.answer(question.id, None::<()>);
+                }
+                self.accept(&question.path);
+            }
             Some((text, _)) => question.text = text.clone(),
             None => {}
         }
         for _ in 0..MOST {
             self.follow();
+            if self.is_agent() && !self.is_renewed() {
+                return self.wait_with(Task::Answer(question));
+            }
             if self.disk.is_behind {
                 let message = "the project is read again after a change: ask again soon";
                 return self.give_up(question, message);
             }
             // The editor jumps when the answer comes, whatever the user does then: it can't come late.
             let is_late = question.since < self.ready || question.since.elapsed() > TOO_LATE;
-            if is_late && !question.asked.is_quiet() {
+            if is_late && !question.asked.is_quiet() && !self.is_agent() {
                 let message = "it was busy with something long: ask again";
                 return self.give_up(question, message);
             }
@@ -832,7 +857,7 @@ impl Owner {
                 continue;
             }
             let reply = self.reply(&question);
-            if question.asked.is_quiet() {
+            if question.asked.is_quiet() && !self.is_agent() {
                 let reply = reply.unwrap_or_else(|error| {
                     eprintln!("letoscope: {}: {error}", question.path);
                     Reply::new(None::<()>)
@@ -851,23 +876,47 @@ impl Owner {
         self.give_up(question, message);
     }
 
+    /// It can wait: see [`crate::client::Abilities`].
+    fn is_agent(&self) -> bool {
+        self.client.abilities.is_agent
+    }
+
+    /// Keeps a question until the project is read again.
+    fn wait_with(&mut self, task: Task) {
+        self.later.get_mut().expect(NO_CRASH).push(task);
+    }
+
+    /// The most files that a question can read again.
+    fn most_needed(&self) -> usize {
+        if self.is_agent() {
+            usize::MAX
+        } else {
+            MOST_NEEDED
+        }
+    }
+
     /// Reads the files that contain a macro that has changed, when a question needs them. `false` when there are too many.
     fn read_needed(&mut self, question: &Question) -> bool {
         let Some(project) = &self.project else {
             return true;
         };
         let text = question.text.bytes();
-        let files = c_ide::needed(project, &question.path, text, question.offset);
-        self.read_again(&files[..files.len().min(MOST_NEEDED)]);
-        files.len() <= MOST_NEEDED
+        let mut files = c_ide::needed(project, &question.path, text, question.offset);
+        if matches!(question.asked, Asked::Highlights) {
+            files.retain(|file| project.file(*file).path() == question.path);
+        }
+        let most = self.most_needed();
+        self.read_again(&files[..files.len().min(most)]);
+        files.len() <= most
     }
 
     /// Reads all the files that contain a macro that has changed, when nothing was found: one of them can make a name that
     /// is written nowhere. `false` when there are none, or too many.
     fn read_rest(&mut self) -> bool {
         let files = self.project.iter().flat_map(Project::old_files);
-        let files: Vec<_> = files.take(MOST_NEEDED + 1).collect();
-        let can_be_read = (1..=MOST_NEEDED).contains(&files.len());
+        let most = self.most_needed();
+        let files: Vec<_> = files.take(most.saturating_add(1)).collect();
+        let can_be_read = (1..=most).contains(&files.len());
         if can_be_read {
             self.read_again(&files);
         }
@@ -892,6 +941,11 @@ impl Owner {
             return;
         }
         match reply {
+            Ok(Reply {
+                message: Some((kind, message)),
+                choice: None,
+                result: Value::Null,
+            }) => self.client.refuse(id, kind, message),
             // The message is after the answer, or the editor hides it with its own one.
             Ok(reply) => {
                 match reply.choice {
@@ -943,6 +997,15 @@ impl Owner {
             }
             Asked::Uses { with_declarations } => self.find_uses(&code, question, with_declarations),
             Asked::Signature => Ok(Reply::new(self.signatures(question))),
+            Asked::Highlights => {
+                let text = &question.text;
+                let found = c_ide::highlights(&code, path, text.bytes(), question.offset);
+                let found = found.iter().map(|word| lsp::DocumentHighlight {
+                    range: text.range(word, self.encoding),
+                    kind: None,
+                });
+                Ok(Reply::new(found.collect::<Vec<_>>()))
+            }
             Asked::Outline => Ok(self.outline(&code, question)),
             Asked::Declaration => Ok(self.declare(&code, question)),
             Asked::Partner => Ok(self.partner(&code, question)),
@@ -1047,12 +1110,11 @@ impl Owner {
         Some(position.line as usize + 1)
     }
 
-    /// The message is after the answer, or the editor hides it with its own one.
     fn give_up(&self, question: Question, message: &str) {
-        self.client.answer(question.id, None::<()>);
-        if !question.asked.is_quiet() {
-            self.client.say(MessageType::Info, message);
+        if question.asked.is_quiet() && !self.is_agent() {
+            return self.client.answer(question.id, None::<()>);
         }
+        self.client.refuse(question.id, MessageType::Info, message);
     }
 
     fn define(&self, code: &Code, question: &Question) -> Reply {
@@ -1121,6 +1183,9 @@ impl Owner {
             return;
         }
         self.follow();
+        if self.is_agent() && !self.is_renewed() {
+            return self.wait_with(Task::Search(id, typed.to_owned()));
+        }
         let reply = without_crash(|| self.names_with(&id, typed));
         self.send(id, reply);
     }
@@ -1451,7 +1516,7 @@ impl Count {
             let mut names = self.through.clone();
             names.sort();
             names.dedup();
-            let names = shortened(&names.join(", "));
+            let names = shortened(&names.join(", "), MOST_SHOWN);
             doubts.push(format!(
                 "{} of {} uses through {names}",
                 self.through.len(),
@@ -1479,7 +1544,7 @@ fn doubt(found: &Definitions) -> Option<String> {
     match (found.sure, &found.places[..]) {
         (Sure::Certain, _) | (Sure::DependsOnBuild | Sure::CantTell, [_, _, ..]) => None,
         (Sure::DependsOnBuild, [place]) if let Some(when) = &place.when => {
-            Some(format!("{name}: only when {}", shortened(when)))
+            Some(format!("{name}: only when {}", shortened(when, MOST_SHOWN)))
         }
         (Sure::DependsOnBuild, [_]) => Some(format!("{name}: depends on the build")),
         (Sure::DependsOnBuild, []) => Some(format!(
@@ -1495,7 +1560,7 @@ fn doubt(found: &Definitions) -> Option<String> {
 }
 
 /// A mistake in one answer must not stop the server. The editor keeps the details in its log.
-fn without_crash<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub fn without_crash<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let found = catch_unwind(AssertUnwindSafe(work));
     found.unwrap_or_else(|_| Err(io::Error::other("it crashed, see the log of the editor")))
 }

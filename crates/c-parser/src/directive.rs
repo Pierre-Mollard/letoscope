@@ -88,6 +88,8 @@ pub struct Branch {
     pub guard: Option<String>,
     /// The lines between the directive that opens the branch and the one that closes it.
     pub content: Range<usize>,
+    /// It is the one of the `#if` itself, and not of an `#elif` or an `#else`.
+    pub is_first: bool,
 }
 
 impl Directives {
@@ -245,6 +247,7 @@ impl Reader<'_, '_> {
                 self.guard.if_at(start, &condition);
                 let parent = self.current_branch();
                 let branch = self.add_branch(parent, condition, next_line);
+                self.found.branches[branch.0].is_first = true;
                 self.open.push(OpenIf {
                     start,
                     branch,
@@ -342,6 +345,7 @@ impl Reader<'_, '_> {
             otherwise: Condition::Never,
             guard: None,
             content: start..start,
+            is_first: false,
         });
         self.found.zones.push((start, Some(id)));
         id

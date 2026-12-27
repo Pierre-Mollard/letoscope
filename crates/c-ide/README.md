@@ -44,6 +44,8 @@ assert_eq!(found.places[0].word, 5..9);
 | `complete` | what can be written at the cursor, the best name first: the fields after `a->`, the tags after `struct`, the paths of an `#include`, or any name. A name whose header isn't included comes with the line to add |
 | `signatures` | the parameters of the function whose arguments are being written, and which one is at the cursor. It also follows a pointer, a field, a macro, or the type of a function |
 | `uses` | a `Search` of the places where this name is used. It is cut into files: `Search::in_file` can be called by several threads, and be stopped before the end |
+| `far_branches` | the `#else` and the `#endif` that are far from their `#if`, with their condition. It only needs the text |
+| `highlights` | the places of the same name in the same file, for the one under the cursor |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
 | `partners` | the header that goes with a `.c` file, or the `.c` file that goes with a header. Several when nothing chooses between them |
 | `search` | the names of the project that match some letters: `mli` finds `mutex_lock_io`. It is a `NameSearch`, cut into parts for several threads |

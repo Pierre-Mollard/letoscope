@@ -86,6 +86,10 @@ impl Editor {
     }
 
     fn start(&mut self, folders: Value, encodings: &[&str]) -> Value {
+        self.start_with(folders, encodings, Value::Null)
+    }
+
+    fn start_with(&mut self, folders: Value, encodings: &[&str], options: Value) -> Value {
         let mut general = json!({});
         if !encodings.is_empty() {
             general["positionEncodings"] = json!(encodings);
@@ -94,6 +98,7 @@ impl Editor {
             "processId": null,
             "rootUri": null,
             "workspaceFolders": folders,
+            "initializationOptions": options,
             "capabilities": { "general": general, "window": { "workDoneProgress": true } },
         });
         let result = self.ask("initialize", params).response_result.unwrap();
@@ -544,6 +549,113 @@ fn completion() {
     assert!(text.contains("struct queue *all"), "{text}");
     editor.change("a.c", 2, (0, 6), "    pu");
     assert_eq!(labels(&editor.complete("a.c", 2, 6))[0], "push");
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// It never sees the messages: it waits for the project, and an answer that is missing says why.
+#[test]
+fn coding_agent() {
+    let files = [
+        ("a.c", "#include \"a.h\"\nint f(void) { return g(); }\n"),
+        ("a.h", "int g(void);\n"),
+        ("b.c", "#include \"a.h\"\nint g(void) { return 0; }\n"),
+        ("Makefile", "all: a.o b.o\n"),
+    ];
+    let mut editor = Editor::new(&files);
+    let folder = json!([{ "uri": editor.uri(""), "name": "a" }]);
+    editor.start_with(folder, &["utf-16"], json!({ "agent": true }));
+    // The project is not read yet.
+    editor.open("a.c", files[0].1);
+    assert_eq!(editor.definition("a.c", 1, 22), ["b.c 1:4"]);
+    let found = editor.ask("workspace/symbol", json!({ "query": "g" }));
+    let found = found.response_result.unwrap();
+    assert_eq!(found[0]["name"], "g");
+    // It has to be read again, because of a new file and of new folders in the build.
+    editor.write("Makefile", "CFLAGS += -Iinclude\nall: a.o b.o c.o\n");
+    editor.write("c.c", "#include \"a.h\"\nint h(void) { return g(); }\n");
+    editor.open("c.c", "#include \"a.h\"\nint h(void) { return g(); }\n");
+    editor.tell(
+        "textDocument/didSave",
+        json!({ "textDocument": { "uri": editor.uri("c.c") } }),
+    );
+    editor.open("b.c", files[2].1);
+    let mut found = editor.uses(("b.c", 1, 4), true);
+    found.sort();
+    assert_eq!(found, ["a.c 1:21", "a.h 0:4", "b.c 1:4", "c.c 1:21"]);
+    // Nothing is wrong, but there is no name there.
+    assert!(editor.definition("b.c", 1, 12).is_empty());
+    // A file that the project doesn't have.
+    editor.open("/tmp/nowhere.c", "int a;\n");
+    let place = json!({
+        "textDocument": { "uri": editor.uri("/tmp/nowhere.c") },
+        "position": { "line": 0, "character": 4 },
+    });
+    let error = editor.ask("textDocument/definition", place);
+    let error = error.response_result.unwrap_err().message;
+    assert_eq!(error, "this file is not on the disk");
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// They only need the text: what is on the screen, and not what the project knows.
+#[test]
+fn hints_after_an_endif() {
+    let lines = "int a;\n".repeat(30);
+    let code = format!("#ifdef A\n{lines}/* é😀 */ int b;\n#else\n#endif\n");
+    let mut editor = Editor::ready(&[("a.c", "int a;\n")], &["utf-16"]);
+    let ask = |editor: &mut Editor, (first, last): (u32, u32)| {
+        let place = |line| json!({ "line": line, "character": 0 });
+        let params = json!({
+            "textDocument": { "uri": editor.uri("a.c") },
+            "range": { "start": place(first), "end": place(last) },
+        });
+        let answer = editor.ask("textDocument/inlayHint", params);
+        let hints = answer.response_result.unwrap();
+        let hints = hints.as_array().into_iter().flatten();
+        let hints = hints.map(|one| format!("{} {}", one["position"], one["label"]));
+        hints.collect::<Vec<_>>()
+    };
+    assert!(ask(&mut editor, (0, 9)).is_empty());
+    editor.open("a.c", &code);
+    let after_else = r#"{"character":5,"line":32} "!A""#;
+    let after_endif = r#"{"character":6,"line":33} "A""#;
+    assert_eq!(ask(&mut editor, (0, 40)), [after_else, after_endif]);
+    // What is on the screen.
+    assert_eq!(ask(&mut editor, (0, 33)), [after_else]);
+    editor.change("a.c", 0, (7, 8), "B");
+    assert_eq!(ask(&mut editor, (33, 34)), [after_endif.replace('A', "B")]);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// The editor asks it by itself: nothing is said, and a line that is being written is left alone.
+#[test]
+fn highlights() {
+    let code = "/* é😀 */ int f(int count) { return count; }\nint g(void) { return 1; }\n";
+    let mut editor = Editor::ready(&[("a.c", code)], &["utf-16"]);
+    editor.open("a.c", code);
+    let ask = |editor: &mut Editor, line: u32, column: u32| {
+        let params = json!({
+            "textDocument": { "uri": editor.uri("a.c") },
+            "position": { "line": line, "character": column },
+        });
+        let answer = editor.ask("textDocument/documentHighlight", params);
+        let answer = answer.response_result.unwrap();
+        let empty = Vec::new();
+        let list = answer.as_array().unwrap_or(&empty).iter();
+        let start = |one: &Value| one["range"]["start"]["character"].as_u64().unwrap();
+        list.map(start).collect::<Vec<_>>()
+    };
+    assert_eq!(ask(&mut editor, 0, 22), [20, 36]);
+    assert_eq!(ask(&mut editor, 0, 15), [14]);
+    // Not on a name.
+    assert_eq!(ask(&mut editor, 0, 10), [] as [u64; 0]);
+    // It isn't saved yet.
+    editor.change("a.c", 1, (21, 22), "f(2)");
+    assert_eq!(ask(&mut editor, 0, 14), [14, 21]);
+    assert_eq!(ask(&mut editor, 1, 21), [14, 21]);
+    // `/*` would hide the end of the file.
+    editor.change("a.c", 1, (14, 14), "/* return ");
+    assert_eq!(ask(&mut editor, 1, 18), [] as [u64; 0]);
+    assert_eq!(ask(&mut editor, 0, 36), [20, 36]);
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 

@@ -20,6 +20,9 @@ const NO_CRASH: &str = "no thread stops here";
 /// What the editor can do.
 #[derive(Clone, Copy, Debug)]
 pub struct Abilities {
+    /// It is a program that writes code, such as Claude Code. It never sees the messages, and believes an empty answer: it
+    /// would rather wait, or have an error that says why there is no answer.
+    pub is_agent: bool,
     /// It shows how much of a long work is done.
     pub has_progress: bool,
     /// It takes the places of the parameters in a signature.
@@ -146,6 +149,16 @@ impl Client {
             Err(_) => options.next(),
         };
         self.answer(id, answer.map(|(_, answer)| answer));
+    }
+
+    /// No answer, and why.
+    pub fn refuse(&self, id: RequestId, kind: MessageType, reason: impl Display) {
+        if self.abilities.is_agent {
+            return self.fail(id, ErrorCode::RequestFailed, reason);
+        }
+        // The message is after the answer, or the editor hides it with its own one.
+        self.answer(id, None::<()>);
+        self.say(kind, reason);
     }
 
     /// Shows a message to the user.

@@ -39,7 +39,7 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
             let _ = write!(out, ", in {}", quoted(inside));
         }
         if let Some(when) = &one.when {
-            let _ = write!(out, ", when {}", quoted(&shortened(when)));
+            let _ = write!(out, ", when {}", quoted(&shortened(when, MOST_SHOWN)));
         }
         out
     }));
@@ -85,10 +85,11 @@ pub fn quoted(text: &str) -> String {
     }
 }
 
-/// Some conditions can take pages.
-pub fn shortened(text: &str) -> String {
-    const MOST: usize = 150;
-    let mut short: String = text.chars().take(MOST).collect();
+/// The most characters of a condition: some of them take pages.
+pub const MOST_SHOWN: usize = 150;
+
+pub fn shortened(text: &str, most: usize) -> String {
+    let mut short: String = text.chars().take(most).collect();
     if short.len() < text.len() {
         short += "...";
     }

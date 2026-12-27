@@ -68,6 +68,14 @@ remove what is there twice.
 `:checkhealth vim.lsp` says whether the server is started. What goes wrong is written in the log of
 Neovim, `:lua vim.cmd.edit(vim.lsp.log.get_filename())`.
 
+## For a coding agent
+
+[editors/claude-code](../../editors/claude-code/README.md) is a plugin for Claude Code. It asks for another behavior, with
+`"agent": true` in the `initializationOptions`. An agent never sees the messages, and believes an empty answer:
+
+- its questions wait until the project is read, and until what has changed on the disk is read again;
+- when there is no answer, it gets an error with the reason, such as "this file is not on the disk".
+
 ## What `gd` does
 
 | The definition is | |
@@ -103,6 +111,20 @@ For a field, only the uses in the same structure are listed: `size` of `struct a
 When the type of a variable isn't known, a message says how many uses were left out.
 
 The functions called through a field (`a->run()`) are not in the list of the uses of the function.
+
+## The name under the cursor
+
+When the cursor stays on a name, its other places in the file light up: the same thing on all the `#if` sides, and not another
+one with the same name. LazyVim does it alone, and `]]` and `[[` go to the next one and to the previous one. In Neovim alone,
+copy the part of [init.lua](tests/neovim/init.lua) about it.
+
+## After a far `#endif`
+
+When an `#else` or an `#endif` is 20 lines or more after its `#if`, a condition is written in grey at the end of the line, as
+people do in a comment: `!CONFIG_SMP` after the `#else`, for the code below it, and `CONFIG_SMP` after the `#endif`, for the
+`#if` that ends there. Nothing is shown when the line already has a comment, nor for the guard of a header.
+
+LazyVim shows it alone, and `<leader>uh` turns it off and on. In Neovim alone: `vim.lsp.inlay_hint.enable()`.
 
 ## Who calls a function
 

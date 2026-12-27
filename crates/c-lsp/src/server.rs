@@ -13,10 +13,11 @@ use gen_lsp_types::{
     DeclarationRequest, DefinitionParams, DefinitionRequest, DidChangeTextDocumentNotification,
     DidChangeTextDocumentParams, DidCloseTextDocumentNotification, DidCloseTextDocumentParams,
     DidOpenTextDocumentNotification, DidOpenTextDocumentParams, DidSaveTextDocumentNotification,
-    DidSaveTextDocumentParams, DocumentSymbolParams, DocumentSymbolRequest, ExitNotification,
-    HoverParams, HoverRequest, Id, InitializeParams, InitializeResult, MessageType, Notification,
-    Position, ReferenceParams, ReferencesRequest, Request, ServerCapabilities, ServerInfo,
-    ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
+    DidSaveTextDocumentParams, DocumentHighlightParams, DocumentHighlightRequest,
+    DocumentSymbolParams, DocumentSymbolRequest, ExitNotification, HoverParams, HoverRequest, Id,
+    InitializeParams, InitializeResult, InlayHint, InlayHintParams, InlayHintRequest, MessageType,
+    Notification, Position, ReferenceParams, ReferencesRequest, Request, ServerCapabilities,
+    ServerInfo, ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
     TextDocumentContentChangeEvent as Change, TextDocumentIdentifier, TextDocumentPositionParams,
     TextDocumentSyncKind, TextDocumentSyncOptions, WorkspaceFolders, WorkspaceSymbolParams,
     WorkspaceSymbolRequest,
@@ -27,10 +28,11 @@ use serde::de::DeserializeOwned;
 use crate::calls;
 use crate::client::{Abilities, Client};
 use crate::completion;
+use crate::hover::shortened;
 use crate::signature;
 use crate::text::{Encoding, Text};
 use crate::uri;
-use crate::worker::{Asked, Question, Worker};
+use crate::worker::{Asked, Question, Worker, without_crash};
 
 /// A file that is open in the editor.
 struct Document {
@@ -76,7 +78,10 @@ pub fn serve(connection: Connection) -> Result<(), String> {
     let text = params.capabilities.text_document.as_ref();
     let help = text.and_then(|text| text.signature_help.as_ref()?.signature_information.as_ref());
     let parameters = help.and_then(|help| help.parameter_information.as_ref());
+    let options = params.initialization_options.as_ref();
+    let is_agent = options.and_then(|options| options.get("agent")?.as_bool());
     let abilities = Abilities {
+        is_agent: is_agent == Some(true),
         has_progress: has_progress == Some(true),
         has_offsets: parameters.and_then(|one| one.label_offset_support) == Some(true),
     };
@@ -132,6 +137,8 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         call_hierarchy_provider: Some(true.into()),
         hover_provider: Some(true.into()),
         references_provider: Some(true.into()),
+        document_highlight_provider: Some(true.into()),
+        inlay_hint_provider: Some(true.into()),
         document_symbol_provider: Some(true.into()),
         workspace_symbol_provider: Some(true.into()),
         completion_provider: Some(completion::options()),
@@ -263,6 +270,15 @@ impl Server {
                 let place = TextDocumentPositionParams::new(params.text_document, start);
                 (Asked::Outline, place)
             })
+        } else if method == DocumentHighlightRequest::METHOD.as_str() {
+            read(request.params).map(|params: DocumentHighlightParams| {
+                (Asked::Highlights, params.text_document_position_params)
+            })
+        } else if method == InlayHintRequest::METHOD.as_str() {
+            return match read(request.params) {
+                Ok(params) => self.show_branches(id, &params),
+                Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
         } else if method == SWITCH {
             read(request.params).map(|file: TextDocumentIdentifier| {
                 let place = TextDocumentPositionParams::new(file, Position::default());
@@ -315,25 +331,57 @@ impl Server {
         });
     }
 
+    /// Shows which `#if` ends, far from it. It only needs the text, so it doesn't wait for the project.
+    fn show_branches(&self, id: RequestId, params: &InlayHintParams) {
+        /// The end of a line can't take more.
+        const MOST: usize = 80;
+        let Some(document) = self.documents.get(&params.text_document.uri.0) else {
+            return self.client.answer(id, None::<()>);
+        };
+        let text = &document.text;
+        let path = document.path.as_deref().unwrap_or_default();
+        let found = without_crash(|| Ok(c_ide::far_branches(path, text.bytes())));
+        let found = found.unwrap_or_else(|error| {
+            eprintln!("letoscope: {path}: {error}");
+            Vec::new()
+        });
+        let shown = text.offset(params.range.start, self.encoding)
+            ..=text.offset(params.range.end, self.encoding);
+        let found = found.into_iter().filter(|one| shown.contains(&one.end));
+        let hints = found.map(|one| InlayHint {
+            position: text.position(one.end, self.encoding),
+            label: shortened(&one.when, MOST).into(),
+            kind: None,
+            text_edits: None,
+            tooltip: None,
+            padding_left: Some(true),
+            padding_right: None,
+            data: None,
+        });
+        self.client.answer(id, hints.collect::<Vec<_>>());
+    }
+
     fn search(&self, id: RequestId, params: WorkspaceSymbolParams) {
         let percentage = self.work.as_ref().map(|work| work.worker.percentage());
-        let message = match (&self.work, percentage.flatten()) {
+        let percentage = percentage
+            .flatten()
+            .filter(|_| !self.client.abilities.is_agent);
+        let message = match (&self.work, percentage) {
             (None, _) => NO_FOLDER.to_owned(),
             (_, Some(percentage)) => format!("still reading the project: {percentage}%"),
             (Some(work), None) => return work.worker.search(id, params.query),
         };
-        self.client.answer(id, None::<()>);
-        self.client.say(MessageType::Info, message);
+        self.client.refuse(id, MessageType::Info, message);
     }
 
     /// Asks something about the name at a place.
     fn ask(&self, id: RequestId, asked: Asked, place: &TextDocumentPositionParams) {
-        // The message is after the answer, or the editor hides it with its own one.
+        let is_agent = self.client.abilities.is_agent;
         let give_up = |id, message: &str| {
-            self.client.answer(id, None::<()>);
-            if !asked.is_quiet() {
-                self.client.say(MessageType::Info, message);
+            if asked.is_quiet() && !is_agent {
+                return self.client.answer(id, None::<()>);
             }
+            self.client.refuse(id, MessageType::Info, message);
         };
         let Some(work) = &self.work else {
             return give_up(id, NO_FOLDER);
@@ -346,7 +394,8 @@ impl Server {
         let Some(path) = &document.path else {
             return give_up(id, "this file is not on the disk");
         };
-        if let Some(percentage) = work.worker.percentage() {
+        let percentage = work.worker.percentage();
+        if let Some(percentage) = percentage.filter(|_| !is_agent) {
             return give_up(id, &format!("still reading the project: {percentage}%"));
         }
         work.worker.ask(Question {

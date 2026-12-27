@@ -6,7 +6,7 @@ use gen_lsp_types::{
     SignatureHelpOptions, SignatureInformation,
 };
 
-use crate::hover::{block, quoted, shortened};
+use crate::hover::{MOST_SHOWN, block, quoted, shortened};
 
 /// The window is over the code that the user is writing.
 const MOST_LINES: usize = 5;
@@ -53,7 +53,7 @@ fn to_information(one: Signature, has_offsets: bool) -> SignatureInformation {
     });
     let mut about = String::new();
     if let Some(when) = &one.when {
-        about = format!("when {}\n\n", quoted(&shortened(when)));
+        about = format!("when {}\n\n", quoted(&shortened(when, MOST_SHOWN)));
     }
     if let Some(comment) = &one.comment {
         let lines: Vec<&str> = comment.lines().take(MOST_LINES).collect();
