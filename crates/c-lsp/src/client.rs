@@ -1,18 +1,19 @@
 //! What is sent to the editor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use gen_lsp_types::{
-    MessageType, Notification, ProgressNotification, ProgressParams, ProgressToken, Request,
-    ShowMessageNotification, ShowMessageParams, WorkDoneProgressBegin,
-    WorkDoneProgressCreateParams, WorkDoneProgressCreateRequest, WorkDoneProgressEnd,
-    WorkDoneProgressReport,
+    MessageActionItem, MessageType, Notification, ProgressNotification, ProgressParams,
+    ProgressToken, Request, ShowMessageNotification, ShowMessageParams, ShowMessageRequest,
+    ShowMessageRequestParams, WorkDoneProgressBegin, WorkDoneProgressCreateParams,
+    WorkDoneProgressCreateRequest, WorkDoneProgressEnd, WorkDoneProgressReport,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::Serialize;
+use serde_json::Value;
 
 const NO_CRASH: &str = "no thread stops here";
 
@@ -25,11 +26,21 @@ pub struct Abilities {
     pub has_offsets: bool,
 }
 
+/// Several answers for one question: the user picks one of them.
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub message: String,
+    /// What is shown, and the answer. The best one is the first.
+    pub options: Vec<(String, Value)>,
+}
+
 /// Every thread can use it. When the editor is gone, what is sent is lost: the server stops soon after.
 pub struct Client {
     connection: Connection,
     /// The questions without an answer. Each one gets exactly one.
     waiting: Mutex<HashSet<RequestId>>,
+    /// The questions whose answer is being picked by the user, by the number of our own request.
+    picked: Mutex<HashMap<RequestId, (RequestId, Choice)>>,
     /// The number of the next request, or of the next progress.
     next: AtomicI32,
     pub abilities: Abilities,
@@ -50,6 +61,7 @@ impl Client {
         Self {
             connection,
             waiting: Mutex::default(),
+            picked: Mutex::default(),
             next: AtomicI32::new(0),
             abilities,
         }
@@ -98,6 +110,42 @@ impl Client {
 
     pub fn fail(&self, id: RequestId, code: ErrorCode, error: impl Display) {
         self.respond(Response::new_err(id, code as i32, error.to_string()));
+    }
+
+    /// The user picks the answer in a list, and [`Self::pick`] sends it.
+    pub fn offer(&self, id: RequestId, choice: Choice) {
+        let own: RequestId = self.next.fetch_add(1, Ordering::Relaxed).into();
+        let titles = choice.options.iter().map(|(title, _)| MessageActionItem {
+            title: title.clone(),
+            ..MessageActionItem::default()
+        });
+        let params = ShowMessageRequestParams {
+            kind: MessageType::Info,
+            message: choice.message.clone(),
+            actions: Some(titles.collect()),
+        };
+        // Its answer can come at once.
+        let mut picked = self.picked.lock().expect(NO_CRASH);
+        picked.insert(own.clone(), (id, choice));
+        drop(picked);
+        let method = ShowMessageRequest::METHOD.to_string();
+        self.send(lsp_server::Request::new(own, method, json(params)));
+    }
+
+    /// The editor has answered one of our requests.
+    pub fn pick(&self, response: Response) {
+        let picked = self.picked.lock().expect(NO_CRASH).remove(&response.id);
+        let Some((id, choice)) = picked else {
+            return;
+        };
+        let mut options = choice.options.into_iter();
+        let answer = match response.response_result {
+            // `null` when the user leaves the list.
+            Ok(item) => options.find(|(title, _)| item["title"] == **title),
+            // This editor can't show a list.
+            Err(_) => options.next(),
+        };
+        self.answer(id, answer.map(|(_, answer)| answer));
     }
 
     /// Shows a message to the user.

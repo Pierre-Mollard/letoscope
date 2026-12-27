@@ -45,6 +45,7 @@ assert_eq!(found.places[0].word, 5..9);
 | `signatures` | the parameters of the function whose arguments are being written, and which one is at the cursor. It also follows a pointer, a field, a macro, or the type of a function |
 | `uses` | a `Search` of the places where this name is used. It is cut into files: `Search::in_file` can be called by several threads, and be stopped before the end |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
+| `partners` | the header that goes with a `.c` file, or the `.c` file that goes with a header. Several when nothing chooses between them |
 | `search` | the names of the project that match some letters: `mli` finds `mutex_lock_io`. It is a `NameSearch`, cut into parts for several threads |
 
 After the change of a macro, `needed` gives the files that have to be read again before a question.

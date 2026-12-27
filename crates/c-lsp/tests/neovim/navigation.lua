@@ -65,6 +65,25 @@ local ok, wrong = pcall(function()
     return ""
   end
   check(vim.wait(5000, function() return shown():find("void push(int a)", 1, true) end, 5), "K shows nothing")
+  -- From a file to its header, and back.
+  for _, file in ipairs({ "queue.h", "queue.c", "queue.h" }) do
+    if vim.fs.basename(vim.fn.bufname()) == "main.c" then edit("queue.c") end
+    vim.api.nvim_feedkeys("gH", "mx", false)
+    local there = function() return vim.fs.basename(vim.fn.bufname()) == file and is_there() end
+    check(vim.wait(5000, there, 5), "gH doesn't lead to " .. file)
+  end
+  -- Several files: Neovim shows them, and the user picks one.
+  local offered
+  vim.ui.select = function(items, options, pick)
+    offered = vim.tbl_map(options.format_item, items)
+    pick(items[2])
+  end
+  edit("clock.h")
+  vim.api.nvim_feedkeys("gH", "mx", false)
+  local there = function() return vim.endswith(vim.fn.bufname(), "x86/clock.c") end
+  check(vim.wait(5000, there, 5), "gH doesn't lead to the file that was picked")
+  check(vim.deep_equal(offered, { "arm/clock.c", "x86/clock.c" }), "gH offers " .. vim.inspect(offered))
+  edit("main.c")
   -- A field.
   gd("next", "queue.h", 2)
   -- A parameter, and its two uses.

@@ -20,6 +20,9 @@ struct Editor {
     next: i32,
     /// The messages for the user.
     said: Vec<String>,
+    /// What the user can pick, and the number of what they pick.
+    offered: Vec<String>,
+    picks: Option<usize>,
 }
 
 impl Drop for Editor {
@@ -50,6 +53,8 @@ impl Editor {
             server: Some(thread::spawn(|| c_lsp::serve(other))),
             next: 0,
             said: Vec::new(),
+            offered: Vec::new(),
+            picks: None,
         }
     }
 
@@ -142,6 +147,13 @@ impl Editor {
         format!("file://{}", path.replace(' ', "%20").replace('é', "%C3%A9"))
     }
 
+    /// The path that such an address gives, from the folder of the project.
+    fn path_of(&self, uri: &str) -> String {
+        let path = uri.strip_prefix(&self.uri("")).unwrap();
+        let path = path.trim_start_matches('/');
+        path.replace("%20", " ").replace("%C3%A9", "é")
+    }
+
     fn tell(&self, method: &str, params: Value) {
         let message = Notification::new(method.into(), params);
         self.connection.sender.send(message.into()).unwrap();
@@ -160,7 +172,14 @@ impl Editor {
             let message = self.connection.receiver.recv_timeout(MOST);
             match message.expect("the server answers") {
                 Message::Request(request) => {
-                    let answer = Response::new_ok(request.id, Value::Null);
+                    let mut answer = Value::Null;
+                    if request.method == "window/showMessageRequest" {
+                        let actions = request.params["actions"].as_array().unwrap();
+                        let title = |one: &Value| one["title"].as_str().unwrap().to_owned();
+                        self.offered = actions.iter().map(title).collect();
+                        answer = self.picks.map_or(Value::Null, |pick| actions[pick].clone());
+                    }
+                    let answer = Response::new_ok(request.id, answer);
                     self.connection.sender.send(answer.into()).unwrap();
                 }
                 Message::Notification(message) if message.method == "window/showMessage" => {
@@ -526,6 +545,45 @@ fn completion() {
     editor.change("a.c", 2, (0, 6), "    pu");
     assert_eq!(labels(&editor.complete("a.c", 2, 6))[0], "push");
     assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// From a `.c` file to its header, and back.
+#[test]
+fn partner_of_a_file() {
+    let header = "void start(void);\nvoid stop(void);\n";
+    let code = "#include \"../clock.h\"\nvoid start(void) { }\nvoid stop(void) { }\n";
+    let files = [
+        ("a b/é.c", "#include \"é.h\"\nint f(void) { return 0; }\n"),
+        ("a b/é.h", "int f(void);\n"),
+        ("clock.h", header),
+        ("arm/clock.c", code),
+        ("x86/clock.c", code),
+        ("alone.c", "int main(void) { return 0; }\n"),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    let partner = |editor: &mut Editor, path: &str| {
+        let text = files.iter().find(|(own, _)| *own == path).unwrap().1;
+        editor.open(path, text);
+        let params = json!({ "uri": editor.uri(path) });
+        let answer = editor.ask("textDocument/switchSourceHeader", params);
+        let answer = answer.response_result.unwrap();
+        answer.as_str().map(|uri| editor.path_of(uri))
+    };
+    // Without any question when there is one answer.
+    assert_eq!(partner(&mut editor, "a b/é.c").unwrap(), "a b/é.h");
+    assert_eq!(partner(&mut editor, "a b/é.h").unwrap(), "a b/é.c");
+    assert_eq!(partner(&mut editor, "x86/clock.c").unwrap(), "clock.h");
+    assert!(editor.offered.is_empty());
+    // The user leaves the list, then picks something.
+    assert_eq!(partner(&mut editor, "clock.h"), None);
+    assert_eq!(editor.offered, ["arm/clock.c", "x86/clock.c"]);
+    editor.picks = Some(1);
+    assert_eq!(partner(&mut editor, "clock.h").unwrap(), "x86/clock.c");
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+    assert_eq!(partner(&mut editor, "alone.c"), None);
+    // The message comes after the answer.
+    editor.receive();
+    assert_eq!(editor.said, ["no other file goes with alone.c"]);
 }
 
 /// The values of an enum, before any letter.

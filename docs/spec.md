@@ -305,6 +305,8 @@ Proposed, and already done, to be reviewed by Pierre:
   more than 200 of them, or when nothing is found, a message says that some files are not read yet.
 - (+) What was there before stays while the user writes: the lines that are not finished and hide the rest, such as `/*`
   or `{`, are left out until they are. Saving the file reads them as they are, and so does a question about them.
+- (+) A key goes from a `.c` file to its header, and back: to the file with the same name, or else to the one that shares the
+  most names with it. When several are at the same level, the user picks one. The message is the one of clangd.
 - (+) For now, the program `letoscope` is in `c-lsp`. It will move once it has a second command.
 
 Proposed, for the next steps:

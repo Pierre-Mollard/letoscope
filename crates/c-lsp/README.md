@@ -25,7 +25,7 @@ nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
 
 `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a
 name is. `gD` goes to the prototype, `gO` shows what is in the file, `gC` lists the functions that call this one, and `gS`
-searches a name in the project. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts. The bottom line shows how much of the project is read.
+searches a name in the project. `gH` goes from a `.c` file to its header, and back. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts. The bottom line shows how much of the project is read.
 
 **To keep it**, with Neovim 0.11 or later, in your configuration:
 
@@ -49,10 +49,17 @@ vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
 vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
 vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
 vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
+-- From a `.c` file to its header, and back. Neovim has nothing for it.
+vim.keymap.set("n", "gH", function()
+  local file = vim.lsp.util.make_text_document_params()
+  vim.lsp.buf_request(0, "textDocument/switchSourceHeader", file, function(_, uri)
+    if uri then vim.cmd.edit(vim.fn.fnameescape(vim.uri_to_fname(uri))) end
+  end)
+end)
 ```
 
-These keys are not needed with LazyVim, which has its own ones: `gd`, `gr` and `gD`, `<leader>ss` for the outline,
-`<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
+With LazyVim, only the last key is needed, for example on `<leader>ch`. It has its own ones for the others: `gd`, `gr` and
+`gD`, `<leader>ss` for the outline, `<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
 nvim-cmp asks the server by itself. Without any plugin, copy the part of
 [init.lua](tests/neovim/init.lua) about it.
  With clangd on the same file, `gd` shows a list: Neovim puts the answers of both together, and doesn't
@@ -112,6 +119,21 @@ an `#if` are there. A plugin that shows a tree can go further: the callers of th
 
 `gD` goes to the prototype of a function, or to the `extern` of a variable: the one that the file sees, or else all of them.
 Without any, it does the same as `gd`.
+
+## From a `.c` file to its header, and back
+
+`gH` goes to the other file of the pair. They share names: the header announces what the other one defines, whatever their
+names and their folders are.
+
+- The file with the same name is preferred: `hyperloglog.c` leads to `hyperloglog.h`, and not to `server.h`, which announces
+  more of its functions. When they share no name, because the header only has types, it must be close: the same folder, or
+  `src/` and `include/` side by side.
+- Without such a file, the one that shares the most names: `t_list.c` leads to `server.h`.
+- When several are at the same level, for example one for each processor, the editor shows a list, with up to 50 files.
+- A message says when no file goes with this one.
+
+LSP has nothing for it. The server knows the message of clangd, `textDocument/switchSourceHeader`, so a plugin made for clangd
+can work too.
 
 ## What `K` does
 

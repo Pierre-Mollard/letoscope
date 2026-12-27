@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 8] = [
     (
         "queue.h",
         "void push(int a);\nstruct node { struct node *next, *previous; };\n",
@@ -16,6 +16,9 @@ const FILES: [(&str, &str); 5] = [
         "stack.c",
         "#include \"stack.h\"\nvoid stack_push(int a) { }\n",
     ),
+    ("clock.h", "void start(void);\n"),
+    ("arm/clock.c", CLOCK),
+    ("x86/clock.c", CLOCK),
     (
         "main.c",
         "#include \"queue.h\"
@@ -33,12 +36,16 @@ void say(void) { printf(\"\"); }
     ),
 ];
 
+const CLOCK: &str = "#include \"../clock.h\"\nvoid start(void) { }\n";
+
 /// Runs a script in Neovim, in a small project.
 fn run(script: &str) {
     let folder = std::env::temp_dir().join(format!("c-lsp-{script}-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     for (path, text) in FILES {
-        fs::write(folder.join(path), text).unwrap();
+        let path = folder.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
     for arguments in [&["init", "-q"][..], &["add", "."]] {
         let mut git = Command::new("git");

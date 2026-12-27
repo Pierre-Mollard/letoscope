@@ -17,8 +17,9 @@ use gen_lsp_types::{
     HoverParams, HoverRequest, Id, InitializeParams, InitializeResult, MessageType, Notification,
     Position, ReferenceParams, ReferencesRequest, Request, ServerCapabilities, ServerInfo,
     ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
-    TextDocumentContentChangeEvent as Change, TextDocumentPositionParams, TextDocumentSyncKind,
-    TextDocumentSyncOptions, WorkspaceFolders, WorkspaceSymbolParams, WorkspaceSymbolRequest,
+    TextDocumentContentChangeEvent as Change, TextDocumentIdentifier, TextDocumentPositionParams,
+    TextDocumentSyncKind, TextDocumentSyncOptions, WorkspaceFolders, WorkspaceSymbolParams,
+    WorkspaceSymbolRequest,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::de::DeserializeOwned;
@@ -107,6 +108,10 @@ pub fn serve(connection: Connection) -> Result<(), String> {
     };
     server.run()
 }
+
+/// From a `.c` file to its header, and back. It isn't in LSP: this is the message of clangd, so that what is made for it
+/// works here too.
+const SWITCH: &str = "textDocument/switchSourceHeader";
 
 const NO_FOLDER: &str = "the editor doesn't say which folder is the project";
 
@@ -198,7 +203,7 @@ impl Server {
                         eprintln!("letoscope: {method}: {error}");
                     }
                 }
-                Message::Response(_) => {}
+                Message::Response(response) => self.client.pick(response),
             }
         }
         Err("the editor is gone".into())
@@ -257,6 +262,11 @@ impl Server {
                 let start = Position::default();
                 let place = TextDocumentPositionParams::new(params.text_document, start);
                 (Asked::Outline, place)
+            })
+        } else if method == SWITCH {
+            read(request.params).map(|file: TextDocumentIdentifier| {
+                let place = TextDocumentPositionParams::new(file, Position::default());
+                (Asked::Partner, place)
             })
         } else if method == WorkspaceSymbolRequest::METHOD.as_str() {
             return match read(request.params) {

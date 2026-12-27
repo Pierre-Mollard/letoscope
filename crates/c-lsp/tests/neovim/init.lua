@@ -1,8 +1,8 @@
 -- The configuration of Neovim for the tests. To try the server on a project, without any other plugin:
 --   cargo build --release -p c-lsp
 --   nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
--- `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a name is. While you type, a
--- list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts.
+-- `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a name is. `gH` goes from a `.c`
+-- file to its header, and back. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts.
 
 local here = vim.fs.dirname(vim.fs.abspath(debug.getinfo(1, "S").source:sub(2)))
 local program = vim.env.LETOSCOPE or vim.fs.normalize(here .. "/../../../../target/release/letoscope")
@@ -28,6 +28,13 @@ vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
 -- Who calls the function, then the search of a name in the project.
 vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
 vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
+-- From a `.c` file to its header, and back. Neovim has nothing for it.
+vim.keymap.set("n", "gH", function()
+  local file = vim.lsp.util.make_text_document_params()
+  vim.lsp.buf_request(0, "textDocument/switchSourceHeader", file, function(_, uri)
+    if uri then vim.cmd.edit(vim.fn.fnameescape(vim.uri_to_fname(uri))) end
+  end)
+end)
 
 -- Neovim only completes after `->` and what looks like it. This is for each letter; a plugin such as blink.cmp does it alone.
 vim.o.completeopt = "menuone,noselect,popup,fuzzy"

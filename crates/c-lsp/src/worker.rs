@@ -30,7 +30,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::calls;
-use crate::client::Client;
+use crate::client::{Choice, Client};
 use crate::completion;
 use crate::hover::{self, shortened};
 use crate::signature;
@@ -53,6 +53,9 @@ const MOST_NEEDED: usize = 200;
 
 /// The most names that a search gives.
 const MOST_FOUND: usize = 200;
+
+/// The most files to pick from, when several go with a header.
+const MOST_PARTNERS: usize = 50;
 
 /// How often the disk is looked at, when nothing else happens.
 const TICK: Duration = Duration::from_secs(1);
@@ -129,6 +132,8 @@ pub enum Asked {
     Signature,
     /// What the file declares.
     Outline,
+    /// The file that goes with this one: a header and its source file.
+    Partner,
     /// The functions under the cursor, to ask then one of the next questions.
     Callables,
     /// Who calls the function with this name, that is there.
@@ -889,7 +894,10 @@ impl Owner {
         match reply {
             // The message is after the answer, or the editor hides it with its own one.
             Ok(reply) => {
-                self.client.answer(id, reply.result);
+                match reply.choice {
+                    Some(choice) => self.client.offer(id, choice),
+                    None => self.client.answer(id, reply.result),
+                }
                 if let Some((kind, message)) = reply.message {
                     self.client.say(kind, message);
                 }
@@ -937,6 +945,7 @@ impl Owner {
             Asked::Signature => Ok(Reply::new(self.signatures(question))),
             Asked::Outline => Ok(self.outline(&code, question)),
             Asked::Declaration => Ok(self.declare(&code, question)),
+            Asked::Partner => Ok(self.partner(&code, question)),
             Asked::Callables => {
                 let found = callables(&code, question);
                 Ok(Reply::new(found.map(|found| self.places().choice(found))))
@@ -1077,6 +1086,33 @@ impl Owner {
         let found = c_ide::outline(code, &question.path);
         let found: Option<Vec<_>> = found.map(|found| found.into_iter().map(to_lsp).collect());
         Reply::new(found)
+    }
+
+    fn partner(&self, code: &Code, question: &Question) -> Reply {
+        let path = &question.path;
+        let found = c_ide::partners(code, path);
+        let uri = |path: &str| uri::from_path(&self.folder.join(path));
+        match &found[..] {
+            [] => {
+                let message = format!("no other file goes with {path}");
+                Reply::nothing(MessageType::Info, message)
+            }
+            [one] => Reply::new(uri(one)),
+            _ => {
+                let count = found.len();
+                let mut message = format!("{count} files go with {path}");
+                if count > MOST_PARTNERS {
+                    message += &format!(", here are the {MOST_PARTNERS} best ones");
+                }
+                let options = found.into_iter().take(MOST_PARTNERS);
+                let options = options.map(|path| {
+                    let answer = Reply::new(uri(&path)).result;
+                    (path, answer)
+                });
+                let options = options.collect();
+                Reply::pick(Choice { message, options })
+            }
+        }
     }
 
     /// The names of the project with some letters, the best ones first.
@@ -1293,6 +1329,8 @@ struct Reply {
     result: Value,
     /// For the user.
     message: Option<(MessageType, String)>,
+    /// The user picks the result.
+    choice: Option<Choice>,
 }
 
 impl Reply {
@@ -1300,6 +1338,14 @@ impl Reply {
         Self {
             result: serde_json::to_value(result).expect("messages are plain data"),
             message: None,
+            choice: None,
+        }
+    }
+
+    fn pick(choice: Choice) -> Self {
+        Self {
+            choice: Some(choice),
+            ..Self::new(None::<()>)
         }
     }
 
@@ -1311,14 +1357,15 @@ impl Reply {
     }
 
     fn is_nothing(&self) -> bool {
-        self.result.is_null() || self.result.as_array().is_some_and(Vec::is_empty)
+        let is_empty = self.result.as_array().is_some_and(Vec::is_empty);
+        self.choice.is_none() && (self.result.is_null() || is_empty)
     }
 
     /// No answer, and why.
     fn nothing(kind: MessageType, message: impl Into<String>) -> Self {
         Self {
-            result: Value::Null,
             message: Some((kind, message.into())),
+            ..Self::new(None::<()>)
         }
     }
 }
