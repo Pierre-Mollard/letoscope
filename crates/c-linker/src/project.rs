@@ -12,10 +12,12 @@ use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, See
 use crate::apart::Apart;
 use crate::condition::{ConditionId, Conditions};
 use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
+use crate::folders::{Choice, Compiled, Folders};
 use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
-use crate::logic::{BUILD, CHOICE, MARK, any_text, tests, words};
+use crate::logic::{BUILD, CHOICE, MARK, OPTION, any_text, shown_option, tests, words};
 use crate::names::{NameId, Names};
+use crate::programs::{AroundHeader, Program, Programs};
 use crate::view::Link;
 
 /// The number of a file in a [`Project`].
@@ -93,6 +95,12 @@ pub struct Project {
     seen_by_others: OnceLock<Files>,
     given: Given,
     apart: Apart,
+    build_folders: Folders,
+    /// See [`Self::compiled`].
+    compiled: PerFile<Option<Compiled>>,
+    pub(crate) programs: Programs,
+    /// See [`Self::programs_around`].
+    around_headers: PerFile<AroundHeader>,
 }
 
 /// See [`Project::replaced_headers`].
@@ -184,6 +192,10 @@ impl Files {
     }
 }
 
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
 impl FileId {
     pub(crate) fn index(self) -> usize {
         self.0 as usize
@@ -251,6 +263,10 @@ impl Project {
             seen_by_others: OnceLock::new(),
             given: Given::default(),
             apart: Apart::default(),
+            build_folders: Folders::default(),
+            compiled: PerFile::new(count),
+            programs: Programs::default(),
+            around_headers: PerFile::new(count),
         };
         project.index();
         project
@@ -384,19 +400,151 @@ impl Project {
         self.apart = Apart::new(are_apart);
     }
 
-    /// Whether two files are never compiled for the same build.
+    /// Gives the condition of each number of [`BuildWhen::If`], for the folders and for the files. A test is a text: `SMP is on`, or `CHIP = esp32`
+    /// for the value of an option. An option has only one value in a build. `counts` has the number of values of
+    /// the options that can't have another one than those of the conditions.
+    ///
+    /// [`BuildWhen::If`]: c_parser::BuildWhen::If
+    pub fn set_folder_conditions(
+        &mut self,
+        conditions: Vec<Condition>,
+        counts: &HashMap<String, usize>,
+    ) {
+        self.build_folders = Folders::new(conditions, counts);
+        self.compiled = PerFile::new(self.files.len());
+    }
+
+    pub(crate) fn has_folder_conditions(&self) -> bool {
+        !self.build_folders.is_empty()
+    }
+
+    /// Which header an `#include` of `from` is in each build, when `file` leads to it. `None` when nothing says it.
+    pub(crate) fn choice(&self, file: FileId, from: FileId, number: usize) -> Option<Arc<Choice>> {
+        let from = &self.file(from).includes;
+        let include = &from.list[number];
+        let choice = |has_whens| {
+            let file = &self.file(file).includes;
+            let ways = self.headers().in_folders(file, from, include, has_whens)?;
+            self.build_folders.choice(ways, include)
+        };
+        // When each file is compiled makes the conditions longer, and is rarely needed: two files that need two
+        // chips never take their headers in the same build.
+        choice(false).or_else(|| choice(true))
+    }
+
+    /// When a file is compiled, or can be read when it is a header. `None` when the build files don't say it.
+    pub(crate) fn compiled(&self, file: FileId) -> Option<&Compiled> {
+        if self.build_folders.is_empty() {
+            return None;
+        }
+        let compiled = self.compiled.get_or_find(file, || {
+            if self.is_code(file) && !self.is_only_compiled(file) {
+                return None;
+            }
+            let written = self.written_includes(file)?;
+            let whens = self.headers();
+            let whens = whens.read_when(&self.file(file).includes, written)?;
+            self.build_folders.compiled(&whens)
+        });
+        compiled.as_ref()
+    }
+
+    /// How the `#include`s of a header are written, when the compiler looks for it in its folders. `None` when another
+    /// file reads it from its own folder.
+    fn written_includes(&self, file: FileId) -> Option<Vec<&str>> {
+        let folder = folder_of(self.file(file).path());
+        let mut written: Vec<&str> = Vec::new();
+        let mut same_folder = vec![file];
+        let mut at = 0;
+        while let Some(&file) = same_folder.get(at) {
+            at += 1;
+            for &(id, number) in self.included_by(file) {
+                let from = self.file(id);
+                let include = &from.includes.list[number as usize];
+                if !self.headers().is_next_to(&from.includes, include) {
+                    if !written.contains(&&*include.path) {
+                        written.push(&include.path);
+                    }
+                } else if folder_of(from.path()) != folder || !from.path().ends_with(".h") {
+                    return None;
+                } else if !same_folder.contains(&id) {
+                    // A header of the same folder: the compiler finds both in the same way.
+                    same_folder.push(id);
+                }
+            }
+        }
+        Some(written)
+    }
+
+    pub(crate) fn is_code(&self, file: FileId) -> bool {
+        self.file(file).path().ends_with(".c")
+    }
+
+    /// Whether this is a `.c` file that no other one includes: it would also be built with this one.
+    fn is_only_compiled(&self, file: FileId) -> bool {
+        self.is_code(file) && self.included_by(file).is_empty()
+    }
+
+    /// Gives the files that are linked together: the programs and the libraries of the project. A function is then
+    /// the one of the same program. `is_known` says whether all the programs of a file are there, from its path. The
+    /// files that are not in the project are ignored. The conditions are those of
+    /// [`Self::set_folder_conditions`], which must be called before.
+    pub fn set_programs(&mut self, programs: &[Program], is_known: impl Fn(&str) -> bool) {
+        let find = |path: &str| {
+            let mut found: Vec<_> = self.find_file(path).into_iter().collect();
+            let mut at = 0;
+            // What a `.c` file includes is compiled with it.
+            while let Some(&file) = found.get(at) {
+                at += 1;
+                let included = self.included_in(file).flat_map(|(_, files)| files);
+                for file in included.filter(|&file| self.is_code(file)) {
+                    if !found.contains(&file) {
+                        found.push(file);
+                    }
+                }
+            }
+            found
+        };
+        let unknown = self
+            .files()
+            .filter(|&file| !is_known(self.file(file).path()));
+        let mut count = 0;
+        let mut condition = |when| {
+            let known = self.build_folders.condition(when).cloned();
+            known.unwrap_or_else(|| {
+                count += 1;
+                Condition::Test(format!("{OPTION}unknown {count}"))
+            })
+        };
+        self.programs = Programs::new(programs, &mut condition, find, unknown.collect());
+        self.around_headers = PerFile::new(self.files.len());
+    }
+
+    /// The programs of the files that include a header.
+    pub(crate) fn programs_around(&self, header: FileId) -> &AroundHeader {
+        self.around_headers.get_or_find(header, || {
+            let users = self.users(header).into_iter();
+            let code = users.filter(|&file| self.is_code(file));
+            self.programs.around_header(code)
+        })
+    }
+
+    /// Whether two files are never compiled for the same build, or never read when they are headers.
     pub(crate) fn are_apart(&self, one: FileId, other: FileId) -> bool {
-        if one == other || !self.apart.is_known() {
+        if one == other {
             return false;
         }
-        let paths = (self.file(one).path(), self.file(other).path());
-        let is_code = |path: &str| path.ends_with(".c");
-        // A `.c` file that another one includes is also built with this one.
-        is_code(paths.0)
-            && is_code(paths.1)
-            && self.included_by(one).is_empty()
-            && self.included_by(other).is_empty()
-            && self.apart.are_apart(paths.0, paths.1)
+        if let (Some(one), Some(other)) = (self.compiled(one), self.compiled(other))
+            && self.build_folders.are_apart(one, other)
+        {
+            return true;
+        }
+        self.apart.is_known()
+            && self.is_only_compiled(one)
+            && self.is_only_compiled(other)
+            && self
+                .apart
+                .are_apart(self.file(one).path(), self.file(other).path())
     }
 
     /// Whether the build gives a macro to a file, or to one that includes it.
@@ -697,8 +845,15 @@ impl Project {
         match condition {
             Condition::Always | Condition::Never => condition.clone(),
             Condition::Defined(name) => Condition::Defined(clean(name)),
-            Condition::Test(text) => Condition::Test(clean(text)),
-            Condition::Not(inner) => Self::without_marks(inner).negated(),
+            Condition::Test(text) => {
+                shown_option(text, false).unwrap_or_else(|| Condition::Test(clean(text)))
+            }
+            Condition::Not(inner) => match &**inner {
+                Condition::Test(text) if text.starts_with(OPTION) => {
+                    shown_option(text, true).unwrap_or(Condition::Always)
+                }
+                inner => Self::without_marks(inner).negated(),
+            },
             Condition::All(parts) => Condition::all(list(parts)),
             Condition::Any(parts) => Condition::any(list(parts)),
         }

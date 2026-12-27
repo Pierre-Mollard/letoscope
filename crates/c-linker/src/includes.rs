@@ -274,6 +274,7 @@ impl<'p> View<'p> {
             let is_exact = included.possible.is_exact;
             let headers = self.include_at(include.start);
             let headers = headers.map_or(Vec::new(), |(_, headers)| headers);
+            let headers = headers.into_iter().map(|(header, _)| header).collect();
             // The same choices as in this file, for the headers that can be several ones.
             let alone = Includes {
                 path: self.file().includes.path.clone(),

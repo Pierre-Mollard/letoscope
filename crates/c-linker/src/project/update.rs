@@ -97,7 +97,7 @@ impl Project {
     }
 
     /// The files that include this one, directly or not.
-    fn users(&self, id: FileId) -> Vec<FileId> {
+    pub(super) fn users(&self, id: FileId) -> Vec<FileId> {
         let mut known = HashSet::from([id]);
         let mut left = VecDeque::from([id]);
         let mut found = Vec::new();
@@ -207,6 +207,8 @@ impl Project {
         self.sure_includes = OnceLock::new();
         self.undefined_in = OnceLock::new();
         self.seen = PerFile::new(self.files.len());
+        self.compiled = PerFile::new(self.files.len());
+        self.around_headers = PerFile::new(self.files.len());
         self.are_outside = RwLock::default();
         self.stored_functions = RwLock::default();
         self.needs = RwLock::default();

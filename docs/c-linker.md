@@ -16,17 +16,17 @@ reads what it found in all the files, and says that this `push` is the one of `q
 - When a header is missing, usually because the build makes it, the names that could come from it
   are "can't tell", and the missing header is reported.
 - Two programs of the same project often have functions with the same name, `main` for a start.
-  Until the build files are read, "can't tell" is enough: there is no list of programs to write by
-  hand.
+  The build files say which files are linked together. Without them, "can't tell" is enough: there is no
+  list of programs to write by hand.
 
 ## Boundary
 
 - It knows C, but no graph, no page, no editor and no build tool.
 - Input: the files with their paths. The caller reads them, the linker never reads the disk.
 - Input from the build files, when they can be read (see [spec.md](spec.md)): for each compiled
-  file, its include folders and its macros, as plain lists, and a function that says whether two files are
-  never built together. The linker never sees a Makefile. Later: the programs of the project, to choose
-  between two functions with the same name.
+  file, its include folders and its macros, as plain lists, when each folder is there, and a function that says
+  whether two files are never built together. The linker never sees a Makefile. Also the programs of the project, with
+  their files and their libraries, to choose between two functions with the same name.
 - No thread inside. The caller can read the files with several threads, then join the results.
 - It keeps the names, places and conditions, not the text: Linux has about 16 million uses and
   2.5 million declarations, which must fit in memory.
@@ -63,8 +63,10 @@ In this order, stopping at the first step that finds something:
 - An `#include` whose file is missing is reported. A name that could come from it is linked to the
   headers of the project that define it, as "can't tell".
 - When `X.h` is missing and the project has its template `X.h.in` at the same place, the template is
-  read instead. `./configure` makes the real file from it, before the build. The real one always
-  comes first when it is there.
+  read instead. `./configure` makes the real file from it, before the build.
+  - A real one that a build left behind only shows one compilation path, so the template is read. Git
+    doesn't track this file. Without git, `./configure` says it in the file: "Generated from X.h.in by
+    configure". Any other real one is a file of the project, and comes first.
   - `#undef HAVE_EPOLL` in a template doesn't remove the macro: it means that `./configure` decides
     whether it exists, and its value. The macro is an option of the project, as `CONFIG_SMP` in Linux:
     a link to it "depends on the build", and is never certain. Every `#undef` of a template is read
@@ -122,10 +124,48 @@ In this order, stopping at the first step that finds something:
   - When the include folders of a file are known, an `#include` is the first header with this name in
     them, as for the compiler.
   - (+) A header gets the folders of all the files that include it, since each one can give it other
-    headers. For the files that only another tool compiles, such as CMake, the closest header is still
+    headers. For the files that only another tool compiles, such as Meson, the closest header is still
     taken, as well.
   - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
     compiles a file without its headers. `<a.h>` can also be the one of the system: jemalloc in Redis.
+  - (+) When the condition of each folder is known, it says which header an `#include` is: it "depends on the
+    build". The first folder that has the header wins, as for the compiler: `FreeRTOS.h` is the one of `SMP` when
+    `CONFIG_FREERTOS_SMP is on`, and the other one when it isn't. Without a header in the project, it is the one of
+    the system.
+  - (+) The names of these headers have the same condition: `when IDF_TARGET = esp32`. An option has only one value in
+    a build, so two chips are never there together. When the build files only accept some values, one of them is
+    always there.
+  - (+) An option of the build files and a macro of the code with the same name are two different things: nothing says
+    that `CONFIG_A is on` in CMake is `defined(CONFIG_A)`.
+  - (+) A header is compiled with several files. When two of them can take another `a.h` in the same build, it is still
+    "can't tell".
+  - (+) A part of a condition with more than 30 tests is only "a long condition", which is not compared.
+  - (+) When each `.c` file is compiled is also known. Two functions with the same name, in files that are never
+    compiled in the same build, "depend on the build", each with the condition of its file: `uv_mutex_init` in libuv is
+    the one of `src/win/thread.c` when `WIN32 is on`. What is already true for the file that uses it is not shown.
+  - (+) The same for the headers: one that is only in a folder of the ESP32-S3 is never read with one of the ESP32-C6,
+    even if a third file is read with both.
+  - (+) A header next to the file that includes it doesn't need its folder. When this file is a header of the same
+    folder, both are read in the same builds. Otherwise, nothing is said.
+  - (+) A folder that the build makes doesn't contain a file of the project. A header that is not in the other folders
+    can still be shown as "can't tell", but this doesn't say that it is read there.
+  - (+) When the build says exactly when the header of a macro is read, a function with the same name is for the other
+    builds: `vTaskDelay` in FreeRTOS is a macro with `portUSING_MPU_WRAPPERS`, and a function without it.
+  - (+) When the programs are known, a function or a global variable is the one of the programs with this file. As for a
+    real linker, the files of the program come first, then its libraries, in their order. With one function in `app` and
+    another one in `tool`, a file of both "depends on the build": `when in app`, `when in tool`.
+    Three programs are named at most, and none when the conditions already say everything.
+    - A normal function replaces a weak one, even for the calls in the file of the weak one. Without the programs, both
+      are then given.
+    - A function that is not there in all the builds of the program, such as in an `#if`, doesn't hide the others.
+    - When one of the programs has none of the definitions, or when nobody links a library that has none of them,
+      something is not known: the programs then remove nothing.
+    - The guess with the headers, "the one that includes the same declaration", is only kept when the programs agree:
+      each time that a program has one of the others, it also has this one.
+    - A header is in the programs of the files that include it.
+    - A shared library uses its own function first, as on Windows and macOS. On Linux, the one of the program can
+      replace it.
+    - The programs of Kbuild are not given yet.
   - (+) When a file gets `<stdint.h>` from the system, the names of the project's own `stdint.h` are
     "outside the project" for this file.
   - (+) A macro that the build gives, `-DUSE_JEMALLOC`, "depends on the build", and is never certain,
@@ -164,7 +204,7 @@ They come from the audit of 2026-12-25 (LETO-39). What is written now:
   such as `esp_http_server.h` were "can't tell" too.
 - (+) **`"string.h"` between quotes** is the one of the system when there is none next to the file.
   `<time.h>` can be the one next to the file, or the one of the system.
-- (+) **A weak function and a normal one** with the same name stay "can't tell" until the programs are
+- (+) **A weak function and a normal one** with the same name stay "can't tell" when the programs are not
   known, and the weak one is shown as `weak`.
 
 ## Kinds of links
@@ -196,8 +236,33 @@ Measured on 2026-12-25: certain / depends on the build / can't tell / outside th
 | Tests in `#if` | 10 / 13 / 34 / 44 | 12 / 20 / 26 / 42 | 13 / 3 / 14 / 70 |
 | `#include` | 59 / 0 / 0 / 41 | 59 / 0 / 18 / 24 | 94 / 0 / 2 / 5 |
 
-Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake, which
-is not read yet.
+Redis is built with Makefiles, so the linker knows its folders and its macros. ESP-IDF uses CMake with its own
+functions, which were not read yet. With them, on the same day, without its submodules (11,233 files):
+
+| | Before | With its components | With the condition of each folder | And of each file |
+| --- | --- | --- | --- | --- |
+| Calls | 37.5 / 22.4 / 31.2 / 8.9 | 38.5 / 22.5 / 30.2 / 8.9 | 38.5 / 27.3 / 25.2 / 8.9 | 41.9 / 35.1 / 14.1 / 8.9 |
+| Types | 37.6 / 2.0 / 22.4 / 38.1 | 37.4 / 2.0 / 24.0 / 36.6 | 37.5 / 5.7 / 20.2 / 36.6 | 39.7 / 4.3 / 19.4 / 36.6 |
+| Values | 75.4 / 3.1 / 12.6 / 8.9 | 73.7 / 2.9 / 14.6 / 8.9 | 73.6 / 8.3 / 9.2 / 8.9 | 75.2 / 7.5 / 8.4 / 8.9 |
+| `#include` | 53.8 / 0.0 / 20.4 / 25.8 | 54.4 / 0.0 / 25.6 / 20.0 | 54.4 / 18.6 / 7.0 / 20.0 | the same |
+
+For six chips, each `#include` that depends on the build was compared with the folders of this chip alone: none is
+wrong. Most of the `#include`s that are still "can't tell" are `sdkconfig.h`, which the build makes.
+
+With the programs, for the calls, on 2026-12-26. In the other projects tried, this changes almost nothing:
+
+| | Before | With the programs |
+| --- | --- | --- |
+| Mosquitto | 48.4 / 3.7 / 9.2 / 38.8 | 52.4 / 5.1 / 3.8 / 38.8 |
+| libuv | 62.0 / 18.5 / 1.7 / 17.9 | 62.9 / 18.6 / 0.7 / 17.9 |
+| ESP-IDF | 41.9 / 35.1 / 14.1 / 8.9 | 41.9 / 35.2 / 14.0 / 8.9 |
+
+The choice was compared with the real `gcc` and `make`, on 350 small projects made at random, with libraries, headers,
+weak functions and options: each program says which function it really calls. None of the 2,400 answers is wrong.
+
+With the programs of ESP-IDF, the shares are almost the same (types: 40.4 / 3.6 / 19.4 / 36.6). But 566 calls were
+"certain" with only one of several versions, and 32 with the one of another program. They are now right:
+`touch_pad_config` has a version for each of three chips.
 
 Measured on 2026-12-26, with what Kbuild gives for each file:
 
@@ -264,7 +329,7 @@ Projects: Redis first, then ESP-IDF, which has the most doubtful names, then Lin
 
 ## Later
 
-- The programs, from the build files
+- The programs of Kbuild
 - Fields, and calls through pointers chosen by their type
 - Functions defined in assembly. Until then, they are "outside the project"
 - The headers and libraries of the system, or of a cross compiler

@@ -967,7 +967,7 @@ impl Found {
             text: if here.is_empty() { "." } else { here }.into(),
             path: Some(path.trim_end_matches('/').into()),
         });
-        all.merge(conditions);
+        all.merge(conditions, |_| Rc::new([]));
         all.simplify(conditions, When::ALWAYS);
         all
     }

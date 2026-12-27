@@ -7,6 +7,7 @@ use super::products::{self, Step};
 use super::shell::{Command, Commands, has_quoted};
 use super::walk::Ran;
 use crate::conditions::{Conditions, When};
+use crate::files::Rivals;
 use crate::hash::HashMap;
 use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown};
 use crate::{FolderKind, Place};
@@ -27,7 +28,7 @@ pub(crate) struct Compile {
 }
 
 /// `-Isrc`
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FolderOption {
     pub when: When,
     pub kind: FolderKind,
@@ -326,7 +327,7 @@ fn sub_make(
 }
 
 /// The options that are followed by a value.
-const WITH_VALUE: [&str; 14] = [
+pub(crate) const WITH_VALUE: [&str; 14] = [
     "-I",
     "-D",
     "-U",
@@ -382,7 +383,7 @@ fn compile(
                 Some(options) => options.clone(),
                 None => {
                     let mut options = options(all, &key.1, folder);
-                    options.merge(all.conditions);
+                    options.merge(all.conditions, |folder| all.files.rivals(folder));
                     known.compiles.entry(key).or_insert(options).clone()
                 }
             };
@@ -394,7 +395,7 @@ fn compile(
         }
         None => {
             let mut found = options(all, words, folder);
-            found.merge(all.conditions);
+            found.merge(all.conditions, |folder| all.files.rivals(folder));
             found
         }
     };
@@ -447,7 +448,8 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
         for (option, there) in std::mem::take(&mut open) {
             let here = all.conditions.and(left, there);
             if here != When::NEVER {
-                add_option(all, &mut found, option, &word.text, here, folder);
+                let path = || all.path_from(folder, &word.text);
+                add_option(all.conditions, &mut found, option, &word.text, here, path);
                 left = all.conditions.without(left, here);
             }
         }
@@ -468,7 +470,9 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
             .chain(&["-iquote"])
             .find(|option| text.starts_with(**option))
         {
-            add_option(all, &mut found, option, &text[option.len()..], left, folder);
+            let value = &text[option.len()..];
+            let path = || all.path_from(folder, value);
+            add_option(all.conditions, &mut found, option, value, left, path);
         }
     }
     found
@@ -557,17 +561,46 @@ impl Compile {
     }
 
     /// Puts together the same options for different configurations.
-    pub fn merge(&mut self, conditions: &mut Conditions) {
+    ///
+    /// The compiler ignores a folder that it already has. In the builds that don't have the first one, the second one
+    /// comes after those between them. This only matters when one of these is a rival: it has a header with the same
+    /// path. `rivals` gives those of a folder.
+    pub fn merge(&mut self, conditions: &mut Conditions, rivals: impl Fn(&str) -> Rivals) {
         let mut folders: Vec<FolderOption> = Vec::with_capacity(self.folders.len());
-        for one in std::mem::take(&mut self.folders) {
-            let same = |other: &&mut FolderOption| {
-                let is_same_text = one.path.is_some() || other.text == one.text;
-                (other.kind, &other.path) == (one.kind, &one.path) && is_same_text
-            };
-            match folders.iter_mut().find(same) {
-                Some(known) => known.when = conditions.or(known.when, one.when),
-                None => folders.push(one),
+        // Where each folder of the project is, and each one that is only a text.
+        let mut places: HashMap<(FolderKind, bool, Rc<str>), Vec<usize>> = HashMap::default();
+        let mut inside: HashMap<Rc<str>, Vec<usize>> = HashMap::default();
+        for mut one in std::mem::take(&mut self.folders) {
+            let name = one.path.as_ref().unwrap_or(&one.text).clone();
+            let known = places.entry((one.kind, one.path.is_some(), name.clone()));
+            let known = known.or_default();
+            if let Some(&last) = known.last() {
+                for &at in &*known {
+                    one.when = conditions.without(one.when, folders[at].when);
+                }
+                let is_known = one.when == When::NEVER;
+                let mut is_after = || {
+                    let rivals = one.path.as_deref().map(&rivals);
+                    let mut others = rivals.iter().flat_map(|rivals| rivals.iter());
+                    others.any(|rival| {
+                        let mut others = inside.get(&**rival).into_iter().flatten();
+                        others.any(|&other| {
+                            other > last
+                                && !conditions.are_never_both(folders[other].when, one.when)
+                        })
+                    })
+                };
+                if is_known || !is_after() {
+                    let known = &mut folders[last];
+                    known.when = conditions.or(known.when, one.when);
+                    continue;
+                }
             }
+            known.push(folders.len());
+            if one.path.is_some() {
+                inside.entry(name).or_default().push(folders.len());
+            }
+            folders.push(one);
         }
         self.folders = folders;
         let mut macros: Vec<MacroOption> = Vec::with_capacity(self.macros.len());
@@ -689,13 +722,14 @@ fn joined<T: Conditional>(
     Some(found)
 }
 
-fn add_option(
-    all: &mut Evaluator,
+/// Adds a folder, a macro or a header. `path` gives the one of a file or a folder, from the folder of the project.
+pub(crate) fn add_option(
+    conditions: &Conditions,
     found: &mut Compile,
     option: &str,
     value: &str,
     when: When,
-    folder: &str,
+    path: impl FnOnce() -> Option<String>,
 ) {
     let kind = match option {
         "-I" => FolderKind::Usual,
@@ -704,8 +738,8 @@ fn add_option(
         "-idirafter" => FolderKind::Last,
         "-D" | "-U" => {
             let (name, text) = value.split_once('=').unwrap_or((value, "1"));
-            let name = describe(all.conditions, name).into();
-            let text = describe(all.conditions, text).into();
+            let name = describe(conditions, name).into();
+            let text = describe(conditions, text).into();
             return found.macros.push(MacroOption {
                 when,
                 name,
@@ -713,18 +747,16 @@ fn add_option(
             });
         }
         "-include" | "-imacros" => {
-            let path = all.path_from(folder, value);
-            let shown = path.unwrap_or_else(|| describe(all.conditions, value));
+            let shown = path().unwrap_or_else(|| describe(conditions, value));
             return found.included.push(Word::new(when, shown));
         }
         _ => return,
     };
-    let known = all.path_from(folder, value).map(Into::into);
     found.folders.push(FolderOption {
         when,
         kind,
-        text: describe(all.conditions, value).into(),
-        path: known,
+        text: describe(conditions, value).into(),
+        path: path().map(Into::into),
     });
 }
 

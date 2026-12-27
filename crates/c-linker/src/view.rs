@@ -17,17 +17,20 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use c_parser::{Always, Condition, HeaderId, Includes, Seen, UseKind};
 
 use crate::condition::ConditionId;
 use crate::file::{Declared, File, Kind, Missing, Used};
+use crate::folders::Choice;
 use crate::logic::{
-    BUILD, CHOICE, MARK, any_text, are_opposite, build_options, can_be_true, cover, has_test,
-    replace_test, replace_tests, tests, without_test,
+    BUILD, CHOICE, MARK, OPTION, any_of, any_text, are_opposite, build_options, can_be_true, cover,
+    has_test, replace_test, replace_tests, tests, without_test,
 };
 use crate::names::NameId;
 use crate::order::{Active, Changing, active_at, is_default};
+use crate::programs::{AroundHeader, Candidate, Chosen};
 use crate::project::{FileId, Files, Place, Project};
 
 /// How sure a link is.
@@ -74,6 +77,8 @@ pub struct View<'p> {
     /// The headers of the project that have the name of a system header that this file includes.
     system_headers: OnceCell<Vec<FileId>>,
     always: OnceCell<Always<'p>>,
+    /// See [`View::choice`].
+    choices: RefCell<HashMap<(FileId, usize), KnownChoice>>,
     /// Whether the file always includes each other one.
     is_always: RefCell<HashMap<FileId, bool>>,
     /// The `#include`s of the file, grouped by condition. What it always includes comes first.
@@ -86,6 +91,8 @@ pub struct View<'p> {
     /// Those that it sees, except through an `#include` that can be another header. `None` when
     /// there is no such `#include`.
     sure: OnceCell<Option<Files>>,
+    /// The same, with those of an `#include` when the build says which header it is.
+    known_for_build: OnceCell<Files>,
     /// Some of the files that include this one.
     around: OnceCell<Vec<View<'p>>>,
     /// The macros that the file defines or removes.
@@ -93,6 +100,18 @@ pub struct View<'p> {
     /// The macros that the build always gives to the file.
     given: OnceCell<Condition>,
     known: RefCell<HashMap<Question, Rc<Links>>>,
+}
+
+/// See [`View::choice`].
+type KnownChoice = Option<Arc<Choice>>;
+
+/// See [`View::doubt`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Doubt {
+    None,
+    /// The build says when it is this one.
+    Build,
+    Unknown,
 }
 
 /// The `#include`s of a file that have the same condition.
@@ -183,11 +202,13 @@ impl<'p> View<'p> {
             missing: OnceCell::new(),
             system_headers: OnceCell::new(),
             always: OnceCell::new(),
+            choices: RefCell::default(),
             is_always: RefCell::default(),
             own_includes: OnceCell::new(),
             reached: RefCell::default(),
             sometimes: RefCell::default(),
             sure: OnceCell::new(),
+            known_for_build: OnceCell::new(),
             around: OnceCell::new(),
             own_macros: OnceCell::new(),
             given: OnceCell::new(),
@@ -266,21 +287,50 @@ impl<'p> View<'p> {
         self.find(declared.name, kind, ways, Some(end), declared.condition)
     }
 
-    /// The headers that the `#include` at this offset can be.
-    pub fn include_at(&self, offset: usize) -> Option<(LinkKind, Vec<FileId>)> {
+    /// The headers that the `#include` at this offset can be, each with what the build files say of its folder.
+    pub fn include_at(&self, offset: usize) -> Option<(LinkKind, Vec<(FileId, Condition)>)> {
         let list = &self.file.includes.list;
         let number = list.iter().position(|include| include.start == offset)?;
         let possible = &self.file.included[number].possible;
-        let kind = match possible.headers.len() {
+        let choice = self.choice(self.id, number);
+        let is_inside = !possible.can_be_missing || is_inside(&choice);
+        let headers = possible.headers.iter().filter_map(|&header| {
+            let when = match &choice {
+                // `None` when another folder always has it first.
+                Some(choice) => Project::without_marks(choice.when(header)?),
+                None => Condition::Always,
+            };
+            Some((header, when))
+        });
+        let headers: Vec<_> = headers.collect();
+        let kind = match headers.len() {
             0 => LinkKind::Outside,
-            1 if !possible.can_be_missing => LinkKind::Certain,
+            1 if is_inside => LinkKind::Certain,
+            _ if choice.is_some() => LinkKind::DependsOnBuild,
             _ => LinkKind::CantTell,
         };
-        let files = possible
-            .headers
-            .iter()
-            .filter_map(|&id| self.project.file_of(id));
+        let files = headers.into_iter();
+        let files = files.filter_map(|(header, when)| Some((self.project.file_of(header)?, when)));
         Some((kind, files.collect()))
+    }
+
+    /// Which header an `#include` of `from` is in each build, for the folders of this file. `None` when there is
+    /// only one, or when nothing says it.
+    fn choice(&self, from: FileId, number: usize) -> KnownChoice {
+        if !self.project.has_folder_conditions() {
+            return None;
+        }
+        let possible = &self.project.file(from).included[number].possible;
+        if possible.headers.len() < 2 && !possible.can_be_missing || possible.headers.is_empty() {
+            return None;
+        }
+        let known = self.choices.borrow().get(&(from, number)).cloned();
+        known.unwrap_or_else(|| {
+            let found = self.project.choice(self.id, from, number);
+            let mut choices = self.choices.borrow_mut();
+            choices.insert((from, number), found.clone());
+            found
+        })
     }
 
     /// Whether this file includes another one, directly or not.
@@ -384,28 +434,56 @@ impl<'p> View<'p> {
         })
     }
 
-    /// Whether this file only sees another one through an `#include` that can be another header.
-    fn is_doubtful(&self, file: FileId) -> bool {
+    /// How this file sees another one, when an `#include` on the way can be another header.
+    fn doubt(&self, file: FileId) -> Doubt {
         let sure = self.sure.get_or_init(|| {
-            let project = self.project;
-            let mut all = project.doubtful().iter();
-            if !all.any(|&file| file == self.id || self.sees(file)) {
-                return None;
-            }
-            let mut sure = project.no_files();
-            sure.insert(self.id);
-            let mut left = vec![self.id];
-            while let Some(file) = left.pop() {
-                let possible = project.file(file).included.iter().map(|one| &one.possible);
-                let possible = possible.filter(|possible| !possible.can_be_missing);
-                let headers = possible.flat_map(|possible| &possible.headers);
-                let files = headers.filter_map(|&header| project.file_of(header));
-                left.extend(files.filter(|&file| sure.insert(file)));
-            }
-            Some(sure)
+            let mut all = self.project.doubtful().iter();
+            let is_there = all.any(|&file| file == self.id || self.sees(file));
+            is_there.then(|| self.seen_through(is_inside))
         });
         let is_sure = |sure: &Files| sure.contains(file) || !self.sees(file);
-        sure.as_ref().is_some_and(|sure| !is_sure(sure))
+        if sure.as_ref().is_none_or(is_sure) {
+            return Doubt::None;
+        }
+        let known = self
+            .known_for_build
+            .get_or_init(|| self.seen_through(Option::is_some));
+        match known.contains(file) {
+            true => Doubt::Build,
+            false => Doubt::Unknown,
+        }
+    }
+
+    /// Whether the build files say when each of these files is read: their conditions then say when what is in them is
+    /// not there.
+    fn are_known(&self, places: &[Place]) -> bool {
+        let is_known = |place: &Place| {
+            let reached = self.reached(place.file);
+            any_text(&reached, &|text| text.starts_with(OPTION))
+                && !any_text(&reached, &|text| text.starts_with(CHOICE))
+                && self.doubt(place.file) != Doubt::Unknown
+        };
+        !places.is_empty() && places.iter().all(is_known)
+    }
+
+    /// The files that it sees through the `#include`s that can't be missing, and those that are accepted for what the
+    /// build says of them.
+    fn seen_through(&self, accepts: impl Fn(&KnownChoice) -> bool) -> Files {
+        let project = self.project;
+        let mut found = project.no_files();
+        found.insert(self.id);
+        let mut left = vec![self.id];
+        while let Some(from) = left.pop() {
+            for (number, one) in project.file(from).included.iter().enumerate() {
+                if one.possible.can_be_missing && !accepts(&self.choice(from, number)) {
+                    continue;
+                }
+                let headers = one.possible.headers.iter();
+                let files = headers.filter_map(|&header| project.file_of(header));
+                left.extend(files.filter(|&file| found.insert(file)));
+            }
+        }
+        found
     }
 
     /// Some `.c` files that include this one, directly or not: the closest ones, from all the
@@ -506,6 +584,7 @@ impl<'p> View<'p> {
             let is_only_this_one = include.possible.headers.len() == 1;
             include.condition == ConditionId::ALWAYS
                 && is_only_this_one
+                && self.choice(from, number as usize).is_none()
                 && (from == self.id || self.sees_in_all_builds(from))
         });
         if sure.clone().any(|&(from, _)| self.is_known_always(from))
@@ -519,7 +598,14 @@ impl<'p> View<'p> {
             let include = &self.project.file(from).included[number as usize];
             let is_for_c = self.project.is_for_c(include.condition);
             is_for_c.then(|| {
-                let condition = self.project.global_condition(include.condition, from);
+                let mut condition = self.project.global_condition(include.condition, from);
+                if let Some(choice) = self.choice(from, number as usize) {
+                    let header = self.project.header_of(file);
+                    let when = header.and_then(|header| choice.when(header));
+                    // Never this one, with the folders of this file.
+                    let when = when.cloned().unwrap_or(Condition::Never);
+                    condition = Condition::all([condition, when]);
+                }
                 (from, condition)
             })
         });
@@ -539,6 +625,13 @@ impl<'p> View<'p> {
                 path.push(from);
                 condition = self.last_includes(from, path);
                 path.pop();
+            }
+            if condition == Condition::Never {
+                continue;
+            }
+            if self.always_sees(file) && !self.always_sees(from) {
+                // One of them is always there: which one says nothing.
+                condition = without_test(&condition, &|text| text.starts_with(OPTION));
             }
             let is_always = condition == Condition::Always;
             if self.always_sees(file) && !self.always_sees(from) {
@@ -578,7 +671,7 @@ impl<'p> View<'p> {
             // Only C++ or assembly reads these `#include`s, or nothing does.
             (true, true) => Condition::Never,
             (true, false) => Condition::Always,
-            (false, _) => Condition::any(all),
+            (false, _) => any_of(all),
         }
     }
 
@@ -686,19 +779,85 @@ impl<'p> View<'p> {
         last.expect("there is at least one way")
     }
 
+    /// The definitions that are linked with this file. `None` when the programs don't say it.
+    fn chosen(&self, places: impl IntoIterator<Item = Place>) -> Option<Arc<Chosen>> {
+        let candidates = self.candidates(places);
+        // A definition in the file itself is found before, but another file can replace a weak one.
+        let is_hidden = |one: &Candidate| one.place.file == self.id && !one.is_weak;
+        if candidates.len() < 2 || candidates.iter().any(is_hidden) {
+            return None;
+        }
+        let programs = &self.project.programs;
+        match self.programs_around() {
+            Some(header) => programs.choose_for(header, candidates),
+            None => programs.choose(self.id, candidates),
+        }
+    }
+
+    /// The programs of the files that include this one, when it is a header.
+    fn programs_around(&self) -> Option<&'p AroundHeader> {
+        let project = self.project;
+        let is_header = project.header_of(self.id).is_some() && !project.is_code(self.id);
+        is_header.then(|| project.programs_around(self.id))
+    }
+
+    /// The definitions that can be linked with this file.
+    fn candidates(&self, places: impl IntoIterator<Item = Place>) -> Vec<Candidate> {
+        let project = self.project;
+        if project.programs.is_empty() {
+            return Vec::new();
+        }
+        let candidates = places.into_iter().filter_map(|place| {
+            let declared = project.declared(place);
+            let is_linked = matches!(declared.kind, Kind::Function | Kind::Variable)
+                && !declared.is_static()
+                && project.is_code(place.file)
+                && !project.are_apart(self.id, place.file);
+            is_linked.then(|| Candidate {
+                place,
+                is_weak: declared.is_weak(),
+                is_always: declared.condition == ConditionId::ALWAYS,
+            })
+        });
+        candidates.collect()
+    }
+
+    /// Only the definitions of the programs of this file, when they are known. They don't say anything of the types.
+    fn in_programs(&self, mut places: Vec<Place>) -> Vec<Place> {
+        if let Some(chosen) = self.chosen(places.iter().copied()) {
+            places.retain(|place| chosen.can_be(*place));
+        }
+        places
+    }
+
     /// A definition usually sees the header that announces it. When some of these ones do, the
     /// others are for other programs. In a header, it can be the file that includes both that sees
     /// it.
-    fn of_same_program(&self, mut places: Vec<Place>, headers: &[FileId]) -> Vec<Place> {
+    fn of_same_program(&self, places: Vec<Place>, headers: &[FileId]) -> Vec<Place> {
+        let chosen = self.chosen(places.iter().copied());
+        let chosen = chosen.unwrap_or_default();
+        let is_together = |place: &Place| !self.project.are_apart(self.id, place.file);
+        let is_any_together = places.iter().any(is_together);
+        let is_possible =
+            |place: &Place| chosen.can_be(*place) && (!is_any_together || is_together(place));
+        let places: Vec<_> = places.into_iter().filter(is_possible).collect();
         let sees = |place: &Place| {
             let is_header = self.project.header_of(place.file).is_some();
             let are_together = |&header: &FileId| self.project.are_together(place.file, header);
             self.sees_any(place.file, headers) || is_header && headers.iter().any(are_together)
         };
-        if places.len() > 1 && places.iter().any(sees) {
-            places.retain(sees);
+        let (kept, others): (Vec<_>, Vec<_>) = places.iter().copied().partition(sees);
+        if kept.is_empty() || others.is_empty() {
+            return places;
         }
-        places
+        // This is only a guess: the programs know better.
+        let of_others = self.candidates(others);
+        let (programs, header) = (&self.project.programs, self.programs_around());
+        let of_kept = self.candidates(kept.iter().copied());
+        match of_others.is_empty() || programs.are_enough(self.id, header, of_kept, of_others) {
+            true => kept,
+            false => places,
+        }
     }
 
     /// Whether another file includes one of these headers.
@@ -821,8 +980,22 @@ impl<'p> Search<'_, 'p> {
         let own_code = || own.iter().filter(is_code).copied();
         // A macro of a header can give another name to a function of the file.
         let has_macros = !are_removed && seen.iter().any(|place| is_macro(&place));
-        if self.add(macros, None) || !has_macros && self.add(own_code(), None) {
+        if self.add(macros, None) {
             return self.links(declared, true);
+        }
+        if !has_macros {
+            let replacing = self.replacing(&own, &others);
+            if self.add(own_code(), None) && replacing.is_empty() {
+                return self.links(declared, true);
+            }
+            if !replacing.is_empty() {
+                let files: Vec<_> = seen.iter().map(|place| place.file).collect();
+                self.hiding = 0;
+                self.is_around = true;
+                self.add(view.of_same_program(replacing, &files), None);
+                self.is_around = false;
+                return self.links(declared, true);
+            }
         }
         // 2. Its headers.
         let are_in_one_file = seen.windows(2).all(|pair| pair[0].file == pair[1].file);
@@ -846,7 +1019,7 @@ impl<'p> Search<'_, 'p> {
             is_order_unknown && removed_in.any(|&file| file == view.id || view.sees(file));
         for (seen, are_always_there) in [(&always, true), (&possible, false)] {
             let hiding = self.hiding;
-            let are_sure = are_always_there || are_in_one_file;
+            let are_sure = are_always_there || are_in_one_file || view.are_known(seen);
             if !are_removed && !is_order_unknown {
                 self.add_macros(seen);
             }
@@ -973,7 +1146,7 @@ impl<'p> Search<'_, 'p> {
             return self.links(declared, true);
         }
         // 5. The rest of the project. A guess hides nothing.
-        self.add(shared(), None);
+        self.add(view.in_programs(shared().collect()), None);
         self.hiding = 0;
         let is_in = |place: &&Place, headers: &[FileId]| {
             get(place).is_defined() && headers.binary_search(&place.file).is_ok()
@@ -990,6 +1163,26 @@ impl<'p> Search<'_, 'p> {
             self.add(from_headers.copied(), None);
         }
         self.links(declared, view.missing().is_none())
+    }
+
+    /// The definitions that can replace the ones of the file, when these are weak. Between two weak ones, the first one
+    /// that is linked stays.
+    fn replacing(&self, own: &[Place], others: &[Place]) -> Vec<Place> {
+        let project = self.view.project;
+        let is_code = |place: &&Place| {
+            let kind = project.declared(**place).kind;
+            matches!(kind, Kind::Function | Kind::Variable)
+                && project.declared(**place).is_defined()
+        };
+        let mut own = own.iter().filter(is_code).peekable();
+        if own.peek().is_none() || !own.all(|place| project.declared(*place).is_weak()) {
+            return Vec::new();
+        }
+        let others = others.iter().filter(is_code).filter(|place| {
+            let declared = project.declared(**place);
+            !declared.is_static() && project.is_code(place.file)
+        });
+        others.copied().collect()
     }
 
     /// Whether a file that includes this one never sees the macros that were found, and the build
@@ -1440,7 +1633,7 @@ impl<'p> Search<'_, 'p> {
             }
             all.push(condition);
         }
-        Condition::any(all)
+        any_of(all)
     }
 
     /// Whether this is a macro or a `static` function, and another function or a variable is
@@ -1488,6 +1681,52 @@ impl<'p> Search<'_, 'p> {
         }
     }
 
+    /// Adds when the file of each definition is compiled, except what is already true for the file that uses it.
+    fn add_files(&self, list: &mut [Link]) {
+        let (view, project) = (self.view, self.view.project);
+        let own = project.compiled(view.id).map(|own| &own.condition);
+        for link in list.iter_mut().filter(|link| link.place.file != view.id) {
+            let Some(compiled) = project.compiled(link.place.file) else {
+                continue;
+            };
+            let known = own.into_iter().chain([&link.condition]).cloned();
+            let when = when_known(&compiled.condition, &Condition::all(known));
+            if when != Condition::Always {
+                let condition = when_known(&link.condition, &compiled.condition);
+                link.condition = Condition::all([condition, when]);
+            }
+        }
+    }
+
+    /// Says in which programs each definition is used, when they don't all take the same one.
+    fn add_programs(&self, list: &mut [Link], chosen: &Chosen) {
+        /// How many of them are named.
+        const SHOWN: usize = 3;
+        let mut all = chosen.taken.iter().map(|(_, programs)| programs);
+        let first = all.next();
+        if !chosen.is_complete || all.all(|programs| Some(programs) == first) {
+            return;
+        }
+        for link in list {
+            let Some(programs) = chosen.programs(link.place) else {
+                continue;
+            };
+            let names = programs.iter();
+            let names = names.map(|&program| self.view.project.programs.name(program));
+            let mut names: Vec<_> = names.collect();
+            // The same one can be made in two ways.
+            names.sort();
+            names.dedup();
+            let more = names.len().saturating_sub(SHOWN);
+            names.truncate(SHOWN);
+            let mut text = format!("{OPTION}in {}", names.join(", "));
+            if more > 0 {
+                text += &format!(" and {more} other{}", if more > 1 { "s" } else { "" });
+            }
+            link.condition = Condition::all([link.condition.clone(), Condition::Test(text)]);
+        }
+    }
+
     fn links(&mut self, declared: Vec<Place>, is_sure: bool) -> Links {
         let mut list = std::mem::take(&mut self.found);
         list.append(&mut self.unordered);
@@ -1509,18 +1748,28 @@ impl<'p> Search<'_, 'p> {
         if list.len() > 1 && list.iter().any(is_together) {
             list.retain(is_together);
         }
+        if list.len() > 1 {
+            self.add_files(&mut list);
+        }
+        let chosen = self.view.chosen(list.iter().map(|link| link.place));
+        let chosen = chosen.unwrap_or_default();
+        list.retain(|link| chosen.can_be(link.place));
+        // The programs say nothing more when each definition already has its own condition.
+        if !have_opposite_conditions(project, &list, &Chosen::default()) {
+            self.add_programs(&mut list, &chosen);
+        }
+        let have_opposite = |list: &[Link]| have_opposite_conditions(project, list, &chosen);
         let has_choice = without_choices(&mut list);
         // Which header an `#include` is changes nothing for definitions that are never together.
-        let is_sure =
-            is_sure && !(has_choice && list.len() > 1 && !have_opposite_conditions(project, &list));
+        let is_sure = is_sure && !(has_choice && list.len() > 1 && !have_opposite(&list));
         // `strlcpy` can come from the project, or from the system when it has one.
         let can_be_outside = declared.is_empty()
             && matches!(&list[..], [link] if !cover(&self.around, &[&link.condition]))
             && self.view.missing().is_some()
             && self.view.project.is_outside(self.name);
-        let mut files = list.iter().map(|link| link.place.file);
-        let is_sure =
-            is_sure && self.is_order_known && !files.any(|file| self.view.is_doubtful(file));
+        let doubts = list.iter().map(|link| self.view.doubt(link.place.file));
+        let doubts: Vec<_> = doubts.collect();
+        let is_sure = is_sure && self.is_order_known && !doubts.contains(&Doubt::Unknown);
         let is_possible = !list.is_empty();
         if !is_possible {
             list = std::mem::take(&mut self.impossible);
@@ -1530,13 +1779,16 @@ impl<'p> Search<'_, 'p> {
             [] => LinkKind::Outside,
             _ if !is_sure || !is_possible => LinkKind::CantTell,
             [_] if !can_be_outside => LinkKind::Certain,
-            list if have_opposite_conditions(project, list) => LinkKind::DependsOnBuild,
+            list if have_opposite(list) => LinkKind::DependsOnBuild,
             _ => LinkKind::CantTell,
         };
         if kind == LinkKind::Certain {
             // `./configure` decides: `#undef A` or `#if @A@` in a template.
-            let is_from_build = |text: &str| text.starts_with(BUILD) || text.contains('@');
-            if any_text(&list[0].condition, &is_from_build)
+            let is_from_build = |text: &str| {
+                text.starts_with(BUILD) || text.contains('@') && !text.starts_with(OPTION)
+            };
+            if doubts.contains(&Doubt::Build)
+                || any_text(&list[0].condition, &is_from_build)
                 || self.is_declared_without(&list[0], &declared)
             {
                 kind = LinkKind::DependsOnBuild;
@@ -1601,6 +1853,28 @@ fn find_stored(project: &Project, field: NameId) -> Vec<Link> {
     list
 }
 
+/// The same condition where another one is `known` to be true, without what it already says: `!A` for `!(A && B)` when
+/// `B` is known.
+fn when_known(condition: &Condition, known: &Condition) -> Condition {
+    let list = |parts: &[Condition]| {
+        let parts = parts.iter().map(|part| when_known(part, known));
+        parts.collect::<Vec<_>>()
+    };
+    match condition {
+        condition if cover(known, &[condition]) => Condition::Always,
+        condition if are_opposite(known, condition) => Condition::Never,
+        Condition::Not(inner) => when_known(inner, known).negated(),
+        Condition::All(parts) => Condition::all(list(parts)),
+        Condition::Any(parts) => Condition::any(list(parts)),
+        other => other.clone(),
+    }
+}
+
+/// Whether the build files say that it is a header of the project in all the builds.
+fn is_inside(choice: &KnownChoice) -> bool {
+    choice.as_ref().is_some_and(|choice| choice.is_inside())
+}
+
 /// Removes the tests whose result is which header an `#include` is: nothing says it. Returns whether
 /// there was one.
 fn without_choices(list: &mut [Link]) -> bool {
@@ -1616,14 +1890,15 @@ fn without_choices(list: &mut [Link]) -> bool {
 }
 
 /// Whether two of these definitions are never in the same build: their conditions say it, or their
-/// files are never compiled together.
-fn have_opposite_conditions(project: &Project, list: &[Link]) -> bool {
+/// files are never compiled together, or linked together.
+fn have_opposite_conditions(project: &Project, list: &[Link], chosen: &Chosen) -> bool {
     list.len() <= MAX_COMPARED
         && list.iter().enumerate().all(|(at, one)| {
             let mut others = list[at + 1..].iter();
             others.all(|other| {
                 are_opposite(&one.condition, &other.condition)
                     || project.are_apart(one.place.file, other.place.file)
+                    || chosen.are_apart(one.place, other.place)
             })
         })
 }

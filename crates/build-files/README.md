@@ -6,8 +6,7 @@ compiled, with which folders and macros, and which programs and libraries they g
 A build only shows one configuration. Here, all of them are read at once, and each answer has its
 condition: `tls.c` is in `prog` when `BUILD_TLS = yes`.
 
-Plain Makefiles are read, and Kbuild with its Kconfig files, which Linux and U-Boot use. CMake is not
-yet. It never reads the disk itself, and has no dependency. The specification is the part "Build files"
+Plain Makefiles are read, CMake, and Kbuild with its Kconfig files, which Linux and U-Boot use. It never reads the disk itself, and has no dependency. The specification is the part "Build files"
 of `docs/spec.md`.
 
 ```rust
@@ -42,7 +41,7 @@ assert_eq!((&**file, when.to_string()), ("tls.c", "BUILD_TLS = yes".to_string())
 
 | Command | Shows |
 |---|---|
-| `check <folder>` | how many files are compiled, those that no Makefile compiles, and what can't be read |
+| `check <folder>` | how many files are compiled, those that nothing compiles, and what can't be read |
 | `products <folder>` | the programs, the libraries, and the images to write in a device |
 | `product <folder> <name>` | the files and the libraries of one of them |
 | `file <folder> <file>` | how a file is compiled: its folders and its macros |
@@ -58,11 +57,14 @@ For Linux, U-Boot, and the other projects made with Kbuild:
 | `kbuild-products <folder> [name]` | the kernel, its modules, its libraries and its images, or the files of one of them |
 | `kbuild-option <folder> <CONFIG_NAME>` | what an option needs, what turns it on, and the others of the same choice |
 
-For plain Makefiles, with values at the end, only one configuration is read: `BUILD_TLS=yes` for an option, or
-`"uname -s=Linux"` for what a command prints (a part of the command is enough).
+For Makefiles and CMake, with values at the end, only one configuration is read: `BUILD_TLS=yes` for an option, or
+`"uname -s=Linux"` for what a command prints (a part of the command is enough). For CMake, what the computer says is
+also an option: `UNIX=1`, `CMAKE_SYSTEM_NAME=Linux`, `HAVE_POLL=1`. For ESP-IDF, the chip is `IDF_TARGET=esp32c3`:
+without it, it is `esp32`.
 
 What git doesn't track is ignored: it can be what a build left behind. Without git, all the files
-are read.
+are read, except the headers and the Makefiles that `./configure` made from a template of the project: it says
+it at their start.
 
 ## What it gives
 
@@ -72,8 +74,8 @@ are read.
 - **`products`**: each program, library and image (`objcopy -O binary`), with its files, its libraries, and what it contains that
   isn't in the project, such as a file that the build writes. A copy, `redis-sentinel`, contains the
   same files as the original.
-- **`refused`**: the configurations that a Makefile refuses with `$(error)`. The rest says nothing
-  about them.
+- **`refused`**: the configurations that a Makefile refuses with `$(error)`, or CMake with
+  `message(FATAL_ERROR)`. The rest says nothing about them.
 - **`not_read`**: the file, the line and the reason.
 
 A condition is about something that is not known before the build:
@@ -83,6 +85,7 @@ A condition is about something that is not known before the build:
 | an option: a variable that no Makefile sets, or that is set with `?=` | `BUILD_TLS = yes` |
 | what a command prints: it is never run | `` `uname -s` = Linux `` |
 | what `./configure` decides, in a `Makefile.in` | `@enable_static@ = 1` |
+| what `if(NAME)` looks at, in CMake: `1`, `ON`, `YES`... | `BUILD_SHARED_LIBS is on` |
 
 `Condition::holds` says whether it is true in one configuration, and `Build::read_one` only reads
 this one. Both must agree: the tests check it.
@@ -101,6 +104,32 @@ this one. Both must agree: the tests check it.
    compiles a file, `$(MAKE) -C lib` starts another Makefile, with its variables.
 6. **Products** (`make/products.rs`): what `cc -o`, `ar`, `ld`, `objcopy`, `cp`, `ln` and `mv` make, joined by
    the paths of the files, also between Makefiles.
+
+### CMake
+
+It is another language, with its own evaluator, in `cmake/`. Both sides of each `if` are read, each with its
+condition. The outermost `CMakeLists.txt` with a `project()` is read first, then what it adds.
+
+1. **Commands** (`syntax.rs`, `blocks.rs`): cuts the files, then puts the commands inside the `if`, the loops and
+   the functions.
+2. **What is useful** (`useful.rs`): most commands of a big project check the compiler, or write a header or a
+   summary. Those that can't change what is compiled are removed first.
+3. **Evaluator** (`evaluator.rs`, `variable.rs`, `test.rs`, `lists.rs`, `regex.rs`): runs the rest. Each value that a
+   variable gets is a layer, with its condition. They are only put together where something reads the variable.
+4. **Targets** (`targets.rs`): what `add_library`, `target_link_libraries`... say.
+5. **Result** (`expressions.rs`, `made.rs`): once everything is read, what each target gets from its libraries, and
+   the `$<...>` expressions.
+
+A project is read as if `cmake -B build` made it: a library is `build/lib/liba.a`. The names are those of Linux.
+
+The components of ESP-IDF have their own functions, such as `idf_component_register`. The real ones start Python and a
+second CMake, so they are not followed: what they do is in `esp_idf.cmake`, a short file read like the others. No other
+file adds a component, so `esp_idf.rs` finds them, and which one a name asks for: the one of the same project, or else
+the one of ESP-IDF. A component is the library `build/esp-idf/log/liblog.a`, from the folder of its project.
+
+The projects are read first. Each one says which components its program has, and whether it is the bootloader, the TEE or
+an application. The components are then read once for all of them, with an option that says which program is built. A
+component that the bootloader doesn't need is only for the others.
 
 ### Kbuild
 
@@ -144,9 +173,38 @@ For Kbuild:
   turn on, and none of these goes with the other file, they are still said to be possible together:
   `clock_sun4i.c` and `clock_sun6i.c` in U-Boot.
 
+For CMake:
+
+- What needs another project is not known: the folders and the macros of `ZLIB::ZLIB`, a project that the build
+  downloads, or the functions of the modules that come with CMake (`add_jar`). They are reported, or given as a
+  library outside of the project.
+- `if(DEFINED A)` can be wrong when `A` is a copy of an option that is given empty.
+- One library that is made in several folders, depending on an option, has the path and the options of the first one.
+
+For ESP-IDF:
+
+- The programs of the ULP processor and `project_include.cmake` are not read. Of the second version of the build,
+  `cmakev2`, only the programs are.
+- The bootloader is read once, as in ESP-IDF: the components that a project adds or replaces in its own bootloader
+  (`bootloader_components`) are read, but they are in no program.
+- The options `CONFIG_...` are independent: nothing says that `CONFIG_IDF_TARGET_ESP32` goes with `IDF_TARGET = esp32`,
+  or what Kconfig says of the others.
+- An application can change a component of ESP-IDF for itself only: it is reported, and the component stays as it is.
+- `EXTRA_COMPONENT_DIRS` is not read. A component of another folder is only found when no other one has its name.
+- What `check_symbol_exists`, `find_package` or `execute_process` say is an option with the name of the variable.
+- The options of the computer are independent: nothing says that `WIN32` and `UNIX` are never both on.
+- A value with more than 64 different texts is not known, and reported.
+- Toolchain files, presets, precompiled headers, and `cmake_language(EVAL)` are not read.
+- A list whose name is made of other variables, in a function, can be read for nothing: SDL takes 8 s. The others
+  take less than a second, or 4 s for lvgl.
+
+For both:
+
+- A condition with more than 1000 tests only says how many options it depends on, and the names of the first ones.
+- A new file is not seen before `git add`.
+
 For Makefiles:
 
-- A new file is not seen before `git add`.
 - Only the commands that compile, link, copy or start Make are read. What a script does is not
   known: `./build.sh`. So a Makefile with an unusual name, `build.mk`, is only read when another one
   includes it or starts it.
@@ -154,6 +212,8 @@ For Makefiles:
 - `$(MAKE)` in its own folder is not followed: `$(MAKE) CFLAGS=-g all` is another way to start the
   same thing.
 - An option that adds folders, `CFLAGS=-Iextra`, is not known: it is in `unknown`.
+- A folder can be there twice, each time with a condition: the compiler ignores the second one when it has the first
+  one. This is only shown when a folder between them has a header with the same path.
 - With more than 64 different values, a word of a command is left out, and reported.
 - When a variable that the user can give is compared with many words that depend on other options, in
   `$(filter-out $(COMPAT),$(OBJS))`, the condition is only one question: `$(OBJS) is in ...`.

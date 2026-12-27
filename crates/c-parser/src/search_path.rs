@@ -5,16 +5,22 @@
 
 use std::collections::BTreeMap;
 
-use crate::headers::Includes;
+use crate::headers::{HeaderId, Includes};
 
 /// The folders for one way to compile a file: `cc -Isrc -Ilib a.c`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SearchPath {
-    /// Those of the project, in order. The others can only give headers from outside.
+    /// Those of the project, in order. The others can only give headers from outside. Their conditions are only for
+    /// the builds where the file is compiled in this way.
     pub folders: Vec<SearchFolder>,
+    /// When the file is compiled in this way.
+    pub when: BuildWhen,
     /// Some folders are not known, or their files are made by the build. When a header is not in the
     /// others, it can then be any one with its name.
     pub is_open: bool,
+    /// One of these folders is not known, so it can be in the project. Otherwise, a header of the project is only read
+    /// from the others.
+    pub has_unknown_folder: bool,
     /// Nothing is known: another tool also compiles the file, and its build files are not read. The
     /// headers are the closest ones, as for a file that is not given.
     pub is_unknown: bool,
@@ -24,10 +30,42 @@ pub struct SearchPath {
 pub struct SearchFolder {
     /// From the folder of the project.
     pub path: Box<str>,
-    /// `false` when it depends on the configuration.
-    pub is_always: bool,
+    pub when: BuildWhen,
     /// Only for `#include "a.h"`.
     pub is_quoted: bool,
+}
+
+/// When the compiler gets a folder, or compiles a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildWhen {
+    #[default]
+    Always,
+    /// It depends on the configuration. The number is the one of the condition: only the caller knows what it
+    /// says, and gives the same number to the same condition.
+    If(u32),
+    /// The same, without knowing the condition.
+    Sometimes,
+}
+
+/// A header that an `#include` can be, with the condition of its folder.
+pub type InFolder = (HeaderId, BuildWhen);
+
+/// What an `#include` is in one way to compile a file: the headers that it can be, in the order of the folders.
+/// There is none when no folder has it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InWay {
+    /// When the file is compiled in this way.
+    pub when: BuildWhen,
+    pub headers: Vec<InFolder>,
+}
+
+/// When a header can be read: its folder has this condition for some files, which are only compiled in some builds.
+/// The condition of the folder says nothing of the other builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadWhen {
+    pub folder: BuildWhen,
+    /// Each different condition of the files.
+    pub files: Vec<BuildWhen>,
 }
 
 /// The number of a [`SearchPath`].
@@ -36,9 +74,17 @@ pub(crate) type WayId = u32;
 /// The files whose folders are known.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Compiled {
+    /// Those with different folders. Their `when` says nothing: it is the one of a file.
     pub ways: Vec<SearchPath>,
-    /// What each file includes, and the ways to compile it, in order.
-    pub files: BTreeMap<Box<str>, (Includes, Vec<WayId>)>,
+    /// In order.
+    pub files: BTreeMap<Box<str>, CompiledFile>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledFile {
+    pub includes: Includes,
+    /// The ways to compile it, in order, and when each one is used.
+    pub ways: Vec<(WayId, BuildWhen)>,
 }
 
 impl Compiled {
@@ -49,18 +95,31 @@ impl Compiled {
             if ways.is_empty() {
                 continue;
             }
-            let ways = ways.into_iter().map(|way| {
-                let next = numbers.len() as WayId;
-                *numbers.entry(way.clone()).or_insert_with(|| {
-                    found.ways.push(way);
-                    next
-                })
+            let ways = ways.into_iter().map(|mut way| {
+                let when = std::mem::take(&mut way.when);
+                if let Some(&known) = numbers.get(&way) {
+                    return (known, when);
+                }
+                let number = numbers.len() as WayId;
+                numbers.insert(way.clone(), number);
+                found.ways.push(way);
+                (number, when)
             });
             let mut ways: Vec<_> = ways.collect();
             ways.sort();
             ways.dedup();
-            found.files.insert(includes.path.clone(), (includes, ways));
+            let path = includes.path.clone();
+            found.files.insert(path, CompiledFile { includes, ways });
         }
         found
+    }
+}
+
+impl CompiledFile {
+    /// The ways to compile it, in order.
+    pub fn numbers(&self) -> Vec<WayId> {
+        let mut numbers: Vec<_> = self.ways.iter().map(|&(way, _)| way).collect();
+        numbers.dedup();
+        numbers
     }
 }

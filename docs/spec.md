@@ -104,7 +104,8 @@ Decided:
 - `$(shell ...)` is never run. It becomes an unknown with a name, and what depends on it gets a
   condition, such as "the system is Linux".
 - What a build left behind is ignored: a leftover `.make-settings` silently sets the options of
-  Redis. It is what git doesn't track. Without git, all the files are read.
+  Redis. It is what git doesn't track. Without git, all the files are read, except the headers and the
+  Makefiles that `./configure` made from a template of the project.
 - The include folders (`-I`) and the macros (`-D`) of each file are given too.
 - The conditions are simplified before they are shown.
 - One crate, `build-files`, with one part for each tool and no dependency. Nothing else has to know
@@ -152,6 +153,47 @@ Kbuild and Kconfig are written (LETO-35). The precisions added while writing it,
   option that is only `y` or nothing is never shown with `m`. The rest of the conditions is shown as the
   Makefiles say it, without what Kconfig adds.
 - (+) A `.config` can be given: it says which files this build compiles.
+
+CMake is written (LETO-36), with the components of ESP-IDF. The precisions added while writing it, to be
+reviewed:
+
+- (+) The outermost `CMakeLists.txt` that has a `project()` is read first, and then those that it adds. One that
+  nothing adds is read alone when it has a `project()`, as many examples. Otherwise it is in "not read".
+- (+) An option is what the project declares with `option()` or `set(... CACHE)`, a variable that no file sets, or one
+  that is tested before it is set: `if(NOT DEFINED A) set(A 1)`. A variable that the project only uses for itself
+  starts empty, even if CMake would let the user give it: `list(APPEND FILES a.c)`.
+- (+) What the computer or the compiler says is an option with the name of its variable: `WIN32 is on`,
+  `HAVE_POLL is on`, `CMAKE_C_COMPILER_ID = GNU`, `the target ZLIB::ZLIB exists`.
+- (+) The project is read as if it was built in its folder `build`, or `_build` when it already has one, with the
+  names of Linux: `build/lib/liba.a`. A library that can be static or shared is there twice, each with its condition.
+- (+) `-DNDEBUG` is given when `CMAKE_BUILD_TYPE` is `Release`, `RelWithDebInfo` or `MinSizeRel`, as CMake does.
+- (+) The place of a target is the line of the `CMakeLists.txt` that asks for it, even when a function of the project
+  makes it.
+- (+) What can't change what is compiled is not followed: summaries, headers to write, warnings of the compiler. So
+  it isn't in "not read" either.
+- (+) A CMake file that the project writes from one of its own files, and includes, is followed: curl gets its list of
+  files this way.
+- (+) A condition with more than 1000 tests isn't written: it says the names of its first options. This is also true
+  for Makefiles.
+
+For the components of ESP-IDF:
+
+- What its functions do is known in advance, as the rules that Make has by itself. Each component is read alone, from
+  its own `CMakeLists.txt`, with `CONFIG_...` and `IDF_TARGET` as options. It gives a static library, with its files,
+  its folders, and the components of `REQUIRES` and `PRIV_REQUIRES`.
+- (+) `IDF_TARGET` is one of the chips of `components/soc`, or of a list when ESP-IDF isn't in the project. With only
+  one configuration, it is `esp32` when nobody gives it, as for ESP-IDF.
+- (+) Two components can have the same name. The one of the same project is taken first, then the one of ESP-IDF, as
+  the real build does.
+- (+) The components that all the others need, such as `freertos` and `log`, give their folders. They are not in the
+  libraries of each component, since it doesn't ask for them.
+- (+) A component `main` that requires nothing sees the folders of all the others: ESP-IDF does this too.
+- (+) What an application changes in a component of ESP-IDF, for itself only, is in "not read".
+- (+) Each project gives its program, `build/hello_world.elf`, with the libraries of its components: `main` and all that
+  it needs with `MINIMAL_BUILD`, the ones of `COMPONENTS`, or all of them.
+- (+) In ESP-IDF itself, the bootloader and the TEE are other programs, with their own files in the same components. They
+  are values of one option: `when the program = bootloader`. The others are `application`, `TEE` and `ULP`. In the
+  project of a user, there is only the application, and nothing is said.
 
 Proposed:
 

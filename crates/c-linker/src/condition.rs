@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use c_parser::Condition;
 
 /// The number of a condition in [`Conditions`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ConditionId(u32);
 
 #[derive(Debug)]

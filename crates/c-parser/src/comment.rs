@@ -77,7 +77,12 @@ pub(crate) fn says_generated(comment: &str) -> bool {
         }
         let order = ["do", "don't"].contains(&words[at].text.as_str());
         let verb = at + if next_is(at, &["do", "not"]) { 2 } else { 1 };
-        (next_is(at, &["generated", "by"]) && words[at].starts_sentence)
+        // `Generated from config.h.in by configure.`
+        let from_a_file = next_is(at, &["generated", "from"]) && next_is(at + 3, &["by"]);
+        let by_a_program = from_a_file
+            || next_is(at, &["generated", "by"])
+            || next_is(at, &["generated", "automatically", "by"]);
+        (by_a_program && words[at].starts_sentence)
             || (next_is(at, &["generated"])
                 && after_file(at)
                 && !words[at - 1].text.ends_with("file"))

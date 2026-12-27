@@ -8,8 +8,9 @@ linked, each link with its condition. When nothing says which definition is the 
 gives all of them and says "can't tell".
 
 It works better when it knows what the build files say: `Macros::set_search_paths` for the folders
-where the compiler looks for headers, and `Project::set_given_macros` for the macros of `-D`. It
-doesn't read these files itself.
+where the compiler looks for headers, `Project::set_folder_conditions` for when each folder is there
+and each file is compiled, and `Project::set_given_macros` for the macros of `-D`. It doesn't read
+these files itself.
 
 It uses `c-parser` to read the files, never reads the disk itself, and has no other dependency.
 The specification is in `docs/c-linker.md`.
@@ -76,6 +77,9 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
    When a header removes a macro, or when several headers define it, the `#define`, `#undef` and
    `#include` lines are read again in their order (`order.rs`).
    The macros of the build (`given.rs`) decide the `#ifdef`s of the files that always get them.
+   The conditions of the folders and of the files (`folders.rs`) say which header an `#include` is in each build, and
+   which files are never read in the same build.
+   The programs (`programs.rs`) say which definitions are linked with a file.
 4. **Questions** (`uses.rs`, `includes.rs`): the links in the other direction, and the useful
    `#include`s.
 5. **Changes** (`project/update.rs`): the parser says which macros now mean something else, and only
@@ -85,14 +89,15 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 
 - The type of `a` in `a->read()` is not known: a call through a field gives all the functions that
   are stored in a field with this name.
-- Without the programs of the project, two functions with the same name are often "can't tell".
+- Without the programs of the project, two functions with the same name are often "can't tell". The programs come
+  from Makefiles and CMake, not yet from Kbuild.
 - A header made by the build is not there, so what it defines isn't either, unless the project has
   its template: `config.h.in` for `config.h`. What `./configure` puts in it is then an option of the
   project, whose result is not known. When another folder has
   a header with the same name, this one is taken instead, except in a folder of tests or examples:
   it is then "can't tell".
-- The folders and the macros only come from plain Makefiles. For the files that Kbuild or CMake
-  compile, the closest header is taken.
+- The folders and the macros come from Makefiles, CMake and Kbuild. For the files that another tool compiles, or
+  that nothing compiles, the closest header is taken.
 - The headers of `-include` are not used, and a macro that is only given in some builds decides
   nothing.
 - `#pragma weak` is not read, and `#include NAME` is never followed.
