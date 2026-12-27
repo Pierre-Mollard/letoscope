@@ -16,6 +16,15 @@ use serde::Serialize;
 
 const NO_CRASH: &str = "no thread stops here";
 
+/// What the editor can do.
+#[derive(Clone, Copy, Debug)]
+pub struct Abilities {
+    /// It shows how much of a long work is done.
+    pub has_progress: bool,
+    /// It takes the places of the parameters in a signature.
+    pub has_offsets: bool,
+}
+
 /// Every thread can use it. When the editor is gone, what is sent is lost: the server stops soon after.
 pub struct Client {
     connection: Connection,
@@ -23,7 +32,7 @@ pub struct Client {
     waiting: Mutex<HashSet<RequestId>>,
     /// The number of the next request, or of the next progress.
     next: AtomicI32,
-    has_progress: bool,
+    pub abilities: Abilities,
 }
 
 /// Something long, shown by the editor until it is dropped.
@@ -37,12 +46,12 @@ fn json(value: impl Serialize) -> serde_json::Value {
 }
 
 impl Client {
-    pub fn new(connection: Connection, has_progress: bool) -> Self {
+    pub fn new(connection: Connection, abilities: Abilities) -> Self {
         Self {
             connection,
             waiting: Mutex::default(),
             next: AtomicI32::new(0),
-            has_progress,
+            abilities,
         }
     }
 
@@ -105,7 +114,7 @@ impl Client {
             client: self,
             token: format!("letoscope {number}").into(),
         };
-        if self.has_progress {
+        if self.abilities.has_progress {
             let token = progress.token.clone();
             self.request::<WorkDoneProgressCreateRequest>(WorkDoneProgressCreateParams { token });
         }
@@ -120,7 +129,7 @@ impl Client {
 
 impl Progress<'_> {
     fn send(&self, value: impl Serialize) {
-        if self.client.has_progress {
+        if self.client.abilities.has_progress {
             let params = ProgressParams {
                 token: self.token.clone(),
                 value: json(value),

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_linker::{FileId, Kind, LinkKind, Place, Targets, View};
+use c_linker::{FileId, Kind, LinkKind, Links, NameId, Place, Project, Targets, View};
 use c_parser::{FieldOf, UseKind};
 
 use crate::at::At;
@@ -17,15 +17,17 @@ use crate::{Around, Code};
 pub struct Search<'p> {
     /// The name that is searched.
     pub name: String,
-    known: Known<'p>,
-    subject: Subject,
-    files: Vec<FileId>,
+    pub(crate) known: Known<'p>,
+    pub(crate) subject: Subject,
+    pub(crate) files: Vec<FileId>,
 }
 
-enum Subject {
+pub(crate) enum Subject {
     /// What the linker follows, with its definitions and its declarations, in the order of the files.
     Name {
         targets: Vec<Targets>,
+        /// The macros that are another name for it, with their names: `s_malloc` after `#define s_malloc zmalloc`.
+        others: Vec<(Arc<str>, Targets)>,
         declared: Vec<Place>,
         /// The macro can also be written as a field.
         field: Option<FieldPlace>,
@@ -54,6 +56,8 @@ pub struct Use {
     pub is_declaration: bool,
     /// Whether it is really the same thing. When nothing says it, it can be another one with the same name.
     pub is_sure: bool,
+    /// The name that is written there, when it is another one: `s_malloc` for `zmalloc`, after `#define s_malloc zmalloc`.
+    pub through: Option<Arc<str>>,
 }
 
 /// Prepares the search of what uses the thing whose name is at this offset of a file. `code` is the text of the file, as
@@ -76,6 +80,7 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
                 word,
                 is_declaration,
                 is_sure: true,
+                through: None,
             });
             return Some(Search {
                 name: local.name,
@@ -126,23 +131,10 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
         (declared.name(), Some(place), view.links_of(declared))
     });
     for (name, own, links) in links.chain(own) {
-        let defined = links.list.iter().map(|link| link.place);
-        let own_definition = own.filter(|&own| project.declared(own).is_defined());
-        let mut places: Vec<Place> = defined.chain(own_definition).collect();
+        let mut places = defined(project, own, &links);
         let is_outside = places.is_empty() && links.kind == LinkKind::Outside;
-        let is_same = |place: Place| {
-            let view = View::new(project, place.file);
-            let links = view.links_of(project.declared(place));
-            let mut list = links.list.iter();
-            is_outside && links.kind == LinkKind::Outside
-                || list.any(|link| places.contains(&link.place))
-        };
-        // The file only sees some of the declarations.
-        let others = project.declared_as(name).iter().copied();
-        let others = others.filter(|&place| !project.declared(place).is_defined());
-        let mut announced: Vec<Place> = others.filter(|&place| is_same(place)).collect();
+        let mut announced = announced(project, name, &places, &links);
         announced.extend(own);
-        announced.extend(&links.declared);
         targets.push(if is_outside {
             Targets::outside(name)
         } else {
@@ -156,7 +148,15 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
     }
     declared.sort();
     declared.dedup();
-    let using = targets.iter().flat_map(|targets| targets.files(project));
+    // Without any place in the project, such as `printf`, the name is only searched as it is written.
+    let others = Targets::new(project, declared.iter().copied());
+    let others = others.other_names(project).into_iter().map(|other| {
+        let name = project.name(project.declared(other).name());
+        (name.into(), Targets::new(project, [other]))
+    });
+    let others: Vec<(Arc<str>, Targets)> = others.collect();
+    let all = targets.iter().chain(others.iter().map(|(_, other)| other));
+    let using = all.flat_map(|targets| targets.files(project));
     let declaring = declared.iter().map(|place| place.file);
     let mut files: Vec<FileId> = using.chain(declaring).collect();
     let field = macro_of_field(&known, &view, &at, text);
@@ -172,11 +172,35 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
         known,
         subject: Subject::Name {
             targets,
+            others,
             declared,
             field,
         },
         files,
     })
+}
+
+/// The definitions that a name leads to, with the place under the cursor when it is one.
+pub fn defined(project: &Project, own: Option<Place>, links: &Links) -> Vec<Place> {
+    let defined = links.list.iter().map(|link| link.place);
+    let own = own.filter(|&own| project.declared(own).is_defined());
+    defined.chain(own).collect()
+}
+
+/// All the places that announce something with this name, without defining it: a file only sees some of them. `places` are
+/// its definitions.
+pub fn announced(project: &Project, name: NameId, places: &[Place], links: &Links) -> Vec<Place> {
+    let is_outside = places.is_empty() && links.kind == LinkKind::Outside;
+    let is_same = |place: Place| {
+        let view = View::new(project, place.file);
+        let links = view.links_of(project.declared(place));
+        let mut list = links.list.iter();
+        is_outside && links.kind == LinkKind::Outside
+            || list.any(|link| places.contains(&link.place))
+    };
+    let all = project.declared_as(name).iter().copied();
+    let all = all.filter(|&place| !project.declared(place).is_defined() && is_same(place));
+    all.chain(links.declared.iter().copied()).collect()
 }
 
 /// `#define sk_family __sk_common.skc_family`, under the cursor: it is used as a field.
@@ -210,6 +234,7 @@ fn from_system<'p>(
             let (targets, declared) = (vec![targets], Vec::new());
             let subject = Subject::Name {
                 targets,
+                others: Vec::new(),
                 declared,
                 field: None,
             };
@@ -257,10 +282,11 @@ impl<'p> Search<'p> {
             ),
             Subject::Name {
                 targets,
+                others,
                 declared,
                 field,
             } => {
-                let mut list = self.of_name(file, targets, declared);
+                let mut list = self.of_name(file, targets, others, declared);
                 let mut unknown = 0;
                 if let Some(field) = field {
                     let fields = self
@@ -275,20 +301,32 @@ impl<'p> Search<'p> {
         }
     }
 
-    fn of_name(&self, file: FileId, targets: &[Targets], declared: &[Place]) -> Vec<Use> {
+    fn of_name(
+        &self,
+        file: FileId,
+        targets: &[Targets],
+        others: &[(Arc<str>, Targets)],
+        declared: &[Place],
+    ) -> Vec<Use> {
         let project = self.known.code.project;
         let view = View::new(project, file);
-        let used = targets.iter().flat_map(|targets| view.uses_of(targets));
-        let used = used.map(|one| Use {
-            word: one.used.word(),
-            is_declaration: false,
-            is_sure: one.kind != LinkKind::CantTell,
+        let own = targets.iter().map(|targets| (None, targets));
+        let others = others.iter().map(|(name, targets)| (Some(name), targets));
+        let used = own.chain(others).flat_map(|(through, targets)| {
+            let used = view.uses_of(targets).into_iter();
+            used.map(move |one| Use {
+                word: one.used.word(),
+                is_declaration: false,
+                is_sure: one.kind != LinkKind::CantTell,
+                through: through.cloned(),
+            })
         });
         let own = declared.iter().filter(|place| place.file == file);
         let own = own.map(|&place| Use {
             word: project.declared(place).word(),
             is_declaration: true,
             is_sure: true,
+            through: None,
         });
         in_order(own.chain(used).collect())
     }
@@ -304,6 +342,7 @@ impl<'p> Search<'p> {
             word: word(place.at),
             is_declaration: true,
             is_sure: true,
+            through: None,
         });
         let mut list: Vec<Use> = own.collect();
         let mut unknown = HashSet::new();
@@ -322,6 +361,7 @@ impl<'p> Search<'p> {
                     word: word(start),
                     is_declaration: false,
                     is_sure: sure != Sure::CantTell,
+                    through: None,
                 });
             }
         }

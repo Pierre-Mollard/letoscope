@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::io;
 
-use c_linker::{Kind, Link, LinkKind, Links, Place, Used, View};
+use c_linker::{Kind, Link, LinkKind, Links, Place, Reference, Targets, Used, View};
 use c_parser::UseKind;
 
 use crate::ask::{Asked, SHOWN, add_condition, add_rest, count, declared_name, kind_name};
@@ -159,26 +159,46 @@ pub fn find(asked: &Asked, about: &str) -> io::Result<String> {
         let name = project.name(subject.name);
         let (places, files) = (count(uses.len(), "place"), count(files.len(), "file"));
         let _ = writeln!(out, "{name} is used at {places} of {files}");
-        for one in uses {
-            let (line, column) = asked.text(one.file)?.position(one.used.start());
-            let path = asked.path(one.file);
-            let _ = write!(out, "    {path}:{line}:{column}  {}", use_name(&one.used));
-            if let Some(place) = one.inside {
-                let what = match project.declared(place).kind {
-                    Kind::Function => "",
-                    _ => declared_name(project.declared(place)),
-                };
-                let space = if what.is_empty() { "" } else { " " };
-                let _ = write!(out, " in {what}{space}{}", project.name_of(place));
-            }
-            // Nothing to say when all of them are outside.
-            let is_known = one.kind == LinkKind::Outside && subject.places.is_empty();
-            if one.kind != LinkKind::Certain && !is_known {
-                let _ = write!(out, "   {}", kind_name(one.kind));
-            }
-            add_condition(&mut out, project.condition_at(one.file, one.used.start()));
-            out.push('\n');
+        add_uses(asked, &mut out, &uses, subject.places.is_empty())?;
+        // A name of the system is searched as it is written.
+        for other in asked.targets(&subject).other_names(project) {
+            let targets = Targets::new(project, [other]);
+            let uses = asked.uses_of(&targets)?;
+            let (through, places) = (project.name_of(other), count(uses.len(), "place"));
+            let place = asked.place(other)?;
+            let _ = writeln!(out, "{name} is used at {places} through {through}, {place}");
+            add_uses(asked, &mut out, &uses, false)?;
         }
     }
     Ok(out)
+}
+
+fn add_uses(
+    asked: &Asked,
+    out: &mut String,
+    uses: &[Reference],
+    is_outside: bool,
+) -> io::Result<()> {
+    let project = asked.project();
+    for one in uses {
+        let (line, column) = asked.text(one.file)?.position(one.used.start());
+        let path = asked.path(one.file);
+        let _ = write!(out, "    {path}:{line}:{column}  {}", use_name(&one.used));
+        if let Some(place) = one.inside {
+            let what = match project.declared(place).kind {
+                Kind::Function => "",
+                _ => declared_name(project.declared(place)),
+            };
+            let space = if what.is_empty() { "" } else { " " };
+            let _ = write!(out, " in {what}{space}{}", project.name_of(place));
+        }
+        // Nothing to say when all of them are outside.
+        let is_known = one.kind == LinkKind::Outside && is_outside;
+        if one.kind != LinkKind::Certain && !is_known {
+            let _ = write!(out, "   {}", kind_name(one.kind));
+        }
+        add_condition(out, project.condition_at(one.file, one.used.start()));
+        out.push('\n');
+    }
+    Ok(())
 }

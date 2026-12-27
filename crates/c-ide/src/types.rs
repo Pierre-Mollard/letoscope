@@ -100,6 +100,15 @@ pub struct FieldPlace {
     pub at: usize,
 }
 
+/// Where the values of an enum are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumPlace {
+    pub file: Spot,
+    pub range: Range<usize>,
+    /// The offsets are in the text that is being typed, and not in the one that the project has.
+    pub is_typed: bool,
+}
+
 fn contains(text: &[u8], word: &[u8]) -> bool {
     let Some(&first) = word.first() else {
         return true;
@@ -145,7 +154,7 @@ impl FileTypes {
         }
     }
 
-    fn kinds(&self, at: usize, name: &str) -> impl Iterator<Item = &Type> {
+    pub fn kinds(&self, at: usize, name: &str) -> impl Iterator<Item = &Type> {
         let known = self.declared.get(&at).into_iter().flatten();
         let known = known.map(|&number| &self.types.declared[number]);
         // Without a name, it is all that a macro declares.
@@ -175,7 +184,7 @@ impl FileTypes {
         })
     }
 
-    fn structure(&self, at: usize) -> Option<&Structure> {
+    pub fn structure(&self, at: usize) -> Option<&Structure> {
         Some(&self.types.structures[*self.structures.get(&at)?])
     }
 }
@@ -243,6 +252,7 @@ fn uses_of(kinds: &[Kind]) -> &'static [UseKind] {
     match kinds {
         [Kind::Struct, ..] => &[UseKind::Struct, UseKind::Union],
         [Kind::Typedef, ..] => &[UseKind::Type],
+        [Kind::Enum] => &[UseKind::Enum],
         [Kind::Macro] => &[UseKind::Call],
         _ => &[UseKind::Value],
     }
@@ -365,6 +375,39 @@ impl<'k, 'p> Follower<'k, 'p> {
         let types = self.types(file);
         let calls = types.as_ref().map(|types| &types.types.calls[..]);
         self.field(None, of, calls.unwrap_or_default(), &Scope::of(file), 0)
+    }
+
+    /// The enums that a value can be: `a` in `a.b`.
+    pub fn enums(&self, file: Spot, of: &FieldOf) -> Vec<EnumPlace> {
+        self.steps.set(0);
+        let FieldOf::Value(value) = of else {
+            return Vec::new();
+        };
+        let values = self.values(value, &Scope::of(file), 0).into_iter();
+        let values = values.flat_map(|one| self.expanded(one, 0));
+        let values = values.filter(|one| one.kind.derived.is_empty());
+        let mut found: Vec<EnumPlace> = Vec::new();
+        for one in values {
+            let file = one.scope.file;
+            match &one.kind.base {
+                Base::Enum(range) => found.push(EnumPlace {
+                    file,
+                    range: range.clone(),
+                    is_typed: self.is_own(file),
+                }),
+                Base::Tag(name) => {
+                    let links = self.links(name, file, &[Kind::Enum]).into_iter();
+                    found.extend(links.map(|(one, _)| EnumPlace {
+                        file: one.file,
+                        range: self.known.project(one.file).declared(one.place).range(),
+                        is_typed: false,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        found.dedup();
+        found
     }
 
     /// Some fields are macros: `#define sk_family __sk_common.skc_family`, then `sk->sk_family`.
@@ -959,7 +1002,7 @@ impl<'k, 'p> Follower<'k, 'p> {
             return vec![value];
         }
         let next: Vec<Value> = match &value.kind.base {
-            Base::Other | Base::Structure(_) | Base::Tag(_) => return vec![value],
+            Base::Other | Base::Structure(_) | Base::Tag(_) | Base::Enum(_) => return vec![value],
             Base::Of(inside) => {
                 let values = self.values(inside, &value.scope, depth + 1).into_iter();
                 values

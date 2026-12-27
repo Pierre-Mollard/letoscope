@@ -83,7 +83,7 @@ Each step can also be called alone, with the results of the previous ones: `Dire
 | `Macros::default()` | none |
 | `add(path, &source)` | adds those of a header |
 | `join(other)` | adds those of another `Macros`, to read the headers with several threads |
-| `headers()` | the `Headers` that were added |
+| `headers()` | the `Headers` that were added. `prepare()` on them does at once what the first file would wait for |
 | `set_search_paths(files)` | says where the compiler looks for the headers of some files: for each one, its `Includes` and a `SearchPath` for each way to compile it. Before reading the files |
 | `replace_file(&includes)` | takes the new `#include`s of one of these files, and gives the `Changes` |
 | `replace(path, &source, users)` | reads a header again after a change, and gives the `Changes`. `users` are the paths of the files that include the header, directly or not. `None` when the header was never added |
@@ -94,6 +94,16 @@ Each step can also be called alone, with the results of the previous ones: `Dire
 |---|---|
 | `headers` | the headers that lead to other ones now, with the same text: a new file includes them, and has other folders |
 | `names` | the names that can now mean something else: every file that contains one of them |
+
+When headers are added or removed, a new `Macros` is made with all of them, and `new.compare(&old, is_same)` gives a
+`Comparison`. `is_same` says, from the path of a header, whether its text is the same:
+
+| Function | |
+|---|---|
+| `names()` | as above |
+| `leads_to_the_same(&old, &new)` | whether the `#include`s of a file lead to the same headers in both. `old` and `new` are its `Includes` |
+
+A file with the same text, that leads to the same headers and contains none of these names, would be read in the same way.
 
 A `SearchPath` has:
 
@@ -412,6 +422,15 @@ let cursor = Cursor::read(code, code.len(), "a.c", &Macros::default()).unwrap();
 assert!(matches!(cursor.kind, CursorKind::Name));
 assert_eq!((cursor.word, &*cursor.locals[0].name), (25..27, "size"));
 ```
+
+`OpenSwitch::read(bytes, offset)` gives the `switch` around a `case` that is being written: the offsets of its `value`, and the
+names that already have one of its `cases`.
+
+`Purpose::read(bytes, offset)` says what the value that is being written is for, which gives its type: `Like` another value
+(`a->b = `, `a == `, `int a = `), an `Argument` of a call, or what a function has `Returned`.
+
+`OpenCall::read(bytes, offset)` gives the call whose arguments are being written: `name`, the offsets of what is called, and
+`argument`, the number of commas before the offset. `None` when no call is open, or when a function is being declared.
 
 ## `comment_of`: the comment of a declaration
 

@@ -69,6 +69,38 @@ local ok, wrong = pcall(function()
   gd("next", "queue.h", 2)
   -- A parameter, and its two uses.
   list("gr", "count", 3)
+  -- The outline, then the search of a name in the project.
+  vim.cmd("silent! cclose")
+  edit("main.c")
+  vim.api.nvim_feedkeys("gO", "mx", false)
+  local function shown_in(get)
+    return function()
+      return vim.tbl_map(function(item) return item.text end, get(0, { items = 0 }).items)
+    end
+  end
+  local outline = shown_in(function(_, what) return vim.fn.getloclist(0, what) end)
+  local has_outline = function() return vim.tbl_contains(outline(), "[Function] twice") end
+  check(vim.wait(5000, has_outline, 5), "gO doesn't show the functions: " .. vim.inspect(outline()))
+  vim.cmd("silent! lclose")
+  vim.fn.setqflist({})
+  vim.lsp.buf.workspace_symbol("stpu")
+  local names = shown_in(function(_, what) return vim.fn.getqflist(what) end)
+  local has_name = function() return vim.deep_equal(names(), { "[Function] stack_push" }) end
+  check(vim.wait(5000, has_name, 5), "the search doesn't find stack_push: " .. vim.inspect(names()))
+  -- Who calls a function, and where it is announced.
+  vim.cmd("silent! cclose")
+  edit("main.c")
+  vim.fn.setqflist({})
+  vim.fn.search("\\<push\\>", "bw")
+  vim.api.nvim_feedkeys("gC", "mx", false)
+  local has_caller = function() return vim.deep_equal(names(), { "main" }) end
+  check(vim.wait(5000, has_caller, 5), "main doesn't call push: " .. vim.inspect(names()))
+  vim.cmd("silent! cclose")
+  edit("main.c")
+  vim.fn.search("\\<push\\>", "bw")
+  vim.api.nvim_feedkeys("gD", "mx", false)
+  local in_header = function() return vim.fs.basename(vim.fn.bufname()) == "queue.h" end
+  check(vim.wait(5000, in_header, 5), "the declaration of push is not in queue.h")
   -- The system: from its header, the same server answers.
   vim.cmd("silent! cclose")
   edit("main.c")

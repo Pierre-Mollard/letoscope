@@ -12,6 +12,7 @@ use crate::field::{FieldAt, is_after_access};
 use crate::local::Local;
 use crate::system::InSystem;
 use crate::types::{Known, Spot};
+use crate::uses::{announced, defined};
 
 /// How sure an answer is, from the best one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,6 +68,60 @@ pub fn definition(code: &Code, path: &str, text: &[u8], offset: usize) -> Option
         Found::Local(local) => Some(of_local(code.project, file, local)),
         Found::Field(field) => Some(of_field(&known, field)),
     }
+}
+
+/// Where the name at this offset of a file is announced: the prototypes of a function, the `extern` of a variable. Those
+/// that the file sees come alone. Without any, it is the same as [`definition`].
+pub fn declaration(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Definitions> {
+    let around = code.around(path)?;
+    let (project, file) = (around.code.project, around.file);
+    let view = View::new(project, file);
+    let known = Known::new(around.code);
+    let Found::Name(at) = what_is_at(&view, text, offset, &known)? else {
+        return definition(code, path, text, offset);
+    };
+    let used = at.uses.iter().filter_map(|used| {
+        let links = view.links(used)?;
+        Some((used.name(), None, links.as_ref().clone()))
+    });
+    let own = at.declared.iter().map(|&place| {
+        let declared = project.declared(place);
+        (declared.name(), Some(place), view.links_of(declared))
+    });
+    let all: Vec<_> = used.chain(own).collect();
+    let seen = all.iter().flat_map(|(_, _, links)| &links.declared);
+    let mut places: Vec<_> = seen.copied().collect();
+    if places.iter().all(|place| at.declared.contains(place)) {
+        let all = all.iter().flat_map(|(name, own, links)| {
+            announced(project, *name, &defined(project, *own, links), links)
+        });
+        places = all.collect();
+    }
+    places.sort();
+    places.dedup();
+    // From one of them, the others.
+    if places.iter().any(|place| !at.declared.contains(place)) {
+        places.retain(|place| !at.declared.contains(place));
+    }
+    if places.is_empty() {
+        return definition(code, path, text, offset);
+    }
+    let kind = all.iter().map(|(_, _, links)| links.kind).max()?;
+    let places = places.into_iter().map(|place| Place {
+        path: project.file(place.file).path().to_owned(),
+        word: project.declared(place).word(),
+        when: shown_condition(&project.condition(place)),
+    });
+    Some(Definitions {
+        name: at.name(project).to_owned(),
+        // Several definitions can share a declaration.
+        sure: if kind == LinkKind::CantTell {
+            Sure::CantTell
+        } else {
+            Sure::Certain
+        },
+        places: places.collect(),
+    })
 }
 
 fn add_system(code: &Code, found: &mut Definitions, system: &InSystem) {

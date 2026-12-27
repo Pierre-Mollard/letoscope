@@ -3,6 +3,10 @@
 //! The code after this place is often broken: a bracket is open, or a semicolon is missing. So only the text before it is
 //! read, with an invented name at the place itself, then with what closes the open brackets.
 
+mod around;
+
+pub use around::{OpenCall, OpenSwitch, Other, Purpose, PurposeKind};
+
 use std::ops::Range;
 
 use crate::code::{Bracket, Code, Shape};

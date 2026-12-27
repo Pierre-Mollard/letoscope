@@ -3,13 +3,13 @@
 //! another thread: first the folders of the headers, then the rest while the C files are read.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 
 use build_files::{Build, Condition, Kbuild, KbuildMacro, KbuildSearches, Together};
+
+use super::disk::BuildTexts;
 
 /// `scripts/Makefile.build` is what Kbuild starts in each folder.
 const SCRIPT: &str = "scripts/Makefile.build";
@@ -60,7 +60,7 @@ impl Reading {
 
 impl Built {
     /// Starts to read. `None` when the project isn't made with Kbuild.
-    pub fn start(folder: PathBuf, paths: &[String], build: &Build) -> Option<Reading> {
+    pub fn start(texts: BuildTexts, paths: &[String], build: &Build) -> Option<Reading> {
         if !paths.iter().any(|path| path.ends_with(SCRIPT)) {
             return None;
         }
@@ -71,10 +71,7 @@ impl Built {
         let has_searches = paths.iter().any(is_stage);
         let (sender, searches) = mpsc::channel();
         let built = thread::spawn(move || {
-            let read = |path: &str| {
-                let bytes = fs::read(folder.join(path)).ok()?;
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            };
+            let read = |path: &str| texts.read(path);
             let mut kbuild = Kbuild::read(paths.iter().map(String::as_str), &read)?;
             if has_searches {
                 // Nobody waits for it when reading the project failed.

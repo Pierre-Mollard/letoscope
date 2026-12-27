@@ -26,7 +26,9 @@ mod uses;
 
 pub use comment::comment_of;
 pub use condition::Condition;
-pub use cursor::{Cursor, CursorKind, Expected, VisibleName};
+pub use cursor::{
+    Cursor, CursorKind, Expected, OpenCall, OpenSwitch, Other, Purpose, PurposeKind, VisibleName,
+};
 pub use declaration::{Declaration, DeclarationKind, Declarations};
 pub use directive::{Branch, BranchId, Directive, DirectiveKind, Directives, Include, Macro};
 pub use file::CFile;
@@ -36,7 +38,7 @@ pub use headers::{
     Always, Candidates, HeaderId, Headers, IncludedFiles, IncludedPath, Includes, Seen,
 };
 pub use locals::{LocalName, Locals};
-pub use macros::{Changes, Macros};
+pub use macros::{Changes, Comparison, Macros};
 pub use problem::{Problem, ProblemKind};
 pub use search_path::{BuildWhen, InFolder, InWay, ReadWhen, SearchFolder, SearchPath};
 pub use source::{Position, Source};

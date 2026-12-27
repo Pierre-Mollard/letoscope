@@ -2,26 +2,37 @@
 
 mod at;
 mod cache;
+mod calls;
 mod complete;
 mod definition;
+mod expected;
 mod field;
 mod hover;
 mod include;
 mod local;
 mod matching;
 mod names;
+mod outline;
+mod search;
+mod signature;
 mod system;
 mod text;
 mod types;
+mod typing;
 mod uses;
 
 pub use cache::Cache;
+pub use calls::{Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls};
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
-pub use definition::{Definitions, Place, Sure, definition};
+pub use definition::{Definitions, Place, Sure, declaration, definition};
 pub use field::fields_of_file;
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
+pub use outline::{Symbol, SymbolKind, outline};
+pub use search::{FoundName, Match, NameSearch, search};
+pub use signature::{Signature, signatures};
 pub use system::{Framework, System};
+pub use typing::{HalfWritten, Written, written};
 pub use uses::{FileUses, Search, Use, uses};
 
 use std::sync::Arc;
@@ -40,6 +51,18 @@ pub struct Code<'p> {
     pub read: Read<'p>,
     /// What the last questions about this project have read. Without it, each question reads it again.
     pub cache: Option<&'p Cache>,
+}
+
+/// The files to read again before a question about a place, when a macro that they contain has changed: its own file, then
+/// those that contain the same word.
+pub fn needed(project: &Project, path: &str, text: &[u8], offset: usize) -> Vec<FileId> {
+    let own = project.find_file(path);
+    let own = own.filter(|own| project.old_files().any(|old| old == *own));
+    let word = field::word_around(text, offset);
+    let word = word.map(|word| String::from_utf8_lossy(&text[word]));
+    let others = word.map_or_else(Vec::new, |word| project.old_files_with(&word));
+    let others = others.into_iter().filter(|file| Some(*file) != own);
+    own.into_iter().chain(others).collect()
 }
 
 /// A file, and the code around it.

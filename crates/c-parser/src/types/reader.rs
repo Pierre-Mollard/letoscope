@@ -618,7 +618,11 @@ impl<'s, 'a> Reader<'s, 'a> {
                         }
                         None => {
                             place = self.after(next, range.end);
-                            Base::Other
+                            if self.is_open(next, Shape::Curly) && place < self.tokens.len() {
+                                Base::Enum(self.start(next)..self.start(place))
+                            } else {
+                                Base::Other
+                            }
                         }
                     };
                     found = Some(Type::of(base));

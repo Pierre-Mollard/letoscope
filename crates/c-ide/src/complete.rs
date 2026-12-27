@@ -8,17 +8,20 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use c_linker::{FileId, Kind, NameId, Place, Project};
-use c_parser::{Condition, Cursor, CursorKind, Expected, FieldOf, UseKind, VisibleName, is_header};
+use c_parser::{
+    Condition, Cursor, CursorKind, Expected, FieldOf, OpenSwitch, UseKind, VisibleName, is_header,
+};
 
 use crate::Code;
 use crate::definition::{Sure, shown_condition};
+use crate::expected::{Expected as Wanted, Shape};
 use crate::include::{AddedInclude, Includer, is_for_here};
 use crate::local::word_at;
 use crate::matching::Typed;
 use crate::names::{FIRST, Names, tested_in};
 use crate::system::is_always;
 use crate::text::Text;
-use crate::types::{FileTypes, Follower, Known, Spot};
+use crate::types::{EnumPlace, FileTypes, Follower, Known, Spot};
 
 /// With more names than this, the editor has to ask again after the next letter.
 const MOST: usize = 100;
@@ -95,6 +98,9 @@ struct Scored {
     what: What,
 }
 
+/// The texts of the files that were read for a question.
+type Texts = HashMap<Spot, Option<Arc<[u8]>>>;
+
 /// A name, before its details are searched: there can be thousands of them.
 enum What {
     Ready(Box<Proposal>),
@@ -119,6 +125,7 @@ pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<P
         is_cut: false,
         only_written: false,
         hidden: HashSet::new(),
+        wanted: None,
         is_condition: matches!(cursor.kind, CursorKind::Condition),
     };
     let Cursor {
@@ -135,12 +142,17 @@ pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<P
         CursorKind::Tag(kind) => {
             completer.global_names(&|own| if is_tag(own, kind) { 1.0 } else { 0.0 });
         }
-        CursorKind::Name => completer.names(&locals, expected),
+        CursorKind::Name => {
+            completer.cases(path, offset);
+            completer.expect(offset);
+            completer.names(&locals, expected);
+        }
         CursorKind::Field(of) => {
             let own = Arc::new(FileTypes::new(types));
             completer.fields(&own, &of);
             // In a call, it is a value for most of the functions.
             if completer.found.is_empty() && matches!(of, FieldOf::Argument(..)) {
+                completer.expect(offset);
                 completer.names(&locals, expected);
             }
         }
@@ -202,6 +214,8 @@ struct Completer<'c, 'p, 't> {
     only_written: bool,
     /// The local names: they hide the others.
     hidden: HashSet<Box<str>>,
+    /// The type of the value that is being written.
+    wanted: Option<Wanted>,
     is_condition: bool,
 }
 
@@ -272,6 +286,168 @@ impl Completer<'_, '_, '_> {
             };
             self.propose_word(quality * worth, &one.path, ProposalKind::File);
         }
+    }
+
+    /// Finds the type that is expected. When it is an enum, its values come first.
+    fn expect(&mut self, offset: usize) {
+        const WORTH: f32 = 20.0;
+        self.wanted = Wanted::find(self.code, &self.known, self.file, self.text, offset);
+        let enums = self.wanted.iter().flat_map(|wanted| &wanted.enums);
+        let values: Vec<Proposal> = enums.flat_map(|place| self.values_in(place)).collect();
+        for (number, value) in values.into_iter().enumerate() {
+            let files = self.code.project.find_name(&value.name);
+            let files = files.map_or(0, |id| self.code.project.used_in(id).len());
+            if let Some(score) = self.score(&value.name, files) {
+                // Some have hundreds of values, that would hide the variables.
+                let order = 1.0 / (1.0 + 0.1 * number as f32);
+                self.propose(WORTH * order * score, value);
+            }
+        }
+    }
+
+    /// What a name is worth with the type that is expected.
+    fn worth_of_type(&self, wanted: &Wanted, what: &What, texts: &mut Texts) -> f32 {
+        let shape = match what {
+            What::Ready(proposal) if proposal.kind == ProposalKind::Local => {
+                if wanted.declared.as_ref() == Some(&proposal.name) {
+                    return 0.05;
+                }
+                let code = proposal.code.as_ref();
+                code.and_then(|code| Shape::new(code, Some(&proposal.name)))
+            }
+            What::Ready(_) => None,
+            What::Project(place) | What::System(place) => {
+                let file = Spot {
+                    is_system: matches!(what, What::System(_)),
+                    file: place.file,
+                };
+                let project = self.known.project(file);
+                let declared = project.declared(*place);
+                if !matches!(declared.kind, Kind::Function | Kind::Variable) {
+                    // The values of the right enum are already there.
+                    let is_other = declared.kind == Kind::EnumValue && !wanted.enums.is_empty();
+                    let is_null = wanted.is_pointer() && project.name_of(*place) == "NULL";
+                    return match (is_other, is_null) {
+                        (true, _) => 0.5,
+                        (_, true) => 2.0,
+                        _ => 1.0,
+                    };
+                }
+                let text = texts.entry(file).or_insert_with(|| self.known.text(file));
+                // An array has its brackets after the name.
+                const AFTER: usize = 32;
+                let end = declared.range().end.min(declared.word().end + AFTER);
+                let code = text
+                    .as_ref()
+                    .and_then(|text| text.get(declared.range().start..end));
+                let code = code.map(String::from_utf8_lossy);
+                code.and_then(|code| Shape::new(&code, Some(project.name_of(*place))))
+            }
+        };
+        wanted.worth(shape.as_ref())
+    }
+
+    /// After `case`: the values of the enum. Those that the `switch` already has come last.
+    fn cases(&mut self, path: &str, offset: usize) {
+        const FIRST: f32 = 1000.0;
+        const USED: f32 = 0.01;
+        let Some(open) = OpenSwitch::read(self.text, offset) else {
+            return;
+        };
+        let mut found = Vec::new();
+        for place in self.enums_of(path, &open.value) {
+            found.extend(self.values_in(&place));
+        }
+        if found.is_empty() {
+            // The value can be an `int`: the first `case` says which enum it is.
+            let mut cases = open.cases.iter();
+            found = cases
+                .find_map(|name| self.with_same_enum(name))
+                .unwrap_or_default();
+        }
+        for (number, value) in found.into_iter().enumerate() {
+            let Some(quality) = self.typed.quality(&value.name) else {
+                continue;
+            };
+            let is_used = open.cases.iter().any(|name| **name == value.name);
+            // The word that is being typed is one of them.
+            let is_used = is_used && value.name != self.typed.text();
+            let order = 1.0 / (1.0 + 0.01 * number as f32);
+            let used = if is_used { USED } else { 1.0 };
+            self.propose(FIRST * quality * order * used, value);
+        }
+    }
+
+    /// The enums that the value of a `switch` can be.
+    fn enums_of(&self, path: &str, value: &Range<usize>) -> Vec<EnumPlace> {
+        // `switch (a) {` becomes `(a).`: the reading of a field says what `a` is.
+        let word = self.text[..value.start].trim_ascii_end().len();
+        let Some(word) = word.checked_sub(b"switch".len()) else {
+            return Vec::new();
+        };
+        let mut text = self.text[..value.end].to_vec();
+        text[word..value.start].fill(b' ');
+        text.push(b'.');
+        let macros = self.code.project.macros();
+        let cursor = Cursor::read(&text, text.len(), path, macros);
+        let Some((CursorKind::Field(of), types)) = cursor.map(|found| (found.kind, found.types))
+        else {
+            return Vec::new();
+        };
+        let own = Spot::own(self.file);
+        let types = Arc::new(FileTypes::new(types));
+        Follower::new(&self.known, Some((own, types))).enums(own, &of)
+    }
+
+    fn values_in(&self, place: &EnumPlace) -> Vec<Proposal> {
+        let path = self.known.path(place.file);
+        let proposal = |name: String, start: usize, when: Option<String>| Proposal {
+            name,
+            kind: ProposalKind::EnumValue,
+            code: None,
+            when,
+            place: Some(ProposalPlace {
+                path: path.to_owned(),
+                start,
+                is_typed: place.is_typed,
+            }),
+            is_missing: false,
+            include: None,
+        };
+        if place.is_typed {
+            let text = Text::new(path, self.text);
+            let found = text.words_of_list(place.range.clone()).into_iter();
+            return found
+                .map(|(start, name)| proposal(name, start, None))
+                .collect();
+        }
+        let project = self.known.project(place.file);
+        let values = project.places(place.file.file);
+        let values = values.map(|place| (place, project.declared(place)));
+        let values = values.filter(|(_, declared)| {
+            declared.kind == Kind::EnumValue && place.range.contains(&declared.start())
+        });
+        let values = values.map(|(one, declared)| {
+            let when = (!place.file.is_system).then(|| project.condition(one));
+            let when = when.and_then(|when| shown_condition(&when));
+            proposal(project.name_of(one).to_owned(), declared.start(), when)
+        });
+        values.collect()
+    }
+
+    /// The values of the enum that has this one.
+    fn with_same_enum(&self, name: &str) -> Option<Vec<Proposal>> {
+        let project = self.code.project;
+        let mut places = project.declared_as(project.find_name(name)?).iter();
+        let place = places.find(|&&place| project.declared(place).kind == Kind::EnumValue)?;
+        let file = Spot::own(place.file);
+        let bytes = self.known.text(file)?;
+        let text = Text::new(self.known.path(file), &bytes);
+        Some(self.values_in(&EnumPlace {
+            file,
+            range: text.braces_around(project.declared(*place).start())?,
+            is_typed: false,
+        }))
     }
 
     fn labels(&mut self, names: Vec<Box<str>>) {
@@ -593,6 +769,12 @@ impl Completer<'_, '_, '_> {
         if count > some {
             found.select_nth_unstable_by(some, order);
             found.truncate(some);
+        }
+        if let Some(wanted) = &self.wanted {
+            let mut texts = Texts::new();
+            for (score, _, what) in &mut found {
+                *score *= self.worth_of_type(wanted, what, &mut texts);
+            }
         }
         found.sort_by(order);
         let mut known = HashSet::new();

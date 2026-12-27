@@ -50,7 +50,7 @@ They are in their own crate, `c-linker-program`, which also reads the disk and t
 | Command | Shows |
 |---|---|
 | `name <folder> src/main.c:12` | what the names of a line refer to, or of one column with `:12:4` |
-| `where <folder> <what>` | where something is defined, declared and used |
+| `where <folder> <what>` | where something is defined, declared and used, then its uses through another name such as `#define s_malloc zmalloc` |
 | `callers <folder> <what> [depth]` | what calls a function, then what calls these ones |
 | `calls <folder> <what> [depth]` | what a function calls, then what these ones call |
 | `files <folder> <file>` | the files that a file really uses, and those that use it |
@@ -83,7 +83,9 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 4. **Questions** (`uses.rs`, `includes.rs`): the links in the other direction, and the useful
    `#include`s.
 5. **Changes** (`project/update.rs`): the parser says which macros now mean something else, and only
-   the files that contain one of their names are read again.
+   the files that contain one of their names are read again. It can be later, in small groups: a question only needs
+   those that contain its name. When the list of the files changes, the two versions of
+   the headers are compared in the same way.
 
 ## Known limits
 
@@ -103,8 +105,9 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 - `#pragma weak` is not read, and `#include NAME` is never followed.
 - Only 8 of the `.c` files that include a header are looked at, to know what it can see.
 - The languages other than C are not read, except their `#include` lines: a function written in assembly is "outside the project".
+- While some files wait to be read again after the change of a macro, a new name that it makes with `##` is not known.
 - After a change, a macro whose name is only made with `##`, and written nowhere, is not seen as
   changed by the files that use it.
 - When a file is added, or when something else than a `.h` file starts to be included, or stops,
-  the whole project has to be read again. A header that is only there as a template is in this case.
-  A new `#include` of a `.h` file never needs it.
+  the project is made again from the files that would be read in the same way (`Project::keep`). A header that is only
+  there as a template is in this case. A new `#include` of a `.h` file never needs it.

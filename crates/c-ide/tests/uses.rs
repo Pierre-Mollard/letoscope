@@ -193,3 +193,41 @@ int g(void) { return [[server_port]]; }
         (1, 0)
     );
 }
+
+/// What uses `s_malloc` really uses `zmalloc`.
+#[test]
+fn through_another_name() {
+    let text = "
+// file: zmalloc.h
+void *[[zmalloc]](int size);
+#define MAX 8
+// file: sds.h
+#include \"zmalloc.h\"
+#define s_malloc [[zmalloc]]
+#define LIMIT MAX
+// file: sds.c
+#include \"sds.h\"
+void f(void) { [[s_malloc]](LIMIT); [[z^malloc]](2); }
+";
+    let files = read(text);
+    assert_eq!(check(text), (1, 0));
+    let found = ask(&files).unwrap();
+    let through = found.iter().filter_map(|(_, one)| one.through.as_deref());
+    assert_eq!(through.collect::<Vec<_>>(), ["s_malloc"]);
+    // From the other name, only its own uses.
+    let text = text
+        .replace("[[", "")
+        .replace("]]", "")
+        .replace("z^malloc", "zmalloc");
+    let text = text.replace("define s_malloc", "define [[s_mal^loc]]");
+    let text = text.replace("{ s_malloc", "{ [[s_malloc]]");
+    assert_eq!(check(&text), (1, 0));
+    // A constant that has the value of another one is something else.
+    let text = text
+        .replace("[[s_mal^loc]]", "s_malloc")
+        .replace("[[s_malloc]]", "s_malloc");
+    let text = text
+        .replace("define MAX", "define [[M^AX]]")
+        .replace("LIMIT MAX", "LIMIT [[MAX]]");
+    assert_eq!(check(&text), (1, 0));
+}

@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
@@ -54,7 +55,20 @@ impl Editor {
 
     /// Starts a server, and waits until the project is read.
     fn ready(files: &[(&str, &str)], encodings: &[&str]) -> Self {
-        let mut editor = Self::new(files);
+        Self::new(files).ready_with(encodings)
+    }
+
+    /// The same, for a project in git.
+    fn ready_in_git(files: &[(&str, &str)]) -> Self {
+        let editor = Self::new(files);
+        editor.git(&["init", "--quiet"]);
+        editor.git(&["add", "."]);
+        editor.git(&["commit", "--quiet", "--message", "first"]);
+        editor.ready_with(&["utf-8"])
+    }
+
+    fn ready_with(self, encodings: &[&str]) -> Self {
+        let mut editor = self;
         let folder = editor.uri("");
         let result = editor.start(json!([{ "uri": folder, "name": "a" }]), encodings);
         let capabilities = &result["capabilities"];
@@ -80,6 +94,41 @@ impl Editor {
         let result = self.ask("initialize", params).response_result.unwrap();
         self.tell("initialized", json!({}));
         result
+    }
+
+    fn git(&self, arguments: &[&str]) {
+        let mut git = Command::new("git");
+        git.current_dir(&self.folder)
+            .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+            .args(arguments)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        assert!(git.status().unwrap().success(), "git {arguments:?}");
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        fs::write(self.folder.join(path), text).unwrap();
+    }
+
+    fn remove(&self, path: &str) {
+        fs::remove_file(self.folder.join(path)).unwrap();
+    }
+
+    fn save(&self, path: &str) {
+        let file = json!({ "uri": self.uri(path) });
+        self.tell("textDocument/didSave", json!({ "textDocument": file }));
+    }
+
+    /// Asks where a name is defined until this is the answer: the server follows the disk with a small delay.
+    fn wait_for_definition(&mut self, (path, line, column): (&str, u32, u32), expected: &[&str]) {
+        let start = Instant::now();
+        loop {
+            let found = self.definition(path, line, column);
+            if found == expected {
+                return;
+            }
+            assert!(start.elapsed() < MOST, "{found:?} instead of {expected:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn uri(&self, path: &str) -> String {
@@ -479,6 +528,26 @@ fn completion() {
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 
+/// The values of an enum, before any letter.
+#[test]
+fn completion_of_the_right_type() {
+    let header = "enum color { RED, GREEN };\nvoid paint(int size, enum color color);\n";
+    let code = "#include \"paint.h\"\nvoid f(enum color own, int size) {\n    \n}\n";
+    let mut editor = Editor::ready(&[("paint.h", header), ("a.c", code)], &["utf-16"]);
+    editor.open("a.c", code);
+    editor.change("a.c", 2, (4, 4), "switch (own) { case RED: case ");
+    assert_eq!(labels(&editor.complete("a.c", 2, 34))[0], "GREEN");
+    editor.change("a.c", 2, (4, 34), "paint(");
+    assert_eq!(labels(&editor.complete("a.c", 2, 10))[0], "size");
+    editor.change("a.c", 2, (10, 10), "size, ");
+    let list = editor.complete("a.c", 2, 16);
+    let first: Vec<_> = labels(&list).into_iter().take(3).collect();
+    assert!(!first.contains(&"size"), "{first:?}");
+    for name in ["own", "RED", "GREEN"] {
+        assert!(first.contains(&name), "{first:?}");
+    }
+}
+
 /// Its header comes with it.
 #[test]
 fn completion_of_a_name_that_is_not_included() {
@@ -565,6 +634,326 @@ fn names_of_a_framework() {
     let end = "/components/driver/include/driver/gpio.h 1:4";
     assert!(found[0].ends_with(end), "{found:?}");
     assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// What the user is writing hides nothing until it is finished, or saved.
+#[test]
+fn code_that_is_half_written() {
+    let code = "#include \"queue.h\"\n\nint first(void) {\n    push(1);\n}\n\n\
+                /* It is the second one. */\nint second(void) {\n    push(2);\n}\n";
+    let files = [FILES[0], FILES[1], ("main.c", code)];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("main.c", code);
+    editor.open("queue.h", FILES[0].1);
+    let check = |editor: &mut Editor, lines: &[u32]| {
+        let expected: Vec<_> = lines
+            .iter()
+            .map(|line| format!("main.c {line}:4"))
+            .collect();
+        assert_eq!(editor.uses(("queue.h", 0, 5), false), expected);
+    };
+    check(&mut editor, &[3, 8]);
+    // Without its end, the comment goes up to the end of the next one.
+    editor.change("main.c", 1, (0, 0), "/* Both of");
+    check(&mut editor, &[3, 8]);
+    assert_eq!(editor.definition("main.c", 3, 5), ["src/queue.c 1:5"]);
+    editor.change("main.c", 1, (10, 10), "\n * them are used.");
+    check(&mut editor, &[4, 9]);
+    editor.change("main.c", 2, (17, 17), " */");
+    check(&mut editor, &[4, 9]);
+    // A function without its end: a question about it reads it.
+    editor.change("main.c", 2, (20, 20), "\nint third(void) {\n    push(3);");
+    check(&mut editor, &[6, 11]);
+    assert_eq!(editor.definition("main.c", 4, 5), ["src/queue.c 1:5"]);
+    editor.change("main.c", 4, (12, 12), "\n}");
+    check(&mut editor, &[4, 7, 12]);
+    // Once it is saved, this is what the user wants.
+    editor.change("main.c", 6, (0, 0), "/* ");
+    check(&mut editor, &[4, 7, 12]);
+    editor.save("main.c");
+    check(&mut editor, &[4, 12]);
+}
+
+/// `Struct node 1:7 { Field next 1:27 }`, with the kinds as numbers.
+fn outline_shown(list: &Value) -> Vec<String> {
+    let one = |one: &Value| {
+        let start = &one["selectionRange"]["start"];
+        let place = format!("{}:{}", start["line"], start["character"]);
+        let mut shown = format!("{} {} {place}", one["kind"], one["name"].as_str().unwrap());
+        if let Some(detail) = one["detail"].as_str() {
+            shown += &format!(" ({detail})");
+        }
+        if one["children"].is_array() {
+            shown += &format!(" {{ {} }}", outline_shown(&one["children"]).join(", "));
+        }
+        shown
+    };
+    list.as_array().into_iter().flatten().map(one).collect()
+}
+
+#[test]
+fn outline_of_a_file() {
+    let code = "struct node { struct node *next; };\nint é(void);\n#ifdef SMP\nint run(void) { }\n#endif\n";
+    let mut editor = Editor::ready(&[("a.c", code)], &["utf-16"]);
+    editor.open("a.c", code);
+    let ask = |editor: &mut Editor, path: &str| {
+        let params = json!({ "textDocument": { "uri": editor.uri(path) } });
+        let answer = editor.ask("textDocument/documentSymbol", params);
+        outline_shown(&answer.response_result.unwrap())
+    };
+    let (function, structure, field) = (12, 23, 8);
+    let node = format!("{structure} node 0:7 {{ {field} next 0:27 }}");
+    let declared = format!("{function} é 1:4 (declaration)");
+    let run = format!("{function} run 3:4 (when defined(SMP))");
+    assert_eq!(ask(&mut editor, "a.c"), [&*node, &declared, &run]);
+    // What is not saved, and not finished: nothing disappears.
+    editor.change("a.c", 1, (0, 0), "int first;\n");
+    assert_eq!(ask(&mut editor, "a.c").len(), 4);
+    editor.change("a.c", 2, (0, 0), "/* ");
+    let expected = [
+        node,
+        "13 first 1:4".into(),
+        format!("{function} run 4:4 (when defined(SMP))"),
+    ];
+    assert_eq!(ask(&mut editor, "a.c"), expected);
+    // Editors ask it by themselves: nothing is said.
+    editor.open("other.c", code);
+    assert!(ask(&mut editor, "other.c").is_empty());
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+#[test]
+fn search_in_the_project() {
+    let code = "#ifdef SMP\nvoid push(int a) { }\n#else\nvoid push(int a) { }\n#endif\n";
+    let files = [FILES[0], ("push.c", code), FILES[2]];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    let ask = |editor: &mut Editor, query: &str| -> Vec<String> {
+        let answer = editor.ask("workspace/symbol", json!({ "query": query }));
+        let folder = editor.uri("") + "/";
+        let list = answer.response_result.unwrap();
+        let found = list.as_array().unwrap().iter().map(|one| {
+            let path = one["location"]["uri"]
+                .as_str()
+                .unwrap()
+                .replace(&folder, "");
+            let line = &one["location"]["range"]["start"]["line"];
+            let container = one["containerName"].as_str().unwrap_or_default();
+            format!(
+                "{} {path}:{line} {container}",
+                one["name"].as_str().unwrap()
+            )
+        });
+        found.collect()
+    };
+    let both = [
+        "push push.c:1 #if defined(SMP)",
+        "push push.c:3 #if !defined(SMP)",
+    ];
+    assert_eq!(ask(&mut editor, "pu"), both);
+    assert_eq!(ask(&mut editor, "main"), ["main main.c:1 "]);
+    assert!(ask(&mut editor, "").is_empty());
+    assert!(ask(&mut editor, "nothing").is_empty());
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+#[test]
+fn declarations() {
+    let mut editor = Editor::ready(&FILES, &["utf-8"]);
+    editor.open("main.c", FILES[2].1);
+    let place = editor.at("main.c", 1, 18);
+    assert_eq!(
+        editor.places("textDocument/declaration", place),
+        ["queue.h 0:5"]
+    );
+    let place = editor.at("main.c", 1, 5);
+    assert_eq!(
+        editor.places("textDocument/declaration", place),
+        ["main.c 1:4"]
+    );
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+#[test]
+fn calls_between_functions() {
+    let code = "#include \"queue.h\"\nvoid twice(void) { push(1); push(2); }\n\
+                void main_loop(void (*f)(int)) { twice(); f(1); printf(\"\"); }\n\
+                void (*stored)(int) = push;\n";
+    let files = [FILES[0], FILES[1], ("main.c", code)];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("main.c", code);
+    let prepare = |editor: &mut Editor, (line, column)| -> Vec<Value> {
+        let place = editor.at("main.c", line, column);
+        let answer = editor.ask("textDocument/prepareCallHierarchy", place);
+        let found = answer.response_result.unwrap();
+        found.as_array().cloned().unwrap_or_default()
+    };
+    let ask = |editor: &mut Editor, side: &str, item: &Value| -> Vec<(String, Value)> {
+        let method = format!("callHierarchy/{side}Calls");
+        let answer = editor.ask(&method, json!({ "item": item }));
+        let found = answer.response_result.unwrap();
+        let other = if side == "incoming" { "from" } else { "to" };
+        let calls = found.as_array().into_iter().flatten().map(|call| {
+            let ranges = call["fromRanges"].as_array().unwrap().iter();
+            let places: Vec<_> = ranges.map(|range| format!("{}", range["start"])).collect();
+            let shown = format!(
+                "{} at {}",
+                call[other]["name"].as_str().unwrap(),
+                places.len()
+            );
+            (shown, call[other].clone())
+        });
+        calls.collect()
+    };
+    let shown = |calls: &[(String, Value)]| -> Vec<String> {
+        calls.iter().map(|(shown, _)| shown.clone()).collect()
+    };
+    // The definition is in a file that is not open.
+    let push = prepare(&mut editor, (1, 20));
+    assert_eq!(push.len(), 1);
+    assert_eq!(
+        push[0]["selectionRange"]["start"],
+        json!({ "line": 1, "character": 5 })
+    );
+    let callers = ask(&mut editor, "incoming", &push[0]);
+    assert_eq!(shown(&callers), ["twice at 2"]);
+    let stored = "push: given or stored at 1 place, so it can be called through a pointer";
+    assert_eq!(editor.message(), stored);
+    // The callers of the callers.
+    let callers = ask(&mut editor, "incoming", &callers[0].1);
+    assert_eq!(shown(&callers), ["main_loop at 1"]);
+    let calls = ask(&mut editor, "outgoing", &callers[0].1);
+    assert_eq!(shown(&calls), ["twice at 1"]);
+    let message = editor.message();
+    assert!(
+        message.ends_with("1 call through a pointer, and 1 function outside the project (printf)")
+    );
+    assert!(ask(&mut editor, "incoming", &callers[0].1).is_empty());
+    assert_eq!(
+        editor.message(),
+        "main_loop: nothing calls it directly in the project"
+    );
+    // The function is not there anymore.
+    editor.change("main.c", 0, (0, 0), "\n\n");
+    assert!(ask(&mut editor, "incoming", &callers[0].1).is_empty());
+    assert!(editor.message().starts_with("the code has changed"));
+    // Not a function.
+    assert!(prepare(&mut editor, (5, 8)).is_empty());
+}
+
+/// It is asked while the text changes: what is not saved, and even not known by the project, counts.
+#[test]
+fn parameters_of_a_call() {
+    let mut editor = Editor::ready(&FILES, &["utf-8"]);
+    editor.open("main.c", FILES[2].1);
+    editor.change("main.c", 1, (17, 28), "void (*é)(char *text, int b); é(a, ");
+    let ask = |editor: &mut Editor, column| {
+        let place = editor.at("main.c", 1, column);
+        let answer = editor.ask("textDocument/signatureHelp", place);
+        answer.response_result.unwrap()
+    };
+    let help = ask(&mut editor, 54);
+    assert_eq!(
+        help["signatures"][0]["label"],
+        "void (*é)(char *text, int b)"
+    );
+    assert_eq!(help["activeParameter"], 1);
+    // This editor doesn't say that it takes their places.
+    assert_eq!(help["signatures"][0]["parameters"][1]["label"], "int b");
+    editor.change("main.c", 1, (17, 54), "push(");
+    let help = ask(&mut editor, 22);
+    assert_eq!(help["signatures"][0]["label"], "void push(int a)");
+    assert!(ask(&mut editor, 17).is_null());
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// The files that use a macro are read again later, but no answer is wrong without saying it.
+#[test]
+fn macro_that_many_files_use() {
+    let header = "#define DECLARE(name) int name##_push(int a)\nDECLARE(all);\n";
+    let user = "#include \"a.h\"\nint run(void) { return n7_push(1) + n7_pop(1); }\n";
+    let mut files = vec![("a.h".to_owned(), header.to_owned())];
+    files.push(("user.c".into(), user.into()));
+    files.extend((0..250).map(|number| {
+        let code = format!("#include \"a.h\"\n\nDECLARE(n{number}) {{ return a; }}\n");
+        (format!("n{number}.c"), code)
+    }));
+    let files = files.iter();
+    let files: Vec<_> = files.map(|(path, code)| (&**path, &**code)).collect();
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("user.c", user);
+    editor.open("a.h", header);
+    assert_eq!(editor.definition("user.c", 1, 26), ["n7.c 2:8"]);
+    assert!(editor.definition("user.c", 1, 39).is_empty());
+    assert_eq!(editor.message(), "n7_pop: outside the project");
+    editor.change("a.h", 0, (33, 37), "pop");
+    // Nothing says that `n7` gives this name now, and there are too many files: the answer says it.
+    assert!(editor.definition("user.c", 1, 39).is_empty());
+    let is_said = |editor: &mut Editor, count: usize| {
+        let (message, count) = (editor.message(), format!("{count} files are still being"));
+        assert!(message.starts_with(&count), "{message}");
+    };
+    is_said(&mut editor, 250);
+    // Some of them are read for the first question.
+    assert_eq!(editor.uses(("a.h", 0, 10), false).len(), 251);
+    is_said(&mut editor, 50);
+    assert_eq!(editor.definition("user.c", 1, 39), ["n7.c 2:8"]);
+    assert_eq!(editor.uses(("a.h", 0, 10), false).len(), 251);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+    // Without any question, they are read once the header is saved.
+    editor.change("a.h", 0, (33, 36), "push");
+    editor.save("a.h");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(editor.definition("user.c", 1, 26), ["n7.c 2:8"]);
+}
+
+/// The build files say which header is the right one, and `idf.py menuconfig` changes the chip.
+#[test]
+fn build_that_changes() {
+    let makefile = "main: main.c\n\tcc -Ione -o main main.c\n";
+    let code = "#include <size.h>\nint a = SIZE;\n";
+    let files = [
+        ("Makefile", makefile),
+        ("one/size.h", "#define SIZE 1\n"),
+        ("two/size.h", "\n#define SIZE 2\n"),
+        ("main.c", code),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("main.c", code);
+    assert_eq!(editor.definition("main.c", 1, 9), ["one/size.h 0:8"]);
+    editor.write("Makefile", &makefile.replace("-Ione", "-Itwo"));
+    editor.wait_for_definition(("main.c", 1, 9), &["two/size.h 1:8"]);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+
+    let list = "idf_build_get_property(target IDF_TARGET)\n\
+                idf_component_register(INCLUDE_DIRS ${target}/include)\n";
+    let idf = [
+        ("tools/cmake/project.cmake", ""),
+        ("Kconfig", ""),
+        ("components/soc/CMakeLists.txt", list),
+        ("components/soc/esp32/include/soc/reg.h", "#define REG 1\n"),
+        (
+            "components/soc/esp32s3/include/soc/reg.h",
+            "#define REG 2\n",
+        ),
+    ];
+    let other = Editor::new(&idf);
+    let folder = other.folder.to_str().unwrap();
+    let about = format!("{{ \"idf_path\": \"{folder}\" }}");
+    let list = "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(app)\n";
+    let code = "#include \"soc/reg.h\"\nint a = REG;\n";
+    let files = [
+        ("CMakeLists.txt", list),
+        ("main/CMakeLists.txt", "idf_component_register(SRCS main.c)"),
+        ("main/main.c", code),
+        ("build/project_description.json", &about),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("main/main.c", code);
+    let shown = other.uri("components/soc").replace("file://", "");
+    let place = |chip: &str| format!("{shown}/{chip}/include/soc/reg.h 0:8");
+    assert_eq!(editor.definition("main/main.c", 1, 8), [place("esp32")]);
+    editor.write("sdkconfig", "CONFIG_IDF_TARGET=\"esp32s3\"\n");
+    editor.wait_for_definition(("main/main.c", 1, 8), &[&place("esp32s3")]);
 }
 
 /// The editor asks after some characters. Nothing must come after `a >`, and nothing is ever said.
@@ -751,6 +1140,93 @@ fn change_that_needs_the_whole_project() {
     // With the text that is not saved.
     assert_eq!(editor.definition("main.c", 1, 21), ["part.c 0:11"]);
     assert_eq!(editor.definition("main.c", 3, 18), ["src/queue.c 1:5"]);
+}
+
+#[test]
+fn files_that_git_brings() {
+    let mut editor = Editor::ready_in_git(&FILES);
+    let code = "#include \"queue.h\"\nint more(void);\nint a(void) { push(1); return more(); }\n";
+    editor.git(&["checkout", "--quiet", "-b", "other"]);
+    editor.write("more.c", "int more(void) { return 2; }\n");
+    editor.write("main.c", code);
+    fs::rename(
+        editor.folder.join("src/queue.c"),
+        editor.folder.join("queue.c"),
+    )
+    .unwrap();
+    editor.write("queue.c", "#include \"queue.h\"\n\nvoid push(int a) { }\n");
+    editor.open("main.c", code);
+    editor.git(&["add", "--all"]);
+    editor.git(&["commit", "--quiet", "--message", "second"]);
+    editor.wait_for_definition(("main.c", 2, 31), &["more.c 0:4"]);
+    assert_eq!(editor.definition("main.c", 2, 14), ["queue.c 2:5"]);
+    // Back to the first version, with this text still in the editor.
+    editor.git(&["checkout", "--quiet", "-"]);
+    editor.wait_for_definition(("main.c", 2, 14), &["src/queue.c 1:5"]);
+    assert_eq!(editor.definition("main.c", 2, 31), ["main.c 1:4"]);
+    // Then the editor reads it again.
+    editor.close("main.c");
+    editor.open("main.c", FILES[2].1);
+    assert_eq!(editor.definition("main.c", 1, 18), ["src/queue.c 1:5"]);
+    let uses = editor.uses(("main.c", 1, 18), true);
+    assert_eq!(uses, ["main.c 1:17", "queue.h 0:5", "src/queue.c 1:5"]);
+}
+
+#[test]
+fn file_that_is_not_in_git_yet() {
+    let mut files = FILES.to_vec();
+    files.push((".gitignore", "made.c\n"));
+    let mut editor = Editor::ready_in_git(&files);
+    editor.open("main.c", FILES[2].1);
+    let code = "#include \"queue.h\"\nint a(void) { push(1); return 0; }\n";
+    editor.open("new.c", code);
+    assert!(editor.definition("new.c", 1, 14).is_empty());
+    assert!(editor.message().contains("it has to be saved"));
+    editor.write("new.c", code);
+    editor.save("new.c");
+    editor.wait_for_definition(("new.c", 1, 14), &["src/queue.c 1:5"]);
+    let uses = editor.uses(("main.c", 1, 18), false);
+    assert_eq!(uses, ["main.c 1:17", "new.c 1:14"]);
+    // The changes of the build are not the ones of the user.
+    editor.said.clear();
+    editor.write("made.c", code);
+    editor.open("made.c", code);
+    editor.save("made.c");
+    assert!(editor.definition("made.c", 1, 14).is_empty());
+    assert!(editor.message().contains("not ignored by git"));
+    // Nothing changes when git knows it.
+    editor.git(&["add", "new.c"]);
+    thread::sleep(Duration::from_secs(2));
+    let uses = editor.uses(("main.c", 1, 18), false);
+    assert_eq!(uses, ["main.c 1:17", "new.c 1:14"]);
+    editor.remove("new.c");
+    editor.close("new.c");
+    let start = Instant::now();
+    while editor.uses(("main.c", 1, 18), false) != ["main.c 1:17"] {
+        assert!(start.elapsed() < MOST);
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Without git, nothing says that another program has changed a file: an answer sees it when it reads the file.
+#[test]
+fn file_changed_by_another_program() {
+    let mut editor = Editor::ready(&FILES, &["utf-8"]);
+    editor.open("main.c", FILES[2].1);
+    assert_eq!(editor.definition("main.c", 1, 18), ["src/queue.c 1:5"]);
+    let code = "#include \"../queue.h\"\n\n\nvoid push(int a) { }\n";
+    editor.write("src/queue.c", code);
+    assert_eq!(editor.definition("main.c", 1, 18), ["src/queue.c 3:5"]);
+    let code = "#include \"../queue.h\"\nvoid run(void) { push(2); }\nvoid push(int a) { }\n";
+    editor.write("src/queue.c", code);
+    let uses = editor.uses(("main.c", 1, 18), false);
+    assert_eq!(uses, ["main.c 1:17", "src/queue.c 1:17"]);
+    editor.write("queue.h", "\n\nvoid push(int a);\n");
+    editor.write("src/queue.c", "int other;\n");
+    assert_eq!(editor.definition("main.c", 1, 18), ["queue.h 2:5"]);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+    editor.remove("queue.h");
+    editor.wait_for_definition(("main.c", 1, 18), &[]);
 }
 
 #[test]

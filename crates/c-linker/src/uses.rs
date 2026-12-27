@@ -83,6 +83,52 @@ impl Targets {
         }
     }
 
+    /// The macros that are only another name for one of these functions, variables or types: `#define s_malloc zmalloc`.
+    /// Then those that are another name for these macros. A constant isn't followed: `#define QUEUE_SIZE MAX_CLIENTS` is
+    /// often something else.
+    pub fn other_names(&self, project: &Project) -> Vec<Place> {
+        let is_followed = |place: &Place| {
+            use Kind::*;
+            let kind = project.declared(*place).kind;
+            matches!(kind, Function | Variable | Typedef | Struct | Union | Enum)
+        };
+        let places = self.places.values().flatten();
+        let first = Self::new(project, places.copied().filter(is_followed));
+        let mut found: Vec<Place> = Vec::new();
+        let mut next = first;
+        while !next.places.is_empty() {
+            let mut others = Vec::new();
+            for file in next.files(project) {
+                let uses = project.file(file).uses().iter();
+                let is_there = |used: &Used| next.places.contains_key(&used.name());
+                let mut uses = uses.filter(|used| used.is_whole_value() && is_there(used));
+                let Some(first) = uses.next() else {
+                    continue;
+                };
+                let view = View::new(project, file);
+                for used in std::iter::once(first).chain(uses) {
+                    let links = view.links(used);
+                    let is_right = links.is_some_and(|links| {
+                        let list = links.list.iter().map(|link| link.place);
+                        let mut all = list.chain(links.declared.iter().copied());
+                        let places = &next.places[&used.name()];
+                        // Going further from a doubtful link would give a lot of wrong answers.
+                        links.kind != LinkKind::CantTell && all.any(|place| places.contains(&place))
+                    });
+                    let own = view.around_use(used).filter(|_| is_right);
+                    // `#define push push` changes nothing.
+                    let is_new = |own: &Place| {
+                        !found.contains(own) && !project.declared(*own).is_same_name()
+                    };
+                    others.extend(own.filter(is_new));
+                }
+            }
+            found.extend(&others);
+            next = Self::new(project, others);
+        }
+        found
+    }
+
     /// The files where they can be used: [`View::uses_of`] has to look at them.
     pub fn files(&self, project: &Project) -> Vec<FileId> {
         let files = self.places.keys().flat_map(|&name| project.used_in(name));

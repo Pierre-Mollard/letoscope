@@ -286,6 +286,9 @@ settled, and none is wrong.
 
 Each answer comes with its kind of link and its `#ifdef` condition.
 
+- After `#define s_malloc zmalloc`, what uses `s_malloc` also uses `zmalloc`. These uses are given in a group apart, with the
+  name that is written. (+) Only for functions, variables and types, and when the macro is nothing else than this name: a
+  constant such as `#define QUEUE_SIZE MAX_CLIENTS` is often something else.
 - (+) The callers of the callers don't go further from a "can't tell" link: the answers would be
   mostly wrong. The places where the address of the function is taken are given apart.
 
@@ -308,8 +311,11 @@ has to stay: "useless, if line 16 stays", or "if lines 16 and 18 stay" when neit
 Only this file is read again, and the links of the others are corrected. An editor needs it. A
 change in the macros of a header can change how other files are read: these are read again too.
 
-- (+) The whole project is read again when a file is added, or when something else than a `.h` file
-  starts to be included, or stops.
+- (+) They can be read later, in small groups. A question needs only those that contain its name.
+
+- (+) When files are added, removed or renamed, or when something else than a `.h` file starts to be included or stops,
+  the list of the headers changes. The files that would be read in the same way are then kept from the reading of
+  before, and only the others are read.
 
 ## What the parser must give in addition
 

@@ -113,7 +113,16 @@ fn ask(folder: &Path) -> io::Result<()> {
             }
         };
         let start = Instant::now();
-        match load::update(&mut project, &load::Reader::new(folder), &changed) {
+        let reader = load::Reader::new(folder);
+        let update = |project: &mut Project| -> io::Result<Option<usize>> {
+            let Some(count) = load::update(project, &reader, &changed)? else {
+                return Ok(None);
+            };
+            let old: Vec<_> = project.old_files().collect();
+            let changed = load::read_old(project, &reader, &old);
+            Ok(changed.is_empty().then_some(count + old.len()))
+        };
+        match update(&mut project) {
             Ok(Some(count)) => {
                 let (count, time) = (ask::count(count, "file"), start.elapsed().as_secs_f32());
                 println!("{count} read again in {time:.2} s");

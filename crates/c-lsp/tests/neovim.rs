@@ -72,3 +72,9 @@ fn navigation() {
 fn completion() {
     run("completion.lua");
 }
+
+#[test]
+#[ignore = "needs Neovim"]
+fn changes() {
+    run("changes.lua");
+}

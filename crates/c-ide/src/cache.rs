@@ -83,6 +83,17 @@ impl Cache {
         }
     }
 
+    /// Some files were read again, with the same text.
+    pub fn forget_all<'f>(&mut self, project: &Project, paths: impl Iterator<Item = &'f str>) {
+        let paths: Vec<&str> = paths.collect();
+        if paths.iter().any(|path| !path.ends_with(".c")) {
+            return self.clear();
+        }
+        for path in paths {
+            self.forget(project, path);
+        }
+    }
+
     /// A header has changed, or the headers of the system were read again.
     pub fn clear(&mut self) {
         // The names of a project keep their numbers.

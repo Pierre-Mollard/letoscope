@@ -6,6 +6,8 @@
 //! header whose path ends like this, or the closest ones when some are closer to the file. When the
 //! build files say these folders, it is the first one in them (see `search_path.rs`).
 
+pub(crate) mod compare;
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -471,7 +473,7 @@ impl<T> Lists<T> {
 }
 
 impl Seen {
-    fn with_room_for(count: usize) -> Self {
+    pub(crate) fn with_room_for(count: usize) -> Self {
         Self(vec![0; count.div_ceil(64)])
     }
 
@@ -494,7 +496,7 @@ impl Seen {
     }
 
     /// Adds a header. `false` when it was already there.
-    fn insert(&mut self, id: HeaderId) -> bool {
+    pub(crate) fn insert(&mut self, id: HeaderId) -> bool {
         let word = &mut self.0[id as usize / 64];
         let bit = 1 << (id % 64);
         let is_new = *word & bit == 0;
@@ -502,7 +504,7 @@ impl Seen {
         is_new
     }
 
-    fn remove(&mut self, id: HeaderId) {
+    pub(crate) fn remove(&mut self, id: HeaderId) {
         self.0[id as usize / 64] &= !(1 << (id % 64));
     }
 
@@ -512,7 +514,7 @@ impl Seen {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 }
@@ -928,6 +930,11 @@ impl Headers {
         self.files.is_empty()
     }
 
+    /// What a header includes.
+    pub(crate) fn includes_of(&self, id: HeaderId) -> &Includes {
+        &self.files[id as usize]
+    }
+
     pub fn path(&self, id: HeaderId) -> &str {
         &self.files[id as usize].path
     }
@@ -1019,6 +1026,11 @@ impl Headers {
         self.cores = Cache::default();
         self.graphs = Cache::default();
         self.leading = Cache::default();
+    }
+
+    /// Finds how the headers are linked, that the first question would wait for.
+    pub fn prepare(&self) {
+        self.links();
     }
 
     fn links(&self) -> &Links {

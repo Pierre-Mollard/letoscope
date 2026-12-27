@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use build_files::{Build, Compiler, Framework};
 use c_parser::{Includes, Source, TokenKind, is_header};
 
+use super::disk::BuildTexts;
 use super::in_parallel;
 use super::system::inside;
 
 /// A framework of the disk, and what a project sees of it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Installed {
     pub name: &'static str,
     /// Where it is.
@@ -39,7 +40,7 @@ pub struct Written {
 }
 
 /// What the projects that show how to use a framework do.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Examples {
     /// How many files write each path, with `"`, then with `<`.
     paths: HashMap<Box<str>, [usize; 2]>,
@@ -75,27 +76,31 @@ fn read_text(path: &Path) -> Option<String> {
 /// The places where a framework can be, the best one first.
 fn places(
     framework: &Framework,
-    projects: &[PathBuf],
+    (projects, texts): (&[String], &BuildTexts),
     tools: Option<&Path>,
     variable: impl Fn(&str) -> Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let written = |file: PathBuf, name: &str| {
-        let text = read_text(&file).unwrap_or_default();
-        Framework::values(&text, name)
-            .into_iter()
-            .map(PathBuf::from)
+    let written = |text: Option<String>, name: &str| {
+        let values = Framework::values(&text.unwrap_or_default(), name);
+        values.into_iter().map(PathBuf::from)
     };
     // The one that built this project, then the one of the shell.
     let (file, name) = framework.in_project;
     let of_projects = projects.iter();
-    let of_projects = of_projects.flat_map(|project| written(project.join(file), name));
+    let of_projects = of_projects.flat_map(|project| {
+        let path = match &**project {
+            "" => file.to_owned(),
+            project => format!("{project}/{file}"),
+        };
+        written(texts.read(&path), name)
+    });
     let mut found: Vec<PathBuf> = of_projects.collect();
     found.extend(variable(framework.variable));
     let (file, name) = framework.in_tools;
     found.extend(
         tools
             .into_iter()
-            .flat_map(|tools| written(tools.join(file), name)),
+            .flat_map(|tools| written(read_text(&tools.join(file)), name)),
     );
     let home = variable("HOME");
     for path in home.iter().flat_map(|_| framework.usual) {
@@ -114,23 +119,22 @@ fn places(
 impl Installed {
     /// What a project uses. `paths` are its files, and `read` gives their text. `None` when it is nowhere.
     pub fn find(
-        folder: &Path,
+        texts: &BuildTexts,
         framework: &'static Framework,
         compiler: Option<&Compiler>,
         paths: &[String],
     ) -> Option<Self> {
-        let read = |path: &str| read_text(&folder.join(path));
+        let read = |path: &str| texts.read(path);
         let projects = framework.projects(paths.iter().map(String::as_str), &read);
-        let projects: Vec<PathBuf> = projects.iter().map(|one| folder.join(one)).collect();
         let variable = |name: &str| env::var_os(name).map(PathBuf::from);
         let tools = compiler.and_then(super::system::tools);
-        let places = places(framework, &projects, tools.as_deref(), variable);
+        let places = places(framework, (&projects, texts), tools.as_deref(), variable);
         let mut places = places.into_iter();
         let root = places.find(|place| place.join(framework.start).is_file())?;
-        Some(Self::read(folder, framework, root, paths))
+        Some(Self::read(texts, framework, root, paths))
     }
 
-    fn read(folder: &Path, framework: &Framework, root: PathBuf, paths: &[String]) -> Self {
+    fn read(texts: &BuildTexts, framework: &Framework, root: PathBuf, paths: &[String]) -> Self {
         let mut files = Vec::new();
         for useful in framework.useful {
             if root.join(useful).is_file() {
@@ -139,7 +143,7 @@ impl Installed {
             list(&root, &root.join(useful), framework.useless, &mut files);
         }
         files.sort();
-        let read = |path: &str| read_text(&folder.join(path));
+        let read = |path: &str| texts.read(path);
         let read_other = |path: &str| read_text(&root.join(path));
         let visible = framework.read(
             paths.iter().map(String::as_str),
@@ -289,8 +293,8 @@ impl Installed {
 }
 
 /// What the build files of a project ask for, when it isn't in its folder.
-pub fn of_build(folder: &Path, build: &Build, paths: &[String]) -> Option<Installed> {
-    Installed::find(folder, build.framework?, build.compiler, paths)
+pub fn of_build(texts: &BuildTexts, build: &Build, paths: &[String]) -> Option<Installed> {
+    Installed::find(texts, build.framework?, build.compiler, paths)
 }
 
 #[cfg(test)]
@@ -346,10 +350,11 @@ mod tests {
         );
         let at = |path: &str| folder.0.join(path);
         let find = |variable: Option<&str>| {
-            let projects = [at("none"), at("one")];
+            let projects = ["none", "one"].map(str::to_owned);
+            let texts = BuildTexts::new(&folder.0);
             places(
                 &FRAMEWORK,
-                &projects,
+                (&projects, &texts),
                 Some(&at("tools")),
                 |name| match name {
                     "HOME" => Some(at("home")),

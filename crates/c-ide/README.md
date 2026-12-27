@@ -38,9 +38,16 @@ assert_eq!(found.places[0].word, 5..9);
 | Function | Answers |
 |---|---|
 | `definition` | where the name at a place is defined, or the file that an `#include` gives |
+| `declaration` | where it is announced: the prototypes, or the `extern`. Without any, the definition |
+| `callables`, `callers`, `calls` | the function at a place, who calls it, and what it calls. The callers are a `CallerSearch`, cut into files as `Search` |
 | `hover` | what a name is: its signature or its content, its comment, where it is and when. It needs the text of the other files: the caller gives a function that reads them |
 | `complete` | what can be written at the cursor, the best name first: the fields after `a->`, the tags after `struct`, the paths of an `#include`, or any name. A name whose header isn't included comes with the line to add |
+| `signatures` | the parameters of the function whose arguments are being written, and which one is at the cursor. It also follows a pointer, a field, a macro, or the type of a function |
 | `uses` | a `Search` of the places where this name is used. It is cut into files: `Search::in_file` can be called by several threads, and be stopped before the end |
+| `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
+| `search` | the names of the project that match some letters: `mli` finds `mutex_lock_io`. It is a `NameSearch`, cut into parts for several threads |
+
+After the change of a macro, `needed` gives the files that have to be read again before a question.
 
 An answer always says how sure it is: `Certain`, `DependsOnBuild`, `CantTell` or `Outside`, the kinds
 of links of `docs/c-linker.md`.
@@ -58,6 +65,22 @@ read once, and not at each letter.
 
 A project can also use a `Framework`, such as ESP-IDF: headers that any file can include, and examples that show how.
 
+## Code that is half-written
+
+After `/*` or `{`, all that follows would be in the comment or in the function until it is closed. `written` compares a
+text with the last one that was finished, and says which lines to leave out so that the rest keeps its names. The other
+places don't move: these lines become spaces.
+
+It is measured by writing again pieces of real files, a few letters at a time. The names of the rest of the file that
+are lost, on average:
+
+| Piece | Redis | ESP-IDF |
+|---|---|---|
+| a comment | 5.6% → 0.08% | 6.6% → 0.03% |
+| a function | 0.5% → 0.01% | 0.6% → 0.02% |
+| a type | 3.3% → 0.03% | 1.5% → 0.09% |
+| some lines of a function | 0.16% → 0.02% | 0.5% → 0.02% |
+
 ## Speed
 
 Linux has 4.7 million names, and a letter must be answered before the next one:
@@ -68,6 +91,14 @@ Linux has 4.7 million names, and a letter must be answered before the next one:
   the same with the functions that don't contain its name.
 - Some macros of Linux have a definition for each processor, made of macros that have several ones too. `c-ide` first
   asks, once for each macro, if it can lead to a field. And no question follows more than 20,000 expressions.
+
+## The type that is expected
+
+A type is expected after `=` and the comparisons, in the arguments of a call, in `.field = ` and after `return`. It is
+compared with the type of each name, as both are written: `struct page *`, `size_t`. A `typedef` is not followed, so
+`uint32_t` and `u32` are two types. Nothing is taken away from the list: only the order changes.
+
+After `case`, the values of the enum of the `switch` come before everything else, and those that it already has come last.
 
 ## The order of what is proposed
 
@@ -83,7 +114,10 @@ The score of each name is a product:
 | a type where a value is expected, or the opposite | 0.2 |
 | a macro | 0.7 |
 | starts with `_` | 0.1 |
+| has the type that is expected | 4, and 1.5 when only a `&`, a `*` or a field is missing |
+| a number where a pointer is expected, or the opposite | 0.4 |
+| a value of the enum that is expected | 20, less and less for the next ones |
 
 These numbers come from a measure: thousands of real names of a project are hidden one by one, and asked again after 0,
-1, 2 and 3 letters. With 3 letters, the right one is in the first five lines in 88% of the cases for Redis. Counting
+1, 2 and 3 letters. With 3 letters, the right one is in the first five lines in 90% of the cases for Redis. Counting
 apart the files of the same folder was tried, and doesn't help.

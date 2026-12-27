@@ -45,11 +45,27 @@ A `Place` is a declaration or a definition: a file, and a number in it.
 
 | Function | |
 |---|---|
-| `change(path, &source)` | takes the new code of a file into account, and gives the files to read again. `None` when the whole project has to be |
+| `change(path, &source)` | takes the new code of a file into account, and gives the files to read again at once: this one, and the few that lead to other headers now. `None` when the whole project has to be |
 | `replace(contents)` | takes them once they are read again |
+| `old_files()` | the files that contain a macro that has changed. They can be read again later, in as many groups as needed, each one given to `replace` |
+| `old_files_with(word)` | those that contain a word: once they are read, everything is right about this name |
 
-Between the two, nothing else can be asked, and `replace` must always follow `change`: when a file
+Between `change` and `replace`, nothing else can be asked, and `replace` must always follow `change`: when a file
 can't be read any more, read the whole project again. The answers would stay wrong otherwise.
+
+An old file still says what it declared and used before the change of the macro. Another file can be changed in the
+meantime.
+
+When files are added or removed, or when `change` gives `None`:
+
+| Function | |
+|---|---|
+| `has_text(file, text)` | whether a file had this text when it was read |
+| `keep(&macros, files)` | gives a `Kept`: the files that would be read in the same way with these new macros. `files` are the paths of the new version, each with the `TextHash` of its text |
+| `Kept::has(path)` | whether this file is kept. The others have to be read with `FileContent::read` |
+| `Project::with_kept(macros, kept, paths, contents)` | puts all of them together. `paths` are all the files, in order, and `contents` those that were read. The result is the same as with `Project::new` |
+
+`set_given_macros`, `set_programs` and the others then have to be called again, as for a new project.
 
 ## `File`
 
@@ -95,6 +111,10 @@ for file in targets.files(&project) {           // can be done by several thread
 A `Reference` has the `file`, the `used`, the `kind` of link, the definition it goes `to`, the
 `field` where it is stored, and what it is `inside`: a function, a macro, a variable or a type.
 `is_call()` tells a call from the other uses.
+
+`targets.other_names(&project)` gives the macros that are only another name for a target: `s_malloc` for `zmalloc`, after
+`#define s_malloc zmalloc`. Their uses are those of a `Targets` made of these places. `is_whole_value()` says it of the use
+of `zmalloc` in this line.
 
 `View::files_used()` and `files_using(project, &targets, &uses)` count the names between two files:
 a `FileUse` has the other `file`, the best `kind`, and how many names are `defined` or only

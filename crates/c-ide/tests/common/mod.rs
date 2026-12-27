@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_ide::{Cache, Code, Definitions, FileUses, Framework, Hover, System};
+use c_ide::{
+    Cache, Calls, Code, Definitions, FileCalls, FileUses, Framework, Hover, Signature, System,
+};
 use c_linker::{FileContent, Project};
 use c_parser::{BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source};
 
@@ -143,6 +145,29 @@ impl World {
 
     pub fn definition(&self, path: &str, offset: usize) -> Option<Definitions> {
         self.ask(|code| c_ide::definition(code, path, self.texts.get(path)?, offset))
+    }
+
+    pub fn declaration(&self, path: &str, offset: usize) -> Option<Definitions> {
+        self.ask(|code| c_ide::declaration(code, path, self.texts.get(path)?, offset))
+    }
+
+    pub fn calls(&self, path: &str, offset: usize) -> Option<Calls> {
+        self.ask(|code| c_ide::calls(code, path, self.texts.get(path)?, offset))
+    }
+
+    pub fn callers(&self, path: &str, offset: usize) -> Option<Vec<FileCalls>> {
+        self.ask(|code| {
+            let search = c_ide::callers(code, path, self.texts.get(path)?, offset)?;
+            Some(
+                (0..search.count())
+                    .map(|number| search.in_file(number))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn signatures(&self, path: &str, offset: usize) -> Option<Vec<Signature>> {
+        self.ask(|code| c_ide::signatures(code, path, self.texts.get(path)?, offset))
     }
 
     pub fn hover(&self, path: &str, offset: usize) -> Option<Hover> {

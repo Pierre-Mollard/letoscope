@@ -26,7 +26,7 @@ pub struct FieldAt {
 }
 
 /// The word at an offset, or just before it.
-fn word_around(code: &[u8], offset: usize) -> Option<Range<usize>> {
+pub(crate) fn word_around(code: &[u8], offset: usize) -> Option<Range<usize>> {
     let is_word = |at: &usize| code.get(*at).is_some_and(|&byte| is_letter(byte));
     let at = [Some(offset), offset.checked_sub(1)]
         .into_iter()

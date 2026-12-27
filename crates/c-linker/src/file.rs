@@ -68,9 +68,30 @@ pub(crate) enum Missing {
     Other,
 }
 
+/// Says whether two texts are the same, without keeping them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextHash(u64);
+
+impl TextHash {
+    pub fn new(text: &[u8]) -> Self {
+        // Both halves of the product depend on all the bits.
+        let add = |hash: u64, word: u64| {
+            let product = u128::from(hash ^ word ^ 0x9e37_79b9_7f4a_7c15) * 0xa076_1d64_78bd_642f;
+            (product as u64) ^ ((product >> 64) as u64)
+        };
+        let (words, rest) = text.as_chunks::<8>();
+        let words = words.iter().map(|word| u64::from_le_bytes(*word));
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        let end = [u64::from_le_bytes(last), text.len() as u64];
+        Self(words.chain(end).fold(0, add))
+    }
+}
+
 /// One file of a project.
 #[derive(Debug)]
 pub struct File {
+    pub(crate) text: TextHash,
     pub(crate) includes: Includes,
     /// In the same order.
     pub(crate) included: Vec<Included>,
@@ -121,6 +142,7 @@ const FROM_BUILD: u8 = 32;
 const LOCAL: u8 = 1;
 const IN_MACRO: u8 = 2;
 const TEST: u8 = 4;
+const WHOLE_VALUE: u8 = 8;
 
 impl Declared {
     fn has(&self, flag: u8) -> bool {
@@ -219,6 +241,11 @@ impl Used {
         self.flags & IN_MACRO != 0
     }
 
+    /// It is all that a macro without parameters contains: `#define s_malloc zmalloc`.
+    pub fn is_whole_value(&self) -> bool {
+        self.flags & WHOLE_VALUE != 0
+    }
+
     pub fn start(&self) -> usize {
         self.start as usize
     }
@@ -273,6 +300,13 @@ impl File {
     pub(crate) fn has_doubt(&self) -> bool {
         let mut possible = self.included.iter().map(|included| &included.possible);
         possible.any(|possible| possible.can_be_missing && !possible.headers.is_empty())
+    }
+
+    /// What each `#include` can be, in order.
+    pub(crate) fn set_possible(&mut self, possible: Vec<Candidates>) {
+        for (one, possible) in self.included.iter_mut().zip(possible) {
+            one.possible = possible;
+        }
     }
 
     /// The condition of the code at an offset.
@@ -361,6 +395,7 @@ impl FileContent {
         } = reader;
         Self {
             file: File {
+                text: TextHash::new(source.bytes()),
                 includes: found.includes,
                 included,
                 computed,
@@ -565,19 +600,31 @@ impl Reader<'_, '_> {
     }
 
     fn is_same_name(&self, written: &Macro) -> bool {
+        let value = self.only_word(written);
+        value.is_some_and(|value| self.source.text(value) == self.source.text(&written.name))
+    }
+
+    /// The value of a macro, when it is only one word.
+    fn only_word(&self, written: &Macro) -> Option<&Token> {
         let tokens = &self.found.tokens[written.body.clone()];
         let mut body = tokens.iter().filter(|token| token.kind.is_significant());
-        let is_name = |token: &Token| {
-            token.kind == TokenKind::Word
-                && self.source.text(token) == self.source.text(&written.name)
-        };
-        body.next().is_some_and(is_name) && body.next().is_none()
+        let first = body.next().filter(|token| token.kind == TokenKind::Word)?;
+        body.next().is_none().then_some(first)
     }
 
     fn uses(&mut self) -> (Vec<Used>, Vec<(NameId, u32)>) {
         let uses = &self.found.uses;
         let list = uses.list.iter().map(|used| (used, false));
         let in_macros = uses.in_macros.iter().map(|used| (used, true));
+        let directives = self.found.directives.list.iter();
+        let whole = directives.filter_map(|directive| match &directive.kind {
+            DirectiveKind::Define(written) if written.parameters.is_none() => {
+                Some(self.only_word(written)?.start())
+            }
+            _ => None,
+        });
+        // In the order of the file.
+        let whole: Vec<usize> = whole.collect();
         let mut all = Vec::with_capacity(uses.list.len() + uses.in_macros.len());
         for (used, is_in_macro) in list.chain(in_macros) {
             if self.is_unknown(&used.name, used.full_name.as_deref()) {
@@ -585,7 +632,12 @@ impl Reader<'_, '_> {
             }
             let field = used.field.as_ref().map(|field| self.name(field, None));
             let name = self.name(&used.name, used.full_name.as_deref());
-            let flags = flags(&[(LOCAL, used.is_local), (IN_MACRO, is_in_macro)]);
+            let is_whole = is_in_macro && whole.binary_search(&used.name.start()).is_ok();
+            let flags = flags(&[
+                (LOCAL, used.is_local),
+                (IN_MACRO, is_in_macro),
+                (WHOLE_VALUE, is_whole),
+            ]);
             all.push((Used::new(name, used.kind, flags, &used.name), field));
         }
         for token in self.tests() {

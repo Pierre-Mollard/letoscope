@@ -1,6 +1,8 @@
 //! Reads a project from the disk, on all the processor cores, and gives the linker what the build files say.
 //! The commands and the LSP server both use it.
 
+#[path = "disk.rs"]
+mod disk;
 #[path = "../../build-files/src/bin/build-files/files.rs"]
 pub mod files;
 #[path = "folders.rs"]
@@ -14,6 +16,10 @@ mod system;
 #[path = "together.rs"]
 mod together;
 
+pub use disk::{
+    BuildFiles, BuildTexts, Difference, Stamp, Stamps, difference, index_of, is_built_otherwise,
+    is_ignored,
+};
 use folders::FolderConditions;
 pub use framework::{Installed, Written};
 pub use modes::Modes;
@@ -33,7 +39,7 @@ use build_files::{
     Build, Compiled, Condition, Folder, FolderKind, Framework, KbuildMacro, KbuildSearches,
     ProductKind, Unknown,
 };
-use c_linker::{FileContent, GivenMacro, Part, Program, Project};
+use c_linker::{FileContent, FileId, GivenMacro, Kept, Part, Program, Project, TextHash};
 use c_parser::{
     BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template,
 };
@@ -49,6 +55,8 @@ pub struct Reader<'a> {
     pub folder: &'a Path,
     /// The text of a file that is open in an editor, from its path in the project.
     pub open: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
+    /// The files to read that git doesn't track, from the folder of the project.
+    pub added: &'a [String],
     /// Called when one more hundredth of the C files is read, with their number out of 100.
     pub progress: &'a (dyn Fn(usize) + Sync),
 }
@@ -59,6 +67,7 @@ impl<'a> Reader<'a> {
         Self {
             folder,
             open: &|_| None,
+            added: &[],
             progress: &|_| {},
         }
     }
@@ -93,127 +102,233 @@ pub struct Found {
     pub system: SystemFolders,
     /// What it uses outside its folder, and that is nowhere on the disk.
     pub missing: Option<&'static Framework>,
+    /// All its files, with those that are not read, and what they were on the disk before the reading.
+    pub stamps: Stamps,
+    /// The files that say how it is built. Some of them are not files of the project, or don't exist yet.
+    pub build: BuildFiles,
+    /// How many C files were really read.
+    pub count: usize,
 }
 
 /// The same, when some files are open in an editor.
 pub fn read_project(reader: &Reader, modes: Modes) -> io::Result<Found> {
-    let folder = reader.folder;
-    let (mut paths, is_tracked) = files::of_project(folder, modes.only_tracked)?;
-    if modes.templates_first && !is_tracked {
-        files::remove_configured(folder, &mut paths);
-    }
-    // Without them, nothing is known of the build.
-    let made: &[String] = if modes.build_files { &paths } else { &[] };
-    let build = read_build(folder, made);
-    let framework = framework::of_build(folder, &build, made);
-    let built = Built::start(folder.to_owned(), made, &build);
-    let mut conditions = FolderConditions::new(&build);
-    let mut searched = search_paths(&build, &paths, &mut conditions);
-    // What Kbuild compiles is only known later.
-    let has_kbuild = built.as_ref().is_some_and(Reading::has_searches);
-    let is_compiled =
-        |path: &str| searched.contains_key(path) || has_kbuild && path.ends_with(".c");
-    let read = |path: &str| reader.read(path);
-    let is_other = |path: &str| {
-        let kind = path.rsplit_once('.').map(|(_, kind)| kind);
-        kind.is_some_and(|kind| OTHERS.contains(&kind))
-    };
-    let code: Vec<_> = paths
-        .iter()
-        .filter(|path| is_c_file(path) || is_template(path) || is_other(path))
-        .collect();
-    let found = in_parallel(&code, |path| {
-        let bytes = match read(path) {
-            Ok(bytes) => bytes,
-            Err(error) => return Ok(Err((path.to_string(), error))),
-        };
-        let mut included = IncludedFiles::default();
-        if is_other(path) {
-            return Ok(Ok((included, Some(Includes::find(path, &bytes)))));
+    Prepared::read(reader, modes)?.finish(reader, None)
+}
+
+/// The first part of the reading of a project: everything but the content of its C files, which takes the longest. It
+/// doesn't need an older reading, so this one can still answer in the meantime.
+pub struct Prepared {
+    /// The files of the project, with those that are not read, and what they were on the disk.
+    stamps: Stamps,
+    texts_of_build: BuildTexts,
+    /// The C files, and the other ones that they include, in order.
+    paths: Vec<String>,
+    texts: HashMap<String, TextHash>,
+    macros: Macros,
+    others: Vec<Includes>,
+    unused_templates: Vec<String>,
+    given: HashMap<String, Vec<GivenMacro>>,
+    programs: Vec<Program>,
+    conditions: (Vec<c_parser::Condition>, HashMap<String, usize>),
+    /// The files that another tool can put in programs that nobody knows.
+    unknown: HashSet<String>,
+    built: BuiltLater,
+    system: SystemFolders,
+    missing: Option<&'static Framework>,
+}
+
+/// What Kbuild says, that is found on another thread.
+enum BuiltLater {
+    Reading(Option<Reading>),
+    Known(Option<Built>),
+}
+
+impl BuiltLater {
+    fn end(self) -> Option<Built> {
+        match self {
+            Self::Reading(reading) => reading.and_then(Reading::end),
+            Self::Known(built) => built,
         }
-        included.add(path, &bytes);
-        // What a compiled file includes says who sees each header.
-        let own = is_compiled(path).then(|| Includes::find(path, &bytes));
-        Ok(Ok((included, own)))
-    })?;
-    if let Some(built) = &built {
-        add_kbuild(&mut searched, &built.searches(), &paths);
     }
-    let mut included = IncludedFiles::default();
-    let mut others = Vec::new();
-    let mut compiled = Vec::new();
-    let mut lost = HashSet::new();
-    for found in found {
-        match found {
-            Ok((found, includes)) => {
-                included.join(found);
-                let Some(includes) = includes else {
-                    continue;
-                };
-                match searched.remove(&*includes.path) {
-                    Some(ways) => compiled.push((includes, ways)),
-                    None if includes.path.ends_with(".c") => {}
-                    None => others.push(includes),
+}
+
+impl Prepared {
+    pub fn read(reader: &Reader, modes: Modes) -> io::Result<Self> {
+        let folder = reader.folder;
+        let mut paths = disk::paths(folder, reader.added, modes)?;
+        // Before they are read: a file that changes in the meantime then has another one.
+        let stamp = |path: &String| Ok((path.clone(), Stamp::of(&folder.join(path))));
+        let stamps = in_parallel(&paths, stamp)?.into_iter().collect();
+        let texts_of_build = BuildTexts::new(folder);
+        // Without them, nothing is known of the build.
+        let made: &[String] = if modes.build_files { &paths } else { &[] };
+        let build = read_build(&texts_of_build, made);
+        let framework = framework::of_build(&texts_of_build, &build, made);
+        let built = Built::start(texts_of_build.clone(), made, &build);
+        let mut conditions = FolderConditions::new(&build);
+        let mut searched = search_paths(&build, &paths, &mut conditions);
+        // What Kbuild compiles is only known later.
+        let has_kbuild = built.as_ref().is_some_and(Reading::has_searches);
+        let is_compiled =
+            |path: &str| searched.contains_key(path) || has_kbuild && path.ends_with(".c");
+        let read = |path: &str| reader.read(path);
+        let code: Vec<_> = paths
+            .iter()
+            .filter(|path| is_c_file(path) || is_template(path) || is_other(path))
+            .collect();
+        let found = in_parallel(&code, |path| {
+            let bytes = match read(path) {
+                Ok(bytes) => bytes,
+                Err(error) => return Ok(Err((path.to_string(), error))),
+            };
+            let mut included = IncludedFiles::default();
+            let text = (path.to_string(), TextHash::new(&bytes));
+            if is_other(path) {
+                return Ok(Ok((included, Some(Includes::find(path, &bytes)), text)));
+            }
+            included.add(path, &bytes);
+            // What a compiled file includes says who sees each header.
+            let own = is_compiled(path).then(|| Includes::find(path, &bytes));
+            Ok(Ok((included, own, text)))
+        })?;
+        if let Some(built) = &built {
+            add_kbuild(&mut searched, &built.searches(), &paths);
+        }
+        let mut included = IncludedFiles::default();
+        let mut others = Vec::new();
+        let mut compiled = Vec::new();
+        let mut texts = HashMap::new();
+        let mut lost = HashSet::new();
+        for found in found {
+            match found {
+                Ok((found, includes, (path, text))) => {
+                    texts.insert(path, text);
+                    included.join(found);
+                    let Some(includes) = includes else {
+                        continue;
+                    };
+                    match searched.remove(&*includes.path) {
+                        Some(ways) => compiled.push((includes, ways)),
+                        None if includes.path.ends_with(".c") => {}
+                        None => others.push(includes),
+                    }
+                }
+                Err((path, error)) => {
+                    eprintln!("left out: {error}");
+                    lost.insert(path);
                 }
             }
-            Err((path, error)) => {
-                eprintln!("left out: {error}");
-                lost.insert(path);
-            }
         }
-    }
-    paths.retain(|path| !lost.contains(path));
-    let headers = included.headers(paths.iter().cloned());
-    let found = in_parallel(&headers, |path| {
+        let is_there = |path: &&String| !lost.contains(*path);
+        let headers = included.headers(paths.iter().filter(is_there).cloned());
+        let found = in_parallel(&headers, |path| {
+            let mut macros = Macros::default();
+            macros.add(path, &Source::of_file(path, &read(path)?));
+            Ok(macros)
+        })?;
         let mut macros = Macros::default();
-        macros.add(path, &Source::of_file(path, &read(path)?));
-        Ok(macros)
-    })?;
-    let mut macros = Macros::default();
-    for found in found {
-        macros.join(found);
-    }
-    macros.set_search_paths(compiled);
-    paths.retain(|path| is_c_file(path) || headers.binary_search(path).is_ok());
-    let count = AtomicUsize::new(0);
-    let contents = in_parallel(&paths, |path| {
-        let bytes = read(path)?;
-        let content = FileContent::read(path, &Source::of_file(path, &bytes), &macros);
-        let before = count.fetch_add(1, Ordering::Relaxed);
-        let percent = |count: usize| count * 100 / paths.len();
-        if percent(before + 1) > percent(before) {
-            (reader.progress)(percent(before + 1));
+        for found in found {
+            macros.join(found);
         }
-        Ok(content)
-    })?;
-    let mut project = Project::new(macros, contents);
-    let mut given = given_macros(&build, &paths);
-    let built = built.and_then(Reading::end);
-    let of_kbuild = built.iter().flat_map(|built| built.macros.iter());
-    for (file, macros) in of_kbuild {
-        add_given(&mut given, file, macros);
+        macros.set_search_paths(compiled);
+        macros.headers().prepare();
+        paths.retain(|path| {
+            let is_read = is_c_file(path) || headers.binary_search(path).is_ok();
+            is_read && !lost.contains(path)
+        });
+        let given = given_macros(&build, &paths).into_iter();
+        let given = given.map(|(path, macros)| (path.to_owned(), macros));
+        let given = given.collect();
+        let programs = programs(&build, &mut conditions);
+        // Another tool can put a file in programs that nobody knows.
+        let has_other_tool = other_tools(&build, &paths);
+        let unknown = paths.iter().filter(|path| has_other_tool(path));
+        let unknown = unknown.cloned().collect();
+        let system = SystemFolders::new(build.compiler);
+        Ok(Self {
+            stamps,
+            texts_of_build,
+            texts,
+            macros,
+            others,
+            unused_templates: included.unused_templates(&headers),
+            given,
+            programs,
+            conditions: conditions.end(),
+            unknown,
+            built: BuiltLater::Reading(built),
+            missing: build.framework.filter(|_| framework.is_none()),
+            system: system.with(framework),
+            paths,
+        })
     }
-    project.set_given_macros(given);
-    let programs = programs(&build, &mut conditions);
-    let (conditions, counts) = conditions.end();
-    project.set_folder_conditions(conditions, &counts);
-    // Another tool can put a file in programs that nobody knows.
-    let has_other_tool = other_tools(&build, &paths);
-    project.set_programs(&programs, |path| !has_other_tool(path));
-    if let Some(built) = built.clone() {
-        project.set_apart(move |one, other| built.is_never(one, other));
+
+    /// Waits for everything that is still being read.
+    pub fn wait(self) -> Self {
+        Self {
+            built: BuiltLater::Known(self.built.end()),
+            ..self
+        }
     }
-    project.add_others(others);
-    project.add_unused_templates(included.unused_templates(&headers));
-    let system = SystemFolders::new(build.compiler);
-    let missing = build.framework.filter(|_| framework.is_none());
-    let system = system.with(framework);
-    Ok(Found {
-        project,
-        built,
-        system,
-        missing,
-    })
+
+    /// The second part. What can't have changed since an older reading is not read again.
+    pub fn finish(self, reader: &Reader, old: Option<Project>) -> io::Result<Found> {
+        let macros = self.macros;
+        // A file that is not in the first part was included by its extension, or is a template.
+        let read = |path: &str| reader.read(path);
+        let missing = self
+            .paths
+            .iter()
+            .filter(|path| !self.texts.contains_key(*path));
+        let missing = missing.map(|path| Ok((path.clone(), TextHash::new(&read(path)?))));
+        let missing: HashMap<String, TextHash> = missing.collect::<io::Result<_>>()?;
+        let texts = self.paths.iter().map(|path| {
+            let text = self.texts.get(path).or_else(|| missing.get(path));
+            (path.as_str(), *text.expect("all of them are there"))
+        });
+        let kept = old.map_or_else(Kept::default, |old| old.keep(&macros, texts));
+        let left = self.paths.iter().filter(|path| !kept.has(path));
+        let left: Vec<&String> = left.collect();
+        let count = AtomicUsize::new(0);
+        let contents = in_parallel(&left, |path| {
+            let bytes = read(path)?;
+            let content = FileContent::read(path, &Source::of_file(path, &bytes), &macros);
+            let before = count.fetch_add(1, Ordering::Relaxed);
+            let percent = |count: usize| count * 100 / left.len();
+            if percent(before + 1) > percent(before) {
+                (reader.progress)(percent(before + 1));
+            }
+            Ok(content)
+        })?;
+        let count = contents.len();
+        let paths = self.paths.iter().map(String::as_str);
+        let mut project = Project::with_kept(macros, kept, paths, contents);
+        let mut given = self.given;
+        let built = self.built.end();
+        let of_kbuild = built.iter().flat_map(|built| built.macros.iter());
+        for (file, macros) in of_kbuild {
+            add_given(&mut given, file, macros);
+        }
+        let given = given.iter();
+        project.set_given_macros(given.map(|(path, macros)| (path.as_str(), macros.clone())));
+        let (conditions, counts) = self.conditions;
+        project.set_folder_conditions(conditions, &counts);
+        project.set_programs(&self.programs, |path| !self.unknown.contains(path));
+        if let Some(built) = built.clone() {
+            project.set_apart(move |one, other| built.is_never(one, other));
+        }
+        project.add_others(self.others);
+        project.add_unused_templates(self.unused_templates);
+        Ok(Found {
+            project,
+            built,
+            system: self.system,
+            missing: self.missing,
+            stamps: self.stamps,
+            build: self.texts_of_build.files(),
+            count,
+        })
+    }
 }
 
 /// What the build files link together.
@@ -245,11 +360,8 @@ fn programs<'b>(build: &'b Build, conditions: &mut FolderConditions<'b>) -> Vec<
 const STACK: usize = 8 << 20;
 
 /// Reads the Makefiles of a project, without running them.
-pub fn read_build(folder: &Path, paths: &[String]) -> Build {
-    let read = |path: &str| {
-        let bytes = fs::read(folder.join(path)).ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    };
+pub fn read_build(texts: &BuildTexts, paths: &[String]) -> Build {
+    let read = |path: &str| texts.read(path);
     let names = || paths.iter().map(String::as_str);
     let threads = thread::available_parallelism().map_or(1, |count| count.get());
     let count = Build::parts(names(), threads);
@@ -271,7 +383,7 @@ pub fn read_build(folder: &Path, paths: &[String]) -> Build {
 
 /// Whether a file is also compiled by a tool that is not read yet: the file of this tool is in one of
 /// the folders around it. It can also be a file of CMake that nobody knows how to start.
-fn other_tools(build: &Build, paths: &[String]) -> impl Fn(&str) -> bool {
+fn other_tools(build: &Build, paths: &[String]) -> impl Fn(&str) -> bool + use<> {
     let tools = ["meson.build", "SConstruct", "BUILD.bazel"];
     let folder_of = |path: &str| {
         path.rsplit_once('/')
@@ -323,18 +435,14 @@ pub fn given_macros<'b>(build: &'b Build, paths: &[String]) -> HashMap<&'b str, 
 
 /// Adds the macros that Kbuild gives to a file. When a Makefile also compiles it, only what both always give is
 /// always there.
-fn add_given<'b>(
-    given: &mut HashMap<&'b str, Vec<GivenMacro>>,
-    file: &'b str,
-    macros: &[KbuildMacro],
-) {
+fn add_given(given: &mut HashMap<String, Vec<GivenMacro>>, file: &str, macros: &[KbuildMacro]) {
     let macros = macros.iter().map(|one| GivenMacro {
         name: one.name.clone(),
         is_always: one.is_always,
     });
     let macros: Vec<_> = macros.collect();
     let Some(known) = given.get_mut(file) else {
-        given.insert(file, macros);
+        given.insert(file.to_owned(), macros);
         return;
     };
     let is_always_in = |list: &[GivenMacro], name: &str| {
@@ -460,8 +568,11 @@ fn search_path<'b>(
     way
 }
 
-/// Reads a file of a project again after a change, and those that depend on it. Gives their number,
-/// or `None` when the whole project has to be read again, such as after a file is deleted.
+/// Reads a file of a project again after a change. Gives how many files were read, or `None` when the project can't
+/// follow the change: it is still the one of before, and [`Prepared::finish`] can use it. After an error, it isn't right
+/// anymore.
+///
+/// The files that contain a macro that has changed are then in [`Project::old_files`], for [`read_old`].
 pub fn update(project: &mut Project, reader: &Reader, path: &str) -> io::Result<Option<usize>> {
     let read = |path: &str| reader.read(path);
     let code = match read(path) {
@@ -471,18 +582,42 @@ pub fn update(project: &mut Project, reader: &Reader, path: &str) -> io::Result<
     let Some(changed) = project.change(path, &Source::of_file(path, &code)) else {
         return Ok(None);
     };
-    let contents = in_parallel(&changed, |&file| {
-        let path = project.file(file).path();
-        let bytes = read(path)?;
-        let source = Source::of_file(path, &bytes);
-        Ok(FileContent::read(path, &source, project.macros()))
-    });
     // From here, the project isn't right until all of them are replaced.
-    let Ok(contents) = contents else {
-        return Ok(None);
-    };
-    project.replace(contents);
+    let contents = in_parallel(&changed, |&file| {
+        let own = project.file(file).path();
+        let bytes = read(own)?;
+        if own != path && !project.has_text(file, &bytes) {
+            return Err(io::Error::other(format!("{own} has changed too")));
+        }
+        let source = Source::of_file(own, &bytes);
+        Ok(FileContent::read(own, &source, project.macros()))
+    });
+    project.replace(contents?);
     Ok(Some(changed.len()))
+}
+
+/// Reads some of the files again that contain a macro that has changed. Gives those that are not the same on the disk
+/// anymore: they are left as they are, for [`update`].
+pub fn read_old(project: &mut Project, reader: &Reader, files: &[FileId]) -> Vec<FileId> {
+    let found = in_parallel(files, |&file| {
+        let path = project.file(file).path();
+        let bytes = reader.read(path).ok();
+        let Some(bytes) = bytes.filter(|bytes| project.has_text(file, bytes)) else {
+            return Ok(Err(file));
+        };
+        let source = Source::of_file(path, &bytes);
+        Ok(Ok(FileContent::read(path, &source, project.macros())))
+    });
+    let found = found.expect("no error is given").into_iter();
+    let (contents, others): (Vec<_>, Vec<_>) = found.partition(Result::is_ok);
+    project.replace(contents.into_iter().flatten().collect());
+    others.into_iter().filter_map(Result::err).collect()
+}
+
+/// Whether a file in another language can include a C header.
+fn is_other(path: &str) -> bool {
+    let kind = path.rsplit_once('.').map(|(_, kind)| kind);
+    kind.is_some_and(|kind| OTHERS.contains(&kind))
 }
 
 fn is_c_file(path: &str) -> bool {

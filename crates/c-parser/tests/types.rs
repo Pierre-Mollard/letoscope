@@ -7,6 +7,7 @@ fn kind(kind: &Type) -> String {
         Base::Other => "other".into(),
         Base::Structure(at) => format!("{{{at}}}"),
         Base::Tag(name) => format!("struct {}", name.name),
+        Base::Enum(_) => "enum".into(),
         Base::Name(name) => name.name.to_string(),
         Base::Of(inside) => format!("typeof({})", value(inside)),
     };

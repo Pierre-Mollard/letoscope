@@ -1,0 +1,143 @@
+//! The search of a name in the whole project, by some of its letters.
+
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use c_linker::{Kind, NameId, Place, Project};
+
+use crate::Code;
+use crate::definition::shown_condition;
+use crate::matching::Typed;
+use crate::outline::SymbolKind;
+
+/// The number of names that are compared together.
+const PART: usize = 100_000;
+
+/// The same name can be defined in thousands of files, such as `main`: the other names must have a place too.
+const MOST_PLACES: usize = 100;
+
+/// A search that is cut into parts, so that several threads can share it.
+pub struct NameSearch<'p> {
+    project: &'p Project,
+    typed: Typed,
+}
+
+/// Something that the project defines, or only declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundName {
+    pub name: String,
+    pub kind: SymbolKind,
+    /// From the folder of the project.
+    pub path: String,
+    /// The offsets of the name, in bytes.
+    pub word: Range<usize>,
+    /// When it is compiled, if it isn't always.
+    pub when: Option<String>,
+}
+
+/// A name, and how well it is the right one.
+#[derive(Clone, Copy, Debug)]
+pub struct Match {
+    name: NameId,
+    score: f32,
+    length: usize,
+}
+
+/// `typed` are some letters of the name: `mli` finds `mutex_lock_io`.
+pub fn search<'p>(code: &Code<'p>, typed: &str) -> NameSearch<'p> {
+    NameSearch {
+        project: code.project,
+        typed: Typed::new(typed.trim()),
+    }
+}
+
+/// What the user looks for the most often.
+fn weight(kind: Kind) -> f32 {
+    match kind {
+        Kind::Function | Kind::Typedef | Kind::Struct | Kind::Union | Kind::Enum => 1.0,
+        Kind::Variable => 0.9,
+        Kind::Macro | Kind::EnumValue => 0.8,
+    }
+}
+
+impl Match {
+    /// The best one first.
+    fn compare(&self, other: &Self) -> Ordering {
+        let by_score = other.score.total_cmp(&self.score);
+        let by_length = self.length.cmp(&other.length);
+        by_score.then(by_length).then(self.name.cmp(&other.name))
+    }
+}
+
+/// Keeps the best ones, in order.
+fn keep_best(found: &mut Vec<Match>, most: usize) {
+    if found.len() > most {
+        found.select_nth_unstable_by(most, Match::compare);
+        found.truncate(most);
+    }
+    found.sort_unstable_by(Match::compare);
+}
+
+impl NameSearch<'_> {
+    pub fn parts(&self) -> usize {
+        if self.typed.is_empty() {
+            return 0;
+        }
+        self.project.count_names().div_ceil(PART)
+    }
+
+    /// The best names of a part, `most` of them.
+    pub fn in_part(&self, number: usize, most: usize) -> Vec<Match> {
+        let names = self.project.names_from(number * PART).take(PART);
+        let found = names.filter_map(|(id, name)| {
+            let places = self.project.declared_as(id);
+            // Many names are only used, or are the ones of a local variable.
+            if places.is_empty() {
+                return None;
+            }
+            let quality = self.typed.quality(name)?;
+            let kinds = places.iter().take(MOST_PLACES);
+            let kinds = kinds.map(|&place| weight(self.project.declared(place).kind));
+            let is_all = if name == self.typed.text() { 2.0 } else { 1.0 };
+            Some(Match {
+                name: id,
+                score: is_all * quality * kinds.fold(0.0, f32::max),
+                length: name.len(),
+            })
+        });
+        let mut found: Vec<Match> = found.collect();
+        keep_best(&mut found, most);
+        found
+    }
+
+    /// What the best names of all the parts are, up to `most` places.
+    pub fn best(&self, found: impl IntoIterator<Item = Vec<Match>>, most: usize) -> Vec<FoundName> {
+        let mut found: Vec<Match> = found.into_iter().flatten().collect();
+        keep_best(&mut found, most);
+        let places = found.iter().flat_map(|one| self.places(one.name));
+        let found = places.take(most).map(|place| {
+            let declared = self.project.declared(place);
+            FoundName {
+                name: self.project.name(declared.name()).to_owned(),
+                kind: declared.kind.into(),
+                path: self.project.file(place.file).path().to_owned(),
+                word: declared.word(),
+                when: shown_condition(&self.project.condition(place)),
+            }
+        });
+        found.collect()
+    }
+
+    /// Where a name is defined, or else where it is declared.
+    fn places(&self, name: NameId) -> impl Iterator<Item = Place> {
+        let all = self.project.declared_as(name);
+        let is_defined = |place: &&Place| self.project.declared(**place).is_defined();
+        let mut places: Vec<Place> = all.iter().filter(is_defined).copied().collect();
+        if places.is_empty() {
+            places = all.to_vec();
+        }
+        // The sides of an `#if` inside a declaration can give the same word several times.
+        places.dedup_by_key(|place| (place.file, self.project.declared(*place).word().start));
+        places.into_iter().take(MOST_PLACES)
+    }
+}

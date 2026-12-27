@@ -52,6 +52,14 @@ pub fn callers(asked: &Asked, about: &str) -> io::Result<String> {
         }
         known.extend(&aliases);
         targets.add(project, aliases);
+        // A call of `s_malloc` is one of `zmalloc` after `#define s_malloc zmalloc`.
+        let others = targets.other_names(project);
+        for &other in &others {
+            let (name, place) = (project.name_of(other), asked.place(other)?);
+            let _ = writeln!(out, "It is also called through {name}: {place}");
+        }
+        known.extend(&others);
+        targets.add(project, others);
         for level in 0..depth {
             let uses = asked.uses_of(&targets)?;
             if level == 0 {
@@ -106,9 +114,10 @@ fn add_caller(calls: &mut Vec<Call>, one: &Reference) {
 /// The places where the function is stored or given: it can then be called through a pointer.
 fn add_addresses(asked: &Asked, out: &mut String, uses: &[Reference]) -> io::Result<()> {
     let project = asked.project();
+    // `#define s_malloc zmalloc` only gives it another name.
     let is_address = |one: &&Reference| {
         let to = one.to.map(|place| project.declared(place).kind);
-        to == Some(Kind::Function) && one.used.kind == UseKind::Value
+        to == Some(Kind::Function) && one.used.kind == UseKind::Value && !one.used.is_whole_value()
     };
     let addresses: Vec<_> = uses.iter().filter(is_address).collect();
     if addresses.is_empty() {

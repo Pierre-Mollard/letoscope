@@ -2,8 +2,10 @@
 
 mod update;
 
+pub use update::Kept;
+
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -11,7 +13,7 @@ use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, See
 
 use crate::apart::Apart;
 use crate::condition::{ConditionId, Conditions};
-use crate::file::{Declared, File, FileContent, Kind, Missing, distinct};
+use crate::file::{Declared, File, FileContent, Kind, Missing, TextHash, distinct};
 use crate::folders::{Choice, Compiled, Folders};
 use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
@@ -91,6 +93,8 @@ pub struct Project {
     others: Vec<Includes>,
     /// The names of the headers that have a template, when nothing includes them.
     unused_templates: HashSet<Box<str>>,
+    /// See [`Self::old_files`].
+    old: BTreeSet<FileId>,
     /// The headers that they see.
     seen_by_others: OnceLock<Files>,
     given: Given,
@@ -205,12 +209,32 @@ impl FileId {
 impl Project {
     /// `macros` are those that were given to [`FileContent::read`] for all the files.
     pub fn new(macros: Macros, contents: Vec<FileContent>) -> Self {
-        let mut names = Names::default();
-        let mut conditions = Conditions::default();
-        let contents = contents.into_iter();
-        let files: Vec<_> = contents
-            .map(|content| content.join(&mut names, &mut conditions))
-            .collect();
+        let paths: Vec<Box<str>> = contents.iter().map(|one| one.path().into()).collect();
+        let paths = paths.iter().map(|path| &**path);
+        Self::with_kept(macros, Kept::default(), paths, contents)
+    }
+
+    /// The same when some files of an older reading are kept. `paths` are all the files, in order, and `contents` are
+    /// those that are not kept.
+    pub fn with_kept<'p>(
+        macros: Macros,
+        kept: Kept,
+        paths: impl IntoIterator<Item = &'p str>,
+        contents: Vec<FileContent>,
+    ) -> Self {
+        let Kept {
+            files: mut kept,
+            mut names,
+            mut conditions,
+        } = kept;
+        let mut contents = contents.into_iter().peekable();
+        let files = paths.into_iter().filter_map(|path| {
+            if let Some(content) = contents.next_if(|content| content.path() == path) {
+                return Some(content.join(&mut names, &mut conditions));
+            }
+            kept.remove(path)
+        });
+        let files: Vec<File> = files.collect();
         let ids = (0..files.len() as u32).map(FileId);
         let by_path: HashMap<_, _> = files
             .iter()
@@ -260,6 +284,7 @@ impl Project {
             replaced_headers: OnceLock::new(),
             others: Vec::new(),
             unused_templates: HashSet::new(),
+            old: BTreeSet::new(),
             seen_by_others: OnceLock::new(),
             given: Given::default(),
             apart: Apart::default(),
@@ -650,12 +675,21 @@ impl Project {
         &self.files[id.index()]
     }
 
+    /// Whether this is the text of a file when it was read.
+    pub fn has_text(&self, file: FileId, text: &[u8]) -> bool {
+        self.file(file).text == TextHash::new(text)
+    }
+
     pub fn find_file(&self, path: &str) -> Option<FileId> {
         self.by_path.get(path).copied()
     }
 
     pub fn name(&self, id: NameId) -> &str {
         self.names.text(id)
+    }
+
+    pub fn count_names(&self) -> usize {
+        self.names.len()
     }
 
     /// All the names, declared in the project or only used. The first ones can be left out: the new names are always

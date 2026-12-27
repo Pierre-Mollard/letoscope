@@ -212,6 +212,47 @@ impl<'c> Text<'c> {
         start..end
     }
 
+    /// The offsets of the braces around a place.
+    pub fn braces_around(&self, start: usize) -> Option<Range<usize>> {
+        let mut depth = 0;
+        let mut before = self.before(start);
+        let open = before.find(|&index| {
+            if self.is(index, CLOSE) {
+                depth += 1;
+            } else if self.is(index, OPEN) {
+                depth -= 1;
+            }
+            depth < 0
+        });
+        let open = open.filter(|&open| self.is(open, &["{"]))?;
+        let close = self.next_of(start, &["}"])?;
+        Some(self.tokens[open].start()..close.end())
+    }
+
+    /// The first word of each part of `{ a, b = 1 }`, with its offset.
+    pub fn words_of_list(&self, range: Range<usize>) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let mut depth = 0;
+        let mut is_first = false;
+        for index in self.from(range.start) {
+            let token = &self.tokens[index];
+            if token.start() >= range.end {
+                break;
+            }
+            if self.is(index, OPEN) {
+                depth += 1;
+                is_first = depth == 1;
+            } else if self.is(index, CLOSE) {
+                depth -= 1;
+            } else if depth == 1 && self.is(index, &[","]) {
+                is_first = true;
+            } else if std::mem::take(&mut is_first) && token.kind == TokenKind::Word {
+                found.push((token.start(), self.string(token.start()..token.end())));
+            }
+        }
+        found
+    }
+
     /// The comment that describes the code of a range.
     pub fn comment(&self, range: &Range<usize>) -> Option<String> {
         comment_of(&self.source, &self.tokens, range)

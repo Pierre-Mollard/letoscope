@@ -182,6 +182,125 @@ fn preprocessor() {
     assert_eq!(with("#define TWICE(number) (num^"), ["number"]);
 }
 
+/// After `case`: the values of the enum, first those that are not there yet.
+#[test]
+fn values_of_a_switch() {
+    let world = |code: &str| {
+        let files = "
+// file: color.h
+enum color { RED, GREEN = 4, BLUE, OTHER_RED };
+typedef enum { OPEN, CLOSED } door_t;
+typedef door_t front_door_t;
+struct car { enum color color; front_door_t door; enum { FAST, SLOW } speed; int number; };
+enum color color_of(struct car *car);
+int redder, reduce;
+// file: a.c
+#include \"color.h\"
+enum own { FIRST, SECOND };
+void f(struct car *car, struct car cars[], enum own own) {
+    enum color local = RED;
+";
+        names(&format!("{files}    {code}\n    }}\n}}\n"))
+    };
+    let colors = ["RED", "GREEN", "BLUE", "OTHER_RED"];
+    for value in [
+        "car->color",
+        "local",
+        "color_of(car)",
+        "cars[0].color",
+        "(*car).color",
+    ] {
+        let list = world(&format!("switch ({value}) {{ case ^"));
+        assert_eq!(list[..4], colors, "{value}");
+    }
+    assert_eq!(
+        world("switch (car->door) { case ^")[..2],
+        ["OPEN", "CLOSED"]
+    );
+    assert_eq!(world("switch (car->speed) { case ^")[..2], ["FAST", "SLOW"]);
+    assert_eq!(world("switch (own) { case ^")[..2], ["FIRST", "SECOND"]);
+    // Those of this `switch`, before and after.
+    let list = world("switch (local) { case RED: break; case ^\n    case BLUE: break;");
+    assert_eq!(list[..2], ["GREEN", "OTHER_RED"]);
+    // The letters choose, and the other names come after.
+    let list = world("switch (local) { case red^");
+    assert_eq!(list[..2], ["RED", "OTHER_RED"]);
+    assert!(list.contains(&"redder".into()), "{list:?}");
+    // An `int`: the other cases say it.
+    let list = world("switch (car->number) { case GREEN: break; case ^");
+    assert_eq!(list[..3], ["RED", "BLUE", "OTHER_RED"]);
+    let list = world("switch (car->number) { case SLOW: break; case ^");
+    assert_eq!(list[0], "FAST");
+    let list = world("switch (car->number) { case ^");
+    assert!(!list.contains(&"BLUE".into()), "{list:?}");
+}
+
+/// The names of the type that is expected come first.
+#[test]
+fn names_of_the_right_type() {
+    let world = |code: &str| {
+        let files = "
+// file: node.h
+enum color { RED, GREEN, BLUE };
+struct node { struct node *next; enum color color; int count; char *name; };
+struct node *node_new(int count);
+int node_count(struct node *node);
+void node_free(struct node *node);
+void node_paint(struct node *node, enum color color, const char *name);
+// file: a.c
+#include \"node.h\"
+int apply(int n_count, char *n_text, struct node *n_node, struct node n_plain) {
+";
+        names(&format!("{files}    {code}\n}}\n"))
+    };
+    let first = |code: &str| world(code)[0].clone();
+    // A variable, a field, an argument, a comparison, and what the function returns.
+    for (code, expected) in [
+        ("int a = n^", "n_count"),
+        ("char *a = n^", "n_text"),
+        ("struct node *a = n^", "n_node"),
+        ("struct node a = n^", "n_plain"),
+        ("n_node->next = n^", "n_node"),
+        ("n_node->name = n^", "n_text"),
+        ("if (n_node->count == n^", "n_count"),
+        ("node_free(n^", "n_node"),
+        ("node_free(&n^", "n_plain"),
+        ("node_paint(n_node, RED, n^", "n_text"),
+        ("return n^", "n_count"),
+        ("struct node a = { .name = n^", "n_text"),
+        ("*n_text = 1; char *b[2]; b[1] = n^", "n_text"),
+    ] {
+        assert_eq!(first(code), expected, "{code}");
+    }
+    // The functions too, by what they return.
+    let before = |code: &str, one: &str, other: &str| {
+        let list = world(code);
+        let place = |name: &str| list.iter().position(|own| own == name).expect(name);
+        assert!(place(one) < place(other), "{code} {list:?}");
+    };
+    before("struct node *a = node_^", "node_new", "node_count");
+    before("int a = node_^", "node_count", "node_new");
+    before("int a = node_^", "node_count", "node_free");
+    // The values of an enum, before any letter.
+    let colors = ["RED", "GREEN", "BLUE"];
+    for code in [
+        "n_node->color = ^",
+        "node_paint(n_node, ^",
+        "if (n_node->color == ^",
+        "enum color a = ^",
+    ] {
+        assert_eq!(world(code)[..3], colors, "{code}");
+    }
+    // A variable isn't in its own value.
+    assert_eq!(first("int n_a = n^"), "n_count");
+    // Nothing is taken away.
+    assert!(world("struct node *a = n^").contains(&"n_count".into()));
+    let list = world("node_paint(n_node, ^");
+    for name in ["n_count", "n_text", "sizeof"] {
+        assert!(list.contains(&name.into()), "{name} {list:?}");
+    }
+}
+
 #[test]
 fn list_that_is_cut() {
     let many: String = (0..150)

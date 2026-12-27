@@ -164,3 +164,59 @@ fn other_names() {
     let names: Vec<_> = names.map(|place| project.name_of(place)).collect();
     assert_eq!(names, ["add"]);
 }
+
+/// `#define s_malloc zmalloc`: what uses the first one really uses the second one.
+#[test]
+fn another_name_for_a_function() {
+    let project = project(&[
+        (
+            "zmalloc.h",
+            "void *zmalloc(int size);\nextern int count;\ntypedef int size_type;\n\
+             #define MAX 8\n#define LIMIT MAX\n#define both(a) zmalloc(a)\n#define twice zmalloc + zmalloc",
+        ),
+        (
+            "zmalloc.c",
+            "#include \"zmalloc.h\"\nvoid *zmalloc(int size) { return 0; }\nint count;",
+        ),
+        (
+            "sds.h",
+            "#include \"zmalloc.h\"\n#define s_malloc zmalloc\n#define total count\n#define s_size size_type\n\
+             #define zmalloc zmalloc",
+        ),
+        (
+            "sds.c",
+            "#include \"sds.h\"\n#define mine s_malloc\nvoid f(void) { mine(1); s_malloc(2); total++; }",
+        ),
+        // Another one with the same name.
+        (
+            "other.h",
+            "static void *zmalloc(int size) { return 0; }\n#define s_malloc zmalloc",
+        ),
+        (
+            "other.c",
+            "#include \"other.h\"\nvoid g(void) { s_malloc(3); }",
+        ),
+    ]);
+    let others = |name: &str, file: &str| {
+        let targets = Targets::new(&project, places(&project, name, file));
+        let others = targets.other_names(&project).into_iter();
+        let others = others
+            .map(|place| format!("{} {}", project.name_of(place), path(&project, place.file)));
+        others.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        others("zmalloc", "zmalloc.c"),
+        ["s_malloc sds.h", "mine sds.c"]
+    );
+    assert_eq!(
+        others("zmalloc", "zmalloc.h"),
+        ["s_malloc sds.h", "mine sds.c"]
+    );
+    assert_eq!(others("zmalloc", "other.h"), ["s_malloc other.h"]);
+    assert_eq!(others("count", "zmalloc.c"), ["total sds.h"]);
+    assert_eq!(others("size_type", "zmalloc.h"), ["s_size sds.h"]);
+    // The name of a constant often means something else.
+    assert!(others("MAX", "zmalloc.h").is_empty());
+    let own = places(&project, "s_malloc", "sds.h");
+    check(&project, own, &["sds.c Value in mine", "sds.c Call in f"]);
+}

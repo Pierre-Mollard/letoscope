@@ -178,6 +178,15 @@ impl Definition {
     }
 
     /// The hashes of the names in it.
+    /// Whether it does the same as another one, whatever the number of its header is.
+    pub fn is_same_text(&self, other: &Self) -> bool {
+        self.parameters == other.parameters
+            && self.is_variadic == other.is_variadic
+            && self.is_default == other.is_default
+            && self.is_useful == other.is_useful
+            && self.body == other.body
+    }
+
     pub fn words(&self) -> impl Iterator<Item = u64> {
         self.body.iter().filter_map(|part| match part {
             Part::Token(TokenKind::Word, _, text) => Some(hash(text)),

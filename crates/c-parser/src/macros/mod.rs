@@ -9,6 +9,7 @@
 //! - The new `text` is read like any other file.
 //! - `restore` puts what was found back at its place in the original file.
 
+mod compare;
 mod definition;
 mod definition_uses;
 mod expand;
@@ -21,6 +22,7 @@ mod shared;
 mod summary;
 mod text;
 
+pub use compare::Comparison;
 pub(crate) use definition_uses::read as definition_uses;
 pub use shared::{Changes, Macros};
 pub(crate) use text::CHOICE;

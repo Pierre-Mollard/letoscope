@@ -70,7 +70,7 @@ fn doubt(found: &Hover) -> Option<String> {
 }
 
 /// Some code that can contain the marks of a block.
-fn block(out: &mut String, language: &str, text: &str) {
+pub fn block(out: &mut String, language: &str, text: &str) {
     let mut mark = "```".to_owned();
     while text.contains(&mark) {
         mark.push('`');
@@ -78,7 +78,7 @@ fn block(out: &mut String, language: &str, text: &str) {
     let _ = writeln!(out, "{mark}{language}\n{text}\n{mark}\n");
 }
 
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     match text.contains('`') {
         true => format!("`` {text} ``"),
         false => format!("`{text}`"),

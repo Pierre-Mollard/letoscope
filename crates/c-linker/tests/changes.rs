@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use c_linker::{FileContent, Project, View};
+use c_linker::{FileContent, FileId, Project, TextHash, View};
 use c_parser::{BuildWhen, Includes, Macros, SearchFolder, SearchPath, Source};
 use common::{path, project};
 
@@ -68,19 +68,37 @@ fn read(files: &Files) -> Project {
     project(&files)
 }
 
-/// Changes a file. Gives the files that were read again, or `None` when all of them have to be.
-fn change(project: &mut Project, files: &mut Files, path: &str, code: &str) -> Option<Vec<String>> {
+/// Changes a file, without the files that contain a macro that has changed. `None` when all of them have to be read.
+fn change_one(project: &mut Project, files: &mut Files, path: &str, code: &str) -> Option<()> {
     files.insert(path.into(), code.into());
     let changed = project.change(path, &Source::of_file(path, code.as_bytes()))?;
-    let paths = changed.iter().map(|&id| project.file(id).path().to_owned());
-    let paths: Vec<_> = paths.collect();
-    let contents = paths.iter().map(|path| {
+    read_again(project, files, &changed);
+    Some(())
+}
+
+fn read_again(project: &mut Project, files: &Files, changed: &[FileId]) {
+    let contents = changed.iter().map(|&id| {
+        let path = project.file(id).path();
         let source = Source::of_file(path, files[path].as_bytes());
         FileContent::read(path, &source, project.macros())
     });
     let contents = contents.collect();
     project.replace(contents);
-    Some(paths)
+}
+
+/// Changes a file. Gives the files that were read again, or `None` when all of them have to be.
+fn change(project: &mut Project, files: &mut Files, path: &str, code: &str) -> Option<Vec<String>> {
+    files.insert(path.into(), code.into());
+    let mut changed = project.change(path, &Source::of_file(path, code.as_bytes()))?;
+    read_again(project, files, &changed);
+    let old: Vec<_> = project.old_files().collect();
+    read_again(project, files, &old);
+    assert_eq!(project.old_files().len(), 0);
+    changed.extend(old);
+    changed.sort();
+    changed.dedup();
+    let paths = changed.iter().map(|&id| project.file(id).path().to_owned());
+    Some(paths.collect())
 }
 
 fn files() -> Files {
@@ -395,4 +413,137 @@ fn header_that_another_part_includes() {
         "two/config.h",
     ];
     check("all/plain.h", plain, &all);
+}
+
+/// Reads another version of a project, and keeps what can be. Gives the files that were read again.
+fn renew(project: Project, files: &Files) -> (Project, Vec<String>) {
+    let mut macros = Macros::default();
+    for (path, code) in files.iter().filter(|(path, _)| !path.ends_with(".c")) {
+        macros.add(path, &Source::of_file(path, code.as_bytes()));
+    }
+    let texts = files.iter();
+    let texts = texts.map(|(path, code)| (path.as_str(), TextHash::new(code.as_bytes())));
+    let kept = project.keep(&macros, texts);
+    let others = files.iter().filter(|(path, _)| !kept.has(path));
+    let contents = others.map(|(path, code)| {
+        FileContent::read(path, &Source::of_file(path, code.as_bytes()), &macros)
+    });
+    let contents: Vec<_> = contents.collect();
+    let paths = contents.iter().map(|one| one.path().to_owned()).collect();
+    let all = files.keys().map(String::as_str);
+    (Project::with_kept(macros, kept, all, contents), paths)
+}
+
+#[test]
+fn files_that_come_and_go() {
+    let first = files();
+    let check = |change: &dyn Fn(&mut Files), expected: &[&str]| {
+        let mut files = first.clone();
+        change(&mut files);
+        let (project, again) = renew(read(&first), &files);
+        assert_eq!(again, expected);
+        assert_eq!(describe(&project), describe(&read(&files)));
+        // And back.
+        let (project, _) = renew(project, &first);
+        assert_eq!(describe(&project), describe(&read(&first)));
+    };
+    check(&|_| {}, &[]);
+    let add = |path: &'static str, code: &'static str| {
+        move |files: &mut Files| drop(files.insert(path.into(), code.into()))
+    };
+    let remove = |path: &'static str| move |files: &mut Files| drop(files.remove(path));
+    // In the middle of the others: they all have another number then.
+    check(
+        &add("i.c", "#include \"queue.h\"\nDECLARE(i) { return 1; }"),
+        &["i.c"],
+    );
+    check(&remove("helper.c"), &[]);
+    check(&add("main.c", "int main(void) { return 1; }"), &["main.c"]);
+    // A name that a new header changes, for a file that doesn't include it.
+    check(
+        &add("a.h", "#define helper(a) other()"),
+        &["a.h", "helper.c", "loop.c"],
+    );
+    // An `#include` that leads to another file.
+    check(&add("sub/types.h", "typedef long u32;"), &["sub/types.h"]);
+    // `DECLARE` is in a header that sees something else now.
+    check(&remove("types.h"), &["main.c", "queue.c", "queue.h"]);
+    // The same file elsewhere.
+    let rename = |files: &mut Files| {
+        let code = files.remove("queue.h").unwrap();
+        files.insert("lib/queue.h".into(), code);
+    };
+    check(&rename, &["lib/queue.h", "main.c", "queue.c"]);
+}
+
+/// The files that contain a changed macro can wait: once those with a name are read, everything is right about it.
+#[test]
+fn files_that_wait() {
+    let header = "#define DECLARE(name) int name##_push(int a)\n#define EACH(a, b) for (a = b; a; a--)\n\
+                  int queue_push(int a);\nint stack_push(int a);\nint size, other;\n";
+    let files: [(&str, &str); 5] = [
+        ("a.h", header),
+        (
+            "queue.c",
+            "#include \"a.h\"\nDECLARE(queue) { return size; }\n",
+        ),
+        (
+            "stack.c",
+            "#include \"a.h\"\nDECLARE(stack) { return other; }\n",
+        ),
+        (
+            "main.c",
+            "#include \"a.h\"\nvoid run(void) { int i; EACH(i, size) queue_push(other); }\n",
+        ),
+        (
+            "last.c",
+            "#include \"a.h\"\nvoid end(void) { stack_push(1); }\n",
+        ),
+    ];
+    let files = files.map(|(path, code)| (path.to_owned(), code.to_owned()));
+    let files = Files::from(files);
+    let changes = [
+        ("name##_push(int a)", "name##_pop(int a)"),
+        ("name##_push(int a)", "name##_push(int a), name##_size"),
+        ("for (a = b; a; a--)", "for (a = other; a; a--)"),
+        ("#define EACH(a, b)", "#define EACH2(a, b)"),
+    ];
+    let words = [
+        "queue",
+        "stack",
+        "queue_push",
+        "size",
+        "other",
+        "EACH",
+        "DECLARE",
+        "run",
+    ];
+    for (from, to) in changes {
+        let code = header.replace(from, to);
+        let mut new = files.clone();
+        new.insert("a.h".into(), code.clone());
+        let expected = describe(&read(&new));
+        for word in words {
+            let (mut project, mut files) = (read(&files), files.clone());
+            change_one(&mut project, &mut files, "a.h", &code).unwrap();
+            assert!(project.old_files().len() > 0, "{to}");
+            let needed = project.old_files_with(word);
+            read_again(&mut project, &files, &needed);
+            let about = |all: &[String]| -> Vec<String> {
+                let uses = format!(" uses {word} ");
+                let all = all.iter().filter(|one| one.contains(&uses));
+                all.cloned().collect()
+            };
+            assert_eq!(about(&describe(&project)), about(&expected), "{word}: {to}");
+            // Another change in the meantime, and back.
+            let other = code.replace("int size, other;", "int size, other, more;");
+            change_one(&mut project, &mut files, "a.h", &other).unwrap();
+            let some: Vec<_> = project.old_files().take(1).collect();
+            read_again(&mut project, &files, &some);
+            change_one(&mut project, &mut files, "a.h", &code).unwrap();
+            let rest: Vec<_> = project.old_files().collect();
+            read_again(&mut project, &files, &rest);
+            assert_eq!(describe(&project), expected, "{word}: {to}");
+        }
+    }
 }

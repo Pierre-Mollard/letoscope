@@ -1,40 +1,69 @@
 //! The project, and the thread that owns it. It takes the changes and the questions one after the other, so each answer
 //! is about the text that the editor had when it asked.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use c_ide::{Cache, Code, Definitions, Framework, Shown, Sure};
-use c_linker::Project;
+use c_ide::{Cache, Callable, Code, Definitions, Framework, Shown, Sure, Written};
+use c_linker::{FileId, Project};
 use c_linker_load::{
-    Installed, Modes, Reader, System, SystemFolders, in_parallel, read_project, update,
+    BuildFiles, Difference, Installed, Modes, Prepared, Reader, Stamp, Stamps, System,
+    SystemFolders, difference, in_parallel, index_of, is_built_otherwise, is_ignored, read_old,
+    read_project, update,
 };
 use gen_lsp_types::{
-    self as lsp, CompletionItem, Definition, DefinitionResponse, Documentation, Location,
-    MarkupContent, MarkupKind, MessageType,
+    self as lsp, CallHierarchyIncomingCall, CallHierarchyOutgoingCall, CompletionItem,
+    CompletionList, Definition, DefinitionResponse, Documentation, Location, MarkupContent,
+    MarkupKind, MessageType, SignatureHelp,
 };
 use lsp_server::{ErrorCode, RequestId};
+use serde::Serialize;
+use serde_json::Value;
 
+use crate::calls;
 use crate::client::Client;
 use crate::completion;
 use crate::hover::{self, shortened};
+use crate::signature;
+use crate::symbols;
 use crate::text::{Encoding, Text};
 use crate::uri;
 
 /// A change is taken into account after this time without any other message, or when a question comes.
 const PAUSE: Duration = Duration::from_millis(300);
 
+/// The files that use a changed macro are read again after this time without any message: there can be thousands of them,
+/// and the user could still be changing it. Once a file is saved, they only wait for [`PAUSE`].
+const LONG_PAUSE: Duration = Duration::from_secs(2);
+
+/// They are read in groups of this many files, so that a message never waits for long.
+const GROUP: usize = 32;
+
+/// A question first reads those that contain its name, up to this number.
+const MOST_NEEDED: usize = 200;
+
+/// The most names that a search gives.
+const MOST_FOUND: usize = 200;
+
+/// How often the disk is looked at, when nothing else happens.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The time between two looks at the files of the build, at least.
+const BUILD_PAUSE: Duration = Duration::from_secs(2);
+
 /// An answer that comes later than this could move the cursor when the user is doing something else.
 const TOO_LATE: Duration = Duration::from_secs(2);
+
+const NO_CRASH: &str = "no thread stops here";
 
 /// The one of the first thread, on Linux.
 const STACK: usize = 8 << 20;
@@ -59,6 +88,18 @@ enum Task {
     Answer(Question),
     /// The details of a name that is proposed.
     Detail(RequestId, Box<CompletionItem>),
+    /// The names of the project with these letters.
+    Search(RequestId, String),
+    Save(String),
+    /// What another thread found on the disk.
+    Renewal(Box<Renewal>),
+    Stop,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.send(Task::Stop);
+    }
 }
 
 /// A question about the name at a place.
@@ -72,9 +113,10 @@ pub struct Question {
     pub since: Instant,
 }
 
-#[derive(Clone, Copy)]
 pub enum Asked {
     Definition,
+    /// Where it is announced.
+    Declaration,
     Hover,
     Uses {
         with_declarations: bool,
@@ -83,6 +125,162 @@ pub enum Asked {
         /// The editor asks because of a character such as `.`, and not of a letter.
         is_after_character: bool,
     },
+    /// The parameters of the function that is being called.
+    Signature,
+    /// What the file declares.
+    Outline,
+    /// The functions under the cursor, to ask then one of the next questions.
+    Callables,
+    /// Who calls the function with this name, that is there.
+    Callers(String),
+    /// What it calls.
+    Calls(String),
+}
+
+impl Asked {
+    /// The editor asks it by itself, at each letter or each time that a file is opened: a message would be too much.
+    pub fn is_quiet(&self) -> bool {
+        matches!(
+            self,
+            Self::Completion { .. } | Self::Signature | Self::Outline
+        )
+    }
+}
+
+/// A file that is open in the editor.
+#[derive(Clone)]
+struct Opened {
+    text: Arc<Text>,
+    /// The last text where nothing was half-written.
+    finished: Arc<Text>,
+    /// This text has to be read whole, even if it isn't finished.
+    is_accepted: bool,
+    /// What to read instead of the text, and the lines that are not in it: they hide the rest until they are finished.
+    half: Option<(Arc<Text>, Range<usize>)>,
+}
+
+impl Opened {
+    fn new(text: Arc<Text>) -> Self {
+        Self {
+            finished: text.clone(),
+            is_accepted: false,
+            text,
+            half: None,
+        }
+    }
+
+    fn change(&mut self, text: Arc<Text>) {
+        self.is_accepted &= self.text == text;
+        self.text = text;
+    }
+
+    /// What the project has to read.
+    fn read(&self) -> &Arc<Text> {
+        self.half.as_ref().map_or(&self.text, |(text, _)| text)
+    }
+
+    /// Looks at what the user has written since the last time.
+    fn check(&mut self, path: &str, project: &Project) {
+        let (old, new) = (self.finished.bytes(), self.text.bytes());
+        self.half = match c_ide::written(project, path, old, new) {
+            Written::Finished => {
+                self.finished = self.text.clone();
+                None
+            }
+            Written::Half(half) if !self.is_accepted => {
+                Some((Arc::new(Text::new(half.rest)), half.lines))
+            }
+            Written::Half(_) | Written::Open => None,
+        };
+    }
+}
+
+/// What is known of the disk.
+#[derive(Default)]
+struct Disk {
+    stamps: Stamps,
+    /// The files that say how the project is built, and when to look at them.
+    build: BuildFiles,
+    next_look: Option<Instant>,
+    /// They say something else now: the project has to be read again, but its answers are still good in the meantime.
+    is_build_new: bool,
+    /// The files that the user opened, and that git doesn't track.
+    added: Vec<String>,
+    /// Those that git leaves out.
+    ignored: HashSet<String>,
+    /// What git writes at each change. `None` when the project isn't in git.
+    index: Option<PathBuf>,
+    /// What it was the last time that all the files were looked at.
+    seen: Option<Stamp>,
+    /// What it was just before now, and since when.
+    last: Option<(Option<Stamp>, Instant)>,
+    /// Another thread looks at the files.
+    is_looking: bool,
+    /// It is the one of this number: what the others find is too old.
+    number: usize,
+    /// They have to be looked at once more after that.
+    is_asked_again: bool,
+    /// The project can't follow a change without being read again: its answers could be wrong.
+    is_behind: bool,
+}
+
+impl Disk {
+    /// The files are looked at from now.
+    fn start(&mut self) {
+        self.number += 1;
+        self.seen = self.index.as_deref().and_then(Stamp::of);
+    }
+
+    /// Whether git has changed something, and is done.
+    fn has_new_index(&mut self) -> bool {
+        let Some(index) = &self.index else {
+            return false;
+        };
+        let now = Stamp::of(index);
+        let is_same = self.last.is_some_and(|(last, _)| last == now);
+        if !is_same {
+            self.last = Some((now, Instant::now()));
+        }
+        // A `git rebase` writes it many times.
+        let is_quiet = self.last.is_some_and(|(_, since)| since.elapsed() >= PAUSE);
+        now != self.seen && is_quiet && !index.with_extension("lock").exists()
+    }
+
+    /// Whether something has changed how the project is built, such as `idf.py menuconfig`.
+    fn has_new_build(&mut self, folder: &Path) -> bool {
+        let start = Instant::now();
+        if self.is_looking || self.next_look.is_some_and(|next| start < next) {
+            return false;
+        }
+        let is_new = is_built_otherwise(folder, &mut self.build);
+        // There can be thousands of them: it must not cost anything when nothing happens.
+        let pause = (start.elapsed() * 1000).max(BUILD_PAUSE);
+        self.next_look = Some(Instant::now() + pause);
+        self.is_build_new |= is_new;
+        is_new
+    }
+}
+
+/// What happened to some changes.
+enum Update {
+    Done,
+    /// The project can't follow them. It is still the one of before.
+    IsBehind,
+    /// Something went wrong in the middle.
+    IsBroken,
+}
+
+struct Renewal {
+    /// See [`Disk::number`].
+    number: usize,
+    found: Result<Found, String>,
+}
+
+enum Found {
+    /// Only the content of these files has changed.
+    Code(Vec<String>, Stamps),
+    /// The first part of a new reading, with the texts of the editor at this moment.
+    More(Box<Prepared>, HashMap<String, Arc<Text>>),
 }
 
 struct Owner {
@@ -96,15 +294,22 @@ struct Owner {
     system: Option<Headers>,
     /// What the last questions have read.
     cache: Cache,
-    /// When it started to be read, and when it was ready.
-    since: SystemTime,
+    /// When all of it was read.
     ready: Instant,
     /// The files that are open in the editor.
-    open: HashMap<String, Arc<Text>>,
+    open: HashMap<String, Opened>,
     /// The files that are open, or that were: what the project knows of them.
     known: HashMap<String, Arc<Text>>,
     /// Those that can be different from what the project knows.
     changed: BTreeSet<String>,
+    /// The same, for those that an answer has read since then.
+    stale: Mutex<BTreeSet<String>>,
+    /// When the last message of the editor came, and whether nothing has changed since a file was saved.
+    last: Instant,
+    is_saved: bool,
+    disk: Disk,
+    /// To send tasks to itself, from another thread.
+    tasks: Sender<Task>,
 }
 
 impl Worker {
@@ -121,11 +326,15 @@ impl Worker {
             project: None,
             system: None,
             cache: Cache::default(),
-            since: SystemTime::now(),
             ready: Instant::now(),
             open: HashMap::new(),
             known: HashMap::new(),
             changed: BTreeSet::new(),
+            stale: Mutex::default(),
+            last: Instant::now(),
+            is_saved: false,
+            disk: Disk::default(),
+            tasks: tasks.clone(),
         };
         let thread = thread::Builder::new().stack_size(STACK);
         let started = thread.spawn(move || owner.run(&receiver));
@@ -153,8 +362,17 @@ impl Worker {
         self.send(Task::Close(path.to_owned()));
     }
 
+    /// The file has the text of the editor on the disk now.
+    pub fn save(&self, path: &str) {
+        self.send(Task::Save(path.to_owned()));
+    }
+
     pub fn ask(&self, question: Question) {
         self.send(Task::Answer(question));
+    }
+
+    pub fn search(&self, id: RequestId, typed: String) {
+        self.send(Task::Search(id, typed));
     }
 
     pub fn detail(&self, id: RequestId, item: CompletionItem) {
@@ -164,15 +382,18 @@ impl Worker {
 
 impl Owner {
     fn run(mut self, tasks: &Receiver<Task>) {
+        self.disk.index = index_of(&self.folder);
         self.read();
         loop {
-            let task = if self.changed.is_empty() {
-                tasks.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                tasks.recv_timeout(PAUSE)
-            };
+            let task = tasks.recv_timeout(self.pause());
+            if !matches!(task, Ok(Task::Renewal(_)) | Err(_)) {
+                self.last = Instant::now();
+            }
             match task {
-                Ok(Task::Open(path, text)) => self.open(path, text),
+                Ok(Task::Open(path, text)) => {
+                    self.is_saved = false;
+                    self.open(path, text);
+                }
                 Ok(Task::Close(path)) => {
                     self.open.remove(&path);
                     // What was not saved is lost.
@@ -182,17 +403,81 @@ impl Owner {
                     Asked::Completion { is_after_character } => {
                         self.complete(question, is_after_character);
                     }
+                    Asked::Signature => self.help(question),
                     _ => self.answer(question),
                 },
                 Ok(Task::Detail(id, item)) => self.detail(id, *item),
-                Err(RecvTimeoutError::Timeout) => {
-                    if !self.update() {
-                        self.read();
-                    }
+                Ok(Task::Search(id, typed)) => self.search(id, &typed),
+                Ok(Task::Save(path)) => {
+                    self.is_saved = true;
+                    self.accept(&path);
+                    self.disk.ignored.remove(&path);
+                    self.add(path);
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Task::Renewal(renewal)) => self.renew(*renewal),
+                Err(RecvTimeoutError::Timeout) if self.changed.is_empty() => self.read_old(),
+                Err(RecvTimeoutError::Timeout) => self.follow(),
+                Ok(Task::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.has_stale();
+            if self.disk.has_new_index() || self.disk.has_new_build(&self.folder) {
+                self.look();
             }
         }
+    }
+
+    /// How long to wait for a message before doing something else.
+    fn pause(&self) -> Duration {
+        if !self.changed.is_empty() {
+            return PAUSE;
+        }
+        self.pause_of_old().map_or(TICK, |left| left.min(TICK))
+    }
+
+    /// The time left before reading the files that contain a macro that has changed. `None` when there are none.
+    fn pause_of_old(&self) -> Option<Duration> {
+        let project = self.project.as_ref().filter(|_| !self.disk.is_behind)?;
+        let pause = if self.is_saved { PAUSE } else { LONG_PAUSE };
+        let left = pause.saturating_sub(self.last.elapsed());
+        (project.old_files().len() > 0).then_some(left)
+    }
+
+    /// Reads some of the files that contain a macro that has changed, those that are open first.
+    fn read_old(&mut self) {
+        let is_time = self.pause_of_old() == Some(Duration::ZERO);
+        let Some(project) = self.project.as_ref().filter(|_| is_time) else {
+            return;
+        };
+        let open = self.open.keys().filter_map(|path| project.find_file(path));
+        let open: HashSet<FileId> = open.collect();
+        let mut files: Vec<_> = project.old_files().collect();
+        files.sort_by_key(|file| !open.contains(file));
+        files.truncate(GROUP);
+        self.read_again(&files);
+    }
+
+    /// Reads some files again after a change of a macro.
+    fn read_again(&mut self, files: &[FileId]) {
+        let Some(project) = self.project.as_mut().filter(|_| !files.is_empty()) else {
+            return;
+        };
+        let open = &self.open;
+        let reader = Reader {
+            open: &|path| Some(open.get(path)?.read().bytes().to_vec()),
+            ..Reader::new(&self.folder)
+        };
+        let others = match without_crash(|| Ok(read_old(project, &reader, files))) {
+            Ok(others) => others,
+            Err(error) => {
+                eprintln!("letoscope: {error}");
+                return self.read();
+            }
+        };
+        let paths = files.iter().map(|&file| project.file(file).path());
+        self.cache.forget_all(project, paths);
+        // Another program has changed them.
+        let others = others.into_iter().map(|file| project.file(file).path());
+        self.changed.extend(others.map(str::to_owned));
     }
 
     /// Reads the whole project, with the text of the files that are open.
@@ -202,11 +487,15 @@ impl Owner {
         self.cache = Cache::default();
         self.reading.percentage.store(0, Ordering::Relaxed);
         self.reading.is_on.store(true, Ordering::Relaxed);
-        (self.since, self.changed) = (SystemTime::now(), BTreeSet::new());
+        self.changed = BTreeSet::new();
         let start = Instant::now();
         let progress = self.client.start("reading the project");
-        let open = &self.open;
+        self.disk.start();
+        self.disk.is_looking = false;
+        (self.disk.is_behind, self.disk.is_build_new) = (false, false);
+        let open = self.texts();
         let reader = Reader {
+            added: &self.disk.added,
             folder: &self.folder,
             open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
             progress: &|percentage| {
@@ -220,6 +509,9 @@ impl Owner {
                 let project = found.project;
                 let system = read_system(&project, found.system);
                 let missing = found.missing;
+                (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
+                // The first question would wait for it.
+                self.cache.prepare(&project);
                 let count = project.files().count();
                 let time = start.elapsed().as_secs_f32();
                 let framework = system
@@ -236,7 +528,6 @@ impl Owner {
                     );
                     self.client.say(MessageType::Warning, message);
                 }
-                self.cache.prepare(&project);
                 (self.project, self.system) = (Some(project), system);
             }
             Err(error) => {
@@ -245,38 +536,214 @@ impl Owner {
                 self.client.say(MessageType::Error, message);
             }
         }
-        self.known = self.open.clone();
+        self.known = open;
         self.ready = Instant::now();
         self.reading.is_on.store(false, Ordering::Relaxed);
     }
 
     fn open(&mut self, path: String, text: Arc<Text>) {
-        // Most files are the same as on the disk when they are opened. Reading a header again would be long.
-        if !self.known.contains_key(&path) && self.is_on_disk(&path, &text) {
+        // Most files are the same as on the disk when they are opened.
+        let project = self.project.as_ref();
+        if project.is_some_and(|project| has_text(project, &path, &text)) {
             self.known.insert(path.clone(), text.clone());
         } else {
             self.changed.insert(path.clone());
         }
-        self.open.insert(path, text);
+        match self.open.get_mut(&path) {
+            Some(opened) => opened.change(text),
+            None => {
+                self.open.insert(path.clone(), Opened::new(text));
+            }
+        }
+        self.add(path);
     }
 
-    /// Whether a file has this text on the disk, and already had it when the project was read.
-    fn is_on_disk(&self, path: &str, text: &Text) -> bool {
-        let path = self.folder.join(path);
-        let changed = fs::metadata(&path).and_then(|found| found.modified());
-        changed.is_ok_and(|changed| changed < self.since)
-            && fs::read(&path).is_ok_and(|bytes| bytes == text.bytes())
+    /// Reads the whole text of a file, even if it isn't finished.
+    fn accept(&mut self, path: &str) {
+        let Some(opened) = self.open.get_mut(path) else {
+            return;
+        };
+        opened.is_accepted = true;
+        if opened.half.is_some() {
+            self.changed.insert(path.to_owned());
+        }
     }
 
-    /// Takes the changes of the files into account. `false` when the whole project has to be read again.
-    fn update(&mut self) -> bool {
+    /// The texts of the editor, as the project has to read them.
+    fn texts(&self) -> HashMap<String, Arc<Text>> {
+        let open = self.open.iter();
+        let texts = open.map(|(path, opened)| (path.clone(), opened.read().clone()));
+        texts.collect()
+    }
+
+    /// A C file that the user writes is one of the project before `git add`, once it is on the disk.
+    fn add(&mut self, path: String) {
+        let is_code = path.ends_with(".c") || path.ends_with(".h");
+        let is_known = |project: &Project| project.find_file(&path).is_some();
+        if !is_code
+            || path.starts_with('/')
+            || self.disk.added.contains(&path)
+            || self.disk.ignored.contains(&path)
+            || self.project.as_ref().is_none_or(is_known)
+            || !self.folder.join(&path).is_file()
+        {
+            return;
+        }
+        if is_ignored(&self.folder, &path) {
+            self.disk.ignored.insert(path);
+            return;
+        }
+        self.disk.added.push(path);
+        self.look();
+    }
+
+    /// Looks at the disk on another thread, and maybe reads what has changed there. The project can still answer.
+    fn look(&mut self) {
+        if self.disk.is_looking {
+            self.disk.is_asked_again = true;
+            return;
+        }
+        self.disk.start();
+        self.disk.is_looking = true;
+        let number = self.disk.number;
+        let (folder, open) = (self.folder.clone(), self.texts());
+        let (added, stamps) = (self.disk.added.clone(), self.disk.stamps.clone());
+        let (mut build, known) = (self.disk.build.clone(), self.known.clone());
+        let (client, tasks) = (self.client.clone(), self.tasks.clone());
+        let needs_all = self.disk.is_behind || self.disk.is_build_new;
+        let work = move || {
+            // Its text is already in the project.
+            let is_known = |path: &str| {
+                let known = known.get(path);
+                known.is_some_and(|known| {
+                    fs::read(folder.join(path)).is_ok_and(|now| now == known.bytes())
+                })
+            };
+            let modes = Modes::default();
+            let found = difference(&folder, &added, modes, (&stamps, &mut build), is_known);
+            let found = found.map_err(|error| error.to_string())?;
+            if let (Difference::Code(paths), stamps) = found
+                && !needs_all
+            {
+                return Ok(Found::Code(paths, stamps));
+            }
+            let progress = client.start("reading what has changed");
+            let reader = Reader {
+                added: &added,
+                open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
+                ..Reader::new(&folder)
+            };
+            let prepared = Prepared::read(&reader, modes).map(Prepared::wait);
+            progress.end(None);
+            let prepared = prepared.map_err(|error| error.to_string())?;
+            Ok(Found::More(Box::new(prepared), open))
+        };
+        let thread = thread::Builder::new().stack_size(STACK).spawn(move || {
+            let found = catch_unwind(AssertUnwindSafe(work));
+            let found = found.unwrap_or_else(|_| Err("a mistake in letoscope".into()));
+            // Nobody listens when the server stops.
+            let renewal = Renewal { number, found };
+            let _ = tasks.send(Task::Renewal(Box::new(renewal)));
+        });
+        thread.expect("the computer has room for a thread");
+    }
+
+    /// Takes what another thread found on the disk.
+    fn renew(&mut self, renewal: Renewal) {
+        if renewal.number != self.disk.number {
+            return;
+        }
+        self.disk.is_looking = false;
+        match renewal.found {
+            Ok(Found::Code(paths, stamps)) => {
+                self.disk.stamps = stamps;
+                let others = paths
+                    .into_iter()
+                    .filter(|path| !self.open.contains_key(path));
+                self.changed.extend(others);
+            }
+            Ok(Found::More(prepared, open)) => self.replace(*prepared, open),
+            Err(error) => {
+                eprintln!("letoscope: the changes of the disk can't be read: {error}");
+                if self.disk.is_behind {
+                    self.read();
+                }
+            }
+        }
+        if std::mem::take(&mut self.disk.is_asked_again) {
+            self.look();
+        }
+    }
+
+    /// Replaces the project by a new version. `open` are the texts of the editor that it has.
+    fn replace(&mut self, prepared: Prepared, open: HashMap<String, Arc<Text>>) {
+        let reader = Reader {
+            added: &self.disk.added,
+            open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
+            ..Reader::new(&self.folder)
+        };
+        let old = self.project.take();
+        let found = match without_crash(|| prepared.finish(&reader, old)) {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!("letoscope: the changes of the disk: {error}");
+                return self.read();
+            }
+        };
+        let is_right = |Headers(system): &Headers| {
+            system.folders == found.system && !system.needs_other(&found.project)
+        };
+        if !self.system.as_ref().is_some_and(is_right) {
+            self.system = read_system(&found.project, found.system);
+        }
+        self.cache = Cache::default();
+        self.cache.prepare(&found.project);
+        self.project = Some(found.project);
+        (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
+        (self.disk.is_behind, self.disk.is_build_new) = (false, false);
+        // What was typed in the meantime.
+        let is_newer = |(path, opened): &(&String, &Opened)| open.get(*path) != Some(opened.read());
+        let newer = self.open.iter().filter(is_newer);
+        self.changed.extend(newer.map(|(path, _)| path.clone()));
+        let closed = open.keys().filter(|path| !self.open.contains_key(*path));
+        self.changed.extend(closed.cloned());
+        self.known = open;
+    }
+
+    /// Whether an answer has read files that are not the ones that the project knows anymore: another program has changed
+    /// them. They are then among the changes.
+    fn has_stale(&mut self) -> bool {
+        let stale = self.stale.get_mut().expect(NO_CRASH);
+        let has_some = !stale.is_empty();
+        self.changed.append(stale);
+        has_some
+    }
+
+    /// Takes the changes of the files into account, or starts to read what they need.
+    fn follow(&mut self) {
+        match self.update() {
+            Update::Done => {}
+            Update::IsBehind => {
+                self.disk.is_behind = true;
+                self.look();
+            }
+            Update::IsBroken => self.read(),
+        }
+    }
+
+    fn update(&mut self) -> Update {
         let changed = std::mem::take(&mut self.changed);
         let Some(project) = &mut self.project else {
-            return true;
+            return Update::Done;
         };
+        for path in &changed {
+            if let Some(opened) = self.open.get_mut(path) {
+                opened.check(path, project);
+            }
+        }
         let open = &self.open;
         let reader = Reader {
-            open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
+            open: &|path| Some(open.get(path)?.read().bytes().to_vec()),
             ..Reader::new(&self.folder)
         };
         let mut needs_more = false;
@@ -285,13 +752,14 @@ impl Owner {
                 continue;
             }
             let text = match open.get(&path) {
-                Some(text) => text.clone(),
+                Some(opened) => opened.read().clone(),
                 None => match fs::read(self.folder.join(&path)) {
                     Ok(bytes) => Arc::new(Text::new(bytes)),
-                    Err(_) => return false,
+                    Err(_) => return Update::IsBehind,
                 },
             };
-            if self.known.get(&path) == Some(&text) {
+            if has_text(project, &path, &text) {
+                self.known.insert(path, text);
                 continue;
             }
             match without_crash(|| update(project, &reader, &path)) {
@@ -307,10 +775,10 @@ impl Owner {
                     }
                     self.known.insert(path, text);
                 }
-                Ok(None) => return false,
+                Ok(None) => return Update::IsBehind,
                 Err(error) => {
                     eprintln!("letoscope: {path}: {error}");
-                    return false;
+                    return Update::IsBroken;
                 }
             }
         }
@@ -324,62 +792,158 @@ impl Owner {
                 Err(error) => eprintln!("letoscope: the headers of the system: {error}"),
             }
         }
-        true
+        Update::Done
     }
 
-    fn answer(&mut self, question: Question) {
+    fn answer(&mut self, mut question: Question) {
         if !self.client.is_waiting(&question.id) {
             return;
         }
-        // The editor jumps when the answer comes, whatever the user does then: it can't come late.
-        let is_ready = self.update();
-        if !is_ready {
-            let message = "the project is read again after a change: ask again soon";
-            self.give_up(question.id, MessageType::Info, message);
-            return self.read();
+        /// Another program can change files all the time.
+        const MOST: usize = 3;
+        self.follow();
+        // What is not finished has to be read when the question is about it.
+        let opened = self.open.get(&question.path);
+        let half = opened.and_then(|opened| opened.half.as_ref());
+        match half {
+            Some((_, lines)) if lines.contains(&question.offset) => self.accept(&question.path),
+            Some((text, _)) => question.text = text.clone(),
+            None => {}
         }
-        if question.since < self.ready || question.since.elapsed() > TOO_LATE {
-            let message = "it was busy with something long: ask again";
-            return self.give_up(question.id, MessageType::Info, message);
+        for _ in 0..MOST {
+            self.follow();
+            if self.disk.is_behind {
+                let message = "the project is read again after a change: ask again soon";
+                return self.give_up(question, message);
+            }
+            // The editor jumps when the answer comes, whatever the user does then: it can't come late.
+            let is_late = question.since < self.ready || question.since.elapsed() > TOO_LATE;
+            if is_late && !question.asked.is_quiet() {
+                let message = "it was busy with something long: ask again";
+                return self.give_up(question, message);
+            }
+            let is_complete = self.read_needed(&question);
+            if !self.changed.is_empty() {
+                continue;
+            }
+            let reply = self.reply(&question);
+            if question.asked.is_quiet() {
+                let reply = reply.unwrap_or_else(|error| {
+                    eprintln!("letoscope: {}: {error}", question.path);
+                    Reply::new(None::<()>)
+                });
+                return self.client.answer(question.id, reply.result);
+            }
+            if reply.as_ref().is_ok_and(Reply::is_nothing) && self.read_rest() {
+                continue;
+            }
+            if !self.has_stale() {
+                let reply = reply.map(|reply| self.with_old(reply, &question, is_complete));
+                return self.send(question.id, reply);
+            }
         }
+        let message = "the files change while they are read: ask again";
+        self.give_up(question, message);
+    }
+
+    /// Reads the files that contain a macro that has changed, when a question needs them. `false` when there are too many.
+    fn read_needed(&mut self, question: &Question) -> bool {
+        let Some(project) = &self.project else {
+            return true;
+        };
+        let text = question.text.bytes();
+        let files = c_ide::needed(project, &question.path, text, question.offset);
+        self.read_again(&files[..files.len().min(MOST_NEEDED)]);
+        files.len() <= MOST_NEEDED
+    }
+
+    /// Reads all the files that contain a macro that has changed, when nothing was found: one of them can make a name that
+    /// is written nowhere. `false` when there are none, or too many.
+    fn read_rest(&mut self) -> bool {
+        let files = self.project.iter().flat_map(Project::old_files);
+        let files: Vec<_> = files.take(MOST_NEEDED + 1).collect();
+        let can_be_read = (1..=MOST_NEEDED).contains(&files.len());
+        if can_be_read {
+            self.read_again(&files);
+        }
+        can_be_read
+    }
+
+    /// Says when some files that the answer needs are still the ones of before.
+    fn with_old(&self, reply: Reply, question: &Question, is_complete: bool) -> Reply {
+        let is_list = matches!(question.asked, Asked::Uses { .. } | Asked::Callers(_));
+        let is_right = !reply.is_nothing() && (is_complete || !is_list);
+        let count = self.project.iter().flat_map(Project::old_files).count();
+        if is_right || count == 0 {
+            return reply;
+        }
+        let message = "are still being read again after the change of a macro: ask again soon";
+        reply.with(Some(format!("{count} files {message}")))
+    }
+
+    fn send(&self, id: RequestId, reply: io::Result<Reply>) {
+        // Nothing is said when the editor cancelled it.
+        if !self.client.is_waiting(&id) {
+            return;
+        }
+        match reply {
+            // The message is after the answer, or the editor hides it with its own one.
+            Ok(reply) => {
+                self.client.answer(id, reply.result);
+                if let Some((kind, message)) = reply.message {
+                    self.client.say(kind, message);
+                }
+            }
+            Err(error) => {
+                self.client.fail(id, ErrorCode::InternalError, &error);
+                let message = format!("no answer, because of a mistake in letoscope: {error}");
+                self.client.say(MessageType::Error, message);
+            }
+        }
+    }
+
+    fn reply(&self, question: &Question) -> io::Result<Reply> {
         let Some(project) = &self.project else {
             let message = "the project could not be read";
-            return self.give_up(question.id, MessageType::Error, message);
+            return Ok(Reply::nothing(MessageType::Error, message));
         };
         let path = &question.path;
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
+        if !code.has_file(path) && self.disk.added.contains(path) {
+            let message = format!("{path} is new, and is still being read: ask again soon");
+            return Ok(Reply::nothing(MessageType::Info, message));
+        }
         if !code.has_file(path) {
             let help = if path.starts_with('/') {
                 "nor a header that it needs from the system"
             } else {
-                "yet. After `git add`, restart the server"
+                "yet: it has to be saved, and not ignored by git"
             };
             let message = format!("{path} is not a file of the project, {help}");
-            return self.give_up(question.id, MessageType::Warning, &message);
+            return Ok(Reply::nothing(MessageType::Warning, message));
         }
         if path.starts_with('/') && self.text(path).is_none_or(|text| text != question.text) {
             let message = "the changes in a header of the system are not followed";
-            return self.give_up(question.id, MessageType::Warning, message);
+            return Ok(Reply::nothing(MessageType::Warning, message));
         }
-        let id = question.id.clone();
-        let done = without_crash(|| match question.asked {
-            Asked::Definition => self.define(&code, question),
-            Asked::Hover => self.describe(&code, question),
+        without_crash(|| match question.asked {
+            Asked::Definition => Ok(self.define(&code, question)),
+            Asked::Hover => Ok(self.describe(&code, question)),
             Asked::Completion { is_after_character } => {
-                self.complete(question, is_after_character);
-                Ok(())
+                Ok(Reply::new(self.propose(question, is_after_character)))
             }
             Asked::Uses { with_declarations } => self.find_uses(&code, question, with_declarations),
-        });
-        // Nothing is said when the editor cancelled it.
-        if let Err(error) = done
-            && self.client.is_waiting(&id)
-        {
-            self.client.fail(id, ErrorCode::InternalError, &error);
-            let message = format!("no answer, because of a mistake in letoscope: {error}");
-            self.client.say(MessageType::Error, message);
-        }
+            Asked::Signature => Ok(Reply::new(self.signatures(question))),
+            Asked::Outline => Ok(self.outline(&code, question)),
+            Asked::Declaration => Ok(self.declare(&code, question)),
+            Asked::Callables => {
+                let found = callables(&code, question);
+                Ok(Reply::new(found.map(|found| self.places().choice(found))))
+            }
+            Asked::Callers(ref name) => self.find_callers(&code, question, name),
+            Asked::Calls(ref name) => Ok(self.find_calls(&code, question, name)),
+        })
     }
 
     fn code<'a>(&'a self, project: &'a Project, read: c_ide::Read<'a>) -> Code<'a> {
@@ -397,28 +961,44 @@ impl Owner {
         if !self.client.is_waiting(&question.id) {
             return;
         }
-        let read = |path: &str| Some(self.text(path)?.shared());
-        let list = self.project.as_ref().and_then(|project| {
-            let code = self.code(project, &read);
-            let text = question.text.bytes();
-            let found = without_crash(|| {
-                Ok(c_ide::complete(
-                    &code,
-                    &question.path,
-                    text,
-                    question.offset,
-                ))
-            });
-            let found = found.unwrap_or_else(|error| {
-                eprintln!("letoscope: completion: {error}");
-                None
-            });
-            let found = found.filter(|found| completion::is_useful(found, is_after_character))?;
-            let range = question.text.range(&found.word, self.encoding);
-            let position = |offset| question.text.position(offset, self.encoding);
-            Some(completion::to_list(found, range, &position))
+        let list = without_crash(|| Ok(self.propose(&question, is_after_character)));
+        let list = list.unwrap_or_else(|error| {
+            eprintln!("letoscope: completion: {error}");
+            None
         });
         self.client.answer(question.id, list);
+    }
+
+    fn propose(&self, question: &Question, is_after_character: bool) -> Option<CompletionList> {
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(self.project.as_ref()?, &read);
+        let text = &question.text;
+        let found = c_ide::complete(&code, &question.path, text.bytes(), question.offset);
+        let found = found.filter(|found| completion::is_useful(found, is_after_character))?;
+        let range = text.range(&found.word, self.encoding);
+        let position = |offset| text.position(offset, self.encoding);
+        Some(completion::to_list(found, range, &position))
+    }
+
+    /// The parameters of the call around the cursor, as quickly as [`Self::complete`].
+    fn help(&self, question: Question) {
+        if !self.client.is_waiting(&question.id) {
+            return;
+        }
+        let help = without_crash(|| Ok(self.signatures(&question)));
+        let help = help.unwrap_or_else(|error| {
+            eprintln!("letoscope: parameters: {error}");
+            None
+        });
+        self.client.answer(question.id, help);
+    }
+
+    fn signatures(&self, question: &Question) -> Option<SignatureHelp> {
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(self.project.as_ref()?, &read);
+        let text = question.text.bytes();
+        let found = c_ide::signatures(&code, &question.path, text, question.offset)?;
+        Some(signature::to_help(found, self.client.abilities.has_offsets))
     }
 
     /// Adds what `K` shows.
@@ -430,7 +1010,9 @@ impl Owner {
             let read = |path: &str| Some(self.text(path)?.shared());
             let code = self.code(project, &read);
             let typed = self.open.get(&data.path).filter(|_| data.is_typed);
-            let text = typed.cloned().or_else(|| self.text(&data.path));
+            let text = typed
+                .map(|opened| opened.text.clone())
+                .or_else(|| self.text(&data.path));
             let found = text.and_then(|text| {
                 let found =
                     without_crash(|| Ok(c_ide::hover(&code, &data.path, text.bytes(), data.start)));
@@ -457,16 +1039,28 @@ impl Owner {
     }
 
     /// The message is after the answer, or the editor hides it with its own one.
-    fn give_up(&self, id: RequestId, kind: MessageType, message: &str) {
-        self.client.answer(id, None::<()>);
-        self.client.say(kind, message);
+    fn give_up(&self, question: Question, message: &str) {
+        self.client.answer(question.id, None::<()>);
+        if !question.asked.is_quiet() {
+            self.client.say(MessageType::Info, message);
+        }
     }
 
-    fn define(&self, code: &Code, question: Question) -> io::Result<()> {
+    fn define(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
         let found = c_ide::definition(code, &question.path, text, question.offset);
+        self.lead_to(found.as_ref())
+    }
+
+    fn declare(&self, code: &Code, question: &Question) -> Reply {
+        let text = question.text.bytes();
+        let found = c_ide::declaration(code, &question.path, text, question.offset);
+        self.lead_to(found.as_ref())
+    }
+
+    fn lead_to(&self, found: Option<&Definitions>) -> Reply {
         let mut texts: HashMap<&str, Option<Arc<Text>>> = HashMap::new();
-        let locations = found.as_ref().map(|found| {
+        let locations = found.map(|found| {
             let places = found.places.iter().filter_map(|place| {
                 let text = texts.entry(&place.path);
                 let text = text.or_insert_with(|| self.text(&place.path));
@@ -475,14 +1069,52 @@ impl Owner {
             Definition::LocationList(places.collect())
         });
         let locations: Option<DefinitionResponse> = locations.map(Into::into);
-        self.client.answer(question.id, locations);
-        if let Some(message) = found.as_ref().and_then(doubt) {
-            self.client.say(MessageType::Info, message);
-        }
-        Ok(())
+        Reply::new(locations).with(found.and_then(doubt))
     }
 
-    fn describe(&self, code: &Code, question: Question) -> io::Result<()> {
+    fn outline(&self, code: &Code, question: &Question) -> Reply {
+        let to_lsp = |symbol| symbols::in_file(symbol, &question.text, self.encoding);
+        let found = c_ide::outline(code, &question.path);
+        let found: Option<Vec<_>> = found.map(|found| found.into_iter().map(to_lsp).collect());
+        Reply::new(found)
+    }
+
+    /// The names of the project with some letters, the best ones first.
+    fn search(&mut self, id: RequestId, typed: &str) {
+        if !self.client.is_waiting(&id) {
+            return;
+        }
+        self.follow();
+        let reply = without_crash(|| self.names_with(&id, typed));
+        self.send(id, reply);
+    }
+
+    fn names_with(&self, id: &RequestId, typed: &str) -> io::Result<Reply> {
+        let Some(project) = &self.project else {
+            let message = "the project could not be read";
+            return Ok(Reply::nothing(MessageType::Error, message));
+        };
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let search = c_ide::search(&self.code(project, &read), typed);
+        let parts: Vec<usize> = (0..search.parts()).collect();
+        let found = in_parallel(&parts, |&part| {
+            // At each letter, the editor cancels the last question.
+            if !self.client.is_waiting(id) {
+                return Err(io::Error::other("cancelled by the editor"));
+            }
+            Ok(search.in_part(part, MOST_FOUND))
+        })?;
+        let found = search.best(found, MOST_FOUND);
+        let found = in_parallel(&found, |one| {
+            let text = self.text(&one.path);
+            let location = text.map(|text| self.location(&one.path, &text, &one.word));
+            Ok(location.map(|location| symbols::in_project(one.clone(), location)))
+        })?;
+        let found: Vec<_> = found.into_iter().flatten().collect();
+        Ok(Reply::new(found))
+    }
+
+    fn describe(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
         let found = c_ide::hover(code, &question.path, text, question.offset);
         let hover = found.map(|found| {
@@ -496,20 +1128,18 @@ impl Owner {
                 range: Some(question.text.range(&found.word, self.encoding)),
             }
         });
-        self.client.answer(question.id, hover);
-        Ok(())
+        Reply::new(hover)
     }
 
     fn find_uses(
         &self,
         code: &Code,
-        question: Question,
+        question: &Question,
         with_declarations: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Reply> {
         let text = question.text.bytes();
         let Some(search) = c_ide::uses(code, &question.path, text, question.offset) else {
-            self.client.answer(question.id, None::<Vec<Location>>);
-            return Ok(());
+            return Ok(Reply::new(None::<Vec<Location>>));
         };
         let files: Vec<usize> = (0..search.count()).collect();
         let found = in_parallel(&files, |&number| {
@@ -518,12 +1148,8 @@ impl Owner {
             }
             let (path, mut found) = search.in_file(number);
             let list = &mut found.list;
+            let text = (!list.is_empty()).then(|| self.text(path)).flatten();
             list.retain(|one| with_declarations || !one.is_declaration);
-            let text = if list.is_empty() {
-                None
-            } else {
-                self.text(path)
-            };
             let mut count = Count {
                 unknown: found.unknown,
                 ..Count::default()
@@ -533,6 +1159,8 @@ impl Owner {
             };
             count.uses = list.iter().filter(|one| !one.is_declaration).count();
             count.unsure = list.iter().filter(|one| !one.is_sure).count();
+            let through = list.iter().filter_map(|one| one.through.clone());
+            count.through = through.collect();
             let places = list.iter();
             let places = places.map(|one| self.location(path, &text, &one.word));
             Ok((places.collect(), count))
@@ -543,19 +1171,100 @@ impl Owner {
             count.uses += one.uses;
             count.unsure += one.unsure;
             count.unknown += one.unknown;
+            count.through.extend(one.through);
         }
-        self.client.answer(question.id, places);
-        // The list can't show it.
-        if let Some(message) = count.doubt(&search.name) {
-            self.client.say(MessageType::Info, message);
+        // The list can't show the doubt.
+        Ok(Reply::new(places).with(count.doubt(&search.name)))
+    }
+
+    fn places(&self) -> calls::Places<'_, impl Fn(&str) -> Option<Arc<Text>>> {
+        calls::Places {
+            folder: &self.folder,
+            encoding: self.encoding,
+            text: |path: &str| self.text(path),
         }
-        Ok(())
+    }
+
+    fn find_callers(&self, code: &Code, question: &Question, name: &str) -> io::Result<Reply> {
+        let text = question.text.bytes();
+        if !is_still(name, code, question) {
+            return Ok(Reply::nothing(MessageType::Info, CHANGED));
+        }
+        let search = c_ide::callers(code, &question.path, text, question.offset);
+        let Some(search) = search else {
+            return Ok(Reply::new(None::<()>));
+        };
+        let files: Vec<usize> = (0..search.count()).collect();
+        let found = in_parallel(&files, |&number| {
+            if !self.client.is_waiting(&question.id) {
+                return Err(io::Error::other("cancelled by the editor"));
+            }
+            let found = search.in_file(number);
+            let mut count = calls::Count {
+                addresses: found.addresses,
+                ..calls::Count::default()
+            };
+            for call in &found.calls {
+                count.calls += call.places.len();
+                let is_unsure = call.sure == Sure::CantTell;
+                count.unsure += if is_unsure { call.places.len() } else { 0 };
+            }
+            let places = self.places();
+            let path = found.calls.first().map(|call| call.other.path.clone());
+            let text = path.and_then(|path| self.text(&path));
+            let calls = found.calls.into_iter();
+            let calls = calls.filter_map(|call| places.call(call, text.as_deref()?));
+            let calls = calls.map(|(from, places)| CallHierarchyIncomingCall::new(from, places));
+            Ok((calls.collect::<Vec<_>>(), count))
+        })?;
+        let mut total = calls::Count::default();
+        let mut list = Vec::new();
+        for (calls, count) in found {
+            list.extend(calls);
+            total.calls += count.calls;
+            total.unsure += count.unsure;
+            total.addresses += count.addresses;
+        }
+        Ok(Reply::new(list).with(total.doubt(name)))
+    }
+
+    fn find_calls(&self, code: &Code, question: &Question, name: &str) -> Reply {
+        let text = question.text.bytes();
+        if !is_still(name, code, question) {
+            return Reply::nothing(MessageType::Info, CHANGED);
+        }
+        let Some(mut found) = c_ide::calls(code, &question.path, text, question.offset) else {
+            let message = format!("{name}: its code is not in the project");
+            return Reply::nothing(MessageType::Info, message);
+        };
+        let message = calls::not_shown(name, &found);
+        let places = self.places();
+        let calls = std::mem::take(&mut found.list).into_iter();
+        let calls = calls.filter_map(|call| places.call(call, &question.text));
+        let calls = calls.map(|(to, places)| CallHierarchyOutgoingCall::new(to, places));
+        Reply::new(calls.collect::<Vec<_>>()).with(message)
     }
 
     /// The text of a file, as the project knows it.
     fn text(&self, path: &str) -> Option<Arc<Text>> {
-        let known = self.known.get(path).cloned();
-        known.or_else(|| Some(Arc::new(Text::new(fs::read(self.folder.join(path)).ok()?))))
+        let known = self.known.get(path);
+        if self.open.contains_key(path) && known.is_some() {
+            return known.cloned();
+        }
+        let bytes = fs::read(self.folder.join(path)).ok();
+        let text = bytes.map(|bytes| Arc::new(Text::new(bytes)));
+        let project = self.project.as_ref();
+        let is_file = project.filter(|project| project.find_file(path).is_some());
+        let is_same = |project| {
+            let text = text.as_ref();
+            text.is_some_and(|text| has_text(project, path, text))
+        };
+        if is_file.is_none_or(is_same) {
+            return text;
+        }
+        let mut stale = self.stale.lock().expect(NO_CRASH);
+        stale.insert(path.to_owned());
+        known.cloned().or(text)
     }
 
     fn location(&self, path: &str, text: &Text, word: &Range<usize>) -> Location {
@@ -566,7 +1275,60 @@ impl Owner {
     }
 }
 
-/// Reads the headers of the system. Without them, the answers about the project are the same.
+const CHANGED: &str = "the code has changed since this list was made: ask again";
+
+fn callables(code: &Code, question: &Question) -> Option<Vec<Callable>> {
+    let text = question.text.bytes();
+    c_ide::callables(code, &question.path, text, question.offset)
+}
+
+/// Whether the function of a list is still at the same place: the file can have changed since then.
+fn is_still(name: &str, code: &Code, question: &Question) -> bool {
+    let found = callables(code, question);
+    found.is_some_and(|found| found.iter().any(|one| one.name == name))
+}
+
+/// What to send to the editor.
+struct Reply {
+    result: Value,
+    /// For the user.
+    message: Option<(MessageType, String)>,
+}
+
+impl Reply {
+    fn new(result: impl Serialize) -> Self {
+        Self {
+            result: serde_json::to_value(result).expect("messages are plain data"),
+            message: None,
+        }
+    }
+
+    fn with(self, message: Option<String>) -> Self {
+        Self {
+            message: message.map(|message| (MessageType::Info, message)),
+            ..self
+        }
+    }
+
+    fn is_nothing(&self) -> bool {
+        self.result.is_null() || self.result.as_array().is_some_and(Vec::is_empty)
+    }
+
+    /// No answer, and why.
+    fn nothing(kind: MessageType, message: impl Into<String>) -> Self {
+        Self {
+            result: Value::Null,
+            message: Some((kind, message.into())),
+        }
+    }
+}
+
+/// Whether this is what the project knows of a file.
+fn has_text(project: &Project, path: &str, text: &Text) -> bool {
+    let file = project.find_file(path);
+    file.is_some_and(|file| project.has_text(file, text.bytes()))
+}
+
 /// The headers that the project doesn't have.
 struct Headers(System);
 
@@ -616,6 +1378,7 @@ impl Framework for Headers {
     }
 }
 
+/// Reads the headers of the system. Without them, the answers about the project are the same.
 fn read_system(project: &Project, folders: SystemFolders) -> Option<Headers> {
     let found = without_crash(|| System::read(project, folders));
     let say = |error| eprintln!("letoscope: the headers of the system can't be read: {error}");
@@ -630,11 +1393,24 @@ struct Count {
     unsure: usize,
     /// The fields with the same name, in a structure that is not known. They are not in the list.
     unknown: usize,
+    /// The names of the macros that are written instead, once for each use: `s_malloc` for `zmalloc`.
+    through: Vec<Arc<str>>,
 }
 
 impl Count {
     fn doubt(&self, name: &str) -> Option<String> {
         let mut doubts = Vec::new();
+        if !self.through.is_empty() {
+            let mut names = self.through.clone();
+            names.sort();
+            names.dedup();
+            let names = shortened(&names.join(", "));
+            doubts.push(format!(
+                "{} of {} uses through {names}",
+                self.through.len(),
+                self.uses
+            ));
+        }
         if self.unsure > 0 {
             doubts.push(format!(
                 "can't tell for {} of {} uses",
@@ -688,9 +1464,19 @@ mod tests {
                 uses,
                 unsure,
                 unknown,
+                through: Vec::new(),
             };
             count.doubt("run").unwrap_or_default()
         };
+        let through = Count {
+            uses: 5,
+            through: ["s_run", "a_run", "s_run"].map(Arc::from).to_vec(),
+            ..Count::default()
+        };
+        assert_eq!(
+            through.doubt("run").unwrap(),
+            "run: 3 of 5 uses through a_run, s_run"
+        );
         assert_eq!(say(3, 0, 0), "");
         assert_eq!(say(3, 1, 0), "run: can't tell for 1 of 3 uses");
         assert!(say(3, 0, 2).starts_with("run: 2 other fields with this name"));

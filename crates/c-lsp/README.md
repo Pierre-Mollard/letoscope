@@ -3,8 +3,9 @@
 The LSP server of letoscope: an editor starts it, and asks it where things are. It works without a
 build, and covers all the `#if` sides.
 
-For now, it answers four questions: **where is this name defined?**, **where is it used?**, **what
-is it?** and **what can I write here?** The next ones are in the tickets of LETO-24.
+For now, it answers these questions: **where is this name defined, or announced?**, **where is it used?**, **who calls this
+function, and what does it call?**, **what is it?**, **what can I write here?**, **what is in this file?** and **where is the
+thing with this name?** The next ones are in the tickets of LETO-24.
 
 This crate knows LSP, the disk, the open files and the threads. It knows nothing about C: the answers
 come from `c-ide`, and the project is read by `c-linker-program`. The specification is the part "LSP
@@ -23,7 +24,8 @@ nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
 ```
 
 `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a
-name is. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts. The bottom line shows how much of the project is read.
+name is. `gD` goes to the prototype, `gO` shows what is in the file, `gC` lists the functions that call this one, and `gS`
+searches a name in the project. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts. The bottom line shows how much of the project is read.
 
 **To keep it**, with Neovim 0.11 or later, in your configuration:
 
@@ -44,9 +46,13 @@ vim.lsp.enable("letoscope")
 
 vim.keymap.set("n", "gd", vim.lsp.buf.definition)
 vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
+vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
+vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
+vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
 ```
 
-The two keys are not needed with LazyVim, which has them already. For the completion, a plugin such as blink.cmp or
+These keys are not needed with LazyVim, which has its own ones: `gd`, `gr` and `gD`, `<leader>ss` for the outline,
+`<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
 nvim-cmp asks the server by itself. Without any plugin, copy the part of
 [init.lua](tests/neovim/init.lua) about it.
  With clangd on the same file, `gd` shows a list: Neovim puts the answers of both together, and doesn't
@@ -84,10 +90,28 @@ these places.
 When a use can be the one of another thing with the same name, it is in the list, and a message says how
 many of them there are.
 
+After `#define s_malloc zmalloc`, the uses of `s_malloc` are also in the list of `zmalloc`: a message says how many there are.
+
 For a field, only the uses in the same structure are listed: `size` of `struct a`, not the one of `struct b`.
 When the type of a variable isn't known, a message says how many uses were left out.
 
 The functions called through a field (`a->run()`) are not in the list of the uses of the function.
+
+## Who calls a function
+
+`gC` lists the functions that call the one under the cursor, and `vim.lsp.buf.outgoing_calls()` what it calls. Both sides of
+an `#if` are there. A plugin that shows a tree can go further: the callers of the callers.
+
+- A call of `s_malloc` is one of `zmalloc` after `#define s_malloc zmalloc`. A plugin that shows the details says "through
+  s_malloc".
+- A call that is in a macro belongs to this macro: its own callers are one level further.
+- When the function is given or stored somewhere, a message says at how many places: it can then be called through a
+  pointer, and these calls are not in the list.
+- In the other direction, a message says how many calls go through a pointer, and which functions are not in the project.
+- When a function has several definitions, the editor first asks which one.
+
+`gD` goes to the prototype of a function, or to the `extern` of a variable: the one that the file sees, or else all of them.
+Without any, it does the same as `gd`.
 
 ## What `K` does
 
@@ -99,6 +123,16 @@ It shows, in a window:
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
 - why the answer isn't sure: "Depends on the build: 2 definitions", with each of them, up to 4.
 
+## What the outline and the search do
+
+`gO` lists what the file declares outside its functions: functions, types with their fields and their values, variables and
+macros. In a plugin that shows it as a tree, such as the ones of LazyVim, each name also says "declaration" when it is
+defined somewhere else, and "when `CONFIG_SMP`" when it isn't always there. Nothing disappears while you write.
+
+The search finds a name of the whole project, by some of its letters: `mutex_l`, or `mli` for `mutex_lock_io`. The best
+ones come first, up to 200 places. It leads to the definitions, on all the `#if` sides, or to the declarations when there is
+no definition.
+
 ## What the completion does
 
 | After | It proposes |
@@ -106,16 +140,29 @@ It shows, in a window:
 | `a->` or `a.`, and `.` in an initializer | the fields of the structure |
 | `struct`, `union`, `enum` | their names |
 | `goto` | the labels of the function |
+| `case` | the values of the enum of the `switch`, first those that are not there yet. When the value is an `int`, the other `case`s say which enum it is |
 | `#include <` or `"` | the paths that the project includes |
 | `#if`, `#ifdef` | the macros that are tested somewhere, such as `CONFIG_SMP` |
 | anything else | the local names, then what the file sees and the words of C. From the third letter, the names of the other headers that start with them come last, and add their `#include` |
 
+- The names of the type that is expected come first: after `=` and the comparisons, in the arguments of a call and after
+  `return`. When it is an enum, its values are at the top.
 - The first letters of the parts of a name are enough: `mli` for `mutex_lock_io`.
 - A field can be a macro: `sk_family` in Linux is `__sk_common.skc_family`. It is proposed after `sk->`.
 - A name that isn't there in all the builds says when it is: "when `CONFIG_SMP`".
 - The name that is selected shows the same text as `K`.
 - Nothing is proposed for the name of something new, in a comment or in a text.
 - No parentheses are inserted.
+
+### The parameters of a function
+
+After `push(` and after each comma, a window shows what the function takes, with the parameter that you are writing. It
+works for a function, a macro, a pointer and a field such as `ops->run(`: its parameters can also come from a `typedef`. When
+the sides of an `#if` have other parameters, all of them are shown, each with its condition. With too many arguments, no
+parameter is marked.
+
+LazyVim and blink.cmp ask it by themselves. In Neovim alone, `CTRL-S` asks for it in insert mode. The part of
+[init.lua](tests/neovim/init.lua) about it does it after `(` and `,`.
 
 ### The `#include` that comes with a name
 
@@ -157,23 +204,59 @@ It is searched in this order, and nothing is run. The server says which one it t
   that declares it. They also give the order of the names.
 - `freertos/task.h` has an `#error` without `freertos/FreeRTOS.h`: both lines are added when they are missing.
 
+## When the files change
+
+| What changes | When it is known |
+|---|---|
+| a text in the editor, saved or not | at once |
+| a new C file, written in the editor | once it is saved, if git doesn't ignore it |
+| `git add`, `git checkout`, `git pull`, `git stash`… | 1 to 2 s later, plus the time to read what has changed |
+| `sdkconfig`, the `CMakeLists.txt`, the Makefiles and the Kconfig files, by any program | 2 to 3 s later, plus this time |
+| another file that a program changes, without git | when an answer reads this file, or at the next change of git |
+
+Nobody has to restart the server for that. It reads what has changed on the side, and answers with the version of
+before in the meantime. The line of the progress says "reading what has changed". A new file is not known at once, and the
+server says it.
+
+While you write, the lines that would hide the rest of the file are left out until they are finished: a comment without
+its `*/`, a function without its `}`. A question about these lines still reads them. Once the file is saved, all of it is
+read as it is.
+
+When you change a macro in a header, the files that use it are read again once the header is saved, or after 2 s without
+typing. It is done in small groups, so the server still answers. A question first reads the files that it needs. When
+there are too many, it answers with the others, and says it.
+
+For `list_entry` of Linux, 7,700 files take about 15 s. In the meantime, a letter takes at most 0.1 s, and the first `gd`
+up to 0.9 s.
+
+Only the files whose meaning can have changed are read again. When files come and go, or when a header changes:
+
+| | On the side | The server is busy | Reading everything |
+|---|---|---|---|
+| Redis | 0.5 s | 0.1 s | 0.8 s |
+| U-Boot | 4.5 s | 1 s | 8 s |
+| ESP-IDF | 5 s | 2 s | 9 s |
+| Linux | 8 s | 2.5 s | 38 s |
+
+The memory is higher for this moment: 4.3 GB instead of 3.5 for Linux.
+
 ## What it doesn't do yet
 
 - The headers of the system are searched in the usual folders of GCC and of clang, and in the ones of the compilers of
   ESP-IDF. A compiler that is somewhere else isn't asked: that would mean running it.
 - For an application of ESP-IDF, `gd` opens the header of ESP-IDF, not the `.c` file: these ones are not read. The
   components that the component manager downloads, in `managed_components/`, are not read either.
-- A change in `sdkconfig` or in a `CMakeLists.txt` is only seen after a restart of the server.
-- A new file is only known after `git add` and a restart of the server. The same after a `git pull` or
-  a change of branch: only the open files are followed.
-- The parameters of a function are not shown while its arguments are typed.
-- Adding an `#include` of something else than a `.h` file needs to read the whole project again. The server says it.
+- A change in ESP-IDF itself is only seen after a restart of the server.
+- Without git, a file that another program adds or removes is not seen before a restart, or before a new file is saved in
+  the editor.
+- Adding an `#include` of something else than a `.h` file takes the time of the second table above. The server says it.
 - When the editor gives several folders, only the first one is read.
 
 ## Speed
 
 Measured on 4 cores, for one letter: 3 ms on Redis, 4 ms on U-Boot, 6 ms on ESP-IDF, and 7 ms on Linux, where the
-first question in a new file can take 0.1 s. `gr` on a field that thousands of files of Linux use takes 1 to 5 s.
+first question in a new file can take 0.1 s. A search takes 5 ms on Redis, 20 ms on ESP-IDF and 0.1 s on Linux. The callers of a
+function take 1 to 50 ms, and 2 s for `kfree` in Linux, with its 39,000 calls. An outline takes 1 to 2 ms, and up to 1 s for a file of Linux full of macros. `gr` on a field that thousands of files of Linux use takes 1 to 5 s.
 Reading Linux takes 35 s and 3.3 GB. A small application for ESP-IDF is ready in 0.7 s, with the 2,600 headers of
 ESP-IDF, and a letter takes 5 ms.
 
@@ -186,7 +269,8 @@ After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less
 2. **`worker.rs`** is another thread, that owns the project. It takes the changes and the questions one
    after the other: each answer is about the text that the editor had when it asked. A change is taken
    into account after 0.3 s without any message, or when a question comes. The completion doesn't wait for it: it
-   only needs the text of the file, which comes with the question.
+   only needs the text of the file, which comes with the question. When git has changed something, a third thread
+   looks at the dates of all the files, and prepares the new version of the project if it is needed.
 3. **`text.rs`** turns the lines and the columns of the editor into offsets in bytes, and back. The
    editor chooses how a column is counted: UTF-8, UTF-16 or UTF-32.
 4. **`client.rs`** sends the answers. Each question gets exactly one, even when it is cancelled or when

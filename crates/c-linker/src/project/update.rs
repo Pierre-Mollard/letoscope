@@ -4,17 +4,34 @@
 //! But a file is read with the macros of the headers: when one of them changes, the files that
 //! contain its name are read again too.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{OnceLock, RwLock};
+use std::thread;
 
 use c_parser::{Candidates, Directives, IncludedPath, Includes, Macros, Source, is_template};
 
-use super::{FileId, PerFile, Place, Project};
-use crate::file::{File, FileContent};
-use crate::names::NameId;
+use super::{FileId, NO_CRASH, PerFile, Place, Project};
+use crate::condition::Conditions;
+use crate::file::{File, FileContent, TextHash};
+use crate::names::{NameId, Names};
 
-/// Beyond this number of files, making all the lists again is faster.
+/// Beyond this number of files, or this part of the project, making all the lists again is faster.
 const MAX_CORRECTED: usize = 200;
+const CORRECTED_PART: usize = 50;
+
+/// The files of an older reading of a project that would be read in the same way. See [`Project::keep`].
+#[derive(Debug, Default)]
+pub struct Kept {
+    pub(super) files: HashMap<Box<str>, File>,
+    pub(super) names: Names,
+    pub(super) conditions: Conditions,
+}
+
+impl Kept {
+    pub fn has(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+}
 
 impl Project {
     /// The macros, to read the files that [`Project::change`] gives.
@@ -22,8 +39,10 @@ impl Project {
         &self.macros
     }
 
-    /// Takes a change of a file into account. Gives the files to read again with
-    /// [`FileContent::read`], this one included, then to give to [`Project::replace`].
+    /// Takes a change of a file into account. Gives the files to read again with [`FileContent::read`], this one
+    /// included, then to give to [`Project::replace`] before anything else is asked. There are only a few of them.
+    ///
+    /// Those that contain a macro that has changed are then in [`Project::old_files`]: they can wait.
     ///
     /// `None` when the whole project has to be read again: the file is new, or something that is
     /// not a `.h` file starts to be included, or stops.
@@ -39,29 +58,110 @@ impl Project {
             let users = users.iter().map(|&user| self.files[user.index()].path());
             changes.push(self.macros.replace(path, code, users)?);
         }
-        let mut files = HashSet::from([id]);
+        // Those that include something else now: the others look for their names through them.
+        let mut files = BTreeSet::from([id]);
         for change in changes {
             let headers = change.headers.iter();
             files.extend(headers.filter_map(|&header| self.file_of(header)));
             let names = change.names.iter();
             let names = names.filter_map(|name| self.names.find(name));
-            files.extend(self.containing(&names.collect::<Vec<_>>()));
+            let containing = self.containing(&names.collect::<Vec<_>>());
+            self.old.extend(containing);
         }
         self.forget();
-        let mut files: Vec<_> = files.into_iter().collect();
-        files.sort();
-        Some(files)
+        Some(files.into_iter().collect())
+    }
+
+    /// The files to read again because they contain a macro that has changed since they were read. Until then, what they
+    /// declare and use is what it was before the change. [`Project::replace`] takes them, in as many times as needed.
+    pub fn old_files(&self) -> impl ExactSizeIterator<Item = FileId> {
+        self.old.iter().copied()
+    }
+
+    /// Those that contain a word. Once they are read again, nothing old is left about this name.
+    pub fn old_files_with(&self, word: &str) -> Vec<FileId> {
+        let Some(name) = self.names.find(word).filter(|_| !self.old.is_empty()) else {
+            return Vec::new();
+        };
+        let declared = self.declared_as(name).iter().map(|place| place.file);
+        let known: HashSet<FileId> = declared.chain(self.used_in(name).iter().copied()).collect();
+        let files = self.old_files().filter(|id| {
+            let file = self.file(*id);
+            let words = [&file.other_words, &file.own_fields, &file.fields];
+            known.contains(id) || words.into_iter().flatten().any(|word| *word == name)
+        });
+        files.collect()
+    }
+
+    /// Keeps what is still right for a new reading of the project, after files were added, removed or changed. `macros`
+    /// are the ones of the new reading, and `files` are its files with their texts.
+    ///
+    /// The files that are not in it have to be read with [`FileContent::read`]. [`Project::with_kept`] then puts all of
+    /// them together, and the result is the same as a complete reading.
+    pub fn keep<'f>(
+        mut self,
+        macros: &Macros,
+        files: impl IntoIterator<Item = (&'f str, TextHash)>,
+    ) -> Kept {
+        let texts: HashMap<&str, TextHash> = files.into_iter().collect();
+        let is_same = |path: &str| {
+            let old = self.find_file(path).map(|id| self.file(id).text);
+            old.is_some() && old.as_ref() == texts.get(path)
+        };
+        let comparison = macros.compare(&self.macros, is_same);
+        let names = comparison.names();
+        let names = names.filter_map(|name| self.names.find(&String::from_utf8_lossy(name)));
+        let mut is_changed = vec![false; self.files.len()];
+        let changed = self.containing(&names.collect::<Vec<_>>());
+        for file in changed.into_iter().chain(self.old_files()) {
+            is_changed[file.index()] = true;
+        }
+        let ids: Vec<FileId> = self.files().collect();
+        // The headers have other numbers in the new version.
+        let possible_if_kept = |id: &FileId| {
+            let file = self.file(*id);
+            let is_kept = !is_changed[id.index()]
+                && is_same(file.path())
+                && comparison.leads_to_the_same(&file.includes, &file.includes);
+            is_kept.then(|| macros.headers().possible(&file.includes))
+        };
+        let count = thread::available_parallelism().map_or(1, |count| count.get());
+        let share = ids.len().div_ceil(count).max(1);
+        let found: Vec<Option<Vec<Candidates>>> = thread::scope(|scope| {
+            let work = |ids| move || Iterator::map(<[_]>::iter(ids), possible_if_kept).collect();
+            let parts: Vec<_> = ids
+                .chunks(share)
+                .map(|ids| scope.spawn(work(ids)))
+                .collect();
+            let parts = parts.into_iter();
+            let parts = parts.map(|part| part.join().expect(NO_CRASH));
+            parts.flat_map(|part: Vec<_>| part).collect()
+        });
+        let files = std::mem::take(&mut self.files).into_iter().zip(found);
+        let files = files.filter_map(|(mut file, possible)| {
+            file.set_possible(possible?);
+            Some((file.path().into(), file))
+        });
+        let kept = Kept {
+            files: files.collect(),
+            names: std::mem::take(&mut self.names),
+            conditions: std::mem::take(&mut self.conditions),
+        };
+        // It is long for a huge project, and nobody has to wait for it.
+        let _ = thread::Builder::new().spawn(move || drop(self));
+        kept
     }
 
     /// Replaces the files that were read again.
     pub fn replace(&mut self, contents: Vec<FileContent>) {
-        let is_short = contents.len() <= MAX_CORRECTED;
+        let is_short = contents.len() <= MAX_CORRECTED.max(self.files.len() / CORRECTED_PART);
         for content in contents {
             let Some(id) = self.find_file(content.path()) else {
                 continue;
             };
             let new = content.join(&mut self.names, &mut self.conditions);
             let old = std::mem::replace(&mut self.files[id.index()], new);
+            self.old.remove(&id);
             if is_short {
                 self.correct(id, &old);
             }

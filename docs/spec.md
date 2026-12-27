@@ -234,6 +234,11 @@ Decided:
 - A certain definition is opened at once. Several possible ones are given as a list, the best first.
   Neovim then sorts it by the name of the file: another order needs a plugin.
   The user is never sent to a wrong place without being told.
+- Only the files that git tracks are read, with one exception: a C file opened in the editor, in the folder of the
+  project and that git doesn't ignore, is known as soon as it is saved.
+- The server follows git: `git add`, `git checkout`, `git pull`. It looks at the date of `.git/index`, so no other
+  dependency is needed. A file that another program changes without git is not seen before the next change of git.
+- It also follows the build files: `CMakeLists.txt`, Makefiles, Kconfig and `sdkconfig`, even when git doesn't track them.
 
 Proposed, and already done, to be reviewed by Pierre:
 
@@ -248,6 +253,16 @@ Proposed, and already done, to be reviewed by Pierre:
   ones of something else with the same name are in the list too, and a message says how many they are.
 - (+) What is shown about a name: its signature or its content, its comment, the file and the line, the
   condition, and why the answer isn't sure. Up to 4 definitions.
+- (+) The outline of a file has the functions, the types with their fields and values, the variables and the macros, on all the
+  `#if` sides, each with its condition. Editors ask it by themselves, so nothing is said when there is no answer.
+- The uses and the callers of `zmalloc` include those of `s_malloc` after `#define s_malloc zmalloc`. A message says how
+  many there are, and through which names.
+- (+) The callers of a function, and what it calls, are given one level at a time. A call in a macro belongs to the macro.
+  The calls through a pointer are not in the list: a message says how many there are, or at how many places the function is
+  given or stored.
+- (+) The declaration of a name is the one that the file sees, or else all of them. Without any, it is the definition.
+- (+) The search of a name takes some of its letters, as the completion. It leads to the definitions, or to the declarations
+  when there is none, up to 200 places. The functions and the types come before the macros.
 - (+) The local variables, the parameters and the labels are followed too. They are read when a question
   needs them, only for its file, so that they cost nothing to the reading of the project.
 - (+) A field is followed too: `b` in `a->b`, through the types, the `typedef`s and the macros of the project. The types
@@ -271,8 +286,25 @@ Proposed, and already done, to be reviewed by Pierre:
   include folders of the file, such as a component of ESP-IDF that is not in `REQUIRES`, it is added and the list says it.
 - (+) The line goes after the ones of the same folder, or else after the last one with the same quotes, and never in an
   `#if` that doesn't contain the cursor.
+- (+) The names of the type that is expected come first in the completion. The types are compared as they are written,
+  and nothing is taken away from the list.
+- (+) After `case`, the values of the enum of the `switch` come first, those that it already has excepted.
+- (+) The parameters of a function are shown while its arguments are written, also for a macro, a pointer or a field. All the
+  sides of an `#if` are there, each with its condition, unless they have the same parameters.
 - (+) While the project is being read, or when something is wrong, the completion says nothing: it is asked at each
   letter.
+- (+) After a change of git, the server still answers with the project of before until the new one is ready: 0.5 s for
+  a project such as Redis, 5 to 10 s for ESP-IDF or Linux. Only the files whose meaning can have changed are read again.
+- (+) A file that another program has changed is also seen when an answer reads it: the change is taken into account,
+  and the answer is made again. So a jump never leads to the wrong line. A use that is added to a file by another
+  program can still be missing from the list, until the next change of git.
+- (+) The dates of the build files are looked at every 2 s, or less often when there are thousands of them. Nothing is
+  read again when a build writes the same text.
+- (+) When a macro changes in a header, the files that use it are read again once the file is saved, or after 2 s without
+  any message, in small groups, the open files first. A question first reads those that contain its name. When there are
+  more than 200 of them, or when nothing is found, a message says that some files are not read yet.
+- (+) What was there before stays while the user writes: the lines that are not finished and hide the rest, such as `/*`
+  or `{`, are left out until they are. Saving the file reads them as they are, and so does a question about them.
 - (+) For now, the program `letoscope` is in `c-lsp`. It will move once it has a second command.
 
 Proposed, for the next steps:

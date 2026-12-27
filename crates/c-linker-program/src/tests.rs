@@ -4,9 +4,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use c_linker::View;
+
 use crate::ask::Asked;
 use crate::load::files::is_configured;
-use crate::load::{Modes, project_and_build};
+use crate::load::{
+    Difference, Modes, Prepared, Reader, difference, project_and_build, read_project,
+};
 use crate::name::name;
 
 const SIGNED: &str = "/* config.h.  Generated from config.h.in by configure.  */\n#define SIZE 8\n";
@@ -180,4 +184,68 @@ fn build_files() {
     };
     let found = answer(without);
     assert!(found.contains("SIZE, value: can't tell") && found.contains("other/a.h"));
+}
+
+/// Changes a folder, and what is different then.
+fn difference_after(folder: &Folder, change: impl FnOnce()) -> Difference {
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let mut old = read_project(&reader, modes).unwrap();
+    change();
+    let stamps = (&old.stamps, &mut old.build);
+    let found = difference(&folder.0, &[], modes, stamps, |_| false);
+    found.unwrap().0
+}
+
+#[test]
+fn what_is_different_on_the_disk() {
+    let files = [
+        ("a.c", "int a;\n"),
+        ("a.h", "int a;\n"),
+        ("Makefile", "all: a.o\n"),
+        ("README.md", "a\n"),
+    ];
+    let folder = Folder::new("difference", &files);
+    let write = |path: &str| fs::write(folder.0.join(path), "\n\n").unwrap();
+    let code = |paths: &[&str]| Difference::Code(paths.iter().map(ToString::to_string).collect());
+    assert_eq!(difference_after(&folder, || ()), code(&[]));
+    let found = difference_after(&folder, || {
+        write("a.c");
+        write("README.md");
+    });
+    assert_eq!(found, code(&["a.c"]));
+    for path in ["a.h", "Makefile", "new.c"] {
+        assert_eq!(difference_after(&folder, || write(path)), Difference::More);
+    }
+    // A build often writes the same thing again.
+    let again = || fs::write(folder.0.join("Makefile"), "\n\n").unwrap();
+    assert_eq!(difference_after(&folder, again), code(&[]));
+    let remove = || fs::remove_file(folder.0.join("a.c")).unwrap();
+    assert_eq!(difference_after(&folder, remove), Difference::More);
+}
+
+/// The Makefile says that the other header of the same name is the right one.
+#[test]
+fn only_what_can_have_changed_is_read() {
+    let files = [
+        ("Makefile", "main: main.c\n\tcc -Ione -o main main.c\n"),
+        ("one/size.h", "#define SIZE 1\n"),
+        ("two/size.h", "#define SIZE 2\n"),
+        ("main.c", "#include <size.h>\nint a = SIZE;\n"),
+        ("other.c", "int b;\n"),
+    ];
+    let folder = Folder::new("kept", &files);
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let old = read_project(&reader, modes).unwrap();
+    assert_eq!(old.count, 4);
+    let prepare = || Prepared::read(&reader, modes).unwrap();
+    let same = prepare().finish(&reader, Some(old.project)).unwrap();
+    assert_eq!(same.count, 0);
+    let makefile = files[0].1.replace("-Ione", "-Itwo");
+    fs::write(folder.0.join("Makefile"), makefile).unwrap();
+    let new = prepare().finish(&reader, Some(same.project)).unwrap();
+    assert_eq!(new.count, 1);
+    let main = new.project.find_file("main.c").unwrap();
+    let (_, headers) = View::new(&new.project, main).include_at(0).unwrap();
+    let paths = headers.iter().map(|(id, _)| new.project.file(*id).path());
+    assert_eq!(paths.collect::<Vec<_>>(), ["two/size.h"]);
 }

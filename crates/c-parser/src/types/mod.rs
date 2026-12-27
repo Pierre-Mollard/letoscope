@@ -99,8 +99,10 @@ pub enum Base {
     Other,
     /// Defined there: see [`Structure::at`].
     Structure(usize),
-    /// `struct foo`, or the same for a union.
+    /// `struct foo`, or the same for a union or an enum.
     Tag(Written),
+    /// `enum { A, B }`, without a name: the offsets of its braces.
+    Enum(Range<usize>),
     /// `foo_t`
     Name(Written),
     /// `typeof(a)`
@@ -246,6 +248,11 @@ impl Type {
             Base::Tag(name) | Base::Name(name) => name.restore(place, call),
             Base::Of(value) => value.restore(place, call),
             Base::Structure(at) => *at = place(*at).unwrap_or_else(|| call(*at)),
+            Base::Enum(range) => {
+                let start = place(range.start).unwrap_or_else(|| call(range.start));
+                let end = place(range.end).unwrap_or_else(|| call(range.end));
+                *range = start..end.max(start);
+            }
             Base::Other => {}
         }
     }

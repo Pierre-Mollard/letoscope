@@ -24,6 +24,10 @@ vim.lsp.enable("letoscope")
 vim.keymap.set("n", "gd", vim.lsp.buf.definition)
 -- `nowait`: Neovim has its own keys that start with `gr`.
 vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
+vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
+-- Who calls the function, then the search of a name in the project.
+vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
+vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
 
 -- Neovim only completes after `->` and what looks like it. This is for each letter; a plugin such as blink.cmp does it alone.
 vim.o.completeopt = "menuone,noselect,popup,fuzzy"
@@ -37,6 +41,16 @@ vim.api.nvim_create_autocmd("LspAttach", {
       end
     end
     vim.lsp.completion.enable(true, client.id, event.buf, { autotrigger = true })
+  end,
+})
+
+-- The parameters of a function, after its parenthesis and after each comma. `CTRL-S` asks for them at any time.
+vim.api.nvim_create_autocmd("TextChangedI", {
+  callback = function()
+    local before = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
+    if before:match("[(,]%s*$") and #vim.lsp.get_clients({ bufnr = 0 }) > 0 then
+      vim.lsp.buf.signature_help({ silent = true, focusable = false })
+    end
   end,
 })
 

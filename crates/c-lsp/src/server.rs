@@ -6,20 +6,27 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gen_lsp_types::{
-    CancelNotification, CancelParams, CompletionParams, CompletionRequest,
-    CompletionResolveRequest, DefinitionParams, DefinitionRequest,
-    DidChangeTextDocumentNotification, DidChangeTextDocumentParams,
-    DidCloseTextDocumentNotification, DidCloseTextDocumentParams, DidOpenTextDocumentNotification,
-    DidOpenTextDocumentParams, ExitNotification, HoverParams, HoverRequest, Id, InitializeParams,
-    InitializeResult, MessageType, Notification, ReferenceParams, ReferencesRequest, Request,
-    ServerCapabilities, ServerInfo, ShutdownRequest, TextDocumentContentChangeEvent as Change,
-    TextDocumentPositionParams, TextDocumentSyncKind, TextDocumentSyncOptions, WorkspaceFolders,
+    CallHierarchyIncomingCallsParams, CallHierarchyIncomingCallsRequest, CallHierarchyItem,
+    CallHierarchyOutgoingCallsParams, CallHierarchyOutgoingCallsRequest,
+    CallHierarchyPrepareParams, CallHierarchyPrepareRequest, CancelNotification, CancelParams,
+    CompletionParams, CompletionRequest, CompletionResolveRequest, DeclarationParams,
+    DeclarationRequest, DefinitionParams, DefinitionRequest, DidChangeTextDocumentNotification,
+    DidChangeTextDocumentParams, DidCloseTextDocumentNotification, DidCloseTextDocumentParams,
+    DidOpenTextDocumentNotification, DidOpenTextDocumentParams, DidSaveTextDocumentNotification,
+    DidSaveTextDocumentParams, DocumentSymbolParams, DocumentSymbolRequest, ExitNotification,
+    HoverParams, HoverRequest, Id, InitializeParams, InitializeResult, MessageType, Notification,
+    Position, ReferenceParams, ReferencesRequest, Request, ServerCapabilities, ServerInfo,
+    ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
+    TextDocumentContentChangeEvent as Change, TextDocumentPositionParams, TextDocumentSyncKind,
+    TextDocumentSyncOptions, WorkspaceFolders, WorkspaceSymbolParams, WorkspaceSymbolRequest,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::de::DeserializeOwned;
 
-use crate::client::Client;
+use crate::calls;
+use crate::client::{Abilities, Client};
 use crate::completion;
+use crate::signature;
 use crate::text::{Encoding, Text};
 use crate::uri;
 use crate::worker::{Asked, Question, Worker};
@@ -65,6 +72,13 @@ pub fn serve(connection: Connection) -> Result<(), String> {
     let encoding = Encoding::choose(offered.unwrap_or_default());
     let window = params.capabilities.window.as_ref();
     let has_progress = window.and_then(|window| window.work_done_progress);
+    let text = params.capabilities.text_document.as_ref();
+    let help = text.and_then(|text| text.signature_help.as_ref()?.signature_information.as_ref());
+    let parameters = help.and_then(|help| help.parameter_information.as_ref());
+    let abilities = Abilities {
+        has_progress: has_progress == Some(true),
+        has_offsets: parameters.and_then(|one| one.label_offset_support) == Some(true),
+    };
     let result = InitializeResult {
         capabilities: capabilities(encoding),
         server_info: Some(ServerInfo {
@@ -76,7 +90,7 @@ pub fn serve(connection: Connection) -> Result<(), String> {
     connection
         .initialize_finish(id, result)
         .map_err(|error| error.to_string())?;
-    let client = Arc::new(Client::new(connection, has_progress == Some(true)));
+    let client = Arc::new(Client::new(connection, abilities));
     let folder = folder(&params);
     if folder.is_none() {
         client.say(MessageType::Warning, NO_FOLDER);
@@ -103,14 +117,20 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
             TextDocumentSyncOptions {
                 open_close: Some(true),
                 change: Some(TextDocumentSyncKind::Incremental),
+                save: Some(true.into()),
                 ..TextDocumentSyncOptions::default()
             }
             .into(),
         ),
         definition_provider: Some(true.into()),
+        declaration_provider: Some(true.into()),
+        call_hierarchy_provider: Some(true.into()),
         hover_provider: Some(true.into()),
         references_provider: Some(true.into()),
+        document_symbol_provider: Some(true.into()),
+        workspace_symbol_provider: Some(true.into()),
         completion_provider: Some(completion::options()),
+        signature_help_provider: Some(signature::options()),
         ..ServerCapabilities::default()
     }
 }
@@ -190,6 +210,28 @@ impl Server {
             read(request.params).map(|params: DefinitionParams| {
                 (Asked::Definition, params.text_document_position_params)
             })
+        } else if method == DeclarationRequest::METHOD.as_str() {
+            read(request.params).map(|params: DeclarationParams| {
+                (Asked::Declaration, params.text_document_position_params)
+            })
+        } else if method == CallHierarchyPrepareRequest::METHOD.as_str() {
+            read(request.params).map(|params: CallHierarchyPrepareParams| {
+                (Asked::Callables, params.text_document_position_params)
+            })
+        } else if method == CallHierarchyIncomingCallsRequest::METHOD.as_str() {
+            return match read(request.params) {
+                Ok(CallHierarchyIncomingCallsParams { item, .. }) => {
+                    self.ask_calls(id, &item, Asked::Callers)
+                }
+                Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
+        } else if method == CallHierarchyOutgoingCallsRequest::METHOD.as_str() {
+            return match read(request.params) {
+                Ok(CallHierarchyOutgoingCallsParams { item, .. }) => {
+                    self.ask_calls(id, &item, Asked::Calls)
+                }
+                Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
         } else if method == HoverRequest::METHOD.as_str() {
             read(request.params)
                 .map(|params: HoverParams| (Asked::Hover, params.text_document_position_params))
@@ -206,6 +248,21 @@ impl Server {
                 let asked = Asked::Completion { is_after_character };
                 (asked, params.text_document_position_params)
             })
+        } else if method == SignatureHelpRequest::METHOD.as_str() {
+            read(request.params).map(|params: SignatureHelpParams| {
+                (Asked::Signature, params.text_document_position_params)
+            })
+        } else if method == DocumentSymbolRequest::METHOD.as_str() {
+            read(request.params).map(|params: DocumentSymbolParams| {
+                let start = Position::default();
+                let place = TextDocumentPositionParams::new(params.text_document, start);
+                (Asked::Outline, place)
+            })
+        } else if method == WorkspaceSymbolRequest::METHOD.as_str() {
+            return match read(request.params) {
+                Ok(params) => self.search(id, params),
+                Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
         } else if method == CompletionResolveRequest::METHOD.as_str() {
             return match (read(request.params), &self.work) {
                 (Ok(item), Some(work)) => work.worker.detail(id, item),
@@ -222,13 +279,49 @@ impl Server {
         }
     }
 
+    /// Asks about a function that is in a list of the editor. Its file can be closed.
+    fn ask_calls(&self, id: RequestId, item: &CallHierarchyItem, asked: fn(String) -> Asked) {
+        let folder = self.work.as_ref().map(|work| &*work.folder);
+        let path = uri::to_path(&item.uri).and_then(|path| inside(folder?, &path));
+        let (Some(work), Some(path), Some(name)) = (&self.work, path, calls::name_of(item)) else {
+            // Nothing calls a file or a variable.
+            return self.client.answer(id, None::<()>);
+        };
+        let text = match self.documents.get(&item.uri.0) {
+            Some(document) => document.text.clone(),
+            None => match std::fs::read(work.folder.join(&path)) {
+                Ok(bytes) => Arc::new(Text::new(bytes)),
+                Err(_) => return self.client.answer(id, None::<()>),
+            },
+        };
+        let offset = text.offset(item.selection_range.start, self.encoding);
+        work.worker.ask(Question {
+            id,
+            asked: asked(name),
+            path,
+            offset,
+            text,
+            since: Instant::now(),
+        });
+    }
+
+    fn search(&self, id: RequestId, params: WorkspaceSymbolParams) {
+        let percentage = self.work.as_ref().map(|work| work.worker.percentage());
+        let message = match (&self.work, percentage.flatten()) {
+            (None, _) => NO_FOLDER.to_owned(),
+            (_, Some(percentage)) => format!("still reading the project: {percentage}%"),
+            (Some(work), None) => return work.worker.search(id, params.query),
+        };
+        self.client.answer(id, None::<()>);
+        self.client.say(MessageType::Info, message);
+    }
+
     /// Asks something about the name at a place.
     fn ask(&self, id: RequestId, asked: Asked, place: &TextDocumentPositionParams) {
         // The message is after the answer, or the editor hides it with its own one.
         let give_up = |id, message: &str| {
             self.client.answer(id, None::<()>);
-            // Not at each letter.
-            if !matches!(asked, Asked::Completion { .. }) {
+            if !asked.is_quiet() {
                 self.client.say(MessageType::Info, message);
             }
         };
@@ -294,6 +387,13 @@ impl Server {
             let path = document.and_then(|document| document.path);
             if let (Some(work), Some(path)) = (&self.work, path) {
                 work.worker.close(&path);
+            }
+        } else if is(DidSaveTextDocumentNotification::METHOD.as_str()) {
+            let params: DidSaveTextDocumentParams = read(message.params)?;
+            let document = self.documents.get(&params.text_document.uri.0);
+            let path = document.and_then(|document| document.path.as_ref());
+            if let (Some(work), Some(path)) = (&self.work, path) {
+                work.worker.save(path);
             }
         } else if is(CancelNotification::METHOD.as_str()) {
             let params: CancelParams = read(message.params)?;

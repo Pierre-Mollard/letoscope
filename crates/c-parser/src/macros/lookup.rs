@@ -156,6 +156,13 @@ impl Shared {
             && self.definition == other.definition
     }
 
+    /// The same for a header that has another number.
+    pub fn is_same_text(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.is_replacement == other.is_replacement
+            && self.definition.is_same_text(&other.definition)
+    }
+
     /// What it does is only known with its arguments, so its names were not looked at.
     pub fn is_read_later(&self) -> bool {
         self.definition.pastes_parameter()

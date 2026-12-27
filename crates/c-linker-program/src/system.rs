@@ -44,7 +44,7 @@ fn needed(project: &Project, file: FileId) -> impl Iterator<Item = &str> {
 }
 
 /// Where a compiler looks for the headers, in order. Nothing is run: these are the usual places.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemFolders {
     /// Those of the compiler and of the C library.
     of_compiler: Vec<PathBuf>,
@@ -229,8 +229,16 @@ impl System {
 
     /// Whether a file needs another header, that is there: they have to be read again.
     pub fn needs_more(&self, project: &Project, path: &str) -> bool {
-        let file = project.find_file(path);
-        let needed = file.into_iter().flat_map(|file| needed(project, file));
+        self.needs_more_for(project, project.find_file(path))
+    }
+
+    /// The same for any file.
+    pub fn needs_other(&self, project: &Project) -> bool {
+        self.needs_more_for(project, project.files())
+    }
+
+    fn needs_more_for(&self, project: &Project, files: impl IntoIterator<Item = FileId>) -> bool {
+        let needed = files.into_iter().flat_map(|file| needed(project, file));
         let is_known =
             |header: &&str| self.headers.contains_key(*header) || self.asked.contains(*header);
         let mut others = needed.filter(|header| !is_known(header));

@@ -70,6 +70,20 @@ local ok, wrong = pcall(function()
   type("u")
   local without = { '#include "queue.h"', "#include <stdio.h>", "#ifdef FAST" }
   wait(function() return vim.deep_equal(top(), without) end, "the header is still there")
+  -- The parameters of a function, once its parenthesis is open.
+  type("<Esc>Govoid call(void) { push(")
+  local function windows()
+    return lua([[
+      local shown = {}
+      for _, window in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_get_config(window).relative ~= "" then
+          vim.list_extend(shown, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(window), 0, -1, true))
+        end
+      end
+      return table.concat(shown, " ")
+    ]])
+  end
+  wait(function() return windows():find("void push(int a)", 1, true) ~= nil end, "push( doesn't show the parameters")
 end)
 if not ok then io.stderr:write(tostring(wrong) .. "\n") end
 vim.fn.jobstop(nvim)

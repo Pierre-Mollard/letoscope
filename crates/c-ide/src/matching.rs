@@ -61,14 +61,12 @@ impl Typed {
                 (false, true) => 0.2,
             });
         }
-        self.in_parts(bytes).map(|jumps| {
-            let is_start = bytes[0].eq_ignore_ascii_case(&self.lower[0]);
-            let best = if is_start { 0.5 } else { 0.25 };
-            best / (1.0 + 0.5 * f32::from(jumps))
-        })
+        let jumps = self.in_parts(bytes)?;
+        Some(0.5 / (1.0 + 0.5 * f32::from(jumps)))
     }
 
-    /// The least number of parts that are left before the end of the letters.
+    /// The least number of parts that are left before the end of the letters. When they don't begin with the name, it
+    /// counts for three.
     fn in_parts(&self, name: &[u8]) -> Option<u8> {
         const NOWHERE: u8 = u8::MAX;
         let name = &name[..name.len().min(LONGEST)];
@@ -107,7 +105,8 @@ impl Typed {
             for at in 0..name.len() {
                 if is_same(name[at], letter) {
                     let jump = match (number, is_start(at)) {
-                        (0, true) => 0,
+                        (0, true) if at == 0 => 0,
+                        (0, true) => 3,
                         (0, false) | (_, false) => NOWHERE,
                         (_, true) => best.saturating_add(1),
                     };
@@ -167,5 +166,7 @@ mod tests {
         is_better("mulo", "mutex_lock", "m_u_lock");
         is_better("lo", "lock", "mutex_lock");
         is_better("mlo", "mutex_lock", "a_mutex_lock");
+        // The first letter is the same, but the others are not after it.
+        is_better("mli", "mutex_lock_io", "my_memory_mli_size");
     }
 }
