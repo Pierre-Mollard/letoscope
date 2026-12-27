@@ -271,11 +271,10 @@ impl<'c> Search<'c> {
         })
     }
 
-    /// The option of a test of the build files, and how many values it can have when they are known.
-    fn option(&self, test: u32) -> Option<(&'c str, Option<usize>)> {
-        let (name, _) = option_value(self.tests[test as usize].text)?;
-        let count = name[OPTION.len_utf8()..].split_once(OPTION);
-        Some((name, count.and_then(|(count, _)| count.parse().ok())))
+    /// The option of a test of the build files, when it is about one of its values.
+    fn option(&self, test: u32) -> Option<&'c str> {
+        let (text, name) = (self.tests[test as usize].text, self.macros[test as usize]);
+        (text.starts_with(OPTION) && name.len() < text.len()).then_some(name)
     }
 
     /// How much a result makes the search longer. An option has only one value: without this one, only the
@@ -286,7 +285,12 @@ impl<'c> Search<'c> {
 
     /// When an option has none of its other values, it has the last one.
     fn choose_last(&mut self, test: u32) {
-        let Some((name, Some(count))) = self.option(test) else {
+        let Some(name) = self.option(test) else {
+            return;
+        };
+        // How many values it can have, when they are known.
+        let count = name[OPTION.len_utf8()..].split_once(OPTION);
+        let Some(count) = count.and_then(|(count, _)| count.parse::<usize>().ok()) else {
             return;
         };
         let same = (0..).zip(&self.macros).filter(|(_, other)| **other == name);
@@ -493,7 +497,12 @@ impl<'c> Test<'c> {
 
 /// The option and its value in `CHIP = esp32`, for a test of the build files.
 fn option_value(text: &str) -> Option<(&str, &str)> {
-    text.starts_with(OPTION).then(|| text.split_once(" = "))?
+    if !text.starts_with(OPTION) {
+        return None;
+    }
+    let mut parts = text.as_bytes().windows(3);
+    let at = parts.position(|part| part == b" = ")?;
+    Some((&text[..at], &text[at + 3..]))
 }
 
 /// A test of the build files, or its opposite, as it is shown. `None` for a test of the code.

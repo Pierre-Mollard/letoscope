@@ -131,6 +131,12 @@ The projects are read first. Each one says which components its program has, and
 an application. The components are then read once for all of them, with an option that says which program is built. A
 component that the bootloader doesn't need is only for the others.
 
+Most of the time is spent on what each library gets from the others: there are 1,900 of them in ESP-IDF, and each one sees
+about 90 components. So this work can be shared. `Build::parts` says in how many parts it is worth reading a project,
+several threads can each read one with `Build::read_part`, and `Build::join` puts them together. Each part reads all the
+files, but only finishes its own libraries. The result is the same as with `Build::read`: the tests check it for each
+project. The crate itself starts no thread.
+
 ### Kbuild
 
 `Kbuild::read` gives the files, the products, and what is not read. In each folder of Linux, a Makefile

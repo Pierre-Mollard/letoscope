@@ -183,6 +183,60 @@ struct Links {
     /// The same, without those that only have it in a folder made by the build: a file of the project is not there.
     readers_of: Vec<Option<SetId>>,
     set_of_file: HashMap<Box<str>, SetId>,
+    /// What each path is in all the ways, for `"a.h"` and for `<a.h>`.
+    in_ways: Cache<(TargetId, bool), InWays>,
+}
+
+/// What an `#include` is in each way to compile. Hundreds of ways only give a few different results.
+#[derive(Debug)]
+struct InWays {
+    /// The number of the result of each way.
+    result_of: Vec<u32>,
+    results: Vec<InOneWay>,
+}
+
+impl InWays {
+    fn new<'w>(
+        ways: impl Iterator<Item = &'w Way>,
+        roots: &[(FolderId, HeaderId)],
+        is_local: bool,
+    ) -> Self {
+        let mut numbers: HashMap<InOneWay, u32> = HashMap::default();
+        let mut results = Vec::new();
+        let result_of = ways.map(|way| {
+            let result = InOneWay {
+                inside: way.find(roots, is_local),
+                is_open: way.is_open,
+                is_unknown: way.is_unknown,
+            };
+            *numbers.entry(result).or_insert_with_key(|result| {
+                results.push(result.clone());
+                results.len() as u32 - 1
+            })
+        });
+        let result_of = result_of.collect();
+        Self { result_of, results }
+    }
+}
+
+/// What an `#include` is in some ways to compile.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InOneWay {
+    inside: Vec<InFolder>,
+    is_open: bool,
+    is_unknown: bool,
+}
+
+/// With fewer ways than this, each one is looked at.
+const MANY_WAYS: usize = 4;
+
+/// What an `#include` asks for.
+struct Wanted<'l> {
+    /// `None` when the header that contains it can't be this one.
+    target: Option<TargetId>,
+    candidates: &'l [HeaderId],
+    kind: TargetKind,
+    is_local: bool,
 }
 
 /// An `#include` of a header, as it is written.
@@ -515,8 +569,13 @@ impl Search<'_> {
             let is_usual = !candidates.contains(&id);
             let found = known.filter(|_| is_usual).unwrap_or_else(|| {
                 let kind = links.target_kinds[target as usize];
-                let (is_local, around) = (written.is_local, self.folder);
-                let found = links.found_in(set, candidates, kind, is_local, Some(id), around);
+                let include = Wanted {
+                    target: is_usual.then_some(target),
+                    candidates,
+                    kind,
+                    is_local: written.is_local,
+                };
+                let found = links.found_in(set, &include, Some(id), self.folder);
                 let found = Rc::new(found);
                 if is_usual {
                     self.found.insert(key, found.clone());
@@ -1062,40 +1121,38 @@ impl Headers {
         if links.exact(include, from).is_some() {
             return None;
         }
-        let candidates = links.with_path(&include.path);
-        let own = links.find(&from.path);
-        let roots = links.roots(&candidates, TargetKind::new(include), own);
         // A `.c` file that another one includes is also compiled with this one.
         let is_alone = links.find(&file.path).is_none();
         let compiled = self.compiled.files.get(&file.path).filter(|_| is_alone);
-        let mut all: Vec<InWay> = Vec::new();
-        for &number in &links.sets[set as usize] {
-            let way = &links.ways[number as usize];
-            let headers = way.find(&roots, include.is_local);
-            if way.is_unknown || way.is_open && headers.is_empty() {
+        let candidates = links.with_path(&include.path);
+        let own = links.find(&from.path);
+        let include = links.wanted(include, &candidates, own);
+        let mut found: HashSet<(BuildWhen, u32)> = HashSet::default();
+        let results = links.in_set(set, &include, own);
+        for (&number, &result) in links.sets[set as usize].iter().zip(&results.result_of) {
+            let one = &results.results[result as usize];
+            if one.is_unknown || one.is_open && one.inside.is_empty() {
                 return None;
             }
-            let mut add = |when| {
-                let known = all
-                    .iter()
-                    .any(|one| (one.when, &one.headers) == (when, &headers));
-                if !known {
-                    all.push(InWay {
-                        when,
-                        headers: headers.clone(),
-                    });
-                }
-            };
             match compiled {
-                _ if !has_whens => add(BuildWhen::Always),
+                _ if !has_whens => _ = found.insert((BuildWhen::Always, result)),
                 Some(file) => {
                     let whens = file.ways.iter().filter(|(way, _)| *way == number);
-                    whens.for_each(|&(_, when)| add(when));
+                    found.extend(whens.map(|&(_, when)| (when, result)));
                 }
-                None => way.whens.iter().for_each(|&when| add(when)),
+                None => {
+                    let way = &links.ways[number as usize];
+                    found.extend(way.whens.iter().map(|&when| (when, result)));
+                }
             }
         }
+        let all = found.into_iter().map(|(when, result)| InWay {
+            when,
+            headers: results.results[result as usize].inside.clone(),
+        });
+        let mut all: Vec<InWay> = all.collect();
         all.sort();
+        all.dedup();
         Some(all)
     }
 
@@ -1482,23 +1539,25 @@ impl Links {
     fn found_in(
         &self,
         set: SetId,
-        candidates: &[HeaderId],
-        kind: TargetKind,
-        is_local: bool,
+        include: &Wanted,
         from: Option<HeaderId>,
         around: Around,
     ) -> Found {
+        let &Wanted {
+            candidates,
+            kind,
+            is_local,
+            ..
+        } = include;
         let folder_of = from.map(|from| self.folder_of[from as usize]);
         let mut found = Found::default();
         // Without build files, the closest header is the good one, except for some.
         let is_usual = |id: &HeaderId| !kind.is_from_system && !self.is_far_test(*id, kind, around);
         let (mut is_always_sure, mut is_never_there) = (true, true);
-        let roots = self.roots(candidates, kind, from);
-        for &way in &self.sets[set as usize] {
-            let way = &self.ways[way as usize];
-            let inside = way.find(&roots, is_local);
+        for way in self.in_set(set, include, from).results {
+            let inside = &way.inside;
             let mut is_there = !inside.is_empty();
-            for &(id, _) in &inside {
+            for &(id, _) in inside {
                 if !found.headers.contains(&id) {
                     found.headers.push(id);
                 }
@@ -1528,6 +1587,33 @@ impl Links {
         found.can_be_missing = !is_always_sure || is_never_there;
         found.headers.sort();
         found
+    }
+
+    /// What an `#include` is in the ways of a set, in order.
+    fn in_set(&self, set: SetId, include: &Wanted, from: Option<HeaderId>) -> InWays {
+        let set = &self.sets[set as usize];
+        let Some(target) = include.target.filter(|_| set.len() >= MANY_WAYS) else {
+            let roots = self.roots(include.candidates, include.kind, from);
+            let ways = set.iter().map(|&way| &self.ways[way as usize]);
+            return InWays::new(ways, &roots, include.is_local);
+        };
+        let all = self.in_ways.get((target, include.is_local), || {
+            let roots = self.roots(include.candidates, include.kind, None);
+            InWays::new(self.ways.iter(), &roots, include.is_local)
+        });
+        // Only the results of this set, with their new numbers.
+        let mut numbers = vec![u32::MAX; all.results.len()];
+        let mut results = Vec::new();
+        let result_of = set.iter().map(|&way| {
+            let result = all.result_of[way as usize] as usize;
+            if numbers[result] == u32::MAX {
+                numbers[result] = results.len() as u32;
+                results.push(all.results[result].clone());
+            }
+            numbers[result]
+        });
+        let result_of = result_of.collect();
+        InWays { result_of, results }
     }
 
     /// All the headers whose path ends like this.
@@ -1601,8 +1687,22 @@ impl Links {
     fn known(&self, include: &IncludedPath, file: &Includes, set: SetId, around: Around) -> Found {
         let from = self.find(&file.path);
         let candidates = self.with_path(&include.path);
-        let kind = TargetKind::new(include);
-        self.found_in(set, &candidates, kind, include.is_local, from, around)
+        self.found_in(set, &self.wanted(include, &candidates, from), from, around)
+    }
+
+    fn wanted<'l>(
+        &self,
+        include: &IncludedPath,
+        candidates: &'l [HeaderId],
+        from: Option<HeaderId>,
+    ) -> Wanted<'l> {
+        let target = self.targets.get(&*include.path).copied();
+        Wanted {
+            target: target.filter(|_| from.is_none_or(|from| !candidates.contains(&from))),
+            candidates,
+            kind: TargetKind::new(include),
+            is_local: include.is_local,
+        }
     }
 
     /// The same, and how sure it is.

@@ -1,17 +1,22 @@
 //! What the targets make, once all the files are read.
 
+use std::cmp::Reverse;
 use std::rc::Rc;
 
-use super::esp_idf::{self, Asked};
-use super::evaluator::Evaluator;
+use super::esp_idf::{self, Asked, Named};
+use super::evaluator::{Evaluator, KnownFolder};
 use super::expressions::{Around, OBJECTS};
 use super::targets::{Kind, file_owner, folder_owner};
 use super::value::{hidden_letter, plain};
-use crate::ProductKind;
+
 use crate::conditions::When;
 use crate::hash::HashMap;
-use crate::make::{Compile, Found, MacroOption, Product, WITH_VALUE, Ways, add_option, is_source};
+use crate::make::{
+    Compile, FolderOption, Found, MacroOption, Product, WITH_VALUE, Ways, add_option, folder_kind,
+    is_source,
+};
 use crate::text::{Text, Word, has_unknown, only_unknown};
+use crate::{FolderKind, Part, ProductKind};
 
 /// The object libraries that use each other, in a row.
 const MAX_DEPTH: usize = 20;
@@ -56,7 +61,6 @@ pub(super) enum Linked {
 }
 
 /// The links of a target, while they are searched.
-#[derive(Default)]
 struct Search {
     found: Vec<Link>,
     /// When each target is already there, and whether it is only linked.
@@ -65,6 +69,28 @@ struct Search {
     is_linked: bool,
     /// The project that is built: the names of the components of ESP-IDF depend on it.
     project: Rc<str>,
+    /// The same for the components of ESP-IDF itself.
+    shared: Rc<str>,
+    /// The configuration that `shared` has, and the one of the project.
+    configs: Option<(usize, usize)>,
+    /// Only these configurations matter.
+    around: When,
+}
+
+impl Search {
+    fn new(components: &Named, project: Rc<str>, around: When) -> Self {
+        let shared = components.shared(&project);
+        let configs = components.config(&shared).zip(components.config(&project));
+        Self {
+            found: Vec::new(),
+            configs: configs.filter(|(shared, own)| shared != own),
+            known: HashMap::default(),
+            is_linked: false,
+            project,
+            shared,
+            around,
+        }
+    }
 }
 
 /// The files of a target.
@@ -80,11 +106,24 @@ struct Sources {
 impl Evaluator<'_, '_> {
     /// Adds the files that are compiled, and what is made with them.
     pub fn finish(&mut self, file: &str, found: &mut Found, ways: &mut Ways) {
-        for when in std::mem::take(&mut self.refused) {
+        self.finish_part(file, found, ways, Part::ALL);
+    }
+
+    /// The same for some of the targets.
+    pub fn finish_part(&mut self, file: &str, found: &mut Found, ways: &mut Ways, part: Part) {
+        let refused = std::mem::take(&mut self.refused);
+        for when in refused.into_iter().filter(|_| part.number == 0) {
             let refused = self.conditions.describe(when);
             found.refused.push((file.into(), refused));
         }
-        for number in 0..self.targets.len() {
+        let parts = match part.count {
+            1 => vec![0; self.targets.len()],
+            count => self.parts(count),
+        };
+        for (number, of_part) in parts.into_iter().enumerate() {
+            if of_part != part.number {
+                continue;
+            }
             self.place = self.targets[number].place.clone();
             self.folder = self.targets[number].folder.clone();
             let around = self.valid;
@@ -93,6 +132,58 @@ impl Evaluator<'_, '_> {
             self.valid = around;
         }
         found.not_read.append(&mut self.not_read);
+    }
+
+    /// Shares the targets between several parts, which take nearly the same time. Those that compile the same file are
+    /// together: what they say of it is then put together.
+    fn parts(&mut self, count: usize) -> Vec<usize> {
+        /// How long a target is, compared with one file.
+        const TARGET: usize = 5;
+        fn first(same: &[usize], mut at: usize) -> usize {
+            while same[at] != at {
+                at = same[at];
+            }
+            at
+        }
+        let mut same: Vec<usize> = (0..self.targets.len()).collect();
+        let mut sizes: Vec<usize> = vec![0; same.len()];
+        let mut of_file: HashMap<Rc<str>, usize> = HashMap::default();
+        for number in 0..same.len() {
+            let around = Around {
+                target: Some(number),
+                ..Around::default()
+            };
+            let words = self.values_of_target(number, SOURCES.0, around);
+            if !words.is_empty() {
+                sizes[number] = TARGET + words.len();
+            }
+            for word in words.iter() {
+                let folder = &self.targets[number].folder;
+                let file: Rc<str> = match self.path_from(folder, &word.text) {
+                    Some(path) => path.into(),
+                    None => word.text.clone(),
+                };
+                let other = *of_file.entry(file).or_insert(number);
+                let (one, other) = (first(&same, number), first(&same, other));
+                same[one.max(other)] = one.min(other);
+            }
+        }
+        let mut groups: Vec<(usize, usize)> = (0..same.len()).map(|number| (0, number)).collect();
+        for (number, size) in sizes.into_iter().enumerate() {
+            groups[first(&same, number)].0 += size;
+        }
+        // The longest ones first, each one for the part that has the least to do.
+        groups.sort_by_key(|&(size, number)| (Reverse(size), number));
+        let mut left = vec![0; count];
+        let mut parts = vec![0; same.len()];
+        for (size, number) in groups {
+            let least = (0..count).min_by_key(|&part| left[part]).unwrap_or(0);
+            left[least] += size;
+            parts[number] = least;
+        }
+        (0..same.len())
+            .map(|number| parts[first(&same, number)])
+            .collect()
     }
 
     /// `known` is what everybody knows. What is only true for this target is said once, for what it makes.
@@ -135,8 +226,8 @@ impl Evaluator<'_, '_> {
                 };
                 let used = self.add_options_of_file(&file.text, around, &mut one);
                 one.when = self.conditions.and(one.when, used);
+                one.merge(self.conditions, |folder| self.files.rivals(folder));
             }
-            one.merge(self.conditions, |folder| self.files.rivals(folder));
             one.simplify(self.conditions, self.valid);
             if self.valid != known {
                 one.when = self.conditions.and(one.when, self.valid);
@@ -241,11 +332,11 @@ impl Evaluator<'_, '_> {
         }
         let is_program = |kind: &Kind| matches!(kind, Kind::Program | Kind::Shared | Kind::Module);
         let mut kinds = self.targets[number].kinds.iter();
-        let mut search = Search {
-            is_linked: kinds.any(|(_, kind)| is_program(kind)),
-            project: self.components.project_of(&self.targets[number].folder),
-            ..Search::default()
-        };
+        let is_linked = kinds.any(|(_, kind)| is_program(kind));
+        let project = self.components.project_of(&self.targets[number].folder);
+        let around = self.kinds_for.get(&number).copied().unwrap_or(When::ALWAYS);
+        let mut search = Search::new(&self.components, project, around);
+        search.is_linked = is_linked;
         // Two components of ESP-IDF often need each other.
         search.known.insert((number, false), When::ALWAYS);
         self.add_links(number, When::ALWAYS, true, false, &mut search);
@@ -270,19 +361,29 @@ impl Evaluator<'_, '_> {
             let when = self.conditions.and(when, now);
             names.push(("LINK_LIBRARIES", true, when));
         }
+        let project = match self.is_of(from, &search.project) {
+            true => search.project.clone(),
+            false => search.shared.clone(),
+        };
         for (name, is_only_linked, now) in names {
-            for asked in self.asked(from, name, &search.project).iter() {
+            for asked in self.asked_in(from, name, &project, search.around).iter() {
                 let when = self.conditions.and(asked.when, now);
                 if when != When::NEVER {
+                    let to = match (&asked.to, search.configs) {
+                        (Linked::Target(to), Some((shared, own))) if *to == shared => {
+                            Linked::Target(own)
+                        }
+                        (to, _) => to.clone(),
+                    };
                     let link = Link {
                         when,
-                        to: asked.to.clone(),
+                        to,
                         is_only_linked,
                         is_direct: is_first,
                         is_listed: asked.is_listed,
                         is_from_all: asked.is_from_all,
                     };
-                    let Linked::Target(target) = asked.to else {
+                    let Linked::Target(target) = link.to else {
                         search.found.push(link);
                         continue;
                     };
@@ -314,6 +415,38 @@ impl Evaluator<'_, '_> {
                 }
             }
         }
+    }
+
+    /// Whether a target is one of a project.
+    fn is_of(&mut self, target: usize, project: &Rc<str>) -> bool {
+        let folder = &self.targets[target].folder;
+        let known = self.projects_of.entry(target);
+        *known.or_insert_with(|| self.components.project_of(folder)) == *project
+    }
+
+    /// What a target asks for, when only some configurations matter.
+    fn asked_in(
+        &mut self,
+        from: usize,
+        name: &'static str,
+        project: &Rc<str>,
+        around: When,
+    ) -> Rc<[Link]> {
+        if around == When::ALWAYS {
+            return self.asked(from, name, project);
+        }
+        let key = ((from, name, project.clone()), around);
+        if let Some(known) = self.asked_in.get(&key) {
+            return known.clone();
+        }
+        let mut found = self.asked(from, name, project).to_vec();
+        for link in &mut found {
+            link.when = self.conditions.inside(link.when, around);
+        }
+        found.retain(|link| link.when != When::NEVER);
+        let found: Rc<[Link]> = found.into();
+        self.asked_in.insert(key, found.clone());
+        found
     }
 
     /// What a property of a target asks for: the targets and the libraries, by their names.
@@ -553,10 +686,8 @@ impl Evaluator<'_, '_> {
         let links = match is_own {
             true => self.links(number),
             false => {
-                let mut search = Search {
-                    project: self.components.project_of(&self.folder),
-                    ..Search::default()
-                };
+                let project = self.components.project_of(&self.folder);
+                let mut search = Search::new(&self.components, project, When::ALWAYS);
                 self.add_links(number, When::ALWAYS, false, false, &mut search);
                 search.found.into()
             }
@@ -746,18 +877,36 @@ impl Evaluator<'_, '_> {
     }
 
     fn add_folder_option(&mut self, found: &mut Compile, option: &str, path: &str, when: When) {
-        if when != When::NEVER && !path.is_empty() {
-            let known = || self.path_from("", path);
-            let text = plain(path);
-            let text = text.trim_start_matches(crate::text::mark(self.root));
-            let text = text.trim_start_matches('/');
-            let is_inside = text.len() < path.len();
-            let text = if is_inside && text.is_empty() {
-                "."
-            } else {
-                text
+        if when == When::NEVER || path.is_empty() {
+            return;
+        }
+        // Most of the targets have the same folders.
+        if let Some(known) = self.folder_texts.get(path) {
+            let kind = folder_kind(option).unwrap_or(FolderKind::Usual);
+            return found.folders.push(FolderOption {
+                when,
+                kind,
+                text: known.text.clone(),
+                path: known.path.clone(),
+            });
+        }
+        let known = || self.path_from("", path);
+        let text = plain(path);
+        let text = text.trim_start_matches(crate::text::mark(self.root));
+        let text = text.trim_start_matches('/');
+        let is_inside = text.len() < path.len();
+        let text = if is_inside && text.is_empty() {
+            "."
+        } else {
+            text
+        };
+        add_option(self.conditions, found, option, text, when, known);
+        if let Some(last) = found.folders.last() {
+            let known = KnownFolder {
+                text: last.text.clone(),
+                path: last.path.clone(),
             };
-            add_option(self.conditions, found, option, text, when, known);
+            self.folder_texts.insert(path.into(), known);
         }
     }
 

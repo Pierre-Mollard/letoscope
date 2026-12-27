@@ -732,10 +732,7 @@ pub(crate) fn add_option(
     path: impl FnOnce() -> Option<String>,
 ) {
     let kind = match option {
-        "-I" => FolderKind::Usual,
-        "-isystem" => FolderKind::System,
-        "-iquote" => FolderKind::Quoted,
-        "-idirafter" => FolderKind::Last,
+        _ if let Some(kind) = folder_kind(option) => kind,
         "-D" | "-U" => {
             let (name, text) = value.split_once('=').unwrap_or((value, "1"));
             let name = describe(conditions, name).into();
@@ -758,6 +755,17 @@ pub(crate) fn add_option(
         text: describe(conditions, value).into(),
         path: path().map(Into::into),
     });
+}
+
+/// The options that give a folder of the headers.
+pub(crate) fn folder_kind(option: &str) -> Option<FolderKind> {
+    Some(match option {
+        "-I" => FolderKind::Usual,
+        "-isystem" => FolderKind::System,
+        "-iquote" => FolderKind::Quoted,
+        "-idirafter" => FolderKind::Last,
+        _ => return None,
+    })
 }
 
 fn add_sources(all: &mut Evaluator, found: &mut Compile, text: &str, when: When, folder: &str) {

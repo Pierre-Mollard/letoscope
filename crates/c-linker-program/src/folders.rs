@@ -1,6 +1,8 @@
 //! When the compiler gets each folder of the headers: the conditions of the build files, for the linker.
 
 use std::collections::HashMap;
+use std::mem::Discriminant;
+use std::sync::Arc;
 
 use build_files::{Build, Condition as BuildCondition, Folder, FolderKind, Unknown};
 use c_parser::{BuildWhen, Condition, SearchFolder};
@@ -13,7 +15,7 @@ const MOST_TESTS: usize = 30;
 pub struct FolderConditions<'b> {
     numbers: HashMap<&'b BuildCondition, BuildWhen>,
     /// The same, by the address of their parts: thousands of folders share the same ones, and some are long.
-    by_address: HashMap<*const BuildCondition, BuildWhen>,
+    by_address: HashMap<(Discriminant<BuildCondition>, *const BuildCondition), BuildWhen>,
     list: Vec<Condition>,
     /// The options that can only have some values, in order.
     values: HashMap<String, Vec<&'b str>>,
@@ -47,9 +49,11 @@ impl<'b> FolderConditions<'b> {
             return BuildWhen::Always;
         }
         let address = match when {
-            BuildCondition::All(parts) => Some(parts.as_ptr()),
+            BuildCondition::All(parts) | BuildCondition::Any(parts) => Some(parts.as_ptr()),
+            BuildCondition::Not(inner) => Some(Arc::as_ptr(inner)),
             _ => None,
         };
+        let address = address.map(|address| (std::mem::discriminant(when), address));
         if let Some(known) = address.and_then(|address| self.by_address.get(&address)) {
             return *known;
         }

@@ -146,6 +146,14 @@ pub(crate) struct AroundHeader {
     number: u32,
 }
 
+/// The conditions, while the programs are read. The same ones are asked for thousands of times.
+#[derive(Default)]
+struct Joined {
+    conditions: Conditions,
+    of_builds: HashMap<BuildWhen, ConditionId>,
+    both: HashMap<(ConditionId, ConditionId), ConditionId>,
+}
+
 /// What each program asks for, in order.
 type Links = Vec<Vec<Needed>>;
 type Needed = (Number, ConditionId, u32);
@@ -162,10 +170,10 @@ impl Programs {
         find: impl Fn(&str) -> Vec<FileId>,
         unknown: HashSet<FileId>,
     ) -> Self {
-        let mut conditions = Conditions::default();
+        let mut conditions = Joined::default();
         let whens = programs
             .iter()
-            .map(|one| conditions.add(&condition(one.when)));
+            .map(|one| conditions.add(one.when, &mut condition));
         let whens: Vec<_> = whens.collect();
         let mut numbers: HashMap<&str, Vec<Number>> = HashMap::new();
         for (program, number) in programs.iter().zip(0..) {
@@ -177,9 +185,9 @@ impl Programs {
             for (part, order) in program.libraries.iter().zip(1..) {
                 let same_name = numbers.get(&*part.path).map_or(&[][..], Vec::as_slice);
                 for &number in same_name {
-                    let mut when = conditions.add(&condition(part.when));
+                    let mut when = conditions.add(part.when, &mut condition);
                     if same_name.len() > 1 {
-                        when = both(&mut conditions, when, whens[number as usize]);
+                        when = conditions.both(when, whens[number as usize]);
                     }
                     match programs[number as usize].is_static {
                         true => own_statics.push((number, when, order)),
@@ -235,11 +243,12 @@ impl Programs {
         }
         for (program, number) in programs.iter().zip(0..) {
             for part in &program.files {
-                let when = conditions.add(&condition(part.when));
+                let when = conditions.add(part.when, &mut condition);
                 for id in find(&part.path) {
                     let known = found.of_file.entry(id).or_default();
                     match known.iter_mut().find(|known| known.program == number) {
                         Some(known) => {
+                            let conditions = &mut conditions.conditions;
                             let all = [known.when, when].map(|one| conditions.get(one).clone());
                             known.when = conditions.add(&Condition::any(all));
                         }
@@ -261,7 +270,7 @@ impl Programs {
             (file, *groups.entry(own).or_insert(next))
         });
         found.groups = known.collect();
-        found.conditions = conditions;
+        found.conditions = conditions.conditions;
         found.are_last = (0..programs.len() as Number)
             .map(|number| found.is_last(number))
             .collect();
@@ -695,21 +704,36 @@ impl Chosen {
     }
 }
 
-/// When two conditions are true.
-fn both(conditions: &mut Conditions, one: ConditionId, other: ConditionId) -> ConditionId {
-    match (one, other) {
-        (ConditionId::ALWAYS, when) | (when, ConditionId::ALWAYS) => when,
-        _ if one == other => one,
-        _ => {
-            let parts = [one, other].map(|one| conditions.get(one).clone());
-            conditions.add(&Condition::all(parts))
+impl Joined {
+    fn add(
+        &mut self,
+        when: BuildWhen,
+        condition: &mut impl FnMut(BuildWhen) -> Condition,
+    ) -> ConditionId {
+        // It is another one each time.
+        if when == BuildWhen::Sometimes {
+            return self.conditions.add(&condition(when));
+        }
+        let known = self.of_builds.entry(when);
+        *known.or_insert_with(|| self.conditions.add(&condition(when)))
+    }
+
+    /// When two conditions are true.
+    fn both(&mut self, one: ConditionId, other: ConditionId) -> ConditionId {
+        match (one, other) {
+            (ConditionId::ALWAYS, when) | (when, ConditionId::ALWAYS) => when,
+            _ if one == other => one,
+            _ => *self.both.entry((one, other)).or_insert_with(|| {
+                let parts = [one, other].map(|one| self.conditions.get(one).clone());
+                self.conditions.add(&Condition::all(parts))
+            }),
         }
     }
 }
 
 /// Something that a library asks for.
-fn next(one: &Linked, (program, when, order): Needed, conditions: &mut Conditions) -> Linked {
-    let when = both(conditions, one.when, when);
+fn next(one: &Linked, (program, when, order): Needed, conditions: &mut Joined) -> Linked {
+    let when = conditions.both(one.when, when);
     Linked {
         program,
         when,
@@ -743,7 +767,7 @@ fn add(found: &mut Vec<Linked>, new: Linked) -> Option<usize> {
 }
 
 /// Adds what each library needs, from the lists of each one.
-fn close(mut found: Vec<Linked>, needed: &[&Links], conditions: &mut Conditions) -> Vec<Linked> {
+fn close(mut found: Vec<Linked>, needed: &[&Links], conditions: &mut Joined) -> Vec<Linked> {
     let mut left: Vec<usize> = (0..found.len()).rev().collect();
     while let Some(at) = left.pop() {
         let one = found[at];

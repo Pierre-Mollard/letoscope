@@ -15,7 +15,7 @@ mod walk;
 use std::rc::Rc;
 
 pub(crate) use commands::{
-    Compile, FolderOption, MacroOption, WITH_VALUE, add_option, is_source, options,
+    Compile, FolderOption, MacroOption, WITH_VALUE, add_option, folder_kind, is_source, options,
 };
 use commands::{Done, Known, SubMake};
 pub(crate) use evaluator::relative;

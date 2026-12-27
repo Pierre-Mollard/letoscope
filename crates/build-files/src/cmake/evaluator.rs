@@ -90,6 +90,8 @@ pub(super) struct Evaluator<'p, 'c> {
     pub valid: When,
     /// The same for some targets.
     pub valid_for: HashMap<usize, When>,
+    /// For those that are only for one kind of program.
+    pub kinds_for: HashMap<usize, When>,
     /// The file that says so.
     pub start: Rc<str>,
     names: &'p Names,
@@ -114,8 +116,14 @@ pub(super) struct Evaluator<'p, 'c> {
     pub links: HashMap<usize, Rc<[Link]>>,
     /// The same for each property that says it, by its name only. It depends on the project that is built.
     pub asked: HashMap<Asking, Rc<[Link]>>,
+    /// The same in some configurations only.
+    pub asked_in: HashMap<(Asking, When), Rc<[Link]>>,
+    /// The project of each target.
+    pub projects_of: HashMap<usize, Rc<str>>,
     /// The values of some properties of the targets, that are the same for all those that read them.
     pub values: HashMap<(usize, &'static str), Rc<[Word]>>,
+    /// What each folder of the headers is.
+    pub folder_texts: HashMap<Rc<str>, KnownFolder>,
     /// The paths of what it makes.
     pub paths: HashMap<(usize, ProductKind), Rc<[Word]>>,
     /// The folder of the `CMakeLists.txt` that is read, from the folder of the project.
@@ -185,6 +193,15 @@ impl Default for Stopped {
     }
 }
 
+/// A folder of the headers.
+#[derive(Clone, Debug)]
+pub(super) struct KnownFolder {
+    /// How to show it.
+    pub text: Rc<str>,
+    /// When it is in the project.
+    pub path: Option<Rc<str>>,
+}
+
 /// Where a variable is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Level {
@@ -216,6 +233,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             environment: HashMap::default(),
             valid: When::ALWAYS,
             valid_for: HashMap::default(),
+            kinds_for: HashMap::default(),
             start: top.into(),
             names,
             useful,
@@ -230,7 +248,10 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             target_names: HashMap::default(),
             links: HashMap::default(),
             asked: HashMap::default(),
+            asked_in: HashMap::default(),
+            projects_of: HashMap::default(),
             values: HashMap::default(),
+            folder_texts: HashMap::default(),
             paths: HashMap::default(),
             folder: "".into(),
             place: Place::default(),

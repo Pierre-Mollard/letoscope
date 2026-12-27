@@ -179,13 +179,32 @@ fn programs<'b>(build: &'b Build, conditions: &mut FolderConditions<'b>) -> Vec<
     programs.collect()
 }
 
+/// The one of the first thread, on Linux.
+const STACK: usize = 8 << 20;
+
 /// Reads the Makefiles of a project, without running them.
 pub fn read_build(folder: &Path, paths: &[String]) -> Build {
     let read = |path: &str| {
         let bytes = fs::read(folder.join(path)).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     };
-    Build::read(paths.iter().map(String::as_str), &read)
+    let names = || paths.iter().map(String::as_str);
+    let threads = thread::available_parallelism().map_or(1, |count| count.get());
+    let count = Build::parts(names(), threads);
+    let read_part = |number| Build::read_part(names(), &read, number, count);
+    // The conditions are trees, and some of them are deep.
+    let start = || thread::Builder::new().stack_size(STACK);
+    thread::scope(|scope| {
+        let others = (1..count).map(|number| {
+            let started = start().spawn_scoped(scope, move || read_part(number));
+            started.expect("the computer has room for a thread")
+        });
+        let others: Vec<_> = others.collect();
+        let first = read_part(0);
+        let others = others.into_iter();
+        let others = others.map(|other| other.join().expect("a thread crashed"));
+        Build::join(std::iter::once(first).chain(others))
+    })
 }
 
 /// Whether a file is also compiled by a tool that is not read yet: the file of this tool is in one of
@@ -361,6 +380,7 @@ fn search_path<'b>(
     conditions: &mut FolderConditions<'b>,
 ) -> SearchPath {
     let mut way = SearchPath::default();
+    let mut inside = Vec::with_capacity(folders.len());
     // First those that are only for `#include "a.h"`.
     let mut folders: Vec<_> = folders.iter().collect();
     folders.sort_by_key(|folder| folder.kind);
@@ -369,11 +389,12 @@ fn search_path<'b>(
             continue;
         };
         if has_files(paths, &folder.path) {
-            way.folders.push(folder);
+            inside.push(folder);
         } else {
             way.is_open = true;
         }
     }
+    way.folders = inside.into();
     way
 }
 

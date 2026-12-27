@@ -327,6 +327,62 @@ fn headers_have_the_folders_of_their_files() {
     assert!(!common[0].can_be_missing);
 }
 
+/// A header that many files include is all that it is for each of them.
+#[test]
+fn header_of_many_files() {
+    let common = "#include \"config.h\"\n#include <only.h>\n#include <common.h>";
+    let mut headers = vec![
+        ("inc/common.h".to_owned(), common),
+        ("sys/common.h".to_owned(), ""),
+    ];
+    for number in 0..6 {
+        headers.push((format!("c{number}/config.h"), ""));
+    }
+    headers.extend([1, 4].map(|number| (format!("c{number}/only.h"), "")));
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|(path, code)| (&**path, *code))
+        .collect();
+    let code = "#include <common.h>";
+    let mut macros = macros(&headers);
+    let names: Vec<_> = (0..6).map(|number| format!("{number}.c")).collect();
+    let folders: Vec<_> = (0..6).map(|number| format!("c{number}")).collect();
+    let files = names.iter().zip(&folders);
+    // The last one is only there in some builds.
+    let files = files.map(|(name, folder)| match &**name {
+        "5.c" => (
+            includes(name, code),
+            vec![way(&["inc", "c0?", folder, "sys"])],
+        ),
+        _ => (includes(name, code), vec![way(&["inc", folder, "sys"])]),
+    });
+    macros.set_search_paths(files.collect::<Vec<_>>());
+    let found = macros.headers();
+    let seen = |path: &str| paths(found, found.seen_from(&includes(path, code)).iter());
+    assert_eq!(seen("3.c"), ["inc/common.h", "sys/common.h", "c3/config.h"]);
+    assert_eq!(
+        seen("4.c"),
+        ["inc/common.h", "sys/common.h", "c4/config.h", "c4/only.h"]
+    );
+    assert_eq!(
+        seen("5.c"),
+        ["inc/common.h", "sys/common.h", "c0/config.h", "c5/config.h"]
+    );
+    let includes = includes("inc/common.h", common);
+    let possible = found.possible(&includes).into_iter();
+    let possible: Vec<_> = possible.map(|one| paths(found, one.headers)).collect();
+    let all: Vec<_> = (0..6).map(|number| format!("c{number}/config.h")).collect();
+    assert_eq!(possible[0], all);
+    assert_eq!(possible[1], ["c1/only.h", "c4/only.h"]);
+    // A header that includes its own name wants the next one.
+    assert_eq!(possible[2], ["sys/common.h"]);
+    // The same one is in two folders for one of the files.
+    let ways = found.in_folders(&includes, &includes, &includes.list[0], false);
+    let ways = ways.unwrap().into_iter();
+    let ways: Vec<_> = ways.map(|way| way.headers.len()).collect();
+    assert_eq!(ways, [1, 2, 1, 1, 1, 1]);
+}
+
 #[test]
 fn compiled_file_that_another_one_includes() {
     let headers = [("a/config.h", ""), ("b/config.h", ""), ("src/expr.c", "")];

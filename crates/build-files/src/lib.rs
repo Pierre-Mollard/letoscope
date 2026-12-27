@@ -153,6 +153,20 @@ pub struct NotRead {
     pub reason: String,
 }
 
+/// A part of the work, for a project that is read by several threads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Part {
+    number: usize,
+    count: usize,
+}
+
+impl Part {
+    const ALL: Self = Self {
+        number: 0,
+        count: 1,
+    };
+}
+
 impl Build {
     /// Reads the build files of a project. `paths` are those of all its files, from its folder, and
     /// `read` gives the text of one of them. Without what a build made: it would be taken for a part
@@ -161,7 +175,47 @@ impl Build {
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        Self::read_with(paths, read, None)
+        Self::read_with(paths, read, None, Part::ALL)
+    }
+
+    /// In how many parts it is worth reading a project, `most` at most. Several threads can each read one with
+    /// [`Self::read_part`], since a project with hundreds of files of CMake takes several seconds. Each thread needs a
+    /// stack of 8 MB.
+    pub fn parts<'p>(paths: impl IntoIterator<Item = &'p str>, most: usize) -> usize {
+        cmake::parts(paths, most)
+    }
+
+    /// One part of a project. [`Self::join`] puts them together.
+    pub fn read_part<'p>(
+        paths: impl IntoIterator<Item = &'p str>,
+        read: &dyn Fn(&str) -> Option<String>,
+        number: usize,
+        count: usize,
+    ) -> Self {
+        Self::read_with(paths, read, None, Part { number, count })
+    }
+
+    /// The whole project, from all its parts in order.
+    pub fn join(parts: impl IntoIterator<Item = Self>) -> Self {
+        let mut parts = parts.into_iter();
+        let mut all = parts.next().unwrap_or_default();
+        for mut part in parts {
+            all.compiled.append(&mut part.compiled);
+            all.products.append(&mut part.products);
+            all.refused.append(&mut part.refused);
+            all.not_read.append(&mut part.not_read);
+        }
+        all.sort();
+        all.not_read.dedup();
+        all
+    }
+
+    fn sort(&mut self) {
+        let compiled = &mut self.compiled;
+        compiled.sort_by(|one, other| (&one.file, &one.place).cmp(&(&other.file, &other.place)));
+        let products = &mut self.products;
+        products.sort_by(|one, other| (&one.path, &one.place).cmp(&(&other.path, &other.place)));
+        self.not_read.sort();
     }
 
     /// The same for only one configuration: what this one compiles, without any condition.
@@ -170,31 +224,40 @@ impl Build {
         read: &dyn Fn(&str) -> Option<String>,
         configuration: &dyn Configuration,
     ) -> Self {
-        Self::read_with(paths, read, Some(configuration))
+        Self::read_with(paths, read, Some(configuration), Part::ALL)
     }
 
     fn read_with<'p>(
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
         configuration: Option<&dyn Configuration>,
+        part: Part,
     ) -> Self {
         let paths: Vec<&str> = paths.into_iter().collect();
         let files = Files::new(paths, read);
+        if part.number > 0 && !cmake::has_parts(&files) {
+            return Self::default();
+        }
         let mut conditions = Conditions::new(configuration);
         let mut found = make::read(&mut conditions, &files);
-        found.join(cmake::read(&mut conditions, &files));
+        if part.number > 0 {
+            // The first one has it. It is only read to have the same conditions.
+            found = make::Found::default();
+        }
+        found.join(cmake::read(&mut conditions, &files, part));
         let ways = found.compiled.iter();
         let mut shown = Shown::new(&conditions);
-        let mut compiled: Vec<_> = ways.map(|one| compiled(&mut shown, one)).collect();
-        compiled.sort_by(|one, other| (&one.file, &one.place).cmp(&(&other.file, &other.place)));
+        let compiled = ways.map(|one| compiled(&mut shown, one)).collect();
         let products = found.products.iter();
         let refused = found.refused.into_iter();
-        Self {
+        let mut build = Self {
             compiled,
             products: products.map(|one| product(&mut shown, one)).collect(),
             refused: refused.map(|(file, when)| ((*file).into(), when)).collect(),
             not_read: found.not_read,
-        }
+        };
+        build.sort();
+        build
     }
 }
 

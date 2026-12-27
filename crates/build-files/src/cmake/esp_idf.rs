@@ -153,6 +153,11 @@ pub(super) fn starts(blocks: &[Block]) -> bool {
     })
 }
 
+/// The same as [`has_component`], from the text of a file: quick, but it can be in a comment.
+pub(super) fn can_have_component(text: &str) -> bool {
+    REGISTER.iter().any(|name| text.contains(name))
+}
+
 /// Whether some commands make a component, now or when a function is called.
 pub(super) fn has_component(blocks: &[Block]) -> bool {
     blocks.iter().any(|block| match block {
@@ -310,11 +315,7 @@ impl Evaluator<'_, '_> {
     fn links_of_program(&mut self, number: usize, program: &Program) -> Vec<Link> {
         let kind = (program.is_whole, program.common.is_empty());
         let own = self.components.project_of(&self.targets[number].folder);
-        // Most of the projects only have a `main`, and nothing needs it: the names are then the same for all of them.
-        let shared: Rc<str> = match self.components.has_components(&own) {
-            true => own.clone(),
-            false => SHARED.into(),
-        };
+        let shared = self.components.shared(&own);
         let mut found: Vec<(Linked, When)> = Vec::new();
         let mut places: HashMap<Linked, usize> = HashMap::default();
         // What is new for each component, since the last time that it was looked at.
@@ -558,6 +559,9 @@ impl Components {
                     valid
                 }
             };
+            if [builds.application, builds.on[0], builds.on[1], builds.ulp].contains(&valid) {
+                all.kinds_for.insert(number, valid);
+            }
             valid = all.conditions.and(valid, all.valid);
             all.valid_for.insert(number, valid);
         }
@@ -750,7 +754,7 @@ struct Known {
 }
 
 /// The components, by their name.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Named {
     list: HashMap<Rc<str>, Vec<Known>>,
     /// The start of the paths of those of ESP-IDF, when it is there.
@@ -759,6 +763,20 @@ pub(super) struct Named {
     projects: HashSet<Rc<str>>,
     /// Those that have something else than a `main`.
     with_components: HashSet<Rc<str>>,
+    /// The same text each time.
+    shared: Rc<str>,
+}
+
+impl Default for Named {
+    fn default() -> Self {
+        Self {
+            list: HashMap::default(),
+            idf: None,
+            projects: HashSet::default(),
+            with_components: HashSet::default(),
+            shared: SHARED.into(),
+        }
+    }
 }
 
 impl Named {
@@ -800,9 +818,19 @@ impl Named {
         idf.cloned().unwrap_or_default()
     }
 
-    /// Whether a project has something else than a `main`.
-    fn has_components(&self, project: &str) -> bool {
-        self.with_components.contains(project)
+    /// The target with the folder of `sdkconfig.h`, for a project.
+    pub fn config(&self, project: &str) -> Option<usize> {
+        let known = self.list.get(CONFIG)?;
+        closest(known, project).map(|one| one.number)
+    }
+
+    /// The project that says what the names are in the components of ESP-IDF. Most of the projects only have a `main`,
+    /// and nothing needs it: except for [`Self::config`], the names are then the same for all of them.
+    pub fn shared(&self, project: &Rc<str>) -> Rc<str> {
+        match self.list.is_empty() || self.with_components.contains(project) {
+            true => project.clone(),
+            false => self.shared.clone(),
+        }
     }
 
     /// Whether a target is a component of another project, or of ESP-IDF: what a project changes there is only for

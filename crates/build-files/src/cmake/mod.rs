@@ -27,11 +27,28 @@ use crate::conditions::{Conditions, Unknown, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
 use crate::make::{Found, Ways};
-use crate::{NotRead, Place};
+use crate::{NotRead, Part, Place};
 
 const NAME: &str = "CMakeLists.txt";
 
-pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
+/// With fewer files than this, one thread is enough.
+const MANY_FILES: usize = 200;
+
+/// See [`crate::Build::parts`].
+pub(crate) fn parts<'p>(paths: impl IntoIterator<Item = &'p str>, most: usize) -> usize {
+    let is_list = |path: &&str| path.rsplit('/').next() == Some(NAME);
+    let count = paths.into_iter().filter(is_list).count();
+    if count < MANY_FILES { 1 } else { most.max(1) }
+}
+
+/// Whether there is something to share: only ESP-IDF has hundreds of libraries that are read together.
+pub(crate) fn has_parts(files: &Files) -> bool {
+    let is_list = |path: &&str| path.rsplit('/').next() == Some(NAME);
+    let mut texts = files.paths().filter(is_list).map(|path| files.text(path));
+    texts.any(|text| text.is_some_and(|text| esp_idf::can_have_component(&text)))
+}
+
+pub(crate) fn read(conditions: &mut Conditions, files: &Files, part: Part) -> Found {
     let mut found = Found::default();
     let is_list = |path: &&str| path.rsplit('/').next() == Some(NAME);
     let mut lists: Vec<_> = files.paths().filter(is_list).collect();
@@ -144,8 +161,19 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
         components.read(&mut all, programs);
         known.extend(all.known.keys().cloned());
         let start = all.start.clone();
-        all.finish(&start, &mut found, &mut ways);
+        if part.number > 0 {
+            // The first part has all the rest.
+            (found, ways) = (Found::default(), Ways::default());
+        }
+        // It is nearly all the work, and each target is apart.
+        all.finish_part(&start, &mut found, &mut ways, part);
         parsed = all.parsed;
+        if part.number > 0 {
+            found.compiled = ways.list;
+            return found;
+        }
+    } else if part.number > 0 {
+        return Found::default();
     }
     for path in lists {
         if known.contains(path) {

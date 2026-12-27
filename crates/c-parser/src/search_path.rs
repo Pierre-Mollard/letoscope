@@ -4,15 +4,17 @@
 //! files that include it: the same `#include` can be another header for each of them.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use crate::hash::HashMap;
 use crate::headers::{HeaderId, Includes};
 
 /// The folders for one way to compile a file: `cc -Isrc -Ilib a.c`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SearchPath {
     /// Those of the project, in order. The others can only give headers from outside. Their conditions are only for
-    /// the builds where the file is compiled in this way.
-    pub folders: Vec<SearchFolder>,
+    /// the builds where the file is compiled in this way. The files of a program often share the same list.
+    pub folders: Arc<[SearchFolder]>,
     /// When the file is compiled in this way.
     pub when: BuildWhen,
     /// Some folders are not known, or their files are made by the build. When a header is not in the
@@ -90,6 +92,10 @@ pub(crate) struct CompiledFile {
 impl Compiled {
     pub fn new(files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>) -> Self {
         let mut numbers = BTreeMap::new();
+        // Most of the time, the same list is given again: there can be hundreds of folders to compare.
+        let mut same: HashMap<(usize, usize), Vec<WayId>> = HashMap::default();
+        // They stay, so that no other list takes their place in memory.
+        let mut lists = Vec::new();
         let mut found = Self::default();
         for (includes, ways) in files {
             if ways.is_empty() {
@@ -97,12 +103,24 @@ impl Compiled {
             }
             let ways = ways.into_iter().map(|mut way| {
                 let when = std::mem::take(&mut way.when);
-                if let Some(&known) = numbers.get(&way) {
+                let list = (way.folders.as_ptr() as usize, way.folders.len());
+                let same = same.entry(list).or_default();
+                let is_like = |one: &SearchPath| {
+                    (one.is_open, one.has_unknown_folder, one.is_unknown)
+                        == (way.is_open, way.has_unknown_folder, way.is_unknown)
+                };
+                let mut known = same.iter();
+                if let Some(&known) = known.find(|&&known| is_like(&found.ways[known as usize])) {
                     return (known, when);
                 }
-                let number = numbers.len() as WayId;
-                numbers.insert(way.clone(), number);
-                found.ways.push(way);
+                let list_of_way = way.folders.clone();
+                let next = numbers.len() as WayId;
+                let number = *numbers.entry(way.clone()).or_insert(next);
+                if number == next {
+                    found.ways.push(way);
+                }
+                same.push(number);
+                lists.push(list_of_way);
                 (number, when)
             });
             let mut ways: Vec<_> = ways.collect();
