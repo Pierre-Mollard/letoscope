@@ -22,15 +22,17 @@ mod summary;
 mod text;
 
 pub(crate) use definition_uses::read as definition_uses;
-pub use shared::Macros;
+pub use shared::{Changes, Macros};
+pub(crate) use text::CHOICE;
 
 use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
-use crate::file::read_code;
+use crate::file::{Asked, read_code};
 use crate::headers::Includes;
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
 use crate::token::Token;
+use crate::types::{Definitions, Reader};
 use crate::uses::Uses;
 use local::Local;
 use lookup::{Lookup, View};
@@ -49,11 +51,18 @@ pub(crate) struct Read<'s, 'a> {
     pub directives: &'s Directives,
     pub declarations: Declarations,
     pub uses: Uses,
+    /// The types of the text without macros.
+    pub definitions: Option<Definitions>,
+    pub asked: Asked,
 }
 
 /// Reads the file again with its macros replaced. When there is nothing to replace, the first
 /// reading is kept.
-pub(crate) fn read(mut first: Read, includes: &Includes, macros: &Macros) -> (Declarations, Uses) {
+pub(crate) fn read(
+    mut first: Read,
+    includes: &Includes,
+    macros: &Macros,
+) -> (Declarations, Uses, Option<Definitions>) {
     let local = Local::read(&first, &includes.path);
     let seen = macros.headers().seen_from(includes);
     let view = View {
@@ -75,12 +84,17 @@ pub(crate) fn read(mut first: Read, includes: &Includes, macros: &Macros) -> (De
         let source = Source::made(&replaced.text.bytes, can_have_unknowns);
         let tokens = source.tokens();
         let directives = Directives::read(&source, &tokens);
-        let (declarations, uses) = read_code(&source, &tokens, &directives);
+        let (declarations, uses) =
+            read_code(&source, &tokens, &directives, first.asked >= Asked::Locals);
         let mut calls =
             replaced.calls_with_problems(&declarations.problems, &first.declarations.problems);
         calls.extend(replaced.calls_with_problems(&uses.problems, &first.uses.problems));
         calls.retain(|call| !wrong.refused.contains(call));
         if calls.is_empty() {
+            if first.asked == Asked::Types {
+                let reader = Reader::new(&source, &tokens, &directives, &uses);
+                first.definitions = Some(reader.definitions());
+            }
             restore::restore(&replaced, &tokens, declarations, uses, &mut first);
             break;
         }
@@ -108,7 +122,7 @@ pub(crate) fn read(mut first: Read, includes: &Includes, macros: &Macros) -> (De
     }
     let has_project = !macros.headers().is_empty();
     add_problems(&mut first, &replacer, wrong, has_project);
-    (first.declarations, first.uses)
+    (first.declarations, first.uses, first.definitions)
 }
 
 /// Reports the macros used outside the functions that say nothing, and all those that were left as

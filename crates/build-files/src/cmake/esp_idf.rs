@@ -13,11 +13,11 @@ use super::made::{INCLUDE_DIRECTORIES, Link, Linked};
 use super::syntax::Argument;
 use super::targets::{Kind, Target};
 use super::value::hidden;
-use crate::Place;
 use crate::conditions::{Unknown, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
 use crate::text::{Text, Word};
+use crate::{Compiler, Framework, Place};
 
 pub(super) const FUNCTIONS: &str = include_str!("esp_idf.cmake");
 
@@ -31,6 +31,39 @@ const REGISTER: [&str; 4] = [
     "register_component",
     "register_config_only_component",
 ];
+
+/// Those of its `tools/tools.json`. All of them have the same C library.
+pub(super) const COMPILER: Compiler = Compiler {
+    variable: "IDF_TOOLS_PATH",
+    folder: ".espressif",
+    names: &["tools/xtensa-esp-elf", "tools/riscv32-esp-elf"],
+};
+
+/// For an application, which is usually in another folder.
+pub(super) const FRAMEWORK: Framework = Framework {
+    name: "ESP-IDF",
+    variable: "IDF_PATH",
+    in_project: ("build/project_description.json", "idf_path"),
+    in_tools: ("idf-env.json", "path"),
+    usual: &["esp/esp-idf", ".espressif/*/esp-idf"],
+    start: START_OF_PROGRAM,
+    useful: &["components", "tools/cmake", "Kconfig"],
+    // Other programs, with their own `project()`.
+    useless: &[
+        "test_apps",
+        "host_test",
+        "host_tests",
+        "subproject",
+        "examples",
+        "test",
+    ],
+    examples: "examples",
+};
+
+/// A project that asks for nothing: it sees the headers of all the components.
+pub(crate) const WHOLE_PROJECT: &str =
+    "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(whole)\n";
+pub(crate) const WHOLE_COMPONENT: &str = "idf_component_register(SRCS \"main.c\")\n";
 
 /// The one where `project()` also makes the program.
 const START_OF_PROGRAM: &str = "tools/cmake/project.cmake";
@@ -91,7 +124,7 @@ const OF_BOOTLOADER: &str = "/bootloader_components/";
 const CONFIG: &str = "__config";
 
 /// The one that ESP-IDF takes when nobody says it.
-const USUAL_CHIP: &str = "esp32";
+pub(crate) const USUAL_CHIP: &str = "esp32";
 
 /// A component, before it is read.
 #[derive(Debug)]
@@ -129,6 +162,58 @@ pub(super) struct Components {
     list: Vec<Component>,
     /// Where ESP-IDF itself is, when it is there.
     idf: Option<Rc<str>>,
+}
+
+/// The file with all the options of an application, and those that list the ones of its components. The build makes them.
+pub(crate) const KCONFIG: &str = "Kconfig";
+pub(crate) const KCONFIG_LISTS: [&str; 2] = [".kconfigs", ".kconfigs.projbuild"];
+
+/// The text of a file with options, when the ones of ESP-IDF are in the folder `inside`.
+pub(crate) fn kconfig(
+    path: &str,
+    paths: &[&str],
+    inside: &str,
+    chip: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if path == KCONFIG {
+        return Some(format!("source \"{inside}/{KCONFIG}\"\n"));
+    }
+    if let Some(at) = KCONFIG_LISTS.iter().position(|list| *list == path) {
+        let name = ["/Kconfig", "/Kconfig.projbuild"][at];
+        // Each one is next to the `CMakeLists.txt` of its component. The others are read by these ones.
+        let is_component = |file: &&&str| {
+            let folder = file.strip_suffix(name);
+            folder.is_some_and(|folder| paths.binary_search(&&*file_in(folder)).is_ok())
+        };
+        let files = paths.iter().filter(is_component);
+        return Some(files.map(|file| format!("source \"{file}\"\n")).collect());
+    }
+    let values = [
+        (
+            "$COMPONENT_KCONFIGS_PROJBUILD_SOURCE_FILE",
+            KCONFIG_LISTS[1],
+        ),
+        ("$COMPONENT_KCONFIGS_SOURCE_FILE", KCONFIG_LISTS[0]),
+        ("$IDF_PATH", inside),
+        ("$IDF_TARGET", chip),
+        ("$IDF_TOOLCHAIN", "gcc"),
+    ];
+    let text = values
+        .iter()
+        .fold(read(path)?, |text, (name, value)| text.replace(name, value));
+    // The other variables of the build are empty.
+    Some(text.replace("$srctree/", ""))
+}
+
+/// Whether a chip has an Xtensa processor.
+pub(crate) fn is_xtensa(chip: &str) -> bool {
+    XTENSA.contains(&chip)
+}
+
+/// Whether the text of a `CMakeLists.txt` starts ESP-IDF.
+pub(crate) fn starts_framework(text: &str) -> bool {
+    START.iter().any(|start| text.contains(start))
 }
 
 /// Whether a file is one of those that start ESP-IDF.
@@ -429,6 +514,11 @@ impl Components {
         self.list.is_empty()
     }
 
+    /// Whether ESP-IDF is there.
+    pub fn has_idf(&self) -> bool {
+        self.idf.is_some()
+    }
+
     /// Whether a `CMakeLists.txt` is the one of ESP-IDF, that only its own build can read.
     pub fn is_idf(&self, folder: &str) -> bool {
         self.idf.as_deref() == Some(folder)
@@ -688,10 +778,11 @@ impl Components {
             }
             value.push(when, hidden(chip));
             if chip != "linux" {
-                let is_xtensa = XTENSA.contains(&chip);
-                processor.push(when, if is_xtensa { "xtensa" } else { "riscv" });
+                processor.push(when, if is_xtensa(chip) { "xtensa" } else { "riscv" });
             }
         }
+        // The `project_include.cmake` of `esptool_py` gives it to all the components.
+        all.set_text("idf_target", value.clone());
         all.set_text("IDF_TARGET", value);
         all.set_text("IDF_TARGET_ARCH", processor);
         all.set_known("ESP_PLATFORM", "1");

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use c_parser::{
-    CFile, DirectiveKind, Directives, Headers, Include, IncludedFiles, LineCounts, Macros, Problem,
-    ProblemKind, Source, TokenKind, is_template,
+    CFile, DirectiveKind, Directives, Headers, Include, IncludedFiles, LineCounts, Locals, Macros,
+    Problem, ProblemKind, Source, TokenKind, is_template,
 };
 
 use crate::{describe, with_path};
@@ -280,6 +280,11 @@ impl Project {
     pub fn read(&self, path: &Path, source: &Source) -> CFile {
         let path = fs::canonicalize(path).unwrap_or_default();
         CFile::read_with(source, &relative(&self.folder, &path), &self.macros)
+    }
+
+    pub fn locals(&self, path: &Path, source: &Source) -> Locals {
+        let path = fs::canonicalize(path).unwrap_or_default();
+        Locals::read(source, &relative(&self.folder, &path), &self.macros)
     }
 }
 

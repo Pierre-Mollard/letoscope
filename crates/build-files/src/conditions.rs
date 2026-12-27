@@ -93,6 +93,10 @@ pub enum PartialPart {
 
 /// Gives the text of an unknown in one configuration.
 pub trait Configuration {
+    /// Whether the text of an unknown is known, or can still be anything.
+    fn is_known(&self, _: &Unknown) -> bool {
+        true
+    }
     /// `None` when nobody gives this option.
     fn option(&self, name: &str) -> Option<String>;
     /// What a command prints.
@@ -133,6 +137,10 @@ impl Unknown {
     /// Its text in one configuration. An option that nobody gives has no text. An error when even a
     /// configuration doesn't say it.
     fn value(&self, configuration: &dyn Configuration) -> Result<Option<String>, Unclear> {
+        let is_test = matches!(self, Self::Test(_));
+        if !is_test && !configuration.is_known(self) {
+            return Err(Unclear);
+        }
         Ok(match self {
             Self::Option(name) => configuration.option(name),
             Self::Shell(command) => Some(configuration.shell(command)),

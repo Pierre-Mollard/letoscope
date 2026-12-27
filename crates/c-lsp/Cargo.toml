@@ -1,0 +1,20 @@
+[package]
+name = "c-lsp"
+description = "The LSP server: messages of an editor, open files and threads. The answers come from c-ide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "letoscope"
+path = "src/main.rs"
+
+[dependencies]
+c-ide = { path = "../c-ide" }
+c-linker = { path = "../c-linker" }
+c-linker-program = { path = "../c-linker-program" }
+gen-lsp-types = "0.11.0"
+lsp-server = "0.10.0"
+serde = "1.0.230"
+serde_json = "1.0.157"

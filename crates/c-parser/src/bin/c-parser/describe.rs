@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use c_parser::{
     BrokenGuard, BrokenGuardReason, CFile, Candidates, Condition, Declaration, DeclarationKind,
-    Directive, DirectiveKind, Directives, Headers, Include, LineCounts, Problem, Source, Token,
-    TokenKind, Use, UseKind,
+    Directive, DirectiveKind, Directives, Headers, Include, LineCounts, Locals, Problem, Source,
+    Token, TokenKind, Use, UseKind,
 };
 
 pub fn tokens(source: &Source, file: &CFile, _: &Headers) -> String {
@@ -124,6 +124,28 @@ pub fn uses(source: &Source, file: &CFile, _: &Headers) -> String {
         }
     }
     add_problems(&mut out, source, &file.uses.problems);
+    out
+}
+
+/// Each local name where it is declared, then the lines where it is used.
+pub fn locals(source: &Source, locals: &Locals) -> String {
+    let mut out = String::new();
+    for one in &locals.names {
+        let start = one.name.start();
+        // With several declarations, it is printed at the first one.
+        let same = locals.same_as(one);
+        if !one.declared.contains(&start) || same[0].name.start() != start {
+            continue;
+        }
+        let line = |start: usize| source.position(start).line.to_string();
+        let uses = same
+            .iter()
+            .filter(|other| !other.declared.contains(&other.name.start()));
+        let mut lines: Vec<_> = uses.map(|other| line(other.name.start())).collect();
+        lines.dedup();
+        let (line, name) = (line(start), text(source, &one.name));
+        let _ = writeln!(out, "{line:<7}{name}: {}", lines.join(" "));
+    }
     out
 }
 

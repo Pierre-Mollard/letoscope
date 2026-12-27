@@ -6,9 +6,11 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use super::record::{AtCursor, Recorder};
 use super::state::*;
 use super::{Use, UseKind, Uses};
 use crate::code::{Bracket, Code, Shape};
+use crate::cursor::{self, Around, CURSOR};
 use crate::declaration::flow::{Flow, Place, Side, Step};
 use crate::declaration::words;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
@@ -17,7 +19,12 @@ use crate::mark::Mark;
 use crate::problem::{Problem, ProblemKind};
 use crate::token::TokenKind;
 
-pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations) -> Uses {
+pub(super) fn read(
+    code: Code,
+    flow: &Flow,
+    declarations: &Declarations,
+    with_locals: bool,
+) -> Uses {
     let mut walker = Walker {
         code,
         flow,
@@ -31,6 +38,7 @@ pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations) -> Uses
         lone_arguments: HashSet::default(),
         possible_types: HashSet::default(),
         found: Uses::default(),
+        recorder: Recorder::new(with_locals),
     };
     for declaration in &declarations.list {
         if has_code(declaration)
@@ -57,6 +65,7 @@ pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations) -> Uses
     walker.found.list.sort_by_key(|used| used.name.start());
     walker.found.macro_arguments.sort();
     walker.settle_unclear();
+    walker.found.locals = walker.recorder.end();
     walker.found
 }
 
@@ -107,6 +116,7 @@ pub(super) struct Walker<'s, 'a> {
     /// The offsets of the names between parentheses that look like a macro, but can be a type.
     possible_types: HashSet<usize>,
     found: Uses,
+    recorder: Recorder<'a>,
 }
 
 /// What C says about a word.
@@ -179,14 +189,45 @@ impl<'s, 'a> Walker<'s, 'a> {
         state.local(*self.local_names.get(name)?)
     }
 
-    fn declare_local(&mut self, state: &mut State, name: Cow<'a, [u8]>, depth: usize) {
+    /// `index` is the token of the name.
+    fn declare_local(
+        &mut self,
+        state: &mut State,
+        index: usize,
+        name: Cow<'a, [u8]>,
+        depth: usize,
+    ) {
+        let set = self.recorder.declare(self.code.tokens[index].start());
+        if let Some(known) = self.declare_in(state, name, set, depth) {
+            self.recorder.declare_again(known, set);
+        }
+    }
+
+    fn declare_in(
+        &mut self,
+        state: &mut State,
+        name: Cow<'a, [u8]>,
+        set: SetId,
+        depth: usize,
+    ) -> Option<SetId> {
         let next = self.local_names.len() as NameId;
         let name = *self.local_names.entry(name).or_insert(next);
         let scope = match state.kind() {
-            Kind::ForHead => state.unfinished.len() as u32,
+            Kind::ForHead => state.scope(),
             _ => 0,
         };
-        state.declare(name, depth, scope);
+        state.declare(name, set, depth, scope)
+    }
+
+    /// Records a use of a local name.
+    fn refer(&mut self, index: usize, local: Local) {
+        let start = self.code.tokens[index].start();
+        self.recorder.refer(start, local.set);
+    }
+
+    fn label(&mut self, state: &State, index: usize, is_there: bool) {
+        let (name, start) = (self.code.text(index), self.code.tokens[index].start());
+        self.recorder.label(state.region, name, start, is_there);
     }
 
     fn region_has_code(&self, state: &State) -> bool {
@@ -204,6 +245,9 @@ impl<'s, 'a> Walker<'s, 'a> {
             match flow.step(place) {
                 Some(Step::Token(index)) => {
                     self.enter_region(&mut state, index);
+                    if self.recorder.is_on() && self.code.is(index, CURSOR) {
+                        self.recorder.cursor(self.at_cursor(&state));
+                    }
                     if self.is_read(&state, index) {
                         self.token(&mut state, place, index);
                     }
@@ -224,7 +268,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                         return;
                     };
                     let merged = match last.merged.take() {
-                        Some(merged) => merged.merge(state),
+                        Some(merged) => merged.merge(state, &mut self.recorder),
                         None => state,
                     };
                     if let Some(side) = last.sides.get(last.next) {
@@ -239,6 +283,54 @@ impl<'s, 'a> Walker<'s, 'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// What can be written at the next token.
+    fn at_cursor(&self, state: &State) -> AtCursor {
+        let is_declared = state.mode() == Mode::BeforeName
+            || state.kind() == Kind::EnumValues && state.mode() == Mode::Start;
+        let around = match state.tag {
+            Some(Tag::Used(kind) | Tag::Defined { kind, .. }) => Around::Tag(kind),
+            None if state.expected == Expected::Label => Around::Label,
+            None if is_declared => Around::New,
+            None => Around::Name,
+        };
+        let names: HashMap<NameId, &Cow<[u8]>> = self
+            .local_names
+            .iter()
+            .map(|(name, id)| (*id, name))
+            .collect();
+        let mut known = HashSet::default();
+        let locals = state.locals.iter().rev();
+        let locals =
+            locals.filter(|local| known.insert(local.name) && local.kind != LocalKind::Global);
+        let locals = locals.map(|local| {
+            let name = String::from_utf8_lossy(names[&local.name]);
+            (name.into(), local.set, local.is_type())
+        });
+        // `(foo_t *)a`: a type can also start after a bracket.
+        let is_after_bracket = state
+            .previous
+            .is_some_and(|index| self.code.mark(index) == Mark::Open(Shape::Round));
+        let expected = match state.mode() {
+            Mode::BeforeType => cursor::Expected::Type,
+            Mode::Start
+                if matches!(
+                    state.kind(),
+                    Kind::File | Kind::Fields | Kind::Parameters { .. }
+                ) =>
+            {
+                cursor::Expected::Type
+            }
+            Mode::Expression | Mode::DeclaredValue if !is_after_bracket => cursor::Expected::Value,
+            Mode::Start if state.kind() == Kind::Values => cursor::Expected::Value,
+            _ => cursor::Expected::Any,
+        };
+        AtCursor {
+            around,
+            expected,
+            names: locals.collect(),
         }
     }
 
@@ -482,11 +574,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             let depth = at - around.count();
             // Those of a function inside another one disappear at its end.
             let is_inner = matches!(state.kind_at(depth - 1), Kind::Block | Kind::Arguments(_));
-            let scope = if is_inner {
-                state.unfinished.len() as u32
-            } else {
-                0
-            };
+            let scope = if is_inner { state.scope() } else { 0 };
             for local in &mut state.locals {
                 if local.depth > depth as u32 {
                     local.depth = depth as u32;
@@ -776,6 +864,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 state.expected = Expected::Nothing;
             }
             state.after_value = true;
+            self.label(state, index, false);
             return;
         }
         // `enum a : foo_t;` is read as `enum a : foo_t {`. In a struct, it is the size of a field.
@@ -790,15 +879,14 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
         if let Some(tag) = state.tag {
             match tag {
-                // `struct a;`, or a type of the function.
-                Tag::Used(kind)
-                    if self.declared(index).is_some()
-                        || self.local(state, &self.tag_name(kind, index)).is_some() =>
-                {
-                    state.tag = None;
-                }
+                // `struct a;`
+                Tag::Used(_) if self.declared(index).is_some() => state.tag = None,
                 Tag::Used(kind) => {
                     state.tag = None;
+                    // A type of the function.
+                    if let Some(&local) = self.local(state, &self.tag_name(kind, index)) {
+                        return self.refer(index, local);
+                    }
                     if self.next_is(place, &["("]) && self.code.is_upper(index) {
                         self.macro_name(state, place, index);
                     } else {
@@ -807,7 +895,8 @@ impl<'s, 'a> Walker<'s, 'a> {
                 }
                 Tag::Defined { kind, name } if name == Some(index) => {
                     if let Some(block) = state.block() {
-                        self.declare_local(state, self.tag_name(kind, index).into(), block);
+                        let name = self.tag_name(kind, index).into();
+                        self.declare_local(state, index, name, block);
                     }
                 }
                 // `enum a : foo_t {`
@@ -881,7 +970,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         let mode = match state.kind() {
             Kind::File | Kind::Fields => BeforeType,
             // A label.
-            Kind::Block if is_before_colon => return,
+            Kind::Block if is_before_colon => return self.label(state, index, true),
             Kind::Block | Kind::ForHead => {
                 if self.starts_declaration(state, place, index) {
                     let name = self.local_names.get(&self.code.text(index)).copied();
@@ -903,7 +992,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                 if is_alone
                     && (!self.is_known_type(state, index) || self.has_old_arguments(place)) =>
             {
-                self.declare_local(state, self.code.text(index), state.frames.len());
+                let start = self.code.tokens[index].start();
+                self.recorder.declare_without_type(start);
+                self.declare_local(state, index, self.code.text(index), state.frames.len());
                 state.is_old_style = true;
                 return;
             }
@@ -915,7 +1006,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                         if is_first || self.is_known_type(state, index) {
                             return;
                         }
-                        self.declare_local(state, self.code.text(index), 1);
+                        self.declare_local(state, index, self.code.text(index), 1);
                         return;
                     }
                     Callee::OffsetOf { is_first: false } => return,
@@ -934,7 +1025,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         if self.next_is(place, &["("]) {
             self.macro_name(state, place, index);
         } else if let Some(block) = state.block() {
-            self.declare_local(state, self.code.text(index), block);
+            self.declare_local(state, index, self.code.text(index), block);
         } else if self.declared(index).is_none() {
             self.macro_name(state, place, index);
         }
@@ -982,8 +1073,9 @@ impl<'s, 'a> Walker<'s, 'a> {
         if !is_type {
             return self.macro_name(state, place, index);
         }
-        if self.local(state, &self.code.text(index)).is_none() {
-            self.found(state, index, UseKind::Type);
+        match self.local(state, &self.code.text(index)) {
+            Some(&local) => self.refer(index, local),
+            None => self.found(state, index, UseKind::Type),
         }
         state.set_mode(Mode::BeforeName);
     }
@@ -1043,7 +1135,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             } && self.next_is(place, &["("]);
             let can_be_inner = matches!(state.kind(), Kind::Block | Kind::Arguments(_));
             if is_function && can_be_inner && self.has_inner_code(place) {
-                self.declare_local(state, self.code.text(index), depth);
+                self.declare_local(state, index, self.code.text(index), depth);
                 // It is not the last one when another `#if` has the same function.
                 let name = self.local_names.get(&self.code.text(index)).copied();
                 let mut locals = state.locals.iter_mut().rev();
@@ -1061,9 +1153,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                 let is_global = state.frames[around].is_extern || is_function;
                 let name = self.code.text(index);
                 if !is_global {
-                    self.declare_local(state, name, depth);
+                    self.declare_local(state, index, name, depth);
                 } else if self.local(state, &name).is_some() {
-                    self.declare_local(state, name, depth);
+                    self.declare_in(state, name, 0, depth);
                     if let Some(last) = state.locals.last_mut() {
                         last.kind = LocalKind::Global;
                     }
@@ -1097,14 +1189,15 @@ impl<'s, 'a> Walker<'s, 'a> {
         let decided = state.decided.take_if(|(name, _)| *name == index);
         let text = self.code.text(index);
         let is_called = self.next_is(place, &["("]);
-        if let Some(local) = self.local(state, &text) {
+        if let Some(&local) = self.local(state, &text) {
+            self.refer(index, local);
             if local.kind == LocalKind::Variable
                 && (is_called || self.is_called_later(state, place))
             {
                 self.found(state, index, UseKind::PointerCall);
                 self.found.list.last_mut().expect("just added").is_local = true;
             }
-            if state.is_macro_argument(local) {
+            if state.is_macro_argument(&local) {
                 let start = self.code.tokens[index].start();
                 self.found.macro_arguments.push(start);
             }
@@ -1112,7 +1205,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
         // The labels of `asm goto`.
         if state.kind() == Kind::Assembly && state.top().questions > 3 {
-            return;
+            return self.label(state, index, false);
         }
         let kind = if let Some((_, kind)) = decided {
             kind

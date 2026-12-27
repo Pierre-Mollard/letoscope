@@ -287,6 +287,12 @@ impl<'p> View<'p> {
         self.find(declared.name, kind, ways, Some(end), declared.condition)
     }
 
+    /// What a name would refer to, if it was used at the end of this file.
+    pub fn links_to(&self, name: NameId, kind: UseKind) -> Links {
+        let ways = &[Accept::Usual, Accept::Anything];
+        self.find(name, kind, ways, Some(usize::MAX), ConditionId::ALWAYS)
+    }
+
     /// The headers that the `#include` at this offset can be, each with what the build files say of its folder.
     pub fn include_at(&self, offset: usize) -> Option<(LinkKind, Vec<(FileId, Condition)>)> {
         let list = &self.file.includes.list;

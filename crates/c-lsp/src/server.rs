@@ -1,0 +1,359 @@
+//! The messages of the editor, in order. Nothing here is long: the work is for the thread of [`Worker`].
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use gen_lsp_types::{
+    CancelNotification, CancelParams, CompletionParams, CompletionRequest,
+    CompletionResolveRequest, DefinitionParams, DefinitionRequest,
+    DidChangeTextDocumentNotification, DidChangeTextDocumentParams,
+    DidCloseTextDocumentNotification, DidCloseTextDocumentParams, DidOpenTextDocumentNotification,
+    DidOpenTextDocumentParams, ExitNotification, HoverParams, HoverRequest, Id, InitializeParams,
+    InitializeResult, MessageType, Notification, ReferenceParams, ReferencesRequest, Request,
+    ServerCapabilities, ServerInfo, ShutdownRequest, TextDocumentContentChangeEvent as Change,
+    TextDocumentPositionParams, TextDocumentSyncKind, TextDocumentSyncOptions, WorkspaceFolders,
+};
+use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
+use serde::de::DeserializeOwned;
+
+use crate::client::Client;
+use crate::completion;
+use crate::text::{Encoding, Text};
+use crate::uri;
+use crate::worker::{Asked, Question, Worker};
+
+/// A file that is open in the editor.
+struct Document {
+    /// From the folder of the project. It starts with `/` when the file is somewhere else, such as a header of the
+    /// system.
+    path: Option<String>,
+    text: Arc<Text>,
+}
+
+/// A project that is read.
+struct Work {
+    folder: PathBuf,
+    worker: Worker,
+}
+
+struct Server {
+    client: Arc<Client>,
+    encoding: Encoding,
+    /// `None` when the editor doesn't say where the project is.
+    work: Option<Work>,
+    documents: HashMap<String, Document>,
+}
+
+/// Talks with an editor until it leaves.
+pub fn serve(connection: Connection) -> Result<(), String> {
+    let (id, params) = connection
+        .initialize_start()
+        .map_err(|error| error.to_string())?;
+    let params: InitializeParams = match serde_json::from_value(params) {
+        Ok(params) => params,
+        Err(error) => {
+            let code = ErrorCode::InvalidParams as i32;
+            let response = Response::new_err(id, code, error.to_string());
+            let _ = connection.sender.send(response.into());
+            return Err(format!("the first message of the editor is wrong: {error}"));
+        }
+    };
+    let general = params.capabilities.general.as_ref();
+    let offered = general.and_then(|general| general.position_encodings.as_deref());
+    let encoding = Encoding::choose(offered.unwrap_or_default());
+    let window = params.capabilities.window.as_ref();
+    let has_progress = window.and_then(|window| window.work_done_progress);
+    let result = InitializeResult {
+        capabilities: capabilities(encoding),
+        server_info: Some(ServerInfo {
+            name: "letoscope".into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+        }),
+    };
+    let result = serde_json::to_value(result).expect("messages are plain data");
+    connection
+        .initialize_finish(id, result)
+        .map_err(|error| error.to_string())?;
+    let client = Arc::new(Client::new(connection, has_progress == Some(true)));
+    let folder = folder(&params);
+    if folder.is_none() {
+        client.say(MessageType::Warning, NO_FOLDER);
+    }
+    let work = folder.map(|folder| Work {
+        worker: Worker::start(client.clone(), folder.clone(), encoding),
+        folder,
+    });
+    let mut server = Server {
+        client,
+        encoding,
+        work,
+        documents: HashMap::new(),
+    };
+    server.run()
+}
+
+const NO_FOLDER: &str = "the editor doesn't say which folder is the project";
+
+fn capabilities(encoding: Encoding) -> ServerCapabilities {
+    ServerCapabilities {
+        position_encoding: Some(encoding.kind()),
+        text_document_sync: Some(
+            TextDocumentSyncOptions {
+                open_close: Some(true),
+                change: Some(TextDocumentSyncKind::Incremental),
+                ..TextDocumentSyncOptions::default()
+            }
+            .into(),
+        ),
+        definition_provider: Some(true.into()),
+        hover_provider: Some(true.into()),
+        references_provider: Some(true.into()),
+        completion_provider: Some(completion::options()),
+        ..ServerCapabilities::default()
+    }
+}
+
+/// The folder of the project. When there are several, only the first one is read.
+fn folder(params: &InitializeParams) -> Option<PathBuf> {
+    let folders = &params.workspace_folders_initialize_params.workspace_folders;
+    let first = match folders {
+        Some(WorkspaceFolders::WorkspaceFolderList(folders)) => folders.first(),
+        _ => None,
+    };
+    #[expect(deprecated, reason = "older editors only give this one")]
+    let uri = first.map(|folder| &folder.uri).or(params.root_uri.as_ref());
+    uri::to_path(uri?)
+}
+
+/// The path of a file from the folder of the project, or its whole path when it isn't there. One of them can go through a
+/// link.
+fn inside(folder: &Path, file: &Path) -> Option<String> {
+    let as_text = |path: &Path| path.to_str().map(str::to_owned);
+    let goes_up = |path: &Path| path.components().any(|part| part == Component::ParentDir);
+    if let Ok(path) = file.strip_prefix(folder)
+        && !goes_up(path)
+    {
+        return as_text(path);
+    }
+    let (folder, real) = (folder.canonicalize().ok()?, file.canonicalize().ok()?);
+    if let Ok(path) = real.strip_prefix(folder) {
+        return as_text(path);
+    }
+    // `/usr/include/ncurses.h` can be a link to `curses.h`: the project knows the name that is included.
+    as_text(if goes_up(file) { &real } else { file })
+}
+
+/// The content of a message, or what is wrong in it.
+fn read<T: DeserializeOwned>(params: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(params).map_err(|error| error.to_string())
+}
+
+impl Server {
+    fn run(&mut self) -> Result<(), String> {
+        let mut is_stopping = false;
+        while let Some(message) = self.client.receive() {
+            match message {
+                Message::Request(request) => {
+                    self.client.wait(request.id.clone());
+                    if is_stopping {
+                        let error = "the server is stopping";
+                        self.client
+                            .fail(request.id, ErrorCode::InvalidRequest, error);
+                    } else if request.method == ShutdownRequest::METHOD.as_str() {
+                        is_stopping = true;
+                        self.client.answer(request.id, ());
+                    } else {
+                        self.request(request);
+                    }
+                }
+                Message::Notification(message) => {
+                    if message.method == ExitNotification::METHOD.as_str() {
+                        let error = "the editor left without stopping the server";
+                        return is_stopping.then_some(()).ok_or(error.into());
+                    }
+                    let method = message.method.clone();
+                    if let Err(error) = self.notification(message) {
+                        eprintln!("letoscope: {method}: {error}");
+                    }
+                }
+                Message::Response(_) => {}
+            }
+        }
+        Err("the editor is gone".into())
+    }
+
+    fn request(&mut self, request: lsp_server::Request) {
+        let (id, method) = (request.id, request.method);
+        let asked = if method == DefinitionRequest::METHOD.as_str() {
+            read(request.params).map(|params: DefinitionParams| {
+                (Asked::Definition, params.text_document_position_params)
+            })
+        } else if method == HoverRequest::METHOD.as_str() {
+            read(request.params)
+                .map(|params: HoverParams| (Asked::Hover, params.text_document_position_params))
+        } else if method == ReferencesRequest::METHOD.as_str() {
+            read(request.params).map(|params: ReferenceParams| {
+                let with_declarations = params.context.include_declaration;
+                let asked = Asked::Uses { with_declarations };
+                (asked, params.text_document_position_params)
+            })
+        } else if method == CompletionRequest::METHOD.as_str() {
+            read(request.params).map(|params: CompletionParams| {
+                let context = params.context;
+                let is_after_character = context.is_some_and(|one| one.trigger_character.is_some());
+                let asked = Asked::Completion { is_after_character };
+                (asked, params.text_document_position_params)
+            })
+        } else if method == CompletionResolveRequest::METHOD.as_str() {
+            return match (read(request.params), &self.work) {
+                (Ok(item), Some(work)) => work.worker.detail(id, item),
+                (Ok(item), None) => self.client.answer(id, item),
+                (Err(error), _) => self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
+        } else {
+            let error = format!("{method} is not known");
+            return self.client.fail(id, ErrorCode::MethodNotFound, error);
+        };
+        match asked {
+            Ok((asked, place)) => self.ask(id, asked, &place),
+            Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
+        }
+    }
+
+    /// Asks something about the name at a place.
+    fn ask(&self, id: RequestId, asked: Asked, place: &TextDocumentPositionParams) {
+        // The message is after the answer, or the editor hides it with its own one.
+        let give_up = |id, message: &str| {
+            self.client.answer(id, None::<()>);
+            // Not at each letter.
+            if !matches!(asked, Asked::Completion { .. }) {
+                self.client.say(MessageType::Info, message);
+            }
+        };
+        let Some(work) = &self.work else {
+            return give_up(id, NO_FOLDER);
+        };
+        let Some(document) = self.documents.get(&place.text_document.uri.0) else {
+            return self
+                .client
+                .fail(id, ErrorCode::InvalidParams, "this file is not open");
+        };
+        let Some(path) = &document.path else {
+            return give_up(id, "this file is not on the disk");
+        };
+        if let Some(percentage) = work.worker.percentage() {
+            return give_up(id, &format!("still reading the project: {percentage}%"));
+        }
+        work.worker.ask(Question {
+            id,
+            asked,
+            path: path.clone(),
+            offset: document.text.offset(place.position, self.encoding),
+            text: document.text.clone(),
+            since: Instant::now(),
+        });
+    }
+
+    fn notification(&mut self, message: lsp_server::Notification) -> Result<(), String> {
+        let is = |method: &str| message.method == method;
+        if is(DidOpenTextDocumentNotification::METHOD.as_str()) {
+            let params: DidOpenTextDocumentParams = read(message.params)?;
+            let file = params.text_document;
+            let path = uri::to_path(&file.uri);
+            let folder = self.work.as_ref().map(|work| &*work.folder);
+            let document = Document {
+                path: path.and_then(|path| inside(folder?, &path)),
+                text: Arc::new(Text::new(file.text.into())),
+            };
+            self.tell(&document);
+            self.documents.insert(file.uri.0, document);
+        } else if is(DidChangeTextDocumentNotification::METHOD.as_str()) {
+            let params: DidChangeTextDocumentParams = read(message.params)?;
+            let uri = &params.text_document.text_document_identifier.uri.0;
+            let mut document = self.documents.remove(uri).ok_or("the file is not open")?;
+            for change in params.content_changes {
+                let text = match change {
+                    Change::TextDocumentContentChangePartial(change) => {
+                        document
+                            .text
+                            .replaced(change.range, &change.text, self.encoding)
+                    }
+                    Change::TextDocumentContentChangeWholeDocument(change) => {
+                        Text::new(change.text.into())
+                    }
+                };
+                document.text = Arc::new(text);
+            }
+            self.tell(&document);
+            self.documents.insert(uri.clone(), document);
+        } else if is(DidCloseTextDocumentNotification::METHOD.as_str()) {
+            let params: DidCloseTextDocumentParams = read(message.params)?;
+            let document = self.documents.remove(&params.text_document.uri.0);
+            let path = document.and_then(|document| document.path);
+            if let (Some(work), Some(path)) = (&self.work, path) {
+                work.worker.close(&path);
+            }
+        } else if is(CancelNotification::METHOD.as_str()) {
+            let params: CancelParams = read(message.params)?;
+            let id = match params.id {
+                Id::Int(id) => id.into(),
+                Id::String(id) => id.into(),
+            };
+            let error = "cancelled by the editor";
+            self.client.fail(id, ErrorCode::RequestCanceled, error);
+        }
+        // The others are optional.
+        Ok(())
+    }
+
+    /// Gives the text of a file to the thread that has the project.
+    fn tell(&self, document: &Document) {
+        if let (Some(work), Some(path)) = (&self.work, &document.path) {
+            work.worker.open(path, document.text.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn paths_through_links() {
+        let root = std::env::temp_dir().join(format!("c-lsp-links-{}", std::process::id()));
+        fs::create_dir_all(root.join("project/src")).unwrap();
+        fs::write(root.join("project/src/a.c"), "").unwrap();
+        fs::write(root.join("curses.h"), "").unwrap();
+        symlink(root.join("project"), root.join("link")).unwrap();
+        symlink(root.join("curses.h"), root.join("ncurses.h")).unwrap();
+        let path = |folder: &str, file: &str| {
+            let found = inside(&root.join(folder), &root.join(file))?;
+            Some(found.replace(root.to_str().unwrap(), "ROOT"))
+        };
+        assert_eq!(
+            path("project", "project/src/a.c").as_deref(),
+            Some("src/a.c")
+        );
+        assert_eq!(path("project", "link/src/a.c").as_deref(), Some("src/a.c"));
+        assert_eq!(path("link", "project/src/a.c").as_deref(), Some("src/a.c"));
+        assert_eq!(
+            path("project", "project/src/../src/a.c").as_deref(),
+            Some("src/a.c")
+        );
+        // Outside, it keeps its name.
+        assert_eq!(
+            path("project", "ncurses.h").as_deref(),
+            Some("ROOT/ncurses.h")
+        );
+        assert_eq!(
+            path("project", "project/../curses.h").as_deref(),
+            Some("ROOT/curses.h")
+        );
+        assert_eq!(path("project", "nothing.h"), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -95,6 +95,7 @@ the line and the column.
 | `directives` | `check-directives` | includes, macros and conditions |
 | `declarations` | `check-declarations` | functions, types and global variables |
 | `uses` | `check-uses` | what each function, type and variable uses |
+| `locals` | | the variables, the parameters and the labels of its functions, with the lines that use them |
 | `info` | `check-info` | what is known about the file as a whole |
 
 The folder of the project can be added at the end, to know the macros of its headers:
@@ -103,6 +104,23 @@ The folder of the project can be added at the end, to know the macros of its hea
 For a folder, they print the problems and the totals. `check-coverage <folder>` prints the share
 of the code that was understood, each part that was skipped, and each macro that hides something
 unknown.
+
+## Local names
+
+A project has millions of variables and parameters, and only an editor needs them. So `CFile` leaves them
+out, and `Locals::read` finds them for one file at a time: usually in less than 1 ms, and in 10 to 40 ms
+for the biggest files of Redis. Reading a project takes the same time as without them.
+
+It is the same reading, that also records what it already knows: at each place of the code, which names
+are local, on all the sides of the `#if`s.
+
+The types are read in the same way with `Types::read`: the fields of the structures, the type of each
+variable, and which structure each `a->b` is about. It is made of simple rules, not of a complete C compiler: the
+type of a calculation, such as `int` or `long`, is not known.
+
+While some code is being typed, a bracket is open and what follows makes no sense. So `Cursor::read` only reads
+the text before a place, closes what is open, and says what can be written there: a field, a tag, a label, any
+name... with the local names that can be used.
 
 ## When something isn't understood
 

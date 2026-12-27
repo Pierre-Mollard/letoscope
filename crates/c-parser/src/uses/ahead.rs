@@ -151,12 +151,25 @@ impl<'a> Walker<'_, 'a> {
                     || (self.code.is_word(index) && self.word(index) == Word::Qualifier)
             });
             let name = rest.next();
-            // `foo_t *(*a)(int);`
             if name.is_some_and(|open| self.is_open_round(open)) {
-                return rest.next().is_some_and(|star| self.is_star(star))
-                    && rest.next().is_some_and(|name| self.is_name(name))
-                    && rest.next().is_some_and(|close| self.code.is(close, ")"))
-                    && rest.next().is_some_and(|call| self.is_open_round(call));
+                let rest: Vec<_> = rest.collect();
+                let is = |index: usize, text| self.code.is(index, text);
+                return match rest[..] {
+                    // `foo_t *(*a)(int);`
+                    [star, name, close, call, ..] if self.is_star(star) => {
+                        self.is_name(name) && is(close, ")") && self.is_open_round(call)
+                    }
+                    // `foo_t *(a[SIZE]);`
+                    [name, open, ref size @ ..] if self.is_name(name) && is(open, "[") => {
+                        let mut after = size.iter().skip_while(|&&index| !is(index, "]"));
+                        after.next();
+                        after.next().is_some_and(|&close| is(close, ")"))
+                            && after
+                                .next()
+                                .is_some_and(|&end| self.code.is_in(end, &[";", "="]))
+                    }
+                    _ => false,
+                };
             }
             let Some(name) = name.filter(|&name| self.is_name(name)) else {
                 return false;

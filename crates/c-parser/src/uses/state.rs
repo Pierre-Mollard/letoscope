@@ -2,6 +2,7 @@
 //! from the same place.
 
 use super::UseKind;
+use super::record::Recorder;
 use crate::code::Shape;
 
 #[derive(Clone)]
@@ -56,17 +57,25 @@ pub(super) enum Tag {
 /// The number of a local name: see `Walker::local_names`.
 pub(super) type NameId = u32;
 
+/// The number of a set of declarations: see `LocalNames::sets`. Always 0 when they are not recorded.
+pub(crate) type SetId = u32;
+
 /// All of them are copied at each `#if`, so they are kept small.
 #[derive(Clone, Copy)]
 pub(super) struct Local {
     pub name: NameId,
+    /// Where it is declared.
+    pub set: SetId,
     /// It disappears when there are fewer open brackets than this.
     pub depth: u32,
     /// How many statements are not finished where it is declared, itself included, when it
     /// disappears at the end of one of them. 0 for the others.
-    pub scope: u32,
+    pub scope: u16,
     pub kind: LocalKind,
 }
+
+// The time to read a project depends on it.
+const _: () = assert!(size_of::<Local>() == 16);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum LocalKind {
@@ -331,7 +340,8 @@ impl State {
         local.filter(|local| local.kind != LocalKind::Global)
     }
 
-    pub fn declare(&mut self, name: NameId, depth: usize, scope: u32) {
+    /// Gives the set of the same name when it is already declared at this place.
+    pub fn declare(&mut self, name: NameId, set: SetId, depth: usize, scope: u16) -> Option<SetId> {
         let depth = depth as u32;
         // `typedef` is before the parentheses in `typedef int (*a)(int);`.
         let mut around = self.frames.iter().rev();
@@ -343,9 +353,12 @@ impl State {
             .iter()
             .rev()
             .take_while(|local| local.depth == depth);
-        if !same_depth.any(|local| local.name == name && local.scope == scope) {
+        let known = same_depth.find(|local| local.name == name && local.scope == scope);
+        let known = known.map(|local| local.set);
+        if known.is_none() {
             self.locals.push(Local {
                 name,
+                set,
                 depth,
                 scope,
                 kind: if is_type {
@@ -361,6 +374,7 @@ impl State {
                 self.locals.sort_by_key(|local| local.depth);
             }
         }
+        known
     }
 
     /// Keeps only the first `length` brackets.
@@ -377,6 +391,12 @@ impl State {
         while self.unfinished.last().is_some_and(is_closed) {
             self.unfinished.pop();
         }
+    }
+
+    /// How many statements are not finished. A file made by a machine can have more of them than what fits: the last
+    /// ones are then mixed.
+    pub fn scope(&self) -> u16 {
+        self.unfinished.len().try_into().unwrap_or(u16::MAX)
     }
 
     pub fn start_scope(&mut self) {
@@ -410,7 +430,7 @@ impl State {
                 UnfinishedKind::Do if before_while => return,
                 UnfinishedKind::If | UnfinishedKind::Do => {}
                 UnfinishedKind::Scope => {
-                    let scope = self.unfinished.len() as u32;
+                    let scope = self.scope();
                     self.locals.retain(|local| local.scope <= scope);
                 }
             }
@@ -431,7 +451,7 @@ impl State {
     }
 
     /// After an `#if`, continues with the first side, but keeps the local names of all of them.
-    pub fn merge(self, other: Self) -> Self {
+    pub fn merge(self, other: Self, recorder: &mut Recorder) -> Self {
         // One side can have left the declaration where the other one still is.
         if self.region != other.region {
             return if self.region > other.region {
@@ -447,11 +467,16 @@ impl State {
         };
         let common = merged.locals.iter().zip(&other.locals);
         let common = common.take_while(is_same).count();
+        for (one, other) in merged.locals[..common].iter_mut().zip(&other.locals) {
+            one.set = recorder.join(one.set, other.set);
+        }
         for local in other.locals.into_iter().skip(common) {
-            let is_known = merged.locals[common..length].iter().any(|known| {
+            let known = merged.locals[common..length].iter_mut().find(|known| {
                 known.depth == local.depth && known.name == local.name && known.scope == local.scope
             });
-            if !is_known && local.depth as usize <= merged.frames.len() {
+            if let Some(known) = known {
+                known.set = recorder.join(known.set, local.set);
+            } else if local.depth as usize <= merged.frames.len() {
                 merged.locals.push(local);
             }
         }

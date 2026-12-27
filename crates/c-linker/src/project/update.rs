@@ -30,15 +30,21 @@ impl Project {
     pub fn change(&mut self, path: &str, code: &Source) -> Option<Vec<FileId>> {
         let id = self.find_file(path)?;
         let includes = Includes::read(path, code, &Directives::read(code, &code.tokens()));
-        if self.changes_the_headers(id, &includes) || !self.macros.replace_file(&includes) {
+        if self.changes_the_headers(id, &includes) {
             return None;
         }
-        let mut files = HashSet::from([id]);
+        let mut changes = vec![self.macros.replace_file(&includes)];
         if self.header_of(id).is_some() {
             let users = self.users(id);
             let users = users.iter().map(|&user| self.files[user.index()].path());
-            let names = self.macros.replace(path, code, users)?;
-            let names = names.iter().filter_map(|name| self.names.find(name));
+            changes.push(self.macros.replace(path, code, users)?);
+        }
+        let mut files = HashSet::from([id]);
+        for change in changes {
+            let headers = change.headers.iter();
+            files.extend(headers.filter_map(|&header| self.file_of(header)));
+            let names = change.names.iter();
+            let names = names.filter_map(|name| self.names.find(name));
             files.extend(self.containing(&names.collect::<Vec<_>>()));
         }
         self.forget();

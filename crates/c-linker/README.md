@@ -107,3 +107,4 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
   changed by the files that use it.
 - When a file is added, or when something else than a `.h` file starts to be included, or stops,
   the whole project has to be read again. A header that is only there as a template is in this case.
+  A new `#include` of a `.h` file never needs it.

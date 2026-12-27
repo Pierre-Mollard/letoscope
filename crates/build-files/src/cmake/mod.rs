@@ -25,11 +25,23 @@ use useful::Useful;
 
 use crate::conditions::{Conditions, Unknown, When};
 use crate::files::Files;
+use crate::framework::is_apart;
 use crate::hash::{HashMap, HashSet};
 use crate::make::{Found, Ways};
 use crate::{NotRead, Part, Place};
 
-const NAME: &str = "CMakeLists.txt";
+pub(crate) const NAME: &str = "CMakeLists.txt";
+
+pub(crate) use esp_idf::{
+    KCONFIG, KCONFIG_LISTS, USUAL_CHIP, WHOLE_COMPONENT, WHOLE_PROJECT, is_xtensa, kconfig,
+    starts_framework,
+};
+
+/// The folder of a `CMakeLists.txt`, from its path.
+pub(crate) fn folder_of_list(path: &str) -> Option<&str> {
+    let folder = path.strip_suffix(NAME)?;
+    folder.strip_suffix('/').or(folder.is_empty().then_some(""))
+}
 
 /// With fewer files than this, one thread is enough.
 const MANY_FILES: usize = 200;
@@ -208,6 +220,11 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files, part: Part) -> Fo
         parsed = all.parsed;
     }
     found.compiled = ways.list;
+    let is_started = |path: &Rc<str>| esp_idf::starts(&parsed[path]);
+    if components.is_some_and(|all| all.has_idf()) || projects.iter().any(is_started) {
+        found.compiler = Some(&esp_idf::COMPILER);
+        found.framework = is_apart(files, &esp_idf::FRAMEWORK).then_some(&esp_idf::FRAMEWORK);
+    }
     // A header with `#cmakedefine` can also have a name in `.cmake`: only the files that are read count.
     for (path, lines) in lost {
         if known.contains(path) {

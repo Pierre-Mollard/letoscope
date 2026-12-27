@@ -5,6 +5,8 @@
 //! Only the limits of each option are known. They are too wide sometimes, never too narrow: a condition
 //! that is said to be impossible is.
 
+mod usual;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -99,12 +101,19 @@ struct Described {
     implied: Vec<(Rc<str>, Expr)>,
 }
 
+/// Only one of its options is `y`.
+#[derive(Debug, Default)]
+struct Choice {
+    options: Vec<Rc<str>>,
+    /// The one that is on when the user doesn't choose: the first one whose condition is true.
+    defaults: Vec<(Rc<str>, Expr)>,
+}
+
 /// All the options of a project.
 #[derive(Debug, Default)]
 pub(crate) struct Kconfig {
     options: HashMap<Rc<str>, Described>,
-    /// The options of each choice: only one of them is `y`.
-    choices: Vec<Vec<Rc<str>>>,
+    choices: Vec<Choice>,
     modules: Option<Rc<str>>,
     /// In U-Boot, the architecture is an option.
     has_stages: bool,
@@ -543,7 +552,7 @@ impl Parser<'_> {
                     needs: Expr::YES,
                     number: self.found.choices.len(),
                 });
-                self.found.choices.push(Vec::new());
+                self.found.choices.push(Choice::default());
                 self.current = Current::Block;
             }
             "endif" | "endmenu" | "endchoice" => {
@@ -556,8 +565,8 @@ impl Parser<'_> {
                 };
                 let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
                 let name = match first.contains("rsource") {
-                    true if !folder.is_empty() => format!("{folder}/{name}"),
-                    true => name.to_string(),
+                    true if !folder.is_empty() => simple(&format!("{folder}/{name}")),
+                    true => simple(name),
                     false => format!("{}{name}", self.top),
                 };
                 self.source(&name);
@@ -629,7 +638,7 @@ impl Parser<'_> {
             needs = needs.and(inside.clone());
         }
         if let Some(number) = choice {
-            let list = &mut self.found.choices[number];
+            let list = &mut self.found.choices[number].options;
             if !list.contains(&name) {
                 list.push(name.clone());
             }
@@ -692,7 +701,12 @@ impl Parser<'_> {
             (Some(Block::Menu { visible, .. }), "visible") => {
                 *visible = visible.clone().and(when);
             }
-
+            (Some(Block::Choice { number, .. }), "default") => {
+                if let Some(Token::Word(name) | Token::Quoted(name)) = value.first() {
+                    let choice = &mut self.found.choices[*number];
+                    choice.defaults.push((name.clone(), when));
+                }
+            }
             _ => {}
         }
     }
@@ -758,6 +772,19 @@ impl Parser<'_> {
             _ => {}
         }
     }
+}
+
+/// `a/../b/./c` is `b/c`.
+fn simple(path: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." if names.last().is_some_and(|last| *last != "..") => drop(names.pop()),
+            name => names.push(name),
+        }
+    }
+    names.join("/")
 }
 
 fn indentation(line: &str) -> usize {
@@ -1273,7 +1300,7 @@ impl Kconfig {
         let option = self.options.get(name)?;
         let (_, needs) = self.asked(conditions, option);
         let choices = option.entries.iter().filter_map(|entry| entry.choice);
-        let choice = choices.flat_map(|number| &self.choices[number]);
+        let choice = choices.flat_map(|number| &self.choices[number].options);
         let mut selected: Vec<_> = option
             .selected
             .iter()

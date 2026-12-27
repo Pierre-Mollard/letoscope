@@ -80,6 +80,14 @@ silently.
      When the build files say the folders where the compiler looks, they decide instead (see
      [c-linker.md](c-linker.md)).
    - After a change in a header, which names can mean something else in the other files.
+11. **Local names**, only for an editor: the variables, the parameters and the labels of the functions,
+    and where each one is used. (+) They are read apart, for one file and only when they are asked: reading a
+    project takes the same time as without them.
+12. **Types**, only for an editor and in the same way: the fields of the structures, and which structure each
+    `a->b` is about. (+) The types of the calculations are left out.
+13. **What can be written at a place**, only for an editor: a field, a tag, a label or any name, with the local names
+    that can be used there. (+) Only the text before the place is read, because the code after it is often broken
+    while it is being typed.
 
 ## Checking it
 

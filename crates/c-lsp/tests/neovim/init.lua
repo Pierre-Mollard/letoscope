@@ -1,0 +1,44 @@
+-- The configuration of Neovim for the tests. To try the server on a project, without any other plugin:
+--   cargo build --release -p c-lsp
+--   nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
+-- `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a name is. While you type, a
+-- list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts.
+
+local here = vim.fs.dirname(vim.fs.abspath(debug.getinfo(1, "S").source:sub(2)))
+local program = vim.env.LETOSCOPE or vim.fs.normalize(here .. "/../../../../target/release/letoscope")
+
+-- Without it, Neovim takes the headers for C++, and the server is not started for them.
+vim.g.c_syntax_for_h = 1
+vim.o.hidden = true
+
+vim.lsp.config("letoscope", {
+  cmd = { program, "lsp" },
+  filetypes = { "c" },
+  -- A header of the system is in no project: the server that is already there answers for it.
+  root_dir = function(buffer, on_dir)
+    local client = vim.lsp.get_clients({ name = "letoscope" })[1]
+    on_dir(vim.fs.root(buffer, ".git") or client and client.root_dir)
+  end,
+})
+vim.lsp.enable("letoscope")
+vim.keymap.set("n", "gd", vim.lsp.buf.definition)
+-- `nowait`: Neovim has its own keys that start with `gr`.
+vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
+
+-- Neovim only completes after `->` and what looks like it. This is for each letter; a plugin such as blink.cmp does it alone.
+vim.o.completeopt = "menuone,noselect,popup,fuzzy"
+vim.api.nvim_create_autocmd("LspAttach", {
+  callback = function(event)
+    local client = assert(vim.lsp.get_client_by_id(event.data.client_id))
+    local characters = client.server_capabilities.completionProvider.triggerCharacters
+    if not vim.list_contains(characters, "a") then
+      for letter in ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"):gmatch(".") do
+        table.insert(characters, letter)
+      end
+    end
+    vim.lsp.completion.enable(true, client.id, event.buf, { autotrigger = true })
+  end,
+})
+
+vim.o.statusline = "%f %m %= %{v:lua.vim.lsp.status()}"
+vim.api.nvim_create_autocmd("LspProgress", { command = "redrawstatus" })

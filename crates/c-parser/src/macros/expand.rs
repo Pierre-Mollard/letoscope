@@ -674,8 +674,14 @@ impl<'l> Run<'_, 'l> {
         let symbol = |text| Item::Piece(Piece::symbol(text));
         let word = |text| Item::Piece(Piece::word(text));
         let is_marked = is_marked(argument, role);
-        if role == Role::Nothing || (role == Role::Field && lone_name(argument).is_some()) {
-            out.push(number_item());
+        let field = lone_name(argument).filter(|_| role == Role::Field);
+        if role == Role::Nothing || field.is_some() {
+            let mut number = number_item();
+            // The name of a field is read, even if it says nothing: it is not a variable.
+            if let (Item::Piece(number), Some(field)) = (&mut number, field) {
+                number.origin = field.origin;
+            }
+            out.push(number);
             return Ok(());
         }
         let is_name = lone_name(argument).is_some();

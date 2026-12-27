@@ -5,7 +5,6 @@ mod calls;
 mod check;
 mod files;
 mod includes;
-mod load;
 mod name;
 #[cfg(test)]
 mod tests;
@@ -17,6 +16,7 @@ use std::time::Instant;
 
 use ask::Asked;
 use c_linker::Project;
+use c_linker_load as load;
 
 const USAGE: &str = "\
 Usage:
@@ -113,7 +113,7 @@ fn ask(folder: &Path) -> io::Result<()> {
             }
         };
         let start = Instant::now();
-        match load::update(&mut project, folder, &changed) {
+        match load::update(&mut project, &load::Reader::new(folder), &changed) {
             Ok(Some(count)) => {
                 let (count, time) = (ask::count(count, "file"), start.elapsed().as_secs_f32());
                 println!("{count} read again in {time:.2} s");

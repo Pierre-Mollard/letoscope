@@ -85,8 +85,15 @@ Each step can also be called alone, with the results of the previous ones: `Dire
 | `join(other)` | adds those of another `Macros`, to read the headers with several threads |
 | `headers()` | the `Headers` that were added |
 | `set_search_paths(files)` | says where the compiler looks for the headers of some files: for each one, its `Includes` and a `SearchPath` for each way to compile it. Before reading the files |
-| `replace_file(&includes)` | takes the new `#include`s of one of these files. `false` when some headers then have other folders: every file can change |
-| `replace(path, &source, users)` | reads a header again after a change. Gives the names that can now mean something else: only the files that contain one of them have to be read again. `None` when some headers then have other folders. `users` are the paths of the files that include the header, directly or not |
+| `replace_file(&includes)` | takes the new `#include`s of one of these files, and gives the `Changes` |
+| `replace(path, &source, users)` | reads a header again after a change, and gives the `Changes`. `users` are the paths of the files that include the header, directly or not. `None` when the header was never added |
+
+`Changes` says which other files have to be read again:
+
+| Field | |
+|---|---|
+| `headers` | the headers that lead to other ones now, with the same text: a new file includes them, and has other folders |
+| `names` | the names that can now mean something else: every file that contains one of them |
 
 A `SearchPath` has:
 
@@ -140,6 +147,7 @@ They come from `Macros::headers`. Each header has a number, a `HeaderId`.
 | `headers` | several when nothing says which one, such as `<asm/page.h>` in Linux. None when it is not in the project |
 | `is_exact` | the path leads to this header from the folder of the file, or it is the first one in the known folders |
 | `can_be_missing` | it can also be another header, which is not in the project: the only one that was found is in a folder of tests or examples, or has the name of a header of the system |
+| `is_in_folders` | the path leads to one of them from the folder of the file, or from those that the build files give |
 
 `Includes::find(path, bytes)` only looks for the `#include` lines, in a file that the parser can't
 read, such as C++ or assembly.
@@ -337,6 +345,80 @@ Its condition is given by `directives.condition_at(name.start())`.
 | `Macro` | `__init` in `static int __init f(void)`: a word that has no place in C |
 | `ValueOrType` | `sizeof(a)`, when nothing in the file says which one it is |
 
+## `Locals`: the names inside the functions
+
+`CFile` doesn't have them. `Locals::read(&source, path, &macros)` reads them for one file, with the same
+parameters as `CFile::read_with`: the variables and the parameters of the functions, their labels, the types
+and the functions defined inside, and the parameters of the macros.
+
+| Function | Gives |
+|---|---|
+| `names` | each place where one is written, in order: a `LocalName` with its `name`, and the offsets where it is `declared` |
+| `at(offset)` | the one at an offset |
+| `same_as(&one)` | all the places of the same thing, its declarations included |
+
+`declared` has several offsets when each side of an `#if` declares the name. In a declaration, it is the
+declaration itself. When a macro declares the name without having it in its arguments, it is where the macro is
+used.
+
+```rust
+use c_parser::{Locals, Macros, Source};
+
+let source = Source::new(b"int f(int size) { return size; }");
+let locals = Locals::read(&source, "a.c", &Macros::default());
+let used = locals.at(25).unwrap();
+assert_eq!(used.declared, [10]);
+assert_eq!(locals.same_as(used).len(), 2);
+```
+
+## `Types`: the fields and the types
+
+`CFile` doesn't have them either. `Types::read(&source, path, &macros)` reads them for one file, with the same
+parameters as `CFile::read_with`.
+
+| Field | Gives |
+|---|---|
+| `structures` | each `struct` and `union` with its `Field`s: a name, an offset and a `Type`. A field without a name is a structure whose fields belong to both |
+| `declared` | the `Type` of each variable, parameter, function and `typedef` |
+| `fields` | each place where a field is used, and the `Expression` that gives its structure: `*a` for `a->b` |
+| `macros` | what each macro becomes, as an expression, with its parameters |
+| `calls` | the calls that can have the name of a field in their arguments, such as `container_of(a, struct foo, list)` |
+
+A `Type` is a base, such as `struct foo` or `foo_t`, and what is around it: pointers, arrays, functions. The names
+of the other files are only given, with their offset: `c-linker` knows what they are, and `c-ide` follows them.
+What is not understood is `Unknown` or `Other`, never an error.
+
+`Types::read_some(&source, path, &macros, is_needed)` leaves out the code of the functions that are not needed, which
+is most of the time.
+
+## `Cursor`: what can be written at a place
+
+`Cursor::read(bytes, offset, path, &macros)` is for a text that is being typed: only what is before the offset is
+read. `None` where nothing can be proposed: in a comment, a text, a number, or for the name of something new.
+
+| Field | Gives |
+|---|---|
+| `word` | the part of the word that is already there |
+| `kind` | `Name`, `Field` after `a->`, `Tag` after `struct`, `Label` after `goto` with the ones of the function, `Condition` in an `#if`, or `Include` |
+| `locals` | the local names that can be used there, the last one that is declared first |
+| `expected` | whether a `Type` or a `Value` is more likely there |
+| `types` | the `Types` of the text before the place, to find the structure of a `Field` |
+
+```rust
+use c_parser::{Cursor, CursorKind, Macros};
+
+let code = b"int f(int size) { return si";
+let cursor = Cursor::read(code, code.len(), "a.c", &Macros::default()).unwrap();
+assert!(matches!(cursor.kind, CursorKind::Name));
+assert_eq!((cursor.word, &*cursor.locals[0].name), (25..27, "size"));
+```
+
+## `comment_of`: the comment of a declaration
+
+`comment_of(&source, &file.tokens, &declaration.range)` gives the comment written just before some code, or else
+after it on the same line, without its frame. `None` when an empty line is between the two: it is then about
+something else.
+
 ## `FileInfo`: the file as a whole
 
 | Field | Type | Meaning |
@@ -388,9 +470,7 @@ and `lines.coverage()` gives the share of the code that was understood, from 0 t
 
 ## What is not extracted
 
-- The local variables of a function, and the functions defined inside it.
-- The parameters of a function and the fields of a struct, as data of their own. The parameters are
-  only in `Declaration::text`, and the fields are inside `body`.
+
 - Which definition of a macro gave a declaration, and its condition.
 - The macros tested by `#if`: they are only in the `Condition`s.
 - A struct, a union or an enum without a name inside another one. With a name, it is in the list.

@@ -51,7 +51,7 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
     let source = Source::made(&text, code.source.is_template());
     let tokens = source.tokens();
     let directives = Directives::default();
-    let (_, uses) = read_code(&source, &tokens, &directives);
+    let (_, uses) = read_code(&source, &tokens, &directives, false);
     let is_parameter = |token: &Token| {
         let name = code.source.text(token);
         let mut parameters = written.parameters.iter().flatten();

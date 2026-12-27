@@ -4,7 +4,8 @@ A tool to understand, see and navigate huge codebases: it maps a codebase (C fir
 languages later) to an interactive graph in a web page.
 
 **Status: the C parser, the C linker and the reading of plain Makefiles, of CMake and of Kbuild are written, and
-Pierre is testing them. The rest is still being specified.** The specs are `docs/c-parser.md`, `docs/c-linker.md` and, for the rest,
+Pierre is testing them. The LSP server is started: its decisions are in the spec, step by step. The rest is still
+being specified.** The specs are `docs/c-parser.md`, `docs/c-linker.md` and, for the rest,
 `docs/spec.md`. Don't implement the rest until Pierre says it is ready.
 
 ## Who does what
@@ -62,7 +63,11 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
   nothing about letoscope either. The map and the LSP server both use it
 - `build-files`: which files, folders, macros and programs the build files give, with one part for
   each tool. It knows nothing about C or letoscope, and nothing else knows a build tool
-- `c-linker-program`: the commands to try `c-linker` by hand. It gives it what `build-files` finds
+- `c-linker-program`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its
+  commands are to try the linker by hand
+- `c-ide`: answers the questions of an editor about C, with `c-linker`. It knows nothing about LSP
+- `c-lsp`: the LSP server, with the messages, the open files and the threads. It knows nothing about C.
+  For now, the program `letoscope` is there
 - `lang-c`: C code to graph, with `c-linker`
 - `store`: saves and loads the index, in SQLite
 - `editor`: opens code, Neovim first
@@ -80,5 +85,9 @@ Pierre's browser.
 
 Approved for it: `wgpu`, `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-sys`, `glam`,
 `bytemuck`, and as build tools `trunk` and the `wasm32-unknown-unknown` target.
+
+## LSP server (approved)
+
+Approved for `c-lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`.
 
 Everything else, other dependencies included, is still to be decided.

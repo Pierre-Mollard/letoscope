@@ -18,6 +18,8 @@ Usage:
                                        the project, also the headers that each include can be
   c-parser declarations <file>         print its functions, types and global variables
   c-parser uses <file>                 print what each function, type and variable uses
+  c-parser locals <file>               print the variables, parameters and labels of its functions, and
+                                       the lines where each one is used
   c-parser info <file>                 print what is known about the file as a whole
   c-parser check-tokens <folder>       read every .c and .h file, and report the problems
   c-parser check-directives <folder>   the same for includes, macros and conditions
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
         Some("directives") => print_file(path, project, describe::directives),
         Some("declarations") => print_file(path, project, describe::declarations),
         Some("uses") => print_file(path, project, describe::uses),
+        Some("locals") => print_locals(path, project),
         Some("info") => print_file(path, project, describe::info),
         Some("check-tokens") => check::folder(path, &Project::default(), check::tokens),
         Some("check-directives") => check::folder(path, &Project::default(), check::directives),
@@ -73,6 +76,15 @@ fn main() -> ExitCode {
 /// Adds the path to the error.
 fn with_path<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
     result.map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+fn print_locals(path: &Path, project: Option<&Path>) -> io::Result<ExitCode> {
+    let project = project.map(Project::new).transpose()?.unwrap_or_default();
+    let bytes = with_path(path, fs::read(path))?;
+    let source = Source::of_file(&path.to_string_lossy(), &bytes);
+    let locals = project.locals(path, &source);
+    io::stdout().write_all(describe::locals(&source, &locals).as_bytes())?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_file(

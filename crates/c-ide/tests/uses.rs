@@ -1,0 +1,195 @@
+//! Where names are used.
+
+mod common;
+
+use c_ide::Use;
+
+use common::{File, World, cursor, expected, in_order, read};
+
+/// All the uses, with the path of their file.
+fn ask(files: &[File]) -> Option<Vec<(String, Use)>> {
+    let (file, offset) = cursor(files);
+    let found = World::new(files).uses(&file.path, offset)?.into_iter();
+    let found = found.flat_map(|(path, found)| {
+        let list = found.list.into_iter();
+        list.map(move |one| (path.clone(), one))
+    });
+    Some(found.collect())
+}
+
+/// Checks the places, and gives the number of declarations, then of the uses that are not sure.
+fn check(text: &str) -> (usize, usize) {
+    let files = read(text);
+    let found = ask(&files).expect("there is a name under the cursor");
+    let places = found.iter();
+    let places = in_order(places.map(|(path, one)| (path.clone(), one.word.clone())));
+    assert_eq!(places, expected(&files), "{found:?}");
+    let count = |is: fn(&Use) -> bool| found.iter().filter(|(_, one)| is(one)).count();
+    (count(|one| one.is_declaration), count(|one| !one.is_sure))
+}
+
+/// The same places are found from any of them.
+#[test]
+fn from_everywhere() {
+    let files = "
+// file: queue.h
+void [[push]](int a);
+// file: queue.c
+#include \"queue.h\"
+void [[push]](int a) { }
+void again(void) { [[push]](2); }
+// file: main.c
+#include \"queue.h\"
+int main(void) { [[push]](1); void (*f)(int) = [[push]]; f(3); }
+// file: extern.c
+void [[push]](int);
+void g(void) { [[push]](4); }
+// file: other.c
+static void push(int a) { }
+void f(void) { push(5); }
+";
+    for (at, _) in files.match_indices("[[push]]") {
+        let mut files = files.to_owned();
+        files.insert(at + 3, '^');
+        assert_eq!(check(&files), (3, 0));
+    }
+}
+
+#[test]
+fn all_the_builds() {
+    let files = "
+// file: a.c
+#ifdef FAST
+static void [[run]](void) { }
+#else
+static void [[run]](void) { }
+#endif
+void f(void) { [[r^un]](); }
+#ifdef FAST
+void g(void) { [[run]](); }
+#endif
+";
+    assert_eq!(check(files), (2, 0));
+}
+
+#[test]
+fn types_macros_and_tests() {
+    let files = "
+// file: a.h
+typedef struct node { struct [[node]]_list *a; } node_t;
+";
+    // Another name that starts in the same way.
+    assert_eq!(
+        ask(&read(&files.replace("[[node]]_list", "node_^list")))
+            .unwrap()
+            .len(),
+        1
+    );
+    let files = "
+// file: a.h
+struct [[node]] { struct [[node]] *next; };
+#define [[MA^X]] 3
+// file: a.c
+#include \"a.h\"
+struct node a;
+int b = MAX;
+";
+    let both = |name: &str| {
+        let plain = files.replace("[[", "").replace("]]", "").replace('^', "");
+        let marked = plain.replace(name, &format!("[[{name}]]"));
+        marked.replacen(name, &format!("^{name}"), 1)
+    };
+    assert_eq!(check(&both("node")), (1, 0));
+    assert_eq!(check(&both("MAX")), (1, 0));
+    let files = "
+// file: a.c
+#define [[DEBUG]] 1
+#if [[DEB^UG]] > 0
+#endif
+#ifdef [[DEBUG]]
+#endif
+#define TWICE (2 * [[DEBUG]])
+";
+    assert_eq!(check(files), (1, 0));
+}
+
+#[test]
+fn outside_the_project() {
+    let files = "
+// file: a.c
+void f(void) { [[pri^ntf]](\"a\"); }
+// file: b.c
+int printf(const char *, ...);
+void f(void) { [[printf]](\"b\"); }
+// file: c.c
+static void printf(int a) { }
+void f(void) { printf(1); }
+";
+    let files = files.replace("int printf", "int [[printf]]");
+    assert_eq!(check(&files), (1, 0));
+}
+
+#[test]
+fn what_is_not_sure() {
+    // Nothing says which one of the two is called.
+    let files = "
+// file: one/a.c
+void [[ru^n]](void) { }
+// file: two/a.c
+void run(void) { }
+// file: main.c
+void f(void) { [[run]](); }
+";
+    assert_eq!(check(files), (1, 1));
+}
+
+/// Only in its function.
+#[test]
+fn local_names() {
+    let files = "
+// file: a.c
+int f(int [[size]]) { int a[[[size]]]; return a[[[size]] - 1]; }
+int g(int size) { return size; }
+// file: b.c
+int size;
+";
+    // The marks are next to other brackets.
+    let files = files
+        .replace("a[[[size]]]", "a[ [[size]] ]")
+        .replace("a[[[", "a[ [[");
+    for (at, _) in files.match_indices("[[size]]") {
+        let mut files = files.clone();
+        files.insert(at + 3, '^');
+        assert_eq!(check(&files), (1, 0));
+    }
+}
+
+#[test]
+fn nothing_to_search() {
+    for code in [
+        "int a; ^ int b;",
+        "int f(int size) { return size; } // si^ze",
+    ] {
+        let files = read(&format!("// file: a.c\n{code}\n"));
+        assert_eq!(ask(&files), None, "{code}");
+    }
+}
+
+/// It looks like the macro of a field, but it is one of a variable.
+#[test]
+fn macro_of_a_variable() {
+    let files = "
+// file: a.h
+struct server { int port; };
+extern struct server server;
+#define [[server_port]] server.port
+// file: a.c
+#include \"a.h\"
+int f(void) { return [[server_port]] + server.port; }
+int g(void) { return [[server_port]]; }
+";
+    assert_eq!(
+        check(&files.replacen("[[server_port", "[[ser^ver_port", 1)),
+        (1, 0)
+    );
+}

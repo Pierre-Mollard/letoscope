@@ -1,4 +1,9 @@
-//! What the comments say about a file. This is made of rules of thumb: comments are free text.
+//! What the comments say about a file, or about a declaration. This is made of rules of thumb: comments are free text.
+
+use std::ops::Range;
+
+use crate::source::Source;
+use crate::token::{Token, TokenKind};
 
 /// Lines about people and rights, which say nothing about the code.
 const PEOPLE: &[&str] = &[
@@ -165,6 +170,92 @@ fn is_file_name(line: &str) -> bool {
 /// A line with only a name and an address.
 fn is_email(line: &str) -> bool {
     line.contains('<') && line.contains('@') && line.split_whitespace().count() <= 6
+}
+
+/// The comment that describes some code, such as the range of a [`Declaration`](crate::Declaration): just before it, or
+/// else after it on the same line. Without its frame, but with its lines.
+pub fn comment_of(source: &Source, tokens: &[Token], code: &Range<usize>) -> Option<String> {
+    let first = tokens.partition_point(|token| token.start() < code.start);
+    let last = tokens.partition_point(|token| token.start() < code.end);
+    let found = before(tokens, first).or_else(|| after(source, tokens, last))?;
+    let text = source.bytes().get(found)?;
+    let lines = String::from_utf8_lossy(text);
+    let lines: Vec<_> = lines.lines().map(without_frame).collect();
+    let is_text = |line: &&str| !line.is_empty();
+    let start = lines.iter().position(|line| is_text(&line.as_str()))?;
+    let end = lines.iter().rposition(|line| is_text(&line.as_str()))?;
+    Some(lines[start..=end].join("\n"))
+}
+
+fn is_comment(token: &Token) -> bool {
+    matches!(token.kind, TokenKind::BlockComment | TokenKind::LineComment)
+}
+
+/// The offsets of the comments that end on the line before a token, or on the same one. Several `//` can follow each other.
+fn before(tokens: &[Token], first: usize) -> Option<Range<usize>> {
+    let mut found: Option<Range<usize>> = None;
+    let mut newlines = 0;
+    for (at, token) in tokens[..first].iter().enumerate().rev() {
+        match token.kind {
+            TokenKind::Space => {}
+            TokenKind::Newline if newlines == 0 => newlines = 1,
+            _ if is_comment(token) => {
+                // After some code, it is about this code.
+                let mut line = tokens[..at].iter().rev();
+                let previous = line.find(|token| token.kind != TokenKind::Space);
+                let is_alone = previous.is_none_or(|token| token.kind == TokenKind::Newline);
+                let is_same = token.kind == TokenKind::LineComment;
+                if !is_alone || found.is_some() && !is_same {
+                    break;
+                }
+                let end = found.map_or(token.end(), |found| found.end);
+                found = Some(token.start()..end);
+                if !is_same {
+                    break;
+                }
+                newlines = 0;
+            }
+            _ => break,
+        }
+    }
+    found
+}
+
+/// The comment after some code, on the same line: `int a; /* b */`.
+fn after(source: &Source, tokens: &[Token], last: usize) -> Option<Range<usize>> {
+    let mut rest = tokens[last..].iter();
+    let found = rest.find(|token| {
+        let is_end = [b",", b";"].contains(&&[source.raw_text(token)[0]]);
+        !(token.kind == TokenKind::Space || is_end)
+    });
+    let found = found.filter(|token| is_comment(token))?;
+    Some(found.start()..found.end())
+}
+
+/// A line of a comment without `/*`, `//`, `*/`, nor the star at its start. A drawn line becomes empty.
+fn without_frame(line: &str) -> String {
+    let line = line.trim();
+    let is_drawn = |c: char| matches!(c, '*' | '/' | '-' | '=' | '#' | '_' | '+' | '~' | '!' | '|');
+    if line.chars().all(|c| is_drawn(c) || c == ' ') {
+        return String::new();
+    }
+    let starts = [
+        "/**<", "/*!<", "///<", "//!<", "/**", "/*!", "///", "//!", "/*", "//", "*",
+    ];
+    let start = starts.into_iter().find_map(|start| {
+        // `**text**` is not a frame, but `* text` is.
+        let rest = line.strip_prefix(start)?;
+        (start != "*" || rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(rest)
+    });
+    let text = start.unwrap_or(line);
+    let text = text.strip_suffix("*/").unwrap_or(text).trim_end();
+    // What is written further to the right stays there.
+    let text = text.strip_prefix(' ').unwrap_or(text);
+    // The right side of a frame, but not the end of `**text**`.
+    let inside = text.trim_end_matches('*');
+    let is_frame = inside.ends_with([' ', '\t']);
+    let text = if is_frame { inside } else { text };
+    text.trim_end().to_owned()
 }
 
 /// The lines of a comment without `/*`, `//`, the stars at the start and the drawn lines.

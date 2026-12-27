@@ -658,6 +658,15 @@ impl Project {
         self.names.text(id)
     }
 
+    /// All the names, declared in the project or only used. The first ones can be left out: the new names are always
+    /// the last ones, and none is ever removed.
+    pub fn names_from(&self, first: usize) -> impl Iterator<Item = (NameId, &str)> {
+        (first..self.names.len()).map(|index| {
+            let id = NameId::new(index);
+            (id, self.name(id))
+        })
+    }
+
     pub fn find_name(&self, name: &str) -> Option<NameId> {
         self.names.find(name)
     }
@@ -706,8 +715,23 @@ impl Project {
         self.used_in.get(name.index())
     }
 
+    /// The files where a name is written as a field, or as a word that can be one in the arguments of a macro. In order.
+    pub fn files_with_field(&self, name: NameId) -> Vec<FileId> {
+        let files = self.files().filter(|&id| {
+            let file = self.file(id);
+            let words = [&file.fields, &file.own_fields, &file.other_words];
+            words.into_iter().any(|words| words.contains(&name))
+        });
+        let others = self.used_in(name).iter().copied();
+        let others = others.chain(self.declared_as(name).iter().map(|place| place.file));
+        let mut files: Vec<_> = files.chain(others).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
     /// The files with a structure that has this field.
-    pub(crate) fn with_field(&self, field: NameId) -> &[FileId] {
+    pub fn with_field(&self, field: NameId) -> &[FileId] {
         self.with_field.get(field.index())
     }
 
@@ -1011,6 +1035,19 @@ impl Project {
             Some(header) => self.headers().seen_from_header(header),
             None => Arc::new(self.headers().seen_from(&self.file(file).includes)),
         })
+    }
+
+    /// The headers that a file includes, directly or not, in at least one build.
+    pub fn headers_of(&self, file: FileId) -> impl Iterator<Item = FileId> {
+        self.seen_from(file)
+            .iter()
+            .filter_map(|header| self.file_of(header))
+    }
+
+    /// Whether a file is another one, or includes it in at least one build.
+    pub fn sees(&self, file: FileId, other: FileId) -> bool {
+        let header = self.header_of(other);
+        file == other || header.is_some_and(|header| self.seen_from(file).contains(header))
     }
 
     /// Whether the build can define a macro: a file that nothing includes tests it, with

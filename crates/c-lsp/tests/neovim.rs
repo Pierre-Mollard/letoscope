@@ -1,0 +1,74 @@
+//! The server in the real Neovim, 0.11 or later. It isn't on every computer, so this test is only run when it is asked:
+//! `cargo test -p c-lsp --test neovim -- --ignored`. `NVIM` gives another program than `nvim`.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+const FILES: [(&str, &str); 5] = [
+    (
+        "queue.h",
+        "void push(int a);\nstruct node { struct node *next, *previous; };\n",
+    ),
+    ("queue.c", "#include \"queue.h\"\nvoid push(int a) { }\n"),
+    ("stack.h", "void stack_push(int a);\n"),
+    (
+        "stack.c",
+        "#include \"stack.h\"\nvoid stack_push(int a) { }\n",
+    ),
+    (
+        "main.c",
+        "#include \"queue.h\"
+#include <stdio.h>
+#ifdef FAST
+void run(void) { }
+#else
+void run(void) { }
+#endif
+int main(void) { run(); push(1); }
+int twice(int count) { return count + count; }
+struct node *after(struct node *a) { return a->next; }
+void say(void) { printf(\"\"); }
+",
+    ),
+];
+
+/// Runs a script in Neovim, in a small project.
+fn run(script: &str) {
+    let folder = std::env::temp_dir().join(format!("c-lsp-{script}-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for (path, text) in FILES {
+        fs::write(folder.join(path), text).unwrap();
+    }
+    for arguments in [&["init", "-q"][..], &["add", "."]] {
+        let mut git = Command::new("git");
+        let git = git.arg("-C").arg(&folder).args(arguments).status();
+        assert!(git.unwrap().success());
+    }
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/neovim");
+    let program = std::env::var("NVIM").unwrap_or_else(|_| "nvim".into());
+    let output = Command::new(program)
+        .args(["--headless", "-u"])
+        .arg(tests.join("init.lua"))
+        .arg("-c")
+        .arg(format!("luafile {}", tests.join(script).display()))
+        .env("LETOSCOPE", env!("CARGO_BIN_EXE_letoscope"))
+        .current_dir(&folder)
+        .output();
+    let _ = fs::remove_dir_all(&folder);
+    let output = output.expect("Neovim is there");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn navigation() {
+    run("navigation.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn completion() {
+    run("completion.lua");
+}

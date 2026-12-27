@@ -131,6 +131,12 @@ The projects are read first. Each one says which components its program has, and
 an application. The components are then read once for all of them, with an option that says which program is built. A
 component that the bootloader doesn't need is only for the others.
 
+An application is usually in another folder than ESP-IDF. `Build.framework` then says what is missing and where it can be,
+and `Framework::read` reads both together, as if ESP-IDF was a folder of the application: it gives the folders where the
+headers are, for each file of the application. Only the chip is known, so that the folders of the options that are off
+are there too, at the end. The options come from `sdkconfig`. Without it, `kconfig/usual.rs` finds the value that each
+one has by default, from the `Kconfig` files, as the first build does.
+
 Most of the time is spent on what each library gets from the others: there are 1,900 of them in ESP-IDF, and each one sees
 about 90 components. So this work can be shared. `Build::parts` says in how many parts it is worth reading a project,
 several threads can each read one with `Build::read_part`, and `Build::join` puts them together. Each part reads all the
@@ -189,6 +195,7 @@ For CMake:
 
 For ESP-IDF:
 
+- `$ENV{IDF_PATH}` hidden in another variable is not followed: the application is then not recognized.
 - The programs of the ULP processor and `project_include.cmake` are not read. Of the second version of the build,
   `cmakev2`, only the programs are.
 - The bootloader is read once, as in ESP-IDF: the components that a project adds or replaces in its own bootloader

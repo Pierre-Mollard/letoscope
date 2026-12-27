@@ -61,6 +61,9 @@ can't be read any more, read the whole project again. The answers would stay wro
 | `includes()` | its `#include` lines |
 | `computed_includes()` | the lines such as `#include NAME`, where a macro gives the header: they are not followed |
 
+`headers_of(file)` gives the headers that a file includes, directly or not, and `sees(file, other)` says it for one of
+them. `names_from(0)` gives all the names: the new ones are always the last ones.
+
 ## `View`
 
 It keeps what it finds: use the same one for all the questions about a file. It can't be shared
@@ -74,6 +77,8 @@ between threads, but each thread can have its own.
 | `list` | the definitions, the closest files first. Each `Link` has a `place` and a `condition`: when the name refers to it |
 | `declared` | where the file sees it announced, without its definition |
 | `is_given` | in some builds, it is a macro that the build gives, `-DUSE_JEMALLOC`: `list` is for the others |
+
+`links_to(name, kind)` gives the same for a name that would be used at the end of the file.
 
 `include_at(offset)` gives the files that an `#include` can be.
 

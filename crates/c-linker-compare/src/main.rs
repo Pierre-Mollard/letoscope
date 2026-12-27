@@ -5,8 +5,6 @@
 mod clang;
 mod facts;
 #[allow(dead_code)]
-#[path = "../../c-linker-program/src/load.rs"]
-mod load;
 mod symbols;
 mod texts;
 mod uses;
@@ -21,6 +19,7 @@ use std::sync::Mutex;
 
 use c_linker::FileId;
 
+use c_linker_load as load;
 use clang::{Clang, Command};
 use facts::{Fact, Shared, Target};
 use load::in_parallel;

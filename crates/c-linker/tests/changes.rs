@@ -5,7 +5,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use c_linker::{FileContent, Project, View};
-use c_parser::Source;
+use c_parser::{BuildWhen, Includes, Macros, SearchFolder, SearchPath, Source};
 use common::{path, project};
 
 type Files = BTreeMap<String, String>;
@@ -303,4 +303,96 @@ fn macro_in_a_macro_that_glues() {
     let changed = change(&mut project, &mut files, "a.h", "#define BODY ;").unwrap();
     assert_eq!(changed, ["a.h", "b.h", "c.h", "main.c", "make.c"]);
     assert_eq!(describe(&project), describe(&read(&files)));
+}
+
+/// Two parts of a project, with their own folders: each one has its `config.h`.
+fn parts() -> Files {
+    let files = [
+        ("one/config.h", "#define NAME(a) one_##a"),
+        ("two/config.h", "#define NAME(a) two_##a"),
+        (
+            "all/shared.h",
+            "#include \"config.h\"\n#define DECLARE(a) int NAME(a)(void)\nDECLARE(shared);",
+        ),
+        (
+            "all/plain.h",
+            "#define PLAIN(a) int a##_plain(void)\nint plain;",
+        ),
+        (
+            "one/a.c",
+            "#include \"shared.h\"\n#include \"plain.h\"\nDECLARE(a) { return 0; }",
+        ),
+        ("one/b.c", "#include \"shared.h\"\nint NAME(b);"),
+        ("two/c.c", "#include \"config.h\"\nint NAME(c);"),
+        ("two/d.c", "int d;"),
+    ];
+    let files = files.iter();
+    files
+        .map(|&(path, code)| (path.into(), code.into()))
+        .collect()
+}
+
+/// The build files say in which folders the headers of each file are.
+fn read_parts(files: &Files) -> Project {
+    let mut macros = Macros::default();
+    let mut compiled = Vec::new();
+    for (path, code) in files {
+        if path.ends_with(".h") {
+            macros.add(path, &Source::of_file(path, code.as_bytes()));
+            continue;
+        }
+        let own = path.split('/').next().unwrap();
+        let folders = [own, "all"].map(|folder| SearchFolder {
+            path: folder.into(),
+            when: BuildWhen::Always,
+            is_quoted: false,
+        });
+        let way = SearchPath {
+            folders: folders.into(),
+            ..SearchPath::default()
+        };
+        compiled.push((Includes::find(path, code.as_bytes()), vec![way]));
+    }
+    macros.set_search_paths(compiled);
+    let contents = files.iter().map(|(path, code)| {
+        FileContent::read(path, &Source::of_file(path, code.as_bytes()), &macros)
+    });
+    let contents = contents.collect();
+    Project::new(macros, contents)
+}
+
+#[test]
+fn header_that_another_part_includes() {
+    let mut files = parts();
+    let mut project = read_parts(&files);
+    let mut check = |path: &str, code: &str, expected: &[&str]| {
+        describe(&project);
+        let changed = change(&mut project, &mut files, path, code).unwrap();
+        assert_eq!(changed, expected);
+        assert_eq!(describe(&project), describe(&read_parts(&files)));
+    };
+    // It is the same header there: only the file is read again.
+    check("two/d.c", "#include \"plain.h\"\nPLAIN(d);", &["two/d.c"]);
+    // `config.h` is another one for this file. The header is read again, and those that use its macros.
+    let with_shared = "#include \"shared.h\"\nDECLARE(d) { return 1; }";
+    let all = ["all/shared.h", "one/a.c", "two/d.c"];
+    check("two/d.c", with_shared, &all);
+    check("two/d.c", "int d;", &all);
+    // From a header, with the ones that have `NAME`.
+    let plain = "#include \"shared.h\"\n#define PLAIN(a) int a##_plain(void)\nint plain;";
+    check(
+        "two/c.c",
+        "#include \"plain.h\"\nint NAME(c);",
+        &["two/c.c"],
+    );
+    let all = [
+        "all/plain.h",
+        "all/shared.h",
+        "one/a.c",
+        "one/b.c",
+        "one/config.h",
+        "two/c.c",
+        "two/config.h",
+    ];
+    check("all/plain.h", plain, &all);
 }

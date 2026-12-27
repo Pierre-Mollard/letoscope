@@ -29,7 +29,7 @@ use crate::conditions::{Condition, Conditions, Configuration, Unknown, UnknownId
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
 use crate::text::{Text, Word, are_same, has_unknown};
-use crate::{NotRead, Place};
+use crate::{Compiler, Framework, NotRead, Place};
 
 /// The names of a Makefile in a folder, the first one that Make reads first.
 const NAMES: [&str; 4] = ["GNUmakefile", "makefile", "Makefile", "Makefile.in"];
@@ -81,6 +81,8 @@ pub(crate) struct Found {
     /// The configurations that each Makefile refuses.
     pub refused: Vec<(Rc<str>, Condition)>,
     pub not_read: Vec<NotRead>,
+    pub compiler: Option<&'static Compiler>,
+    pub framework: Option<&'static Framework>,
 }
 
 impl Found {
@@ -92,6 +94,8 @@ impl Found {
             .sort_by(|one, other| one.path.cmp(&other.path));
         self.refused.append(&mut other.refused);
         self.not_read.append(&mut other.not_read);
+        self.compiler = self.compiler.or(other.compiler);
+        self.framework = self.framework.or(other.framework);
     }
 }
 
@@ -454,6 +458,8 @@ impl Makefiles<'_, '_> {
             products,
             refused,
             not_read,
+            compiler: None,
+            framework: None,
         }
     }
 }

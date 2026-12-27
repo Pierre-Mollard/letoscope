@@ -3,12 +3,17 @@
 //! - `state` is what is known at one place of the code: open brackets, local names...
 //! - `walker` reads the tokens in order, and updates the state.
 //! - `ahead` answers questions about what follows a token.
+//! - `record` keeps the local names, when they are asked.
 
 mod ahead;
+mod record;
 mod state;
 mod walker;
 
 use std::ops::Range;
+
+pub(crate) use record::LocalNames;
+pub(crate) use state::SetId;
 
 use crate::code::Code;
 use crate::declaration::Declarations;
@@ -29,6 +34,8 @@ pub struct Uses {
     /// Where the arguments of `TRACE_EVENT(name, ARGS(int a), ...)` are used in the same call. They
     /// are not in the list, as the other local names. In order.
     pub(crate) macro_arguments: Vec<usize>,
+    /// Nothing when they are not asked.
+    pub(crate) locals: LocalNames,
 }
 
 /// One name, at one place. Where it is defined is not known: it can be in another file.
@@ -76,11 +83,17 @@ impl Uses {
         declarations: &Declarations,
     ) -> Self {
         let code = Code { source, tokens };
-        Self::read_flow(code, &Flow::new(code, directives), declarations)
+        Self::read_flow(code, &Flow::new(code, directives), declarations, false)
     }
 
-    pub(crate) fn read_flow(code: Code, flow: &Flow, declarations: &Declarations) -> Self {
-        walker::read(code, flow, declarations)
+    /// `with_locals` also records the local names.
+    pub(crate) fn read_flow(
+        code: Code,
+        flow: &Flow,
+        declarations: &Declarations,
+        with_locals: bool,
+    ) -> Self {
+        walker::read(code, flow, declarations, with_locals)
     }
 
     /// The uses in a part of the file, such as the range or the body of a declaration.

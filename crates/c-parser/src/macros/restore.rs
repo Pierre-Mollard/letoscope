@@ -8,10 +8,11 @@ use super::replace::Replaced;
 use super::text::{CHOICE, Origin, Part};
 use crate::code::Code;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
+use crate::file::Asked;
 use crate::hash::HashSet;
 use crate::problem::Problem;
 use crate::token::Token;
-use crate::uses::{Use, UseKind, Uses};
+use crate::uses::{LocalNames, SetId, Use, UseKind, Uses};
 
 /// A name, once it is back in the file.
 struct Name {
@@ -43,7 +44,15 @@ pub(super) fn restore(
         },
     };
     let declarations = restorer.declarations(declarations, &first.declarations);
-    let uses = restorer.uses(uses, &declarations, &first.uses);
+    if let Some(definitions) = &mut first.definitions {
+        let place = |start: usize| restorer.origin(start).0;
+        let call = |start: usize| restorer.origin(start).1.unwrap_or(start);
+        definitions.restore(&place, &call);
+    }
+    let locals =
+        (first.asked >= Asked::Locals).then(|| restorer.locals(&uses.locals, &first.uses.locals));
+    let mut uses = restorer.uses(uses, &declarations, &first.uses);
+    uses.locals = locals.unwrap_or_default();
     first.declarations = declarations;
     first.uses = uses;
 }
@@ -340,6 +349,63 @@ impl Restorer<'_, '_, '_> {
             in_macros: Vec::new(),
             problems: self.problems(found.problems),
             macro_arguments: Vec::new(),
+            locals: LocalNames::default(),
+        }
+    }
+
+    /// The place of the file where a name is written, or else the start of the macro that gives it.
+    fn origin(&self, start: usize) -> (Option<usize>, Option<usize>) {
+        match self.replaced.text.part_at(start) {
+            (from, Part::Same(original)) => (Some(original + start - from), None),
+            (_, Part::Replaced { origin, call }) => match origin {
+                Origin::Original(index) | Origin::Pasted(index) => {
+                    (Some(self.file.tokens[index as usize].start()), None)
+                }
+                Origin::Definition => (None, Some(self.replaced.calls[call].start)),
+            },
+        }
+    }
+
+    fn locals(&self, found: &LocalNames, first: &LocalNames) -> LocalNames {
+        let part_at = |start: usize| self.origin(start);
+        // What a macro declares without being told its name is at its call.
+        let declared = |&start: &usize| {
+            let (written, call) = part_at(start);
+            written.or(call).expect("it is one of the two")
+        };
+        let sets = found.sets.iter();
+        let mut sets: Vec<Vec<usize>> =
+            sets.map(|set| set.iter().map(declared).collect()).collect();
+        let names = found.names.iter();
+        let names = names.filter_map(|&(start, set)| Some((part_at(start).0?, set)));
+        let mut names: Vec<_> = names.collect();
+        // A macro can do nothing with an argument. Then only the first reading knows it.
+        let is_read: HashSet<u32> = self.replaced.text.originals().collect();
+        let calls = &self.replaced.calls;
+        let is_lost = |start: usize| {
+            let call = calls
+                .partition_point(|call| call.start <= start)
+                .checked_sub(1);
+            let is_in_call = call.is_some_and(|call| calls[call].contains(&start));
+            is_in_call && !is_read.contains(&(self.file.index_at(start) as u32))
+        };
+        let lost = first.names.iter().filter(|(start, _)| is_lost(*start));
+        for &(start, set) in lost {
+            names.push((start, sets.len() as SetId));
+            sets.push(first.sets[set as usize].clone());
+        }
+        let cursor = found.cursor.clone().or_else(|| {
+            let mut lost = first.cursor.clone()?;
+            for (_, set, _) in &mut lost.names {
+                sets.push(first.sets[*set as usize].clone());
+                *set = sets.len() as SetId - 1;
+            }
+            Some(lost)
+        });
+        LocalNames {
+            names,
+            sets,
+            cursor,
         }
     }
 }

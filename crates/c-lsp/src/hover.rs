@@ -1,0 +1,196 @@
+//! The text that the editor shows about a name.
+
+use std::fmt::Write as _;
+
+use c_ide::{Hover, Shown, Sure};
+
+/// More lines of a comment than this are cut.
+const MOST_LINES: usize = 20;
+
+/// `line` gives the line of a definition, from 1.
+pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> String {
+    let mut parts = Vec::new();
+    if let Some(doubt) = doubt(found) {
+        parts.push(doubt);
+    }
+    parts.extend(found.shown.iter().enumerate().map(|(number, one)| {
+        let mut out = String::new();
+        if !one.code.is_empty() {
+            block(&mut out, "c", &one.code);
+        }
+        // The definitions of several builds often share the comment of their declaration.
+        let mut before = found.shown[..number].iter();
+        let is_known = before.any(|other| other.comment == one.comment);
+        if let Some(comment) = one.comment.as_ref().filter(|_| !is_known) {
+            let count = comment.lines().count();
+            let mut kept: Vec<_> = comment.lines().take(MOST_LINES).collect();
+            let more = format!("... {} more lines", count.saturating_sub(MOST_LINES));
+            if count > MOST_LINES {
+                kept.push(&more);
+            }
+            // As it is written: a star or a line of it means nothing in Markdown.
+            block(&mut out, "text", &kept.join("\n"));
+        }
+        out += &quoted(&match line(one).filter(|_| !one.code.is_empty()) {
+            Some(line) => format!("{}:{line}", one.path),
+            None => one.path.clone(),
+        });
+        if let Some(inside) = &one.inside {
+            let _ = write!(out, ", in {}", quoted(inside));
+        }
+        if let Some(when) = &one.when {
+            let _ = write!(out, ", when {}", quoted(&shortened(when)));
+        }
+        out
+    }));
+    let left = found.count.saturating_sub(found.shown.len());
+    if left > 0 && !found.shown.is_empty() {
+        parts.push(format!("and {left} more"));
+    }
+    parts.join("\n\n---\n\n")
+}
+
+/// Why the answer isn't sure.
+fn doubt(found: &Hover) -> Option<String> {
+    let name = quoted(&found.name);
+    let count = found.count;
+    match (found.sure, count) {
+        (Sure::Certain, _) => None,
+        (Sure::DependsOnBuild, 0) => Some(format!(
+            "{name} depends on the build, and is not defined in the code"
+        )),
+        (Sure::DependsOnBuild, 1) => Some("Depends on the build".into()),
+        (Sure::DependsOnBuild, _) => Some(format!("Depends on the build: {count} definitions")),
+        (Sure::CantTell, 0) => Some(format!("Can't tell where {name} is defined")),
+        (Sure::CantTell, 1) => Some("Can't tell if it is this one".into()),
+        (Sure::CantTell, _) => Some(format!("Can't tell which one of these {count} it is")),
+        (Sure::Outside, 0) => Some(format!("{name} is outside the project")),
+        (Sure::Outside, _) => Some("Defined outside the project, only declared here".into()),
+    }
+}
+
+/// Some code that can contain the marks of a block.
+fn block(out: &mut String, language: &str, text: &str) {
+    let mut mark = "```".to_owned();
+    while text.contains(&mark) {
+        mark.push('`');
+    }
+    let _ = writeln!(out, "{mark}{language}\n{text}\n{mark}\n");
+}
+
+fn quoted(text: &str) -> String {
+    match text.contains('`') {
+        true => format!("`` {text} ``"),
+        false => format!("`{text}`"),
+    }
+}
+
+/// Some conditions can take pages.
+pub fn shortened(text: &str) -> String {
+    const MOST: usize = 150;
+    let mut short: String = text.chars().take(MOST).collect();
+    if short.len() < text.len() {
+        short += "...";
+    }
+    short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(code: &str, comment: Option<&str>, when: Option<&str>) -> Shown {
+        Shown {
+            path: "src/a.c".into(),
+            start: 0,
+            code: code.into(),
+            comment: comment.map(Into::into),
+            when: when.map(Into::into),
+            inside: None,
+        }
+    }
+
+    fn hover(sure: Sure, shown: Vec<Shown>, count: usize) -> String {
+        let (word, name) = (0..1, "run".to_owned());
+        let found = Hover {
+            word,
+            name,
+            sure,
+            shown,
+            count,
+        };
+        to_markdown(&found, |_| Some(12))
+    }
+
+    #[test]
+    fn one_definition() {
+        let one = shown("void run(void)", Some("Runs *all*.\nTwice."), None);
+        let expected = "\
+```c
+void run(void)
+```
+
+```text
+Runs *all*.
+Twice.
+```
+
+`src/a.c:12`";
+        assert_eq!(hover(Sure::Certain, vec![one], 1), expected);
+        // An `#include`.
+        assert_eq!(
+            hover(Sure::Certain, vec![shown("", None, None)], 1),
+            "`src/a.c`"
+        );
+    }
+
+    #[test]
+    fn field() {
+        let one = Shown {
+            inside: Some("struct a".into()),
+            ..shown("int b", None, Some("defined(A)"))
+        };
+        let text = hover(Sure::Certain, vec![one], 1);
+        assert!(text.ends_with("`src/a.c:12`, in `struct a`, when `defined(A)`"));
+    }
+
+    #[test]
+    fn several_definitions() {
+        let all = vec![
+            shown("int run", None, Some("defined(A)")),
+            shown("long run", None, Some(&"x".repeat(1000))),
+        ];
+        let text = hover(Sure::DependsOnBuild, all, 5);
+        assert!(text.starts_with("Depends on the build: 5 definitions\n\n---\n\n```c\nint run\n"));
+        assert!(text.contains("`src/a.c:12`, when `defined(A)`\n\n---\n\n```c\nlong run"));
+        assert!(text.ends_with("...`\n\n---\n\nand 3 more") && text.len() < 400);
+    }
+
+    #[test]
+    fn same_comment() {
+        let all = ["int run", "long run"].map(|code| shown(code, Some("Runs."), None));
+        let text = hover(Sure::DependsOnBuild, all.into(), 2);
+        assert_eq!(text.matches("Runs.").count(), 1);
+    }
+
+    #[test]
+    fn nothing_to_show() {
+        assert_eq!(
+            hover(Sure::Outside, vec![], 0),
+            "`run` is outside the project"
+        );
+        assert_eq!(
+            hover(Sure::CantTell, vec![], 0),
+            "Can't tell where `run` is defined"
+        );
+    }
+
+    #[test]
+    fn marks_in_the_text() {
+        let one = shown("int a; /* ``` */", Some(&"a\n".repeat(40)), None);
+        let text = hover(Sure::Certain, vec![one], 1);
+        assert!(text.starts_with("````c\nint a; /* ``` */\n````\n"));
+        assert!(text.contains("... 20 more lines\n```"));
+        assert_eq!(quoted("a`b"), "`` a`b ``");
+    }
+}

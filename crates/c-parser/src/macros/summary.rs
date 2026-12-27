@@ -189,7 +189,7 @@ fn roles(items: &[Item], shape: Shape, count: usize, can_have_unknowns: bool) ->
     let source = Source::made(&text.bytes, can_have_unknowns);
     let tokens = source.tokens();
     let directives = Directives::read(&source, &tokens);
-    let (_, uses) = read_code(&source, &tokens, &directives);
+    let (_, uses) = read_code(&source, &tokens, &directives, false);
     let code = Code {
         source: &source,
         tokens: &tokens,
@@ -222,6 +222,13 @@ fn roles(items: &[Item], shape: Shape, count: usize, can_have_unknowns: bool) ->
     }
     for field in fields(code) {
         add(tokens[field].start(), Role::Field);
+    }
+    // A macro inside this one already said that it is a field: a number is written in its place.
+    let numbers = tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::Number);
+    for number in numbers {
+        add(number.start(), Role::Field);
     }
     roles
 }

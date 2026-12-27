@@ -217,21 +217,78 @@ Proposed:
 
 ## LSP server
 
-An editor can use the links directly, through the Language Server Protocol. Neovim can run it
-beside clangd, so it is useful before it does everything.
+An editor can use the links directly, through the Language Server Protocol. It works without a
+build, and shows all the `#if` sides, each with its condition.
 
-Decided: it uses the linker, as the map does. For now, it is a part of letoscope. Whether it
-becomes its own project is decided later.
+Decided:
 
-Proposed: a complete server is the goal, in three steps that each give something usable.
+- It uses the linker, as the map does. For now, it is a part of letoscope. Whether it becomes its
+  own project is decided later.
+- **At the end, the user doesn't need clangd.** clangd is only used in tests, to compare the answers.
+- Two crates: `c-ide` answers the questions of an editor (a file and a place in, plain data out) and
+  knows nothing about LSP. `c-lsp` is the server: messages, open files, threads.
+- There is one program, `letoscope`, with commands: `letoscope lsp` starts the server.
+- It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `c-lsp`.
+- Accepting a name whose header isn't included also adds the `#include`, but only when the header is clear. In doubt,
+  only the name is inserted, and the list says that the header is missing.
+- A certain definition is opened at once. Several possible ones are given as a list, the best first.
+  Neovim then sorts it by the name of the file: another order needs a plugin.
+  The user is never sent to a wrong place without being told.
+
+Proposed, and already done, to be reviewed by Pierre:
+
+- (+) When only one place is found but it isn't sure, the editor goes there and a message says why.
+- (+) A name defined outside the project leads to its declaration, with a message. Without a
+  declaration, there is only the message.
+- (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
+- (+) What is not saved counts, in all the open files.
+- (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the
+  editor would jump much later, when the user is doing something else.
+- (+) The uses of a name are listed with its declarations, on all the `#if` sides. Those that can be the
+  ones of something else with the same name are in the list too, and a message says how many they are.
+- (+) What is shown about a name: its signature or its content, its comment, the file and the line, the
+  condition, and why the answer isn't sure. Up to 4 definitions.
+- (+) The local variables, the parameters and the labels are followed too. They are read when a question
+  needs them, only for its file, so that they cost nothing to the reading of the project.
+- (+) A field is followed too: `b` in `a->b`, through the types, the `typedef`s and the macros of the project. The types
+  are read when a question needs them. This part is in `c-ide`. When a type isn't known, all the fields with this
+  name are proposed, and the list of the uses says how many were left out.
+- (+) The names of the system, such as `printf`, `uint32_t` or the fields of `struct stat`, lead to the headers of the
+  compiler and of the C library. They are read apart, after the project, and never change its links. They are used
+  when the project doesn't define the name, or only in some builds: then, both are shown.
+- (+) The folders of these headers are the usual ones of GCC and clang, and the ones of the compilers that ESP-IDF
+  installs. No program is run to find them.
+- (+) For an application of ESP-IDF, the headers of ESP-IDF are read apart too, wherever it is on the disk: from
+  the last build, `IDF_PATH`, or the usual places. A message says when it isn't found. Only its headers are read, for the
+  chip of the application.
+- (+) The examples of ESP-IDF say which header to add for a name, and which names come first.
+- (+) The headers of the system have sides for all the compilers and all the processors. Only the ones for GCC, on this
+  computer, are shown. The code of the project keeps all its sides.
+- (+) Completion: the fields after `a->`, the tags, the labels, the paths, the macros of an `#if`, or any name. The order
+  is measured on real code, by hiding real names. A name that is only there in some builds says when. A name whose
+  header isn't included comes last, from the third letter. No parentheses are inserted.
+- (+) The added path is one that other files of the project already write. When it works in the code but not in the
+  include folders of the file, such as a component of ESP-IDF that is not in `REQUIRES`, it is added and the list says it.
+- (+) The line goes after the ones of the same folder, or else after the last one with the same quotes, and never in an
+  `#if` that doesn't contain the cursor.
+- (+) While the project is being read, or when something is wrong, the completion says nothing: it is asked at each
+  letter.
+- (+) For now, the program `letoscope` is in `c-lsp`. It will move once it has a second command.
+
+Proposed, for the next steps:
+
+- A diagnostic is shown only once its false alarms were counted on real projects.
+- A renaming is checked by linking again: the links must be the same before and after.
 
 | Step | Gives | Needs |
 | --- | --- | --- |
-| 1. Navigation | definition, declaration, uses, callers, search of a name, outline of a file, signature under the cursor | the linker |
-| 2. Types | completion, fields (`a->b`), better links for the calls through pointers | the types of expressions, in the parser |
-| 3. Diagnostics and changes | what we are sure of (useless include, broken guard, function defined nowhere), renaming | step 2 |
+| 1. Navigation | definition, declaration, uses, callers, search of a name, outline of a file, signature and condition under the cursor, local variables | the linker, and the local names from the parser |
+| 2. Chosen build | the user picks a `.config` or an `sdkconfig`: its links come first, the rest is dimmed | step 1 |
+| 3. Types | fields (`a->b`), completion, better links for the calls through pointers | the types of expressions |
+| 4. Diagnostics and changes | the most common errors while typing, what we are sure of (useless include, broken guard, function defined nowhere), renaming on all the sides | step 1, and step 3 for the fields |
 
-The errors of a compiler are not in this list: finding all of them means writing a compiler.
+Not all the errors of a compiler: finding all of them means writing a compiler. The others are seen
+when compiling.
 
 ## Public and private APIs
 

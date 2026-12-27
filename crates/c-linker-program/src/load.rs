@@ -1,16 +1,23 @@
-//! Reads a project from the disk, on all the processor cores.
+//! Reads a project from the disk, on all the processor cores, and gives the linker what the build files say.
+//! The commands and the LSP server both use it.
 
 #[path = "../../build-files/src/bin/build-files/files.rs"]
 pub mod files;
 #[path = "folders.rs"]
 mod folders;
+#[path = "framework.rs"]
+mod framework;
 #[path = "modes.rs"]
 mod modes;
+#[path = "system.rs"]
+mod system;
 #[path = "together.rs"]
 mod together;
 
 use folders::FolderConditions;
+pub use framework::{Installed, Written};
 pub use modes::Modes;
+pub use system::{System, SystemFolders};
 pub use together::Built;
 use together::Reading;
 
@@ -23,8 +30,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use build_files::{
-    Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, ProductKind,
-    Unknown,
+    Build, Compiled, Condition, Folder, FolderKind, Framework, KbuildMacro, KbuildSearches,
+    ProductKind, Unknown,
 };
 use c_linker::{FileContent, GivenMacro, Part, Program, Project};
 use c_parser::{
@@ -36,6 +43,35 @@ const OTHERS: [&str; 10] = [
     "S", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "inl", "dts", "dtsi",
 ];
 
+/// Where the files of a project are read: on the disk, except for those that an editor is changing.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    pub folder: &'a Path,
+    /// The text of a file that is open in an editor, from its path in the project.
+    pub open: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
+    /// Called when one more hundredth of the C files is read, with their number out of 100.
+    pub progress: &'a (dyn Fn(usize) + Sync),
+}
+
+impl<'a> Reader<'a> {
+    /// Only the disk.
+    pub fn new(folder: &'a Path) -> Self {
+        Self {
+            folder,
+            open: &|_| None,
+            progress: &|_| {},
+        }
+    }
+
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        if let Some(text) = (self.open)(path) {
+            return Ok(text);
+        }
+        let path = self.folder.join(path);
+        with_path(&path, fs::read(&path))
+    }
+}
+
 /// Reads every `.c` and `.h` file of a folder, and the other files that they include. Those that
 /// can't be read are reported and left out.
 pub fn project(folder: &Path) -> io::Result<Project> {
@@ -45,6 +81,23 @@ pub fn project(folder: &Path) -> io::Result<Project> {
 
 /// The same, with what Kbuild says of the files, for Linux and U-Boot.
 pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Option<Built>)> {
+    let found = read_project(&Reader::new(folder), modes)?;
+    Ok((found.project, found.built))
+}
+
+/// What is known of a project.
+pub struct Found {
+    pub project: Project,
+    pub built: Option<Built>,
+    /// Where its compiler looks for the headers of the system.
+    pub system: SystemFolders,
+    /// What it uses outside its folder, and that is nowhere on the disk.
+    pub missing: Option<&'static Framework>,
+}
+
+/// The same, when some files are open in an editor.
+pub fn read_project(reader: &Reader, modes: Modes) -> io::Result<Found> {
+    let folder = reader.folder;
     let (mut paths, is_tracked) = files::of_project(folder, modes.only_tracked)?;
     if modes.templates_first && !is_tracked {
         files::remove_configured(folder, &mut paths);
@@ -52,6 +105,7 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
     // Without them, nothing is known of the build.
     let made: &[String] = if modes.build_files { &paths } else { &[] };
     let build = read_build(folder, made);
+    let framework = framework::of_build(folder, &build, made);
     let built = Built::start(folder.to_owned(), made, &build);
     let mut conditions = FolderConditions::new(&build);
     let mut searched = search_paths(&build, &paths, &mut conditions);
@@ -59,10 +113,7 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
     let has_kbuild = built.as_ref().is_some_and(Reading::has_searches);
     let is_compiled =
         |path: &str| searched.contains_key(path) || has_kbuild && path.ends_with(".c");
-    let read = |path: &str| {
-        let path = folder.join(path);
-        with_path(&path, fs::read(&path))
-    };
+    let read = |path: &str| reader.read(path);
     let is_other = |path: &str| {
         let kind = path.rsplit_once('.').map(|(_, kind)| kind);
         kind.is_some_and(|kind| OTHERS.contains(&kind))
@@ -124,13 +175,16 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
     }
     macros.set_search_paths(compiled);
     paths.retain(|path| is_c_file(path) || headers.binary_search(path).is_ok());
+    let count = AtomicUsize::new(0);
     let contents = in_parallel(&paths, |path| {
         let bytes = read(path)?;
-        Ok(FileContent::read(
-            path,
-            &Source::of_file(path, &bytes),
-            &macros,
-        ))
+        let content = FileContent::read(path, &Source::of_file(path, &bytes), &macros);
+        let before = count.fetch_add(1, Ordering::Relaxed);
+        let percent = |count: usize| count * 100 / paths.len();
+        if percent(before + 1) > percent(before) {
+            (reader.progress)(percent(before + 1));
+        }
+        Ok(content)
     })?;
     let mut project = Project::new(macros, contents);
     let mut given = given_macros(&build, &paths);
@@ -151,7 +205,15 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
     }
     project.add_others(others);
     project.add_unused_templates(included.unused_templates(&headers));
-    Ok((project, built))
+    let system = SystemFolders::new(build.compiler);
+    let missing = build.framework.filter(|_| framework.is_none());
+    let system = system.with(framework);
+    Ok(Found {
+        project,
+        built,
+        system,
+        missing,
+    })
 }
 
 /// What the build files link together.
@@ -400,11 +462,8 @@ fn search_path<'b>(
 
 /// Reads a file of a project again after a change, and those that depend on it. Gives their number,
 /// or `None` when the whole project has to be read again, such as after a file is deleted.
-pub fn update(project: &mut Project, folder: &Path, path: &str) -> io::Result<Option<usize>> {
-    let read = |path: &str| {
-        let path = folder.join(path);
-        with_path(&path, fs::read(&path))
-    };
+pub fn update(project: &mut Project, reader: &Reader, path: &str) -> io::Result<Option<usize>> {
+    let read = |path: &str| reader.read(path);
     let code = match read(path) {
         Err(_) if project.find_file(path).is_some() => return Ok(None),
         code => code?,

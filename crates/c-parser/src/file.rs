@@ -7,19 +7,70 @@ use crate::headers::Includes;
 use crate::macros::{self, Macros};
 use crate::source::Source;
 use crate::token::Token;
+use crate::types::Definitions;
 use crate::uses::Uses;
 
-/// The declarations and the uses together: both follow the same paths.
+/// The declarations and the uses together: both follow the same paths. `with_locals` also records the local names.
 pub(crate) fn read_code(
     source: &Source,
     tokens: &[Token],
     directives: &Directives,
+    with_locals: bool,
 ) -> (Declarations, Uses) {
     let code = Code { source, tokens };
     let flow = Flow::new(code, directives);
     let declarations = Declarations::read_flow(code, directives, &flow);
-    let uses = Uses::read_flow(code, &flow, &declarations);
+    let uses = Uses::read_flow(code, &flow, &declarations, with_locals);
     (declarations, uses)
+}
+
+/// What is asked about a file, besides what `CFile` gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Asked {
+    Nothing,
+    /// The local names.
+    Locals,
+    /// The local names and the types.
+    Types,
+}
+
+/// What is read in a file.
+pub(crate) struct Found {
+    pub declarations: Declarations,
+    pub uses: Uses,
+    pub includes: Includes,
+    /// The types, when they are asked and a macro was replaced. Otherwise, they are the ones of the file as it is written.
+    pub definitions: Option<Definitions>,
+}
+
+/// The same with the macros of the project, and what the file includes.
+pub(crate) fn read_file(
+    source: &Source,
+    tokens: &[Token],
+    directives: &Directives,
+    path: &str,
+    macros: &Macros,
+    asked: Asked,
+) -> Found {
+    let with_locals = asked >= Asked::Locals;
+    let (declarations, uses) = read_code(source, tokens, directives, with_locals);
+    let first = macros::Read {
+        source,
+        tokens,
+        directives,
+        declarations,
+        uses,
+        definitions: None,
+        asked,
+    };
+    let includes = Includes::read(path, source, directives);
+    let (declarations, uses, definitions) = macros::read(first, &includes, macros);
+    Found {
+        declarations,
+        uses,
+        includes,
+        definitions,
+    }
 }
 
 /// Everything the parser knows about one file.
@@ -44,16 +95,13 @@ impl CFile {
     pub fn read_with(source: &Source, path: &str, macros: &Macros) -> Self {
         let tokens = source.tokens();
         let directives = Directives::read(source, &tokens);
-        let (declarations, uses) = read_code(source, &tokens, &directives);
-        let first = macros::Read {
-            source,
-            tokens: &tokens,
-            directives: &directives,
+        let found = read_file(source, &tokens, &directives, path, macros, Asked::Nothing);
+        let Found {
             declarations,
-            uses,
-        };
-        let includes = Includes::read(path, source, &directives);
-        let (declarations, mut uses) = macros::read(first, &includes, macros);
+            mut uses,
+            includes,
+            ..
+        } = found;
         uses.in_macros = macros::definition_uses(source, &tokens, &directives);
         let info = FileInfo::read(source, &tokens, &directives, &declarations);
         Self {

@@ -3,6 +3,7 @@
 mod cmake;
 mod conditions;
 mod files;
+mod framework;
 mod hash;
 mod kbuild;
 mod kconfig;
@@ -21,6 +22,7 @@ use make::FolderOption;
 use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
+pub use framework::{Framework, Visible};
 
 /// What the build files of a project say.
 #[derive(Debug, Default)]
@@ -35,6 +37,21 @@ pub struct Build {
     /// them.
     pub refused: Vec<(Box<str>, Condition)>,
     pub not_read: Vec<NotRead>,
+    /// The compiler, when the tool has its own one: the headers of the system are then with it.
+    pub compiler: Option<&'static Compiler>,
+    /// What the project uses and doesn't have in its folder.
+    pub framework: Option<&'static Framework>,
+}
+
+/// A compiler that a tool installs for itself, instead of the one of the computer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Compiler {
+    /// The environment variable with the folder of the tools.
+    pub variable: &'static str,
+    /// The same, from the home of the user, when there is no such variable.
+    pub folder: &'static str,
+    /// The folders of the compilers in it, the usual one first. Each one has a folder for each version.
+    pub names: &'static [&'static str],
 }
 
 /// A file that is compiled, and how.
@@ -158,12 +175,15 @@ pub struct NotRead {
 pub(crate) struct Part {
     number: usize,
     count: usize,
+    /// What is in this folder is only read for the others.
+    without: Option<&'static str>,
 }
 
 impl Part {
     const ALL: Self = Self {
         number: 0,
         count: 1,
+        without: None,
     };
 }
 
@@ -192,7 +212,12 @@ impl Build {
         number: usize,
         count: usize,
     ) -> Self {
-        Self::read_with(paths, read, None, Part { number, count })
+        let part = Part {
+            number,
+            count,
+            ..Part::ALL
+        };
+        Self::read_with(paths, read, None, part)
     }
 
     /// The whole project, from all its parts in order.
@@ -204,6 +229,8 @@ impl Build {
             all.products.append(&mut part.products);
             all.refused.append(&mut part.refused);
             all.not_read.append(&mut part.not_read);
+            all.compiler = all.compiler.or(part.compiler);
+            all.framework = all.framework.or(part.framework);
         }
         all.sort();
         all.not_read.dedup();
@@ -255,6 +282,8 @@ impl Build {
             products: products.map(|one| product(&mut shown, one)).collect(),
             refused: refused.map(|(file, when)| ((*file).into(), when)).collect(),
             not_read: found.not_read,
+            compiler: found.compiler,
+            framework: found.framework,
         };
         build.sort();
         build

@@ -9,7 +9,7 @@ use crate::mark::Mark;
 use crate::token::TokenKind;
 
 /// The name of the macros that choose between several definitions.
-pub(super) const CHOICE: &str = "c_parser_choice_";
+pub(crate) const CHOICE: &str = "c_parser_choice_";
 
 /// Where a token comes from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +185,17 @@ impl Text {
             Part::Replaced { origin, .. } => Some(origin),
             Part::Same(_) => None,
         }
+    }
+
+    /// The indexes of the tokens of the file that are in a replacement.
+    pub fn originals(&self) -> impl Iterator<Item = u32> {
+        self.parts.iter().filter_map(|(_, part)| match part {
+            Part::Replaced {
+                origin: Origin::Original(index) | Origin::Pasted(index),
+                ..
+            } => Some(*index),
+            _ => None,
+        })
     }
 
     /// The parts before an offset, the one that contains it included, and those after it.

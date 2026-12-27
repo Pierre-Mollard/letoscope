@@ -65,6 +65,9 @@ pub struct Candidates {
     pub is_exact: bool,
     /// It can also be another header, which is not in the project.
     pub can_be_missing: bool,
+    /// The path leads to one of them from the folder of the file, or from the folders that the build files give, each
+    /// time that this file is compiled.
+    pub is_in_folders: bool,
 }
 
 /// The files that something includes. Usually, they are all `.h` files, but some projects also
@@ -114,6 +117,21 @@ pub struct Headers {
     graphs: Cache<Around, Graph>,
     /// For the files of a folder, the headers that always lead to another one.
     leading: Cache<(Around, HeaderId), Seen>,
+}
+
+/// What a change of the `#include`s of a file does to the others.
+#[derive(Debug, Default)]
+pub(crate) struct Replaced {
+    /// The headers that the files which include the changed one didn't see before, or don't see any more.
+    pub seen: Vec<HeaderId>,
+    /// Those that lead to other headers now, without any change in their text.
+    pub moved: Vec<HeaderId>,
+}
+
+fn has_same_includes(one: &Includes, other: &Includes) -> bool {
+    let mut pairs = one.list.iter().zip(&other.list);
+    one.list.len() == other.list.len()
+        && pairs.all(|(one, other)| (&one.path, one.is_local) == (&other.path, other.is_local))
 }
 
 /// What decides which header an `#include` is, for a file and all that it includes.
@@ -183,6 +201,8 @@ struct Links {
     /// The same, without those that only have it in a folder made by the build: a file of the project is not there.
     readers_of: Vec<Option<SetId>>,
     set_of_file: HashMap<Box<str>, SetId>,
+    /// What the files of each way see: in its folders, and with what can be somewhere else.
+    seen_in_ways: Vec<(Seen, Option<Seen>)>,
     /// What each path is in all the ways, for `"a.h"` and for `<a.h>`.
     in_ways: Cache<(TargetId, bool), InWays>,
 }
@@ -313,6 +333,8 @@ struct Found {
     headers: Vec<HeaderId>,
     /// In some configurations, it is not in these folders.
     can_be_missing: bool,
+    /// It is there in all of them.
+    is_inside: bool,
 }
 
 /// Several lists in one vector.
@@ -920,52 +942,64 @@ impl Headers {
         self.forget();
     }
 
-    /// Replaces what a header includes. Gives the headers that the files which include it, `users`,
-    /// didn't see before, or don't see any more. `None` when some headers have other folders: any
-    /// file can then change.
+    /// Replaces what a header includes. `users` are the files that include it.
     pub(crate) fn replace<'u>(
         &mut self,
         id: HeaderId,
-        includes: Includes,
+        mut includes: Includes,
         users: impl IntoIterator<Item = &'u str>,
-    ) -> Option<Vec<HeaderId>> {
-        let old = &self.files[id as usize];
-        let is_same = old.list.len() == includes.list.len()
-            && old
-                .list
-                .iter()
-                .zip(&includes.list)
-                .all(|(old, new)| (&old.path, old.is_local) == (&new.path, new.is_local));
-        if is_same {
-            self.files[id as usize] = includes;
-            return Some(Vec::new());
+    ) -> Replaced {
+        let known = id as usize;
+        if has_same_includes(&self.files[known], &includes) {
+            self.files[known] = includes;
+            return Replaced::default();
         }
+        std::mem::swap(&mut self.files[known], &mut includes);
+        let new = Links::new(&self.files, &self.compiled);
+        std::mem::swap(&mut self.files[known], &mut includes);
         // What a file sees through a header only depends on its folder.
         let links = self.links();
-        let own = links.around_header(id);
-        let users = users.into_iter();
-        let folders = users.map(|path| links.around_file(path).0);
-        let folders: HashSet<_> = folders.chain([own]).collect();
-        let seen = |headers: &Self| -> Vec<_> {
-            let folders = folders.iter();
-            folders.map(|&folder| headers.seen_in(folder, id)).collect()
-        };
-        let before = seen(self);
-        self.files[id as usize] = includes;
-        let old = std::mem::take(&mut self.links);
-        self.forget();
-        if old
-            .get()
-            .is_some_and(|old| !old.has_same_sets(self.links()))
-        {
-            return None;
+        let mut folders = HashSet::from_iter([(links.around_header(id), new.around_header(id))]);
+        for path in users {
+            folders.insert((links.around_file(path).0, new.around_file(path).0));
         }
-        let mut changed = Seen::with_room_for(self.files.len());
-        for (before, after) in before.iter().zip(seen(self)) {
-            let words = changed.0.iter_mut().zip(before.0.iter().zip(&after.0));
+        let folders: Vec<_> = folders.into_iter().collect();
+        let before = folders.iter().map(|&(before, _)| self.seen_in(before, id));
+        let before: Vec<_> = before.collect();
+        let mut others = self.with_other_ways(&new);
+        others.retain(|(other, ..)| *other != id);
+        self.files[known] = includes;
+        self.forget();
+        self.links = new.into();
+        let mut seen = Seen::with_room_for(self.files.len());
+        for (before, &(_, after)) in before.iter().zip(&folders) {
+            let after = self.seen_in(after, id);
+            let words = seen.0.iter_mut().zip(before.0.iter().zip(&after.0));
             words.for_each(|(changed, (before, after))| *changed |= before ^ after);
         }
-        Some(changed.iter().collect())
+        Replaced {
+            seen: seen.iter().collect(),
+            moved: self.moved(others),
+        }
+    }
+
+    /// The headers that other files include now, and what each one leads to before that.
+    fn with_other_ways(&self, new: &Links) -> Vec<(HeaderId, Vec<Candidates>, Arc<Seen>)> {
+        let others = self.links().with_other_sets(new).into_iter();
+        let others = others.map(|id| {
+            let includes = &self.files[id as usize];
+            (id, self.possible(includes), self.seen_from_header(id))
+        });
+        others.collect()
+    }
+
+    /// Those that lead to something else after the change.
+    fn moved(&self, others: Vec<(HeaderId, Vec<Candidates>, Arc<Seen>)>) -> Vec<HeaderId> {
+        let others = others.into_iter().filter(|(id, possible, seen)| {
+            let includes = &self.files[*id as usize];
+            self.possible(includes) != *possible || self.seen_from_header(*id).0 != seen.0
+        });
+        others.map(|(id, ..)| id).collect()
     }
 
     /// The headers that a file of a folder sees when it includes only one.
@@ -1002,30 +1036,25 @@ impl Headers {
         self.forget();
     }
 
-    /// Replaces what a compiled file includes. `false` when some headers then have other folders:
-    /// all the files that see them can change.
-    pub(crate) fn replace_file(&mut self, includes: &Includes) -> bool {
+    /// Replaces what a compiled file includes. Some headers then have other folders, and can lead to other ones.
+    pub(crate) fn replace_file(&mut self, includes: &Includes) -> Vec<HeaderId> {
         let Some(known) = self.compiled.files.get(&includes.path) else {
-            return true;
+            return Vec::new();
         };
-        let known = &known.includes;
-        let is_same = known.list.len() == includes.list.len()
-            && known
-                .list
-                .iter()
-                .zip(&includes.list)
-                .all(|(old, new)| (&old.path, old.is_local) == (&new.path, new.is_local));
-        if is_same {
-            return true;
+        if has_same_includes(&known.includes, includes) {
+            return Vec::new();
         }
         let mut compiled = self.compiled.clone();
         if let Some(known) = compiled.files.get_mut(&includes.path) {
             known.includes.clone_from(includes);
         }
-        let links = Links::new(&self.files, &compiled);
-        let is_right = links.has_same_sets(self.links());
+        let old = Some((self.links(), &*includes.path));
+        let new = Links::after(&self.files, &compiled, old);
+        let others = self.with_other_ways(&new);
         self.compiled = compiled;
-        is_right
+        self.forget();
+        self.links = new.into();
+        self.moved(others)
     }
 
     /// Whether the folders of a file are known, and all of them.
@@ -1287,6 +1316,12 @@ impl Headers {
 
 impl Links {
     fn new(files: &[Includes], compiled: &Compiled) -> Self {
+        Self::after(files, compiled, None)
+    }
+
+    /// The same when only one compiled file has changed since another version, from its path: most of the ways to
+    /// compile still see the same headers.
+    fn after(files: &[Includes], compiled: &Compiled, old: Option<(&Self, &str)>) -> Self {
         let mut links = Self::default();
         let has_folders = !compiled.files.is_empty();
         links.folders.push(Folder {
@@ -1333,13 +1368,13 @@ impl Links {
             let included: Vec<_> = included.collect();
             links.included.push(included);
         }
-        links.add_ways(compiled);
+        links.add_ways(compiled, old);
         links.hub = links.hub();
         links
     }
 
     /// Finds the ways to compile that each header sees: those of the files that include it.
-    fn add_ways(&mut self, compiled: &Compiled) {
+    fn add_ways(&mut self, compiled: &Compiled, old: Option<(&Self, &str)>) {
         self.set_of = vec![None; self.folder_of.len()];
         self.ways = compiled.ways.iter().map(|way| self.way(way)).collect();
         let mut files_of = vec![Vec::new(); self.ways.len()];
@@ -1359,28 +1394,39 @@ impl Links {
         let mut guessed = Seen::with_room_for(self.folder_of.len());
         // Those that can really be read there.
         let mut possible = Seen::with_room_for(self.folder_of.len());
+        let changed: Option<Vec<WayId>> = old.map(|(_, path)| {
+            let file = compiled.files.get(path);
+            file.into_iter().flat_map(|file| file.numbers()).collect()
+        });
         for (way, files) in (0..).zip(files_of) {
             let number = way as usize;
+            let is_same = changed.as_ref().is_some_and(|ways| !ways.contains(&way));
+            let old = old.filter(|_| is_same);
+            let old = old.and_then(|(old, _)| old.seen_in_ways.get(number));
             let (is_open, is_unknown) = (self.ways[number].is_open, self.ways[number].is_unknown);
-            // First only those that are in the folders of this way.
-            self.ways[number].is_open = false;
-            self.ways[number].is_unknown = false;
-            let known = self.seen_with(way, &files);
+            let seen = old.cloned().unwrap_or_else(|| {
+                // First only those that are in the folders of this way.
+                self.ways[number].is_open = false;
+                self.ways[number].is_unknown = false;
+                let known = self.seen_with(way, &files);
+                self.ways[number].is_open = is_open;
+                self.ways[number].is_unknown = is_unknown;
+                let is_guess = is_open || is_unknown;
+                (known, is_guess.then(|| self.seen_with(way, &files)))
+            });
+            let (known, others) = &seen;
             for id in known.iter() {
                 ways_of[id as usize].push(way);
             }
-            self.ways[number].is_open = is_open;
-            self.ways[number].is_unknown = is_unknown;
-            if is_open || is_unknown {
-                let seen = self.seen_with(way, &files);
-                let is_possible = is_unknown || compiled.ways[number].has_unknown_folder;
-                for id in seen.iter().filter(|&id| !known.contains(id)) {
-                    guessed.insert(id);
-                    if is_possible {
-                        possible.insert(id);
-                    }
+            let is_possible = is_unknown || compiled.ways[number].has_unknown_folder;
+            let others = others.iter().flat_map(Seen::iter);
+            for id in others.filter(|&id| !known.contains(id)) {
+                guessed.insert(id);
+                if is_possible {
+                    possible.insert(id);
                 }
             }
+            self.seen_in_ways.push(seen);
         }
         // For the others, nothing says that it is this header: what it includes is not known.
         let mut readers_of = Vec::new();
@@ -1504,12 +1550,16 @@ impl Links {
         })
     }
 
-    fn has_same_sets(&self, other: &Self) -> bool {
-        let ways =
-            |links: &Self, set: &Option<SetId>| set.map(|set| links.sets[set as usize].clone());
+    /// The headers that are read in other ways than in another version.
+    fn with_other_sets(&self, other: &Self) -> Vec<HeaderId> {
+        let ways = |links: &Self, set: Option<SetId>| {
+            // They have the same numbers in both.
+            set.map(|set| links.sets[set as usize].clone())
+        };
         let sets = self.set_of.iter().zip(&other.set_of);
-        sets.into_iter()
-            .all(|(one, two)| ways(self, one) == ways(other, two))
+        let changed = (0..).zip(sets);
+        let changed = changed.filter(|&(_, (&one, &two))| ways(self, one) != ways(other, two));
+        changed.map(|(id, _)| id).collect()
     }
 
     /// What decides which headers a file includes, and the folders around it.
@@ -1554,9 +1604,11 @@ impl Links {
         // Without build files, the closest header is the good one, except for some.
         let is_usual = |id: &HeaderId| !kind.is_from_system && !self.is_far_test(*id, kind, around);
         let (mut is_always_sure, mut is_never_there) = (true, true);
+        found.is_inside = true;
         for way in self.in_set(set, include, from).results {
             let inside = &way.inside;
             let mut is_there = !inside.is_empty();
+            found.is_inside &= is_there;
             for &(id, _) in inside {
                 if !found.headers.contains(&id) {
                     found.headers.push(id);
@@ -1712,6 +1764,7 @@ impl Links {
                 headers: vec![exact],
                 is_exact: true,
                 can_be_missing: false,
+                is_in_folders: true,
             };
         }
         if let Some(set) = around.set {
@@ -1719,6 +1772,7 @@ impl Links {
             return Candidates {
                 is_exact: !found.can_be_missing && found.headers.len() == 1,
                 can_be_missing: found.can_be_missing,
+                is_in_folders: found.is_inside,
                 headers: found.headers,
             };
         }
@@ -1732,6 +1786,7 @@ impl Links {
         let is_doubtful = |id| is_next_to_file(id) || self.is_for_other_tests(*id, include, folder);
         Candidates {
             is_exact: false,
+            is_in_folders: false,
             can_be_missing: headers.iter().all(is_doubtful),
             headers,
         }

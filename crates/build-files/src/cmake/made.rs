@@ -121,7 +121,12 @@ impl Evaluator<'_, '_> {
             count => self.parts(count),
         };
         for (number, of_part) in parts.into_iter().enumerate() {
-            if of_part != part.number {
+            let folder = &self.targets[number].folder;
+            let is_left_out = |without: &str| {
+                let inside = folder.strip_prefix(without);
+                inside.is_some_and(|inside| inside.is_empty() || inside.starts_with('/'))
+            };
+            if of_part != part.number || part.without.is_some_and(is_left_out) {
                 continue;
             }
             self.place = self.targets[number].place.clone();

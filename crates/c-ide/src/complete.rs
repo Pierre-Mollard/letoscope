@@ -1,0 +1,741 @@
+//! What can be written at the cursor.
+//!
+//! The text of the file is the one that the user is typing: the project can have an older one. Everything comes from the
+//! text before the cursor, and from what the project knows of the other files.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use c_linker::{FileId, Kind, NameId, Place, Project};
+use c_parser::{Condition, Cursor, CursorKind, Expected, FieldOf, UseKind, VisibleName, is_header};
+
+use crate::Code;
+use crate::definition::{Sure, shown_condition};
+use crate::include::{AddedInclude, Includer, is_for_here};
+use crate::local::word_at;
+use crate::matching::Typed;
+use crate::names::{FIRST, Names, tested_in};
+use crate::system::is_always;
+use crate::text::Text;
+use crate::types::{FileTypes, Follower, Known, Spot};
+
+/// With more names than this, the editor has to ask again after the next letter.
+const MOST: usize = 100;
+
+/// What is worth a name that the same file declares.
+const OWN: f32 = 1.5;
+
+/// About thirty lines.
+const NEAR: usize = 1000;
+
+/// What is proposed at a place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Proposals {
+    /// The part of the word that is already written: it is replaced.
+    pub word: Range<usize>,
+    /// The best one first.
+    pub list: Vec<Proposal>,
+    /// Whether all the names that match are there.
+    pub is_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proposal {
+    pub name: String,
+    pub kind: ProposalKind,
+    /// How a field or a local name is declared.
+    pub code: Option<String>,
+    /// When it is there, if it isn't always.
+    pub when: Option<String>,
+    pub place: Option<ProposalPlace>,
+    /// The file doesn't include the header that declares it.
+    pub is_missing: bool,
+    /// The line to add then, when it is clear.
+    pub include: Option<AddedInclude>,
+}
+
+/// Where a name is declared: [`hover`](crate::hover()) there says the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalPlace {
+    pub path: String,
+    /// The offset of the name.
+    pub start: usize,
+    /// The offset is in the text that is being typed, and not in the one that the project has.
+    pub is_typed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalKind {
+    Local,
+    Field,
+    Label,
+    Function,
+    Variable,
+    Macro,
+    Type,
+    Struct,
+    Enum,
+    EnumValue,
+    Keyword,
+    File,
+}
+
+/// Those that start a type or a statement.
+const KEYWORDS: [&str; 34] = [
+    "auto", "bool", "break", "case", "char", "const", "continue", "default", "do", "double",
+    "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
+    "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
+    "union", "unsigned", "void", "volatile",
+];
+
+/// What decides the order.
+struct Scored {
+    score: f32,
+    what: What,
+}
+
+/// A name, before its details are searched: there can be thousands of them.
+enum What {
+    Ready(Box<Proposal>),
+    Project(Place),
+    System(Place),
+}
+
+/// What is proposed at an offset of a file. `text` is what the editor has, even if the project doesn't know it yet. `None`
+/// when nothing can be there, such as in a comment.
+pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Proposals> {
+    let around = code.around(path).filter(|around| !around.is_system)?;
+    let cursor = Cursor::read(text, offset, path, code.project.macros())?;
+    let typed = String::from_utf8_lossy(&text[cursor.word.clone()]);
+    let mut completer = Completer {
+        code,
+        known: Known::new(*code),
+        file: around.file,
+        text,
+        written: written(text, &cursor.word),
+        typed: Typed::new(&typed),
+        found: Vec::new(),
+        is_cut: false,
+        only_written: false,
+        hidden: HashSet::new(),
+        is_condition: matches!(cursor.kind, CursorKind::Condition),
+    };
+    let Cursor {
+        word,
+        kind,
+        locals,
+        types,
+        expected,
+    } = cursor;
+    match kind {
+        CursorKind::Include { is_local } => completer.files(is_local),
+        CursorKind::Condition => completer.tested_macros(),
+        CursorKind::Label(names) => completer.labels(names),
+        CursorKind::Tag(kind) => {
+            completer.global_names(&|own| if is_tag(own, kind) { 1.0 } else { 0.0 });
+        }
+        CursorKind::Name => completer.names(&locals, expected),
+        CursorKind::Field(of) => {
+            let own = Arc::new(FileTypes::new(types));
+            completer.fields(&own, &of);
+            // In a call, it is a value for most of the functions.
+            if completer.found.is_empty() && matches!(of, FieldOf::Argument(..)) {
+                completer.names(&locals, expected);
+            }
+        }
+    }
+    Some(completer.end(word))
+}
+
+/// Whether a declaration is more than `struct a;`.
+fn is_whole(project: &Project, place: Place) -> bool {
+    let declared = project.declared(place);
+    let is_type = matches!(declared.kind, Kind::Struct | Kind::Union | Kind::Enum);
+    !is_type || declared.is_defined()
+}
+
+fn is_tag(own: Kind, kind: UseKind) -> bool {
+    match kind {
+        UseKind::Struct => own == Kind::Struct,
+        UseKind::Union => own == Kind::Union,
+        _ => own == Kind::Enum,
+    }
+}
+
+/// What is used once in a file is often used again, above all a few lines later.
+#[derive(Default)]
+struct Written {
+    count: u32,
+    is_near: bool,
+}
+
+/// The words of a text.
+fn written<'t>(text: &'t [u8], word: &Range<usize>) -> HashMap<&'t [u8], Written> {
+    let mut found: HashMap<_, Written> = HashMap::new();
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_' || !byte.is_ascii();
+    let mut at = 0;
+    while at < text.len() {
+        let length = text[at..].iter().take_while(|byte| is_word(byte)).count();
+        // The word being typed is not one of them.
+        if length > 0 && at != word.start {
+            let one = found.entry(&text[at..at + length]).or_default();
+            one.count += 1;
+            one.is_near |= at < word.start && word.start - at < NEAR;
+        }
+        at += length.max(1);
+    }
+    found
+}
+
+struct Completer<'c, 'p, 't> {
+    code: &'c Code<'p>,
+    known: Known<'p>,
+    file: FileId,
+    text: &'t [u8],
+    written: HashMap<&'t [u8], Written>,
+    typed: Typed,
+    found: Vec<Scored>,
+    /// Some names that match are not in the list.
+    is_cut: bool,
+    /// Before the first letter, only the names that the file already uses: the others would hide them.
+    only_written: bool,
+    /// The local names: they hide the others.
+    hidden: HashSet<Box<str>>,
+    is_condition: bool,
+}
+
+impl Completer<'_, '_, '_> {
+    /// Grows slowly with the number of files that use a name.
+    fn frequency(files: usize) -> f32 {
+        0.6 + 0.4 * (files.max(1) as f32).log10()
+    }
+
+    /// What a name is worth, from what is common to all of them. `None` when it doesn't match.
+    fn score(&self, name: &str, files: usize) -> Option<f32> {
+        Some(self.typed.quality(name)? * self.weight(name, files))
+    }
+
+    /// The same, whatever the letters are.
+    fn weight(&self, name: &str, files: usize) -> f32 {
+        let here = self.written.get(name.as_bytes()).map_or(1.0, |one| {
+            let near = if one.is_near { 1.5 } else { 1.0 };
+            near * (2.0 + (one.count as f32).log2())
+        });
+        let is_hidden = name.starts_with('_') && !self.typed.starts_with("_");
+        let hidden = if is_hidden { 0.1 } else { 1.0 };
+        Self::frequency(files) * here * hidden
+    }
+
+    fn is_wanted(&self, name: &str) -> bool {
+        !self.hidden.contains(name)
+            && (!self.only_written || self.written.contains_key(name.as_bytes()))
+    }
+
+    fn propose(&mut self, score: f32, proposal: Proposal) {
+        let what = What::Ready(Box::new(proposal));
+        self.found.push(Scored { score, what });
+    }
+
+    fn propose_word(&mut self, score: f32, name: &str, kind: ProposalKind) {
+        let proposal = Proposal {
+            name: name.to_owned(),
+            kind,
+            code: None,
+            when: None,
+            place: None,
+            is_missing: false,
+            include: None,
+        };
+        self.propose(score, proposal);
+    }
+
+    /// The paths that the project includes. The first ones are written in the same way, `<` or `"`.
+    fn files(&mut self, is_local: bool) {
+        let included = self.known.cache().included(self.code.project);
+        for one in &included.list {
+            // The project can already have the start of the path that is being typed.
+            if one.files == [self.file] {
+                continue;
+            }
+            let last = one.path.rsplit('/').next().unwrap_or(&one.path);
+            let quality = self.typed.quality(&one.path);
+            let quality = quality.or_else(|| Some(self.typed.quality(last)? * 0.5));
+            let Some(quality) = quality else {
+                continue;
+            };
+            let same = one.counts[usize::from(!is_local)];
+            let worth = if same > 0 {
+                Self::frequency(same)
+            } else {
+                0.1 * Self::frequency(one.counts[usize::from(is_local)])
+            };
+            self.propose_word(quality * worth, &one.path, ProposalKind::File);
+        }
+    }
+
+    fn labels(&mut self, names: Vec<Box<str>>) {
+        for name in names {
+            if let Some(quality) = self.typed.quality(&name) {
+                self.propose_word(quality, &name, ProposalKind::Label);
+            }
+        }
+    }
+
+    fn fields(&mut self, own: &Arc<FileTypes>, of: &FieldOf) {
+        let own_file = Spot::own(self.file);
+        let project = self.code.project;
+        let follower = Follower::new(&self.known, Some((own_file, own.clone())));
+        let all = follower.all_fields(own_file, of);
+        let files: BTreeSet<Spot> = all.iter().map(|(file, ..)| *file).collect();
+        let mut known: HashSet<Box<str>> = HashSet::new();
+        let mut found: Vec<(f32, Box<str>, Spot, usize)> = Vec::new();
+        let mut propose = |name: Box<str>, worth: f32, file: Spot, at: usize| {
+            let used = project.find_name(&name);
+            let used = used.map(|id| project.with_field(id).len());
+            if let Some(score) = self.score(&name, used.unwrap_or_default()) {
+                found.push((score * worth, name, file, at));
+            }
+        };
+        for (number, (file, field, sure)) in all.into_iter().enumerate() {
+            if let Some(name) = field.name.filter(|name| known.insert(name.clone())) {
+                // The first ones of a structure are the most important ones.
+                let order = 1.0 / (1.0 + 0.01 * number as f32);
+                let sure = if sure == Sure::CantTell { 0.5 } else { 1.0 };
+                propose(name, order * sure, file, field.at);
+            }
+        }
+        // `#define sk_family __sk_common.skc_family`, next to the structure: it is written as a field.
+        for file in files {
+            let is_own = file == own_file;
+            let types = if is_own {
+                Some(own.clone())
+            } else {
+                self.known.file(file)
+            };
+            let text = if is_own {
+                Some(self.text.into())
+            } else {
+                self.known.text(file)
+            };
+            let (Some(types), Some(text)) = (types, text) else {
+                continue;
+            };
+            for (_, at) in types
+                .macros_of_fields()
+                .filter(|(field, _)| known.contains(*field))
+            {
+                let name = String::from_utf8_lossy(&text[word_at(&text, at)]);
+                propose(name.into(), 0.8, file, at);
+            }
+        }
+        found.sort_by(|(one, ..), (other, ..)| other.total_cmp(one));
+        self.is_cut |= found.len() > MOST;
+        found.truncate(MOST);
+        // Cutting a big header into words takes longer than all the rest.
+        let bytes: HashMap<Spot, Arc<[u8]>> = found
+            .iter()
+            .map(|(_, _, file, _)| *file)
+            .collect::<HashSet<Spot>>()
+            .into_iter()
+            .filter_map(|file| {
+                let is_own = file == own_file;
+                let own = is_own.then(|| Arc::from(self.text));
+                Some((file, own.or_else(|| self.known.text(file))?))
+            })
+            .collect();
+        let texts: HashMap<Spot, Text> = bytes
+            .iter()
+            .map(|(&file, bytes)| (file, Text::new(self.known.path(file), bytes)))
+            .collect();
+        let proposals = found.into_iter().map(|(score, name, file, at)| {
+            let is_known = !file.is_system && file != own_file;
+            let when = is_known.then(|| project.condition_at(file.file, at));
+            let proposal = Proposal {
+                name: name.into(),
+                kind: ProposalKind::Field,
+                code: texts.get(&file).map(|text| text.of_local(at)),
+                when: when.and_then(shown_condition),
+                place: Some(ProposalPlace {
+                    path: self.known.path(file).to_owned(),
+                    start: at,
+                    is_typed: file == own_file,
+                }),
+                is_missing: false,
+                include: None,
+            };
+            (score, proposal)
+        });
+        for (score, proposal) in proposals.collect::<Vec<_>>() {
+            self.propose(score, proposal);
+        }
+    }
+
+    fn names(&mut self, locals: &[VisibleName], expected: Expected) {
+        let path = self.code.project.file(self.file).path();
+        let text = Text::new(path, self.text);
+        for local in locals {
+            let Some(score) = self.score(&local.name, 1) else {
+                continue;
+            };
+            let start = local.declared.first().copied();
+            let proposal = Proposal {
+                name: local.name.to_string(),
+                kind: if local.is_type {
+                    ProposalKind::Type
+                } else {
+                    ProposalKind::Local
+                },
+                code: start.map(|start| text.of_local(start)),
+                when: None,
+                place: start.map(|start| ProposalPlace {
+                    path: path.to_owned(),
+                    start,
+                    is_typed: true,
+                }),
+                is_missing: false,
+                include: None,
+            };
+            self.propose(score * 4.0, proposal);
+        }
+        for keyword in KEYWORDS {
+            if let Some(quality) = self.typed.quality(keyword) {
+                self.propose_word(quality * 1.5, keyword, ProposalKind::Keyword);
+            }
+        }
+        self.only_written = self.typed.is_empty();
+        self.hidden = locals.iter().map(|one| one.name.clone()).collect();
+        self.global_names(&|kind| kind_score(kind, expected));
+    }
+
+    /// The names that are declared outside the functions, in the project and in the system.
+    fn global_names(&mut self, worth: &dyn Fn(Kind) -> f32) {
+        let project = self.code.project;
+        // The names of the headers that are not included come with the third letter.
+        self.is_cut |= self.typed.len() < FIRST;
+        let own = std::iter::once(self.file);
+        let own = Names::declared_in(project, own, |_| true);
+        let headers = self.known.cache().names_of_headers(project, self.file);
+        for (names, near) in [(&own, OWN), (&*headers, 1.0)] {
+            for (quality, name, one) in names.matching(&self.typed) {
+                // The project can have an older text, or the start of the word that is being typed.
+                let is_there = near != OWN || self.written.contains_key(name.as_bytes());
+                let worth = worth(one.kind);
+                if worth > 0.0 && is_there && self.is_wanted(name) {
+                    let weight = self.weight(name, project.used_in(one.id).len());
+                    let score = quality * weight * near * worth;
+                    let what = What::Project(one.place);
+                    self.found.push(Scored { score, what });
+                }
+            }
+        }
+        if self.typed.len() >= FIRST {
+            self.missing_names(worth);
+        }
+        let Some(system) = self.code.system else {
+            return;
+        };
+        let seen = self.known.seen_of_system(&system, self.file);
+        let names = self.known.cache().names_of_system(&system, seen);
+        for (quality, name, one) in names.matching(&self.typed) {
+            let worth = worth(one.kind);
+            if worth > 0.0 && self.is_wanted(name) {
+                let score = quality * self.weight_in_system(name) * worth;
+                let what = What::System(one.place);
+                self.found.push(Scored { score, what });
+            }
+        }
+    }
+
+    /// Those that start with the letters, in the headers that the file doesn't include, or that only the build defines.
+    fn missing_names(&mut self, worth: &dyn Fn(Kind) -> f32) {
+        const FAR: f32 = 0.1;
+        let project = self.code.project;
+        let index = self.known.cache().index(project);
+        let macros = worth(Kind::Macro);
+        let tested = self.known.cache().tested(project);
+        let mut in_project = HashSet::new();
+        for id in index.starting_with(project, self.typed.text()) {
+            let name = project.name(id);
+            if !self.is_wanted(name) {
+                continue;
+            }
+            let quality = self.typed.quality(name).unwrap_or_default();
+            let users = project.used_in(id);
+            let score = quality * self.weight(name, users.len());
+            let declared = project.declared_as(id);
+            // The build gives it: `CONFIG_SMP` is defined nowhere.
+            if declared.is_empty() && macros > 0.0 && tested.binary_search(&id).is_ok() {
+                self.propose_word(score * macros, name, ProposalKind::Macro);
+                continue;
+            }
+            let mut places = declared.iter().filter(|place| {
+                worth(project.declared(**place).kind) > 0.0
+                    && is_header(project.file(place.file).path())
+            });
+            // `struct stat;` is not the one that is wanted, nor what is only for Windows.
+            let is_here = |place: &&Place| is_for_here(project, **place);
+            let mut best = places.clone().filter(is_here);
+            let place = best.clone().find(|&&place| is_whole(project, place));
+            let place = place.or_else(|| best.next());
+            if place.is_some() {
+                in_project.insert(name);
+            }
+            if let Some(&place) = place.or_else(|| places.next()) {
+                let score = score * worth(project.declared(place).kind) * FAR;
+                let what = What::Project(place);
+                self.found.push(Scored { score, what });
+            }
+        }
+        let Some(system) = self.code.system else {
+            return;
+        };
+        for (id, name) in system.project.names_from(0) {
+            let is_wanted = self.typed.is_start_of(name) && self.is_wanted(name);
+            if !is_wanted || in_project.contains(name) {
+                continue;
+            }
+            let places = system.project.declared_as(id).iter().filter(|&&place| {
+                worth(system.project.declared(place).kind) > 0.0
+                    && is_for_here(system.project, place)
+            });
+            // A header can have a macro in front of the function of another one.
+            let place = places.max_by_key(|&&place| {
+                let is_macro = system.project.declared(place).kind == Kind::Macro;
+                (!is_macro, std::cmp::Reverse(place))
+            });
+            if let Some(&place) = place {
+                let quality = self.typed.quality(name).unwrap_or_default();
+                let worth = worth(system.project.declared(place).kind);
+                let score = quality * self.weight_in_system(name) * worth * FAR;
+                let what = What::System(place);
+                self.found.push(Scored { score, what });
+            }
+        }
+    }
+
+    /// The headers of the system have thousands of names that the project never uses.
+    fn weight_in_system(&self, name: &str) -> f32 {
+        let project = self.code.project;
+        let used = project.find_name(name);
+        let used = used.map_or(0, |id| project.used_in(id).len());
+        let framework = self.code.system.and_then(|system| system.framework);
+        let used = used + framework.map_or(0, |one| one.count_uses(name));
+        let rare = if used == 0 { 0.3 } else { 1.0 };
+        rare * self.weight(name, used)
+    }
+
+    fn tested_macros(&mut self) {
+        let project = self.code.project;
+        if let Some(quality) = self.typed.quality("defined") {
+            self.propose_word(2.0 * quality, "defined", ProposalKind::Keyword);
+        }
+        let everywhere = self.known.cache().tested(project);
+        let mut tested: Vec<NameId> = everywhere.to_vec();
+        // Those of this file can be newer.
+        let here: HashSet<NameId> = tested_in(project, self.file).collect();
+        tested.extend(&here);
+        tested.sort();
+        tested.dedup();
+        for &id in &tested {
+            let name = project.name(id);
+            let Some(quality) = self.typed.quality(name) else {
+                continue;
+            };
+            // The project can already have the start of the word that is being typed.
+            let users = project.used_in(id);
+            let is_there = users.iter().any(|&user| user != self.file);
+            if !is_there && !self.written.contains_key(name.as_bytes()) {
+                continue;
+            }
+            // Whether the file uses the name elsewhere says nothing.
+            let near = if here.contains(&id) { 2.0 } else { 1.0 };
+            let score = quality * Self::frequency(users.len()) * near * 3.0;
+            let mut places = project.declared_as(id).iter();
+            match places.find(|&&place| project.declared(place).kind == Kind::Macro) {
+                Some(&place) => {
+                    let what = What::Project(place);
+                    self.found.push(Scored { score, what });
+                }
+                None => self.propose_word(score, name, ProposalKind::Macro),
+            }
+        }
+        let own = std::iter::once(self.file);
+        let own = Names::declared_in(project, own, |_| true);
+        let headers = self.known.cache().names_of_headers(project, self.file);
+        for names in [&own, &*headers] {
+            for (quality, name, one) in names.matching(&self.typed) {
+                if one.kind == Kind::Macro && tested.binary_search(&one.id).is_err() {
+                    let score = quality * self.weight(name, project.used_in(one.id).len()) * 0.3;
+                    let what = What::Project(one.place);
+                    self.found.push(Scored { score, what });
+                }
+            }
+        }
+    }
+
+    fn end(mut self, word: Range<usize>) -> Proposals {
+        let found = std::mem::take(&mut self.found);
+        let mut found: Vec<(f32, &str, &What)> = found
+            .iter()
+            .map(|one| (one.score, self.name_of(&one.what), &one.what))
+            .collect();
+        // With the same score, the shortest name, then the order of the letters: always the same list. What the project
+        // has is before what the system has.
+        let order = |one: &(f32, &str, &What), other: &(f32, &str, &What)| {
+            let key = |(_, name, what): &(f32, &str, &What)| (name.len(), rank(what));
+            let by_name = key(one).cmp(&key(other)).then(one.1.cmp(other.1));
+            other.0.total_cmp(&one.0).then(by_name)
+        };
+        // The same name can be there several times: as a local name, as a macro and as a function...
+        let some = 4 * MOST;
+        let mut count = found.len();
+        if count > some {
+            found.select_nth_unstable_by(some, order);
+            found.truncate(some);
+        }
+        found.sort_by(order);
+        let mut known = HashSet::new();
+        found.retain(|(_, name, _)| known.insert(*name));
+        if count <= some {
+            count = found.len();
+        }
+        found.truncate(MOST);
+        let includer = Includer::new(&self.known, self.file, self.text, word.start);
+        let list = found
+            .into_iter()
+            .map(|(_, _, what)| self.ready(what, &includer));
+        Proposals {
+            word,
+            list: list.collect(),
+            is_complete: count <= MOST && !self.is_cut,
+        }
+    }
+
+    fn name_of<'w>(&'w self, what: &'w What) -> &'w str {
+        match what {
+            What::Ready(proposal) => &proposal.name,
+            What::Project(place) => self.code.project.name_of(*place),
+            What::System(place) => {
+                let system = self.code.system.expect("it has the place");
+                system.project.name_of(*place)
+            }
+        }
+    }
+
+    fn ready(&self, what: &What, includer: &Includer) -> Proposal {
+        let (project, place) = match what {
+            What::Ready(proposal) => return Proposal::clone(proposal),
+            What::Project(place) => (self.code.project, *place),
+            What::System(place) => {
+                let system = self.code.system.expect("it has the place");
+                (system.project, *place)
+            }
+        };
+        let declared = project.declared(place);
+        let is_missing = match what {
+            What::System(_) => {
+                let system = self.code.system.expect("it has the place");
+                !self
+                    .known
+                    .seen_of_system(&system, self.file)
+                    .contains(&place.file)
+            }
+            _ => !declared.is_from_build() && !project.sees(self.file, place.file),
+        };
+        // In an `#if`, a macro is often tested because it can be missing.
+        let include = Some(()).filter(|()| is_missing && !self.is_condition);
+        let include = include.and_then(|()| match what {
+            What::System(_) => {
+                let found = includer.for_standard(project.name_of(place));
+                found.or_else(|| includer.for_system(&self.code.system?, place))
+            }
+            _ => {
+                let found = includer.for_project(place);
+                found.or_else(|| includer.for_standard(project.name_of(place)))
+            }
+        });
+        let is_written = include
+            .as_ref()
+            .is_some_and(|include| includer.has(include));
+        let is_missing = is_missing && !is_written;
+        Proposal {
+            name: project.name_of(place).to_owned(),
+            kind: kind_of(declared.kind),
+            code: None,
+            when: matches!(what, What::Project(_))
+                .then(|| self.condition(declared.name()))
+                .flatten()
+                .filter(|_| !is_missing),
+            place: Some(ProposalPlace {
+                path: project.file(place.file).path().to_owned(),
+                start: declared.start(),
+                is_typed: false,
+            }),
+            is_missing,
+            include: include.filter(|_| is_missing),
+        }
+    }
+
+    /// When a name is there, in the files that this one sees. Only for those that are shown: it takes longer.
+    fn condition(&self, id: NameId) -> Option<String> {
+        let project = self.code.project;
+        let places = project.declared_as(id).iter();
+        let seen = places.filter(|place| project.sees(self.file, place.file));
+        let conditions: Vec<Condition> = seen
+            .map(|&place| project.condition(place).into_owned())
+            .collect();
+        if conditions.is_empty() {
+            return None;
+        }
+        let when = Condition::any(conditions);
+        let is_always = is_always(&when, &mut Vec::new());
+        (!is_always).then(|| shown_condition(&when)).flatten()
+    }
+}
+
+fn rank(what: &What) -> u8 {
+    match what {
+        What::Ready(_) => 0,
+        What::Project(_) => 1,
+        What::System(_) => 2,
+    }
+}
+
+/// How likely a kind of name is at a place. 0 when it is never there: `struct a` is not `a`.
+fn kind_score(kind: Kind, expected: Expected) -> f32 {
+    let is_type = kind == Kind::Typedef;
+    match kind {
+        Kind::Struct | Kind::Union | Kind::Enum => 0.0,
+        Kind::Macro => 0.7,
+        _ => match expected {
+            Expected::Any => 1.0,
+            Expected::Type => {
+                if is_type {
+                    1.5
+                } else {
+                    0.2
+                }
+            }
+            Expected::Value => {
+                if is_type {
+                    0.2
+                } else {
+                    1.2
+                }
+            }
+        },
+    }
+}
+
+fn kind_of(kind: Kind) -> ProposalKind {
+    match kind {
+        Kind::Function => ProposalKind::Function,
+        Kind::Variable => ProposalKind::Variable,
+        Kind::Macro => ProposalKind::Macro,
+        Kind::Typedef => ProposalKind::Type,
+        Kind::Struct | Kind::Union => ProposalKind::Struct,
+        Kind::Enum => ProposalKind::Enum,
+        Kind::EnumValue => ProposalKind::EnumValue,
+    }
+}

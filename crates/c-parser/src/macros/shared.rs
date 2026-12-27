@@ -11,6 +11,15 @@ use crate::headers::{HeaderId, Headers, Includes};
 use crate::search_path::SearchPath;
 use crate::source::Source;
 
+/// The files that a change makes different, besides the one that changed.
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// These headers lead to other ones now, with the same text.
+    pub headers: Vec<HeaderId>,
+    /// These names can now mean something else: the files that contain one of them can change.
+    pub names: Vec<String>,
+}
+
 /// The macros of a project that can be needed to read its files.
 ///
 /// Give it all the headers, and the other files that something includes, if there are some. The
@@ -90,10 +99,24 @@ impl Macros {
         self.headers.set_search_paths(files);
     }
 
-    /// Replaces what a file of [`Macros::set_search_paths`] includes. `false` when some headers then
-    /// have other folders: the whole project has to be read again.
-    pub fn replace_file(&mut self, includes: &Includes) -> bool {
-        self.headers.replace_file(includes)
+    /// Replaces what a file of [`Macros::set_search_paths`] includes.
+    pub fn replace_file(&mut self, includes: &Includes) -> Changes {
+        let moved = self.headers.replace_file(includes);
+        self.changes(moved, HashSet::default())
+    }
+
+    /// `moved` are the headers that lead to other ones now: their macros can mean something else.
+    fn changes(&mut self, moved: Vec<HeaderId>, mut names: HashSet<Box<[u8]>>) -> Changes {
+        for &header in &moved {
+            self.add_names_of(header, &mut names);
+        }
+        self.add_dependent(&mut names);
+        let names = names.iter();
+        let names = names.map(|name| String::from_utf8_lossy(name).into_owned());
+        Changes {
+            names: names.collect(),
+            headers: moved,
+        }
     }
 
     /// The headers that were added, and which ones each file can see.
@@ -121,8 +144,7 @@ impl Macros {
         }
     }
 
-    /// Reads a header again after a change. Gives all the names that can now mean something else:
-    /// only the files that contain one of these words have to be read again.
+    /// Reads a header again after a change.
     ///
     /// `users` are the paths of the files that include the header, directly or not. `None` when
     /// the header was never added.
@@ -131,7 +153,7 @@ impl Macros {
         path: &str,
         header: &Source,
         users: impl IntoIterator<Item = &'u str>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Changes> {
         let id = self.headers.find(path)?;
         let Given {
             includes,
@@ -139,18 +161,13 @@ impl Macros {
             functions,
         } = Given::read(id, path, header);
         let mut changed: HashSet<Box<[u8]>> = HashSet::default();
-        for header in self.headers.replace(id, includes, users)? {
+        let replaced = self.headers.replace(id, includes, users);
+        for header in replaced.seen {
             self.add_names_of(header, &mut changed);
         }
         self.replace_definitions(id, definitions, &mut changed);
         self.replace_functions(id, functions, &mut changed);
-        self.add_dependent(&mut changed);
-        let names = changed.iter();
-        Some(
-            names
-                .map(|name| String::from_utf8_lossy(name).into_owned())
-                .collect(),
-        )
+        Some(self.changes(replaced.moved, changed))
     }
 
     /// Everything that the other files can know from a header.

@@ -1,0 +1,87 @@
+-- Presses `gd`, `gr` and `K` on some names, and stops Neovim with an error when it doesn't go to the right place.
+vim.o.swapfile = false
+
+local function check(condition, message)
+  if not condition then error(message .. ", at " .. vim.fn.bufname() .. ":" .. vim.fn.line("."), 2) end
+end
+
+local is_ready = false
+vim.api.nvim_create_autocmd("LspProgress", {
+  callback = function(event) is_ready = is_ready or event.data.params.value.kind == "end" end,
+})
+
+-- Neovim gives a file to the server a moment after it is opened.
+local function edit(file)
+  vim.cmd.edit(file)
+  check(vim.wait(5000, function() return #vim.lsp.get_clients({ bufnr = 0 }) == 1 end, 5), "no server for " .. file)
+end
+
+-- Puts the cursor on a word, presses `gd`, then waits until the cursor is in this file, on this line.
+local function gd(word, file, line)
+  check(vim.fn.search("\\<" .. word .. "\\>", "bw") > 0, word .. " is not there")
+  vim.api.nvim_feedkeys("gd", "mx", false)
+  local there = function() return vim.fs.basename(vim.fn.bufname()) == file and vim.fn.line(".") == line end
+  check(vim.wait(5000, there, 5), "gd on " .. word .. " doesn't lead to " .. file .. ":" .. line)
+end
+
+local ok, wrong = pcall(function()
+  edit("main.c")
+  check(vim.wait(20000, function() return is_ready end, 5), "the project is not read")
+  gd("push", "queue.c", 2)
+  -- From the definition to the declaration.
+  gd("push", "queue.h", 1)
+  local function is_there() return #vim.lsp.get_clients({ bufnr = 0 }) == 1 end
+  check(vim.wait(5000, is_there, 5), "the server is not there for a header")
+  -- What is not saved counts too. Neovim sends the changes of the other files a moment later.
+  edit("queue.c")
+  vim.fn.append(0, { "int é; // 😀", "" })
+  vim.wait(300)
+  edit("main.c")
+  gd("push", "queue.c", 4)
+  local function list(keys, word, count)
+    vim.cmd("silent! cclose")
+    vim.fn.setqflist({})
+    edit("main.c")
+    vim.fn.search("\\<" .. word .. "\\>", "bw")
+    vim.api.nvim_feedkeys(keys, "mx", false)
+    local there = function() return #vim.fn.getqflist() == count end
+    check(vim.wait(5000, there, 5), keys .. " on " .. word .. " doesn't give " .. count .. " places")
+  end
+  -- Two definitions.
+  list("gd", "run", 2)
+  -- Its declaration, its definition and its use.
+  list("gr", "push", 3)
+  -- Its signature, in a window.
+  vim.cmd("silent! cclose")
+  edit("main.c")
+  vim.fn.search("\\<push\\>", "bw")
+  vim.api.nvim_feedkeys("K", "mx", false)
+  local function shown()
+    for _, window in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_config(window).relative ~= "" then
+        return table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(window), 0, -1, true), "\n")
+      end
+    end
+    return ""
+  end
+  check(vim.wait(5000, function() return shown():find("void push(int a)", 1, true) end, 5), "K shows nothing")
+  -- A field.
+  gd("next", "queue.h", 2)
+  -- A parameter, and its two uses.
+  list("gr", "count", 3)
+  -- The system: from its header, the same server answers.
+  vim.cmd("silent! cclose")
+  edit("main.c")
+  vim.fn.search("\\<printf\\>", "bw")
+  vim.api.nvim_feedkeys("gd", "mx", false)
+  local function at() return vim.fn.bufname() == "/usr/include/stdio.h" and vim.fn.expand("<cword>") == "printf" end
+  check(vim.wait(5000, at, 5), "gd on printf doesn't open stdio.h")
+  local function has_server() return #vim.lsp.get_clients({ bufnr = 0 }) == 1 end
+  check(vim.wait(5000, has_server, 5), "the server is not there for stdio.h")
+  check(#vim.lsp.get_clients() == 1, "another server is started")
+  vim.fn.setqflist({})
+  vim.api.nvim_feedkeys("gr", "mx", false)
+  check(vim.wait(5000, function() return #vim.fn.getqflist() == 1 end, 5), "gr in stdio.h doesn't give the use")
+end)
+if not ok then io.stderr:write(tostring(wrong) .. "\n") end
+vim.cmd(ok and "qa!" or "cquit!")
