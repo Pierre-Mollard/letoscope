@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_linker::{FileId, Kind, LinkKind, Reference, Targets, View};
+use c_linker::{FileId, Kind, LinkKind, Reference, Targets, Used, View};
 use c_parser::UseKind;
 
 use crate::at::At;
@@ -175,8 +175,8 @@ pub fn callers<'p>(
 impl<'p> CallerSearch<'p> {
     /// The calls through the pointers that can have this function, from all its addresses.
     pub fn through_pointers(&self, addresses: &[Address]) -> PointerSearch<'p> {
-        let stored = c_linker::pointers::fields_of(&self.0.known, addresses);
-        PointerSearch::new(&self.0.known.code, stored)
+        let spread = c_linker::pointers::spread_of(&self.0.known, addresses);
+        PointerSearch::new(&self.0.known.code, spread)
     }
 
     pub fn name(&self) -> &str {
@@ -276,33 +276,8 @@ pub fn calls(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Call
         }
         match used.kind {
             UseKind::Call if !used.is_local() => {}
-            UseKind::FieldCall => {
-                let word = used.word();
-                match pointers::reached(code, path, text, word.start, MOST_REACHED) {
-                    Some((through, functions)) => {
-                        for other in functions {
-                            let same = found
-                                .list
-                                .iter_mut()
-                                .find(|one| one.is_possible && one.other == other);
-                            match same {
-                                Some(same) => same.places.push(word.clone()),
-                                None => found.list.push(Call {
-                                    other,
-                                    places: vec![word.clone()],
-                                    sure: Sure::CantTell,
-                                    through: Some(through.clone()),
-                                    is_possible: true,
-                                }),
-                            }
-                        }
-                    }
-                    None => found.through_pointers += 1,
-                }
-                continue;
-            }
-            UseKind::Call | UseKind::PointerCall => {
-                found.through_pointers += 1;
+            UseKind::FieldCall | UseKind::Call | UseKind::PointerCall => {
+                through_pointer(code, (path, text), used, &mut found);
                 continue;
             }
             _ => continue,
@@ -334,11 +309,35 @@ pub fn calls(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Call
         let is_variable =
             links.is_some_and(|links| links.kind != LinkKind::Outside && !links.is_not_in_c());
         if numbers.is_empty() && is_variable {
-            found.through_pointers += 1;
+            through_pointer(code, (path, text), used, &mut found);
+            continue;
         } else if numbers.is_empty() {
             found.unknown.push(project.name(name).to_owned());
         }
         known.push((name, numbers));
     }
     Some(found)
+}
+
+/// Adds the functions that a call through a pointer can reach.
+fn through_pointer(code: &Code, (path, text): (&str, &[u8]), used: &Used, found: &mut Calls) {
+    let word = used.word();
+    let Some((through, functions)) = pointers::reached(code, path, text, word.start, MOST_REACHED)
+    else {
+        found.through_pointers += 1;
+        return;
+    };
+    for other in functions {
+        let is_same = |one: &&mut Call| one.is_possible && one.other == other;
+        match found.list.iter_mut().find(is_same) {
+            Some(same) => same.places.push(word.clone()),
+            None => found.list.push(Call {
+                other,
+                places: vec![word.clone()],
+                sure: Sure::CantTell,
+                through: Some(through.clone()),
+                is_possible: true,
+            }),
+        }
+    }
 }

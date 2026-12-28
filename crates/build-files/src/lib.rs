@@ -27,7 +27,10 @@ use text::{Word, describe, unknown_of};
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
 pub use framework::{Framework, Visible};
 pub use one_build::{Command, OneBuild};
-pub use options::{OptionIndex, OptionName, OptionPlace, OptionText, has_options, options_in};
+pub use options::{
+    OptionIndex, OptionName, OptionPlace, OptionText, SettledOption, has_options, options_in,
+    settle_option,
+};
 
 /// The variables of the environment that say where a tool or a framework is. With other values, a project isn't the same.
 pub const VARIABLES: [&str; 2] = cmake::VARIABLES;

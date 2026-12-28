@@ -268,7 +268,7 @@ real mistakes, in code that nobody compiles.
   places can't say it, and a list of thousands of places takes all its memory;
 - only what doesn't compile is shown as wrong. It would "repair" a function that is not used.
 
-`letoscope mcp` gives it five tools that ask by name, and not by place: `find_name`, `call_tree`, `read_code`, `file_links` and
+`letoscope mcp` gives it six tools that ask by name, and not by place: `find_name`, `call_tree`, `paths_to`, `read_code`, `file_links` and
 `change_impact`. The plugin starts it too. For any other agent that knows MCP, the command is `letoscope mcp`, from the folder of the project.
 It uses the same server as the editors: on Linux, it starts in 0.04 s when one of them is open.
 
@@ -470,14 +470,102 @@ an `#if` are there. A plugin that shows a tree can go further: the callers of th
 - A call of `s_malloc` is one of `zmalloc` after `#define s_malloc zmalloc`. A plugin that shows the details says "through
   s_malloc".
 - A call that is in a macro belongs to this macro: its own callers are one level further.
-- When the function is given or stored somewhere, the calls through a pointer that can be for it are in the list too. A plugin
-  that shows the details says "through file_operations.read_iter, possible".
-- In the other direction, a call through a field gives the functions that it can reach, when there are 20 of them or less. A
-  message says how many calls go through another pointer, and which functions are not in the project.
+- When the function is given or stored somewhere, the calls through a pointer that can be for it are in the list too: through a
+  field, `a->read(1)`, or through a variable or a parameter that gets it, `handler = a->read; handler(1)`. A plugin that shows the
+  details says "through file_operations.read_iter, possible".
+- When more than 3000 files use a field with this name, such as `start` in Linux, only its direct calls are there.
+- In the other direction, a call through a field or a variable gives the functions that it can reach, when there are 20 of them or
+  less. A message says how many calls go through another pointer, and which functions are not in the project.
 - When a function has several definitions, the editor first asks which one.
 
 `gD` goes to the prototype of a function, or to the `extern` of a variable: the one that the file sees, or else all of them.
 Without any, it does the same as `gd`.
+
+## The parameters of a function change
+
+Change the first line of the function as usual, then ask for the actions of the line (`<leader>ca` in LazyVim): `change 41 calls and 3
+declarations of push`. What was there before comes from the last commit of git.
+
+- A new parameter needs a value in the calls. Our plugin for Neovim asks it, and proposes `false`, `NULL` or `0`. The other editors get this
+  value without any question.
+- Every place is shown before the change, with its lines before and after. In the plugin, `Enter` changes them. The other editors ask with a
+  message. The files are not saved.
+- The parameters are found again by their names, whatever their order. One that only has another name, or another type, isn't a new one: only
+  the declarations follow.
+- The definitions on the other sides of an `#if` follow too, with their own names.
+- When the parameters only change places, a call that is not in the last commit was maybe already changed: it is "not sure", and needs `a`.
+- What nothing can change is listed: where the function is stored in a pointer, the calls whose arguments come from a macro, and a parameter
+  that is gone but that the function still uses.
+
+Each file is read again before anything is shown: it must declare and use the same things, besides the arguments that come or go.
+
+## Extract a variable, or a function
+
+Select some code, and ask for the actions. They are only offered when the program does the same thing after them, and the new name is
+`extracted`: our plugin asks for a better one at once.
+
+- **`extract a variable`** puts the selected value in a new line before its statement, with its type. It isn't offered when the value isn't
+  always read (`b` in `a && b`), when it is read several times (the test of a loop), or when its type isn't clear.
+- **`extract a function`** puts the selected lines in a new function, before the one that has them. What they read becomes a parameter. When
+  they change one value that is read after them, the function returns it. With several of them, it gets their addresses. A variable that only
+  these lines use goes with them. The `#if`s around the lines, and an attribute such as `__init` in Linux, are kept. It isn't offered when the
+  lines have a `return`, a `goto`, or a `break` that leaves them, also inside a macro, nor when there is an `#if` between them.
+
+## Move a function to another file
+
+On the first lines of a function, the action `move size to another file` asks where. The first proposals are the files that use it the most.
+Every place is shown before the change, and the project is linked with it: when a name isn't the same thing any more, it is said.
+
+- **The function** goes to the end of the file, with its comment, its `#if`, and a line such as `EXPORT_SYMBOL(size);`.
+- **The new file** gets the `#include`s that it needs: for the names, the fields, and the macros. When a header needs another one before it,
+  this one is added too.
+- **When its old file still uses it**, a `static` function becomes a shared one, and the header of the new file declares it. The old file
+  includes this header.
+- **A `static inline` function** can also go to a header.
+
+It says why when it can't: the function uses something that only its file has, the two files are never in the same program, or another
+function has the same name. What it can't add by itself is listed: "`b.c` has to include something for `x`".
+
+## Remove an old option
+
+On `CONFIG_X`, or on a macro in an `#if`, the actions of the line have `remove CONFIG_X, always on` and `remove CONFIG_X, always off`. In our
+plugin, `:Letoscope settle CONFIG_X off` does the same from anywhere. Every place is shown before the change. For `CONFIG_SMP` in Linux, this
+is 2,983 places in 868 files, in less than 1 s.
+
+- **In the C code**, the assembly and the device trees, its `#if`s go away, with the side that is never compiled any more. What is left of a
+  condition keeps its text: `#if defined(CONFIG_X) && A` becomes `#if A`. `IS_ENABLED(CONFIG_X)` becomes `1` or `0`, and its own `#define` goes.
+- **In Kconfig**, the option goes away, with the `select`s that turn it on. `depends on X && A` becomes `depends on A`.
+- **In the Makefiles**, `obj-$(CONFIG_X) += a.o` becomes `obj-y += a.o`, or goes away, and so do its `ifeq`s.
+- **In the `defconfig` files**, its lines go away.
+
+What isn't clear doesn't change, and is listed with the reason: a macro whose value is used, an option of Kconfig that can never be on any more,
+a comment, the documentation, or `-DX` in a Makefile.
+
+Then comes the list of the functions, the variables and the macros that only this option used. Remove the lines of what you want to keep with
+`dd`, and `Enter` deletes the others with their declarations and their comments. The list comes back with what only these ones used, until nothing
+is left. The other editors don't have this list: a message only says how many there are.
+
+## How the program arrives here
+
+The command `letoscope.paths`, with the place of the cursor, gives the calls from the start of the program down to a function, as a text. In
+our plugin for Neovim, it is `<leader>cp`, and `gF` goes to a line:
+
+```text
+How the program arrives at `serverCron`
+
+From `main`, in 4 calls, 1 of them possible:
+- `main`, src/server.c:8839: aeMain(server.el);
+- `aeMain`, src/ae.c:502: aeProcessEvents(eventLoop, AE_ALL_EVENTS|
+- `aeProcessEvents`, src/ae.c:472: processed += processTimeEvents(eventLoop);
+- `processTimeEvents`, src/ae.c:337: retval = te->timeProc(eventLoop, id, te->clientData); (possible, through `aeTimeEvent.timeProc`)
+```
+
+- Up to 6 paths, each one through another caller of the function: the closest callers first.
+- A path is the shortest one. A call through a pointer counts for three, since it is only possible.
+- It starts from `main`, `start_kernel` or `app_main`, or else from a system call of Linux. When nothing calls the first function, the place where
+  it is given is shown: `module_init(start)`, or `kthread_run(kjournald2, ...)`.
+- A `main` of another program of the project is left out, when the build files say which files each program has.
+- 4000 functions are looked at, and 16 of them through pointers. In Linux, it takes 0.7 s most of the time, and 2.5 s at most on 60 functions.
 
 ## The functions behind a pointer
 
@@ -489,7 +577,8 @@ one.
 A list is never sure: a function that comes through a macro, a `void *` or a list of structures can be missing. When nothing says
 which structure it is, or when nothing is stored in it, the functions of all the fields with this name are shown, with a message.
 
-On anything else, `gI` does the same as `gd`.
+It works on the call of a variable or of a parameter too: `gI` on `handler(1)` lists all that `handler` can be. On anything else, it does
+the same as `gd`.
 
 ## From a `.c` file to its header, and back
 

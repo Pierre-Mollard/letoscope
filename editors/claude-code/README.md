@@ -5,16 +5,17 @@ used, who calls a function, what it calls, what a file contains. It works withou
 
 It gives two things, with one server for both, and for the editors of the same project:
 
-- **Five tools of its own** (MCP), that ask by name. Each place comes with its line of code and its condition, a long list says how long it is,
+- **Six tools of its own** (MCP), that ask by name. Each place comes with its line of code and its condition, a long list says how long it is,
   and what isn't known is said.
 
   | Tool | Answer |
   |---|---|
   | `find_name` | where a name is defined and declared, with its conditions, and how much it is used. For a field, the functions that it can have. The close names when nothing has it |
   | `call_tree` | who calls a function, or what it calls, up to 5 levels, and the calls through pointers |
+  | `paths_to` | the calls from `main`, a system call or an interrupt down to a function, also through pointers |
   | `read_code` | the whole code of a function, a type or a macro, with what it needs |
   | `file_links` | what a file really uses in the others, and what uses it |
-  | `change_impact` | what a change of a name can break, or what the changes since the last commit touch |
+  | `change_impact` | what a change of a name can break, or the files that use a field, or what the changes since the last commit touch |
 
 - **The `LSP` tool of Claude Code**, that asks by place, and the errors after an edit.
 
@@ -48,20 +49,32 @@ claude mcp add letoscope -- letoscope mcp
 
 ## Is it better than `grep`?
 
-20 questions on Linux 6.8, such as "which functions call `mutex_lock_io`" or "which files change if I add a parameter to `mas_find_rev`", with the
-same prompt, once with the tools and once without. Claude Code 2.1.358 with Sonnet, on 2026-12-28:
+Claude doesn't answer better with it. It answers for less when the question is a tree of callers.
+
+Two times 20 questions on Linux 6.8, with the same prompt, once with the tools and once without. Claude Code 2.1.358 with Sonnet, on 2026-12-28:
 
 | | With the tools | Without |
 |---|---|---|
-| Right and complete | 19 of 20 | 20 of 20 |
-| Text written by Claude | 907 tokens | 1,253 tokens |
-| Text read by Claude | 82,000 tokens | 83,000 tokens |
+| **Questions about one name**, right and complete | 19 of 20 | 20 of 20 |
+| Text written by Claude, for each | 907 tokens | 1,253 tokens |
 | Half of the answers take less than | 7 s | 9 s |
 | All of them | $0.86 | $0.99 |
+| **Harder questions**, right and complete | 20 of 20 | 20 of 20 |
+| Text written by Claude, for each | 1,300 tokens | 1,472 tokens |
+| Half of the answers take less than | 12 s | 13 s |
+| All of them | $1.20 | $1.31 |
 
-So **not for these questions**: each name is there once in Linux, and `git grep` finds it as well. The answer that isn't complete is a call through a
-local variable, `call_iter = file->f_op->read_iter`, that the tools don't follow. Claude used the tools by itself in 17 questions of 20. This says
-nothing of the names that many files have, such as `probe`, nor of a deep tree of callers: they were not asked.
+- The first ones are such as "which functions call `mutex_lock_io`". The answer that isn't complete is a call through a local variable, that the
+  tools didn't follow then. They do now.
+- The harder ones are system calls that macros write, functions kept in variables, a field to rename, conditions, paths from a system call to a
+  driver, and trees of 2 or 3 levels.
+- **For the 4 questions about trees and lists of calls, the tools are clearly better**: $0.14 and 34 s for all of them, and $0.34 and 76 s without.
+- **For the others, they bring nothing**: `git grep` finds a name as well, and Claude knows how to read the rest.
+- For the 2 questions about a field to rename, the tools were slower, up to 111 s and 39 s without: `change_impact` didn't know the fields. It does
+  now, and the same question takes 39 s.
+
+The answers were checked with `git grep` and by reading the code, not with these tools. Each question was asked only once, on one project, so a small
+difference says nothing.
 
 ## To know
 

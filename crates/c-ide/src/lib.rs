@@ -12,6 +12,7 @@ mod elsewhere;
 mod error;
 mod expand;
 mod expected;
+mod extract;
 mod field;
 mod format;
 mod hover;
@@ -20,26 +21,32 @@ mod known;
 mod lens;
 mod local;
 mod matching;
+mod moving;
 mod named;
 mod names;
 mod outline;
 mod pair;
+mod parameters;
 mod partner;
+mod paths;
 mod pointers;
 mod reach;
 mod rename;
 mod search;
 mod selected;
+mod settle;
 mod signature;
 mod system;
 mod text;
 mod typing;
+mod unused;
 mod uses;
+mod versions;
 mod views;
 
 pub use about::{AboutPlace, PlaceKind, about_place};
 pub use branch::{FarBranch, far_branches};
-pub use c_linker::pointers::{StoredFunction, StoredFunctions, StoredSearch};
+pub use c_linker::pointers::{StoredFunction, StoredFunctions, StoredIn, StoredSearch};
 pub use cache::Cache;
 pub use calls::{
     Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls,
@@ -52,26 +59,34 @@ pub use definition::{Definitions, Place, Sure, declaration, definition};
 pub use elsewhere::{declaration_of, definition_from, uses_from};
 pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics, useless_in_header};
 pub use expand::{MacroSteps, Step, macro_steps};
+pub use extract::{Extracted, extract_function, extract_variable};
 pub use field::fields_of_file;
 pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
 pub use lens::{Defined, functions};
+pub use moving::{Changes, Meanings, Moved, differences, meanings, movable, move_function};
 pub use named::{
-    FileLinks, Named, NamedField, SharedNames, fields_named, file_links, named, needed_by,
+    FileLinks, Named, NamedField, SharedNames, fields_named, file_links, files_with_field, named,
+    needed_by,
 };
 pub use outline::{Symbol, SymbolKind, outline};
 pub use pair::{MissingHalf, missing_half};
+pub use parameters::{AddedParameter, ChangedLists, ParameterChange, changed_parameters};
 pub use partner::partners;
-pub use pointers::{PointerSearch, as_definitions, stored, with_same_name};
+pub use paths::{Path, PathStep, Paths, Threads, paths};
+pub use pointers::{PointerCalls, PointerSearch, as_definitions, stored, with_same_name};
 pub use reach::{FileReach, Left, ReachSearch, left_of, reach, unused};
 pub use rename::{Renamed, Renaming, renamable, rename, renamed_text};
 pub use search::{FoundName, Match, NameSearch, search};
 pub use selected::{Needs, left_out, needs};
+pub use settle::{Settled, Settling, settle, tested_macro};
 pub use signature::{Signature, signatures};
 pub use system::{Framework, System};
 pub use typing::{HalfWritten, Written, written};
+pub use unused::{Deleted, Unused, delete, unused_without};
 pub use uses::{FileUses, Search, Use, highlights, uses, uses_of_name};
+pub use versions::{OneVersion, Versions, versions};
 pub use views::{
     Fold, FoldKind, NameKind, ParameterName, around, folds, includes, kinds, parameter_names,
 };

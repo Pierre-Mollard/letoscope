@@ -340,15 +340,16 @@ Proposed, and already done, to be reviewed by Pierre:
   exist, an `#include` that leads nowhere. (+) They come after a pause of 0.3 s. An error on some `#if` sides only is a warning,
   and says when. (+) A name is unknown only when no other file uses it, and when all that the file includes is known.
 - On a call through a field, the functions that can be called are listed: those that are stored in this field of this structure.
-  The callers of a function include the calls through a pointer that can be for it, marked "possible". (+) It is never said to be
+  The callers of a function include the calls through a pointer that can be for it, marked "possible", also when it goes through a variable or
+  a parameter. (+) It is never said to be
   sure, even with only one function. (+) Without the structure, the functions of all the fields with this name are shown, with a
   message.
 - A plugin for Neovim, in `editors/nvim`, shows what LSP can't: the conditions of the places in the lists, in the picker of LazyVim, the
   selected build in the status line, and what a macro becomes step by step, in a window. It also has all the keys and the settings in one
   line. (+) At each step, all the macros that are there are replaced once. Nothing of the server needs this plugin.
 - All the editors of a project use one server, in the background: what an editor starts only passes the messages. What one of them doesn't
-  save is only for it, and so are its build and its style. The server stops by itself, (+) 10 minutes after the last editor. (+) Another
-  version of letoscope has its own server. (+) The indexes of `~/.cache/letoscope` that nobody opened for 90 days are removed, and those
+  save is only for it, and so are its build and its style. The server stops by itself, 10 minutes after the last editor. (+) Another
+  version of letoscope has its own server. The indexes of `~/.cache/letoscope` that nobody opened for 90 days are removed, and those
   whose project isn't there any more.
 - A name is changed everywhere at once: on all the `#if` sides, in the assembly, in the linker scripts and in the comments. An option of
   Kconfig changes there, in the Makefiles and in the C code together. When some places are not sure, the user picks before anything
@@ -379,7 +380,7 @@ Proposed, and already done, to be reviewed by Pierre:
   in the list, with a message. (+) Another command says what a line needs to be compiled.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
-  `#include` is only useless when no file of the project counts on it. (+) When more than 500 files include the header, nothing is said.
+  `#include` is only useless when no file of the project counts on it. When more than 500 files include the header, nothing is said.
   (+) They are looked at after the rest, and this stops when a message comes from the editor.
 - A code action writes the declaration of a function in the header, or its empty definition in the `.c` file, when it is nowhere. The
   condition is kept. (+) It goes beside the function that is before it, and nothing is offered when the functions around it have their
@@ -388,20 +389,45 @@ Proposed, and already done, to be reviewed by Pierre:
   use it, in which files, and under which conditions. The calls through a pointer are apart, as "possible". What is gone and still used is
   there, and what nothing uses any more. (+) What only moves is left out. (+) The answer is a text, that an editor shows in a window.
 - When a function was changed since the last commit of git, and another version of it still has the code that was changed, a hint says
-  where. The other version is on another side of an `#if`, or in another file. (+) Saying it each time that the other version isn't
+  where. The other version is on another side of an `#if`, or in another file. Saying it each time that the other version isn't
   changed would be 20 times more often, nearly always for nothing. (+) Nothing is said for a function that more than 4 files define: it
   is the start of several programs. It can be turned off.
 - A coding agent can use the server: `editors/claude-code` is a plugin for Claude Code. (+) It says that it is an agent when it
   starts the server. Its questions then wait until the project is read, and a missing answer is an error with its reason, as
   an agent doesn't see the messages.
-- `letoscope mcp` gives a coding agent five tools that ask by name: find a name, the tree of the callers or of the called functions, read a
+- `letoscope mcp` gives a coding agent six tools that ask by name: find a name, the tree of the callers or of the called functions, how the
+  program arrives at a function, read a
   function with what it needs, what links a file to the others, and what a change touches. They use the server of the editors. (+) Each
   place comes with its line of code and its condition. (+) A list is cut after 40 functions for each level, and says how many there are,
   by folder. (+) The dates of the files are looked at before each answer. (+) MCP is written by hand, without any new dependency.
+- The selected code can go to a new variable, or to a new function. (+) Only when the program does the same thing after it: nothing is offered
+  for a value that isn't always read, a type that isn't clear, or a `return` in the lines. (+) The function returns the only value that is
+  read after the lines, and gets the addresses when there are several. (+) The name is `extracted`, and the plugin asks for a better one.
+- A function can move to another file, with the includes that it needs. Every place is shown first, and the project is linked again to check
+  that the names are still the same. When its old file still uses it, it isn't `static` any more, and the header of the new file declares it.
+  (+) When it uses something that only its file has, it doesn't move, and the names are said. (+) A shared function keeps its declaration where
+  it is. (+) It goes to the end of the file.
+- An old option can be removed from the whole project, as if it was always on, or always off: its `#if`s, its lines in Kconfig, in the
+  Makefiles and in the `defconfig` files. Every place is shown before the change. Then the functions, the variables and the macros that only
+  this option used are listed, and the user picks what is deleted too. (+) The list comes again with what only these ones used. (+) A condition
+  that isn't clear doesn't change, and is listed. (+) A macro that is always on has no known value, except `CONFIG_X`, that is 1. (+) The files
+  that are not compiled any more are not deleted.
+- When the user changes the parameters of a function, an action changes its calls and its declarations on all the `#if` sides, and asks the
+  value of the new ones. Every place is shown before the change, with its lines before and after. (+) What was there before comes from the
+  last commit. (+) When the parameters only change places, a call that is not in the last commit isn't sure. (+) The places where the function
+  is stored in a pointer are listed, and don't change.
+- The editor shows how the program arrives at a function: the calls from its start down to there, also through the pointers. (+) Up to 6
+  paths, each one through another caller, and the shortest one each time: a call through a pointer counts for three. (+) A path starts from
+  `main`, `start_kernel` or `app_main`, else from a system call of Linux, else from a function that nothing calls, with the place where it
+  is given. (+) The files of the tests come last, and the other programs are left out.
+- The versions of a function, a macro or a type can be seen side by side, with their differences: the sides of an `#if`, the processors, or
+  the files that another one includes, such as `ae_epoll.c` in Redis. (+) From a definition, the versions are the ones that the other files
+  can use, or those of its own file when it is `static`. (+) `main` has only one version: the others are other programs. (+) The server
+  gives the texts, and our plugin for Neovim shows them.
 - After an `#else` or an `#endif` that is far from its `#if`, a condition is shown in grey. (+) After an `#else`, it is the one
   of the code below it. After an `#endif`, it is the one of the `#if`, as most people write it in Linux and ESP-IDF. Far is
   20 lines. Nothing is shown when the line has a comment, nor for the guard of a header.
-- The number of uses of each function is shown above it, on by default. (+) Its declarations are not counted. (+) Above 500 files, it is the
+- The number of uses of each function is shown above it, on by default. (+) Its declarations are not counted. Above 500 files, it is the
   number of files. (+) They are counted when no other question waits.
 - When the cursor stays on a name, its other places in the file light up. (+) It is the same thing on all the `#if` sides,
   and another word for it, such as `s_malloc`, is left out.

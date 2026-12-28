@@ -596,6 +596,11 @@ impl Project {
                 .are_apart(self.file(one).path(), self.file(other).path())
     }
 
+    /// Whether a call of one of these files never reaches the other one: they are for different builds, or for different programs.
+    pub fn are_never_together(&self, one: FileId, other: FileId) -> bool {
+        self.are_apart(one, other) || self.programs.have_no_common(one, other)
+    }
+
     /// Whether the build gives a macro to a file, or to one that includes it.
     pub(crate) fn is_given(&self, name: NameId, file: FileId) -> bool {
         let files = self.given.files(self.name(name));
@@ -862,6 +867,11 @@ impl Project {
 
     pub(crate) fn file_of(&self, header: HeaderId) -> Option<FileId> {
         self.file_of[header as usize]
+    }
+
+    /// The files that include this one.
+    pub fn included_from(&self, file: FileId) -> impl Iterator<Item = FileId> {
+        self.included_by(file).iter().map(|&(from, _)| from)
     }
 
     pub(crate) fn included_by(&self, file: FileId) -> &[(FileId, u32)] {

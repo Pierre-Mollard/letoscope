@@ -69,7 +69,7 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 ### Calls through a pointer
 
 `--pointers`, before `check` or a question, first follows the types of the whole project. For Linux, it takes a minute more. The calls
-through a field then say which functions they can reach, and `callers` lists the calls that can reach a function:
+through a field or a variable then say which functions they can reach, and `callers` lists the calls that can reach a function:
 
 ```text
 $ c-linker --pointers calls redis connRead
@@ -78,7 +78,8 @@ connRead, src/connection.h:218, calls 1 function
 ```
 
 In the library, `FilePointers` reads each file, `PointerLinks` joins them, and `Project::set_pointers` adds them to the links, as
-`LinkKind::Possible`. `StoredSearch` finds the functions of only one field, much faster: the LSP server uses it.
+`LinkKind::Possible`. `StoredSearch` finds the functions of only one field or variable, and `spread_of` where a function goes,
+much faster: the LSP server uses them.
 
 ### One build
 

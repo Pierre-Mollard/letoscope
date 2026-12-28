@@ -7,7 +7,7 @@ use std::io;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use c_ide::{Call, Code, Named};
+use c_ide::{Call, Code, Named, NamedField};
 use lsp_server::RequestId;
 
 use c_linker_load::{Stamp, untracked_files};
@@ -116,13 +116,14 @@ impl Owner {
             .unwrap_or(name)
             .trim_end_matches("()");
         let path = call.path.as_deref();
-        if name.is_empty() && matches!(&*call.tool, "find" | "call_tree" | "read") {
+        if name.is_empty() && matches!(&*call.tool, "find" | "call_tree" | "read" | "paths") {
             return Ok(Err("a name is needed".into()));
         }
         match &*call.tool {
             "find" => Ok(self.find_named(&code, id, name, path)),
             "call_tree" => self.call_tree(&code, id, name, path, call),
             "read" => Ok(self.read_named(&code, name, path)),
+            "paths" => Ok(self.paths_to(&code, id, name, path)),
             "file_links" => Ok(self.links_of_file(&code, path)),
             "impact" if name.is_empty() => {
                 let reply = self.changes(id)?;
@@ -177,12 +178,16 @@ impl Owner {
 
     /// A question of an editor, about the name of something.
     fn question(&self, id: &RequestId, one: &Named) -> Option<Question> {
+        self.question_at(id, &one.path, one.word.start)
+    }
+
+    fn question_at(&self, id: &RequestId, path: &str, offset: usize) -> Option<Question> {
         Some(Question {
             id: id.clone(),
             asked: Asked::Hover,
-            path: one.path.clone(),
-            text: self.text(&one.path)?,
-            offset: one.word.start,
+            path: path.to_owned(),
+            text: self.text(path)?,
+            offset,
             since: Instant::now(),
             is_described: false,
         })
@@ -234,12 +239,19 @@ impl Owner {
         Ok(out)
     }
 
+    /// The structures that have a field with this name.
+    fn fields_of(&self, code: &Code, name: &str, path: Option<&str>) -> Vec<NamedField> {
+        let files = c_ide::files_with_field(code, name, path);
+        let found = in_parallel(&files, |&file| Ok(c_ide::fields_named(code, name, file)));
+        found.unwrap_or_default().into_iter().flatten().collect()
+    }
+
     /// The structures that have this field, and the functions that each one can have there: what a call through it reaches.
     fn fields_named(&self, code: &Code, name: &str, path: Option<&str>) -> Option<String> {
         /// A common name such as `read` is in hundreds of structures.
         const MOST: usize = 12;
         const MOST_FILES: usize = 3000;
-        let all = c_ide::fields_named(code, name, path);
+        let all = self.fields_of(code, name, path);
         if all.is_empty() {
             return None;
         }
@@ -258,6 +270,9 @@ impl Owner {
                 .trim()
                 .to_owned();
             let _ = writeln!(out, ": {code_line}");
+            if !one.can_be_function {
+                continue;
+            }
             let Some(search) = c_ide::stored(code, &one.path, text.bytes(), one.word.start) else {
                 continue;
             };
@@ -376,7 +391,7 @@ impl Owner {
             self.add_level(code, &mut tree, ("", &calls), (is_up, 1, depth), id)?;
             let mut said = HashSet::new();
             for one in shown {
-                let text = self.pointers_to(code, &(one.path.clone(), one.word.start))?;
+                let text = self.pointers_to(code, &(one.path.clone(), one.word.start), id)?;
                 if said.insert(text.clone()) {
                     tree.out.push_str(&text);
                 }
@@ -570,7 +585,12 @@ impl Owner {
     }
 
     /// The calls that can reach a function through a pointer.
-    fn pointers_to(&self, code: &Code, (path, start): &(String, usize)) -> io::Result<String> {
+    fn pointers_to(
+        &self,
+        code: &Code,
+        (path, start): &(String, usize),
+        id: &RequestId,
+    ) -> io::Result<String> {
         /// More calls than this say nothing more.
         const MOST: usize = 15;
         const MOST_FILES: usize = 1000;
@@ -594,9 +614,9 @@ impl Owner {
         let total = addresses.len();
         addresses.truncate(super::MOST_ADDRESSES);
         let through = callers.through_pointers(&addresses);
-        let mut fields: Vec<String> = through.fields().map(|field| field.to_string()).collect();
+        let names = through.names();
+        let mut fields: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         fields.sort();
-        fields.dedup();
         if fields.is_empty() {
             let places = count(total, "place");
             let _ = writeln!(
@@ -607,19 +627,18 @@ impl Owner {
         }
         let _ = writeln!(
             tree.out,
-            "it can also be called through a pointer: it is stored in {}",
+            "it can also be called through a pointer: {}",
             some(&fields, 8)
         );
         if through.count() > MOST_FILES {
             let _ = writeln!(
                 tree.out,
-                "{} files call these fields: they are not listed",
+                "{} files use these fields: they are not listed",
                 through.count()
             );
             return Ok(tree.out);
         }
-        let files: Vec<usize> = (0..through.count()).collect();
-        let calls = in_parallel(&files, |&number| Ok(through.in_file(number)))?.concat();
+        let calls = self.through_pointers(through, id)?;
         for call in calls.iter().take(MOST) {
             self.add_call(code, &mut tree, call, (true, "", path));
         }
@@ -631,6 +650,18 @@ impl Owner {
             );
         }
         Ok(tree.out)
+    }
+
+    fn paths_to(&self, code: &Code, id: &RequestId, name: &str, path: Option<&str>) -> Answer {
+        let all = self.all_named(code, name, path)?;
+        let mut all = all
+            .iter()
+            .filter(|one| matches!(one.what, "function" | "macro"));
+        let not_a_function = || format!("{} is not a function nor a macro", quoted(name));
+        let one = all.next().ok_or_else(not_a_function)?;
+        let text = self.text(&one.path).ok_or_else(not_a_function)?;
+        let found = self.paths(code, id, &one.path, text.bytes(), one.word.start);
+        found.ok_or_else(not_a_function)
     }
 
     fn read_named(&self, code: &Code, name: &str, path: Option<&str>) -> Answer {
@@ -728,13 +759,97 @@ impl Owner {
         Ok(out)
     }
 
+    /// The files that use a field. To find them, the types of all the files with this name are followed: without the path, only for a name
+    /// that few structures have.
+    fn impact_of_field(
+        &self,
+        code: &Code,
+        id: &RequestId,
+        name: &str,
+        path: Option<&str>,
+    ) -> Option<String> {
+        const MOST: usize = 3;
+        const MOST_FILES: usize = 60;
+        let all = self.fields_of(code, name, path);
+        if all.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if all.len() > MOST {
+            let structures: Vec<String> = all
+                .iter()
+                .map(|one| format!("{} ({})", one.structure, one.path))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{} have this field: {}",
+                count(all.len(), "structure"),
+                some(&structures, 20)
+            );
+            let _ = writeln!(
+                out,
+                "Give the path of one of them to know what uses its field."
+            );
+            return Some(out);
+        }
+        for one in &all {
+            let line = self.line_of(&one.path, one.word.start);
+            let _ = writeln!(
+                out,
+                "field of {}, {}:{line}{}",
+                quoted(&one.structure),
+                one.path,
+                when(one.when.as_ref())
+            );
+            let question = self.question_at(id, &one.path, one.word.start)?;
+            let search = c_ide::uses(code, &one.path, question.text.bytes(), one.word.start)?;
+            let (places, found) = self.all_uses(&search, &question, false).ok()?;
+            let mut files: BTreeMap<String, usize> = BTreeMap::new();
+            for place in &places {
+                let path = crate::uri::to_path(&place.uri)?;
+                let path = path
+                    .strip_prefix(&self.folder)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                *files.entry(path).or_default() += 1;
+            }
+            let _ = writeln!(
+                out,
+                "{} in {}:",
+                count(places.len(), "use"),
+                count(files.len(), "file")
+            );
+            for (path, number) in files.iter().take(MOST_FILES) {
+                let _ = writeln!(out, "- {path} {number}");
+            }
+            if files.len() > MOST_FILES {
+                let _ = writeln!(out, "and {} more files", files.len() - MOST_FILES);
+            }
+            if found.unknown > 0 {
+                let _ = writeln!(
+                    out,
+                    "{} of the same name are in a structure that is not known",
+                    count(found.unknown, "use")
+                );
+            }
+            out.push('\n');
+        }
+        out.truncate(out.trim_end().len() + 1);
+        Some(out)
+    }
+
     fn impact(&self, code: &Code, id: &RequestId, name: &str, path: Option<&str>) -> Answer {
         const MOST: usize = 4;
-        let mut all = self.all_named(code, name, path)?;
+        let mut out = String::new();
+        let mut all = match self.all_named(code, name, path) {
+            Ok(all) => all,
+            // A field, or nothing.
+            Err(reason) => return self.impact_of_field(code, id, name, path).ok_or(reason),
+        };
         if all[0].is_defined {
             all.retain(|one| one.is_defined);
         }
-        let mut out = String::new();
         for one in all.iter().take(MOST) {
             let _ = writeln!(
                 out,
@@ -752,7 +867,7 @@ impl Owner {
                 let _ = writeln!(out, "{summary}");
             }
             let reach = self
-                .reach(code, &one.path, one.word.start)
+                .reach(code, &one.path, one.word.start, id)
                 .unwrap_or_default();
             out.push_str(&changes::conditions(&reach));
             out.push('\n');
@@ -762,6 +877,12 @@ impl Owner {
                 out,
                 "It has {} definitions: a change of one of them can be needed in the others.",
                 all.len()
+            );
+        }
+        if path.is_none() && !c_ide::files_with_field(code, name, path).is_empty() {
+            let _ = writeln!(
+                out,
+                "It is also the name of fields: give the path of a structure to know what uses its one."
             );
         }
         Ok(out)

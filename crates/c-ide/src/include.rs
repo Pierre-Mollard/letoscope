@@ -388,7 +388,7 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
     }
 
     /// What an `#include` would be in a file. Nothing when it isn't in the project, or can be something else.
-    fn leads_to(&self, from: FileId, path: &str, is_local: bool) -> Vec<FileId> {
+    pub fn leads_to(&self, from: FileId, path: &str, is_local: bool) -> Vec<FileId> {
         let project = self.known.code.project;
         let include = IncludedPath {
             start: 0,
@@ -428,6 +428,11 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
         let mut added = self.top().add(self.text, best.path, best.is_local)?;
         added.is_out_of_reach = best.is_out_of_reach;
         Some(added)
+    }
+
+    /// An `#include` that is already chosen, such as the one of another file.
+    pub fn for_path(&self, path: &str, is_local: bool) -> Option<AddedInclude> {
+        self.top().add(self.text, path, is_local)
     }
 
     /// Whether the text already has it: the project can have an older one.

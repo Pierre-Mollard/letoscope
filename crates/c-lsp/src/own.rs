@@ -1,7 +1,9 @@
 //! The messages that are not in LSP, for the plugin of an editor: `editors/nvim`. The others don't need them.
 
-use c_ide::{AboutPlace, MacroSteps, PlaceKind};
-use gen_lsp_types::{Location, Position, TextDocumentIdentifier};
+use c_ide::{AboutPlace, AddedParameter, MacroSteps, PlaceKind};
+use gen_lsp_types::{
+    Location, Position, TextDocumentIdentifier, TextDocumentPositionParams, WorkspaceEdit,
+};
 use serde::{Deserialize, Serialize};
 
 /// Some places, with what LSP can't say of each one.
@@ -9,6 +11,108 @@ pub const PLACES: &str = "letoscope/places";
 
 /// What a macro becomes, step by step.
 pub const MACRO: &str = "letoscope/macro";
+
+/// All the versions of a function, a macro or a type, to put them side by side.
+pub const VERSIONS: &str = "letoscope/versions";
+
+/// A change of the code that the user looks at before it is made. It is the answer of a command.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub title: String,
+    /// The lines before and after, as a `diff`.
+    pub text: String,
+    /// Whether there is something in `edit`.
+    pub has_sure: bool,
+    pub edit: WorkspaceEdit,
+    /// The same, with the places that are not sure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all: Option<WorkspaceEdit>,
+    /// What nothing uses any more once it is done: the user can delete it too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unused: Vec<UnusedThing>,
+}
+
+/// A function, a variable or a macro that nothing uses any more.
+#[derive(Clone, Debug, Serialize)]
+pub struct UnusedThing {
+    pub name: String,
+    pub what: &'static str,
+    pub path: String,
+    /// `src/a.c:12: static int size(void)`
+    pub line: String,
+}
+
+/// A change that is asked without any place.
+#[derive(Clone, Debug)]
+pub enum WholeChange {
+    Settle(SettleParams),
+    Delete(DeleteParams),
+    Move(MoveParams),
+}
+
+/// A function goes to another file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoveParams {
+    #[serde(flatten)]
+    pub place: TextDocumentPositionParams,
+    pub name: Option<String>,
+    /// The path, from the folder of the project. Without it, the user picks one of `files`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// An option that is always on, or always off.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleParams {
+    /// `CONFIG_SMP`, or `USE_JEMALLOC`.
+    pub name: String,
+    pub is_on: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeleteParams {
+    pub things: Vec<Thing>,
+}
+
+/// The name of something, and the file of its definition.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Thing {
+    pub name: String,
+    pub path: String,
+}
+
+/// The parameters of a function changed. The editor asks the values of the new ones before it gives this back.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ParametersParams {
+    #[serde(flatten)]
+    pub place: TextDocumentPositionParams,
+    #[serde(default)]
+    pub added: Vec<Added>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Added {
+    pub name: String,
+    /// `bool wait`
+    pub text: String,
+    pub default: String,
+}
+
+impl From<AddedParameter> for Added {
+    fn from(one: AddedParameter) -> Self {
+        Self {
+            name: one.name,
+            text: one.text,
+            default: one.default,
+        }
+    }
+}
 
 /// The server says which build is selected.
 pub const BUILD: &str = "letoscope/build";
@@ -83,6 +187,29 @@ impl Place {
             inside,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Versions {
+    pub name: String,
+    pub versions: Vec<Version>,
+    /// The number of the one under the cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Version {
+    /// `src/a.c:12`
+    pub place: String,
+    /// Where its name is.
+    pub location: Location,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// All its lines, with its comment.
+    pub text: String,
+    /// The line of the file where this text starts, from 0.
+    pub first_line: u32,
 }
 
 /// A macro, and what it becomes for each of its definitions.

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use c_linker::{Kind, Place, Project};
-use c_parser::{Source, Token, TokenKind, comment_of};
+use c_parser::{Source, Token, TokenKind, comment_before, comment_of};
 
 /// More lines than this are cut.
 const MOST_LINES: usize = 24;
@@ -256,6 +256,11 @@ impl<'c> Text<'c> {
     /// The comment that describes the code of a range.
     pub fn comment(&self, range: &Range<usize>) -> Option<String> {
         comment_of(&self.source, &self.tokens, range)
+    }
+
+    /// Where the comment just before the code of a range is.
+    pub fn comment_before(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        comment_before(&self.tokens, range)
     }
 }
 

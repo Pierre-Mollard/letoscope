@@ -187,6 +187,14 @@ pub fn comment_of(source: &Source, tokens: &[Token], code: &Range<usize>) -> Opt
     Some(lines[start..=end].join("\n"))
 }
 
+/// Where the comment just before some code is, with its `/*` or its `//`.
+pub fn comment_before(tokens: &[Token], code: &Range<usize>) -> Option<Range<usize>> {
+    before(
+        tokens,
+        tokens.partition_point(|token| token.start() < code.start),
+    )
+}
+
 fn is_comment(token: &Token) -> bool {
     matches!(token.kind, TokenKind::BlockComment | TokenKind::LineComment)
 }

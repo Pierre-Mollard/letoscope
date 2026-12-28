@@ -5,16 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use c_parser::UseKind;
 
-use crate::pointers::StoredIn;
+use crate::pointers::{Step, Variable};
 use crate::system::{Places, System};
 use crate::types::{FileTypes, Spot};
-use crate::{FileId, Place, Project};
+use crate::{FileId, Project};
 
 /// With more files than this, a new question starts from nothing.
 const MOST_FILES: usize = 200;
-
-/// The function of a parameter, its number, and how many functions it can still be followed through.
-type Parameter = (Place, usize, usize);
 
 /// It can be kept for the next questions, as long as the project is the same.
 #[derive(Default)]
@@ -25,8 +22,8 @@ pub struct Kept {
     seen: Mutex<HashMap<FileId, Arc<HashSet<FileId>>>>,
     /// Whether a macro uses a parameter as a field: its file, its offset, and the number of the parameter.
     fields: Mutex<HashMap<(Spot, usize, usize), bool>>,
-    /// The fields where a function stores one of its parameters, from its number and how far it was followed.
-    parameters: Mutex<HashMap<Parameter, Arc<Vec<StoredIn>>>>,
+    /// What each function does with its parameters and its variables.
+    steps: Mutex<HashMap<Variable, Arc<Step>>>,
 }
 
 fn lock<T>(one: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -40,19 +37,16 @@ impl Kept {
         lock(&self.seen).remove(&file);
         // Few macros of a file matter for another one, and they are quickly found again.
         lock(&self.fields).clear();
-        lock(&self.parameters).clear();
+        lock(&self.steps).clear();
     }
 
-    pub(crate) fn fields_of_parameter(
-        &self,
-        key: Parameter,
-        find: impl FnOnce() -> Vec<StoredIn>,
-    ) -> Arc<Vec<StoredIn>> {
-        if let Some(found) = lock(&self.parameters).get(&key) {
+    pub(crate) fn step(&self, variable: &Variable, find: impl FnOnce() -> Step) -> Arc<Step> {
+        if let Some(found) = lock(&self.steps).get(variable) {
             return found.clone();
         }
         let found = Arc::new(find());
-        lock(&self.parameters).entry(key).or_insert(found).clone()
+        let mut steps = lock(&self.steps);
+        steps.entry(variable.clone()).or_insert(found).clone()
     }
 
     pub(crate) fn shorten(&self) {

@@ -276,3 +276,23 @@ fn header_that_can_be_another_one() {
     let own = ("net/config.h", "#define CONFIG_C 1");
     check(&[("net/main.c", code), stub, own], &["Useless"]);
 }
+
+/// In Linux, `<crypto/hash.h>` is `include/crypto/hash.h`, also for the files of `crypto`, that has its own `hash.h`.
+#[test]
+fn folder_where_a_path_starts() {
+    let files = [
+        (
+            "crypto/shash.c",
+            "#include \"hash.h\"\nvoid f(void) { hash_all(); }\n",
+        ),
+        ("crypto/hash.h", "#include <crypto/internal/hash.h>\n"),
+        (
+            "include/crypto/internal/hash.h",
+            "#include <crypto/hash.h>\n",
+        ),
+        ("include/crypto/hash.h", "void hash_all(void);\n"),
+    ];
+    let project = project(&files);
+    let file = |path: &str| project.find_file(path).unwrap();
+    assert!(project.sees(file("crypto/shash.c"), file("include/crypto/hash.h")));
+}

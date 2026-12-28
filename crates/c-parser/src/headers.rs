@@ -1991,6 +1991,9 @@ impl Links {
     /// then to the header that contains the `#include`, in the folder `from`. When several are as
     /// close, `include/linux/a.h` is made for all the files around `include`, but
     /// `test/linux/a.h` only for those of `test`.
+    ///
+    /// What counts is where the path starts: in `crypto/a.c` of Linux, `<crypto/hash.h>` is
+    /// `include/crypto/hash.h`, and not `crypto/hash.h`.
     fn closest(
         &self,
         candidates: &[HeaderId],
@@ -1998,20 +2001,32 @@ impl Links {
         folder: FolderId,
         from: Option<FolderId>,
     ) -> Vec<HeaderId> {
-        let near = |id: HeaderId, folder: FolderId| {
-            let around = self.common(folder, self.folder_of[id as usize]);
+        let near = |own: FolderId, folder: FolderId| {
+            let around = self.common(folder, own);
             self.folders[around as usize].depth
+        };
+        let start_of = |mut folder: FolderId| {
+            for _ in 0..kind.depth {
+                folder = self.folders[folder as usize].parent;
+            }
+            folder
         };
         let closeness = |id: HeaderId| {
             let own = self.folder_of[id as usize];
             let copy = self.copies[own as usize];
             let is_same_copy = copy == ROOT || self.common(folder, copy) == copy;
-            let near_file = near(id, folder);
+            let start = start_of(own);
+            let near_file = near(own, folder);
             let is_for_file = self.folders[own as usize].depth <= near_file + kind.depth + 1;
             // A `stdio.h` that is far from the file is made for other files.
             let is_possible = !kind.is_from_system || is_for_file;
-            let near_from = from.map(|from| near(id, from));
-            is_possible.then_some((is_same_copy, near_file, near_from, is_for_file))
+            let near_from = |own| from.map(|from| near(own, from));
+            is_possible.then_some((
+                is_same_copy,
+                (near(start, folder), near_from(start)),
+                kind.is_from_system && start != ROOT,
+                (near_file, near_from(own), is_for_file),
+            ))
         };
         let mut best = None;
         let mut found = Vec::new();

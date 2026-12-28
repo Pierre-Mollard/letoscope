@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
-use c_linker::types::Spot;
-use c_linker::{Declared, Kind, LinkKind, Place, Project, Targets, View};
+use c_linker::pointers::StoredIn;
+use c_linker::types::{FieldPlace, Spot};
+use c_linker::{Declared, FileId, Kind, LinkKind, Place, Project, Targets, View};
 use c_parser::UseKind;
 
 use crate::Code;
@@ -130,34 +131,52 @@ pub struct NamedField {
     pub path: String,
     pub word: Range<usize>,
     pub when: Option<String>,
+    /// Its type can be the one of a function: the others have nothing to search.
+    pub can_be_function: bool,
 }
 
-/// The structures that have a field with this name.
-pub fn fields_named(code: &Code, name: &str, path: Option<&str>) -> Vec<NamedField> {
+/// The files with a structure that can have a field with this name. A common one is in thousands of them.
+pub fn files_with_field(code: &Code, name: &str, path: Option<&str>) -> Vec<FileId> {
     let project = code.project;
-    let known = Known::new(*code);
     let files = project
         .find_name(name)
         .map_or(&[][..], |name| project.with_field(name));
-    let mut found = Vec::new();
-    for &file in files {
-        let own = project.file(file).path();
-        let Some(types) = known.file(Spot::own(file)).filter(|_| is_file(own, path)) else {
-            continue;
+    let files = files.iter().copied();
+    files
+        .filter(|&file| is_file(project.file(file).path(), path))
+        .collect()
+}
+
+/// The structures of a file that have a field with this name.
+pub fn fields_named(code: &Code, name: &str, file: FileId) -> Vec<NamedField> {
+    let project = code.project;
+    let known = Known::new(*code);
+    let own = project.file(file).path();
+    let Some(types) = known.file(Spot::own(file)) else {
+        return Vec::new();
+    };
+    let fields = types.types.structures.iter().flat_map(|one| &one.fields);
+    let fields = fields.filter(|field| field.name.as_deref() == Some(name));
+    let found = fields.map(|field| {
+        let place = FieldPlace {
+            file: Spot::own(file),
+            at: field.at,
         };
-        let fields = types.types.structures.iter().flat_map(|one| &one.fields);
-        for field in fields.filter(|field| field.name.as_deref() == Some(name)) {
-            found.push(NamedField {
-                structure: types
-                    .structure_of(field.at)
-                    .unwrap_or_else(|| "a structure without a name".into()),
-                path: own.to_owned(),
-                word: field.at..field.at + name.len(),
-                when: shown_condition(project.condition_at(file, field.at)),
-            });
+        let stored = StoredIn {
+            name: name.to_owned(),
+            places: vec![place],
+        };
+        NamedField {
+            structure: types
+                .structure_of(field.at)
+                .unwrap_or_else(|| "a structure without a name".into()),
+            path: own.to_owned(),
+            word: field.at..field.at + name.len(),
+            when: shown_condition(project.condition_at(file, field.at)),
+            can_be_function: stored.can_be_function(&known),
         }
-    }
-    found
+    });
+    found.collect()
 }
 
 /// Whether the path of a file ends like the one that is asked.

@@ -1,6 +1,12 @@
 //! The project, and the thread that owns it. It takes the changes and the questions one after the other, so each answer
 //! is about the text that the editor had when it asked.
 
+mod extract;
+mod moving;
+mod parameters;
+mod paths;
+mod preview;
+mod settle;
 mod tools;
 
 use std::cell::RefCell;
@@ -18,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use build_files::{OptionIndex, OptionPlace, has_options, options_in};
 use c_ide::{
-    Cache, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted, ParameterName,
-    Renamed, Renaming, Shown, Style, Sure, Written,
+    Cache, Call, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted,
+    ParameterName, Renamed, Renaming, Shown, Style, Sure, Written,
 };
 use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_linker_load::{
@@ -40,7 +46,7 @@ use serde_json::Value;
 
 use crate::calls;
 use crate::changes;
-use crate::client::{Abilities, Choice, Client};
+use crate::client::{Abilities, Choice, Client, Then};
 use crate::completion;
 use crate::diagnostics;
 use crate::hints;
@@ -142,6 +148,8 @@ enum Task {
     Detail(RequestId, Box<CompletionItem>),
     /// What changed since the last commit, and what uses it.
     Changes(RequestId),
+    /// A change of the whole project.
+    ChangeAll(RequestId, own::WholeChange),
     /// A tool of a coding agent.
     Tool(RequestId, own::ToolCall),
     /// How many times a function is used.
@@ -226,12 +234,19 @@ pub enum Asked {
     Calls(String),
     /// What the macro becomes, step by step.
     Macro,
+    /// All its definitions, with their code.
+    Versions,
+    /// The calls from the start of the program to there.
+    Paths,
+    /// The calls and the declarations that have to follow the parameters of the function, with the values of the new ones.
+    Parameters(Vec<String>),
 }
 
 /// The kinds of actions that the editor asks for. It can apply the only one that it gets when a file is saved.
 #[derive(Clone, Copy, Debug)]
 pub struct Wanted {
     has_fixes: bool,
+    has_extractions: bool,
     has_others: bool,
 }
 
@@ -250,6 +265,7 @@ impl Wanted {
         };
         Self {
             has_fixes: has(CodeActionKind::QuickFix),
+            has_extractions: has(CodeActionKind::RefactorExtract),
             has_others: has(CodeActionKind::RefactorRewrite),
         }
     }
@@ -660,6 +676,10 @@ impl Worker {
         self.send(Task::Changes(id));
     }
 
+    pub fn change_all(&self, id: RequestId, asked: own::WholeChange) {
+        self.send(Task::ChangeAll(id, asked));
+    }
+
     pub fn count(&self, id: RequestId, lens: CodeLens) {
         self.send(Task::Count(id, Box::new(lens)));
     }
@@ -737,6 +757,7 @@ impl Owner {
                 Ok(Task::Search(id, typed)) => self.search(id, &typed),
                 Ok(Task::Select(id, name)) => self.select(id, name),
                 Ok(Task::Changes(id)) => self.list_changes(id),
+                Ok(Task::ChangeAll(id, asked)) => self.change_all(id, asked),
                 Ok(Task::Tool(id, call)) => self.use_tool(id, call),
                 Ok(Task::Save(path)) if options::is_elsewhere(&path) => {
                     self.options = OnceLock::new();
@@ -1782,10 +1803,15 @@ impl Owner {
                     true => self.fixes(project, question, end),
                     false => Vec::new(),
                 };
-                found.extend(
-                    self.write_half(&code, question)
-                        .filter(|_| wanted.has_others),
-                );
+                if wanted.has_extractions {
+                    found.extend(self.offer_extractions(&code, question, end));
+                }
+                if wanted.has_others {
+                    found.extend(self.write_half(&code, question));
+                    found.extend(self.offer_parameters(&code, question));
+                    found.extend(self.offer_move(&code, question));
+                    found.extend(self.offer_settling(question));
+                }
                 Ok(Reply::new(found))
             }
             Asked::Needs => Ok(self.explain(&code, question)),
@@ -1799,6 +1825,9 @@ impl Owner {
             Asked::Implementation => self.find_stored(&code, question),
             Asked::Partner => Ok(self.partner(&code, question)),
             Asked::Macro => Ok(self.unfold(&code, question)),
+            Asked::Versions => Ok(self.versions(&code, question)),
+            Asked::Paths => Ok(self.arrive(&code, question)),
+            Asked::Parameters(ref values) => self.follow_parameters(&code, question, values),
             Asked::Callables => {
                 let found = callables(&code, question);
                 Ok(Reply::new(found.map(|found| self.places().choice(found))))
@@ -1868,7 +1897,7 @@ impl Owner {
             Choice {
                 message,
                 options,
-                is_build: true,
+                then: Then::Select,
             },
         );
     }
@@ -2492,7 +2521,7 @@ impl Owner {
                 "{new}: {sure_count} places are sure, and {unsure_count}{comments} {is} not, as they can be another thing: {shown}{more}"
             ),
             options,
-            is_build: false,
+            then: Then::Answer,
         })
     }
 
@@ -2636,6 +2665,37 @@ impl Owner {
         })
     }
 
+    fn versions(&self, code: &Code, question: &Question) -> Reply {
+        let text = question.text.bytes();
+        let nothing = |message| Reply::nothing(MessageType::Info, message);
+        let Some(found) = c_ide::versions(code, &question.path, text, question.offset) else {
+            return nothing("there is no function, macro nor type here".to_owned());
+        };
+        let name = &found.name;
+        if found.all.len() < 2 {
+            return nothing(match found.all.first() {
+                Some(_) => format!("`{name}` has only one version"),
+                None => format!("`{name}` is not defined in this project"),
+            });
+        }
+        let versions = found.all.iter().filter_map(|one| {
+            let text = self.text(&one.path)?;
+            let line = |offset| text.position(offset, self.editor.encoding).line;
+            Some(own::Version {
+                place: format!("{}:{}", one.path, line(one.word.start) + 1),
+                location: self.location(&one.path, &text, &one.word),
+                when: one.when.clone(),
+                text: String::from_utf8_lossy(text.bytes().get(one.range.clone())?).into_owned(),
+                first_line: line(one.range.start),
+            })
+        });
+        Reply::new(own::Versions {
+            versions: versions.collect(),
+            current: found.own,
+            name: found.name,
+        })
+    }
+
     fn partner(&self, code: &Code, question: &Question) -> Reply {
         let path = &question.path;
         let found = c_ide::partners(code, path);
@@ -2661,7 +2721,7 @@ impl Owner {
                 Reply::pick(Choice {
                     message,
                     options,
-                    is_build: false,
+                    then: Then::Answer,
                 })
             }
         }
@@ -2762,7 +2822,7 @@ impl Owner {
             });
             let reach = match touched.how {
                 c_ide::How::Gone => Some(self.reach_of_gone(&code, &touched.thing.name)),
-                _ => self.reach(&code, &touched.path, start),
+                _ => self.reach(&code, &touched.path, start, id),
             };
             all.push(changes::One {
                 touched,
@@ -2781,7 +2841,13 @@ impl Owner {
     }
 
     /// Where something is used, from the place of its name.
-    fn reach(&self, code: &Code, path: &str, start: usize) -> Option<changes::Reach> {
+    fn reach(
+        &self,
+        code: &Code,
+        path: &str,
+        start: usize,
+        id: &RequestId,
+    ) -> Option<changes::Reach> {
         /// With more files than this, counting takes too long.
         const MOST_FILES: usize = 1000;
         let text = self.text(path)?;
@@ -2806,19 +2872,18 @@ impl Owner {
             addresses.truncate(MOST_ADDRESSES);
             let through = callers.through_pointers(&addresses);
             let is_far = through.count() > MOST_FILES;
-            for field in through.fields() {
+            for name in through.names() {
                 reach
                     .fields
-                    .insert(field.to_string(), (!is_far).then_some(0));
+                    .insert(name.to_string(), (!is_far).then_some(0));
             }
-            let files: Vec<usize> = (0..if is_far { 0 } else { through.count() }).collect();
-            let calls = in_parallel(&files, |&number| Ok(through.in_file(number)));
-            for call in calls.ok()?.into_iter().flatten() {
-                let field = call
-                    .through
-                    .as_deref()
-                    .and_then(|field| reach.fields.get_mut(field));
-                if let Some(Some(count)) = field {
+            let calls = match is_far {
+                true => Vec::new(),
+                false => self.through_pointers(through, id).ok()?,
+            };
+            for call in calls {
+                let name = call.through.unwrap_or_default().to_string();
+                if let Some(count) = reach.fields.entry(name).or_insert(Some(0)) {
                     *count += call.places.len();
                 }
             }
@@ -2987,19 +3052,16 @@ impl Owner {
             let mut addresses = found.ok()?.concat();
             addresses.truncate(MOST_ADDRESSES);
             let fields = callers.through_pointers(&addresses);
-            let mut fields: Vec<String> = fields.fields().map(|one| quoted(&one)).collect();
+            let mut fields: Vec<String> = fields.names().iter().map(|one| quoted(one)).collect();
             fields.sort();
-            fields.dedup();
             let left = fields.len().saturating_sub(MOST);
             fields.truncate(MOST);
             if left > 0 {
-                fields.push(format!("and {left} other fields"));
+                fields.push(format!("and {left} others"));
             }
             if !fields.is_empty() {
                 let fields = fields.join(", ");
-                lines.push(format!(
-                    "it can also be called through {fields}, where it is stored"
-                ));
+                lines.push(format!("it can also be called through a pointer: {fields}"));
             } else if !addresses.is_empty() {
                 lines.push("its address is taken: it can also be called through a pointer".into());
             }
@@ -3247,30 +3309,53 @@ impl Owner {
         }
         // The same function in a table of each driver: they say the same thing.
         addresses.truncate(MOST_ADDRESSES);
-        let search = search.through_pointers(&addresses);
-        let files: Vec<usize> = (0..search.count()).collect();
-        let found = in_parallel(&files, |&number| {
-            if !self.editor.client.is_waiting(&question.id) {
-                return Err(io::Error::other("cancelled by the editor"));
-            }
-            let found = search.in_file(number);
-            let count = found.iter().map(|call| call.places.len()).sum::<usize>();
-            let places = self.places();
-            let path = found.first().map(|call| call.other.path.clone());
-            let text = path.and_then(|path| self.text(&path));
-            let calls = found.into_iter();
-            let calls = calls.filter_map(|call| places.call(call, text.as_deref()?));
-            let calls = calls.map(|(from, places)| CallHierarchyIncomingCall::new(from, places));
-            Ok((calls.collect::<Vec<_>>(), count))
+        let through = search.through_pointers(&addresses);
+        let calls = self.through_pointers(through, &question.id)?;
+        total.possible = calls.iter().map(|call| call.places.len()).sum();
+        let calls = in_parallel(&calls, |call| {
+            let text = self.text(&call.other.path);
+            Ok(text.and_then(|text| self.places().call(call.clone(), &text)))
         })?;
-        for (calls, count) in found {
-            list.extend(calls);
-            total.possible += count;
-        }
+        let calls = calls.into_iter().flatten();
+        list.extend(calls.map(|(from, places)| CallHierarchyIncomingCall::new(from, places)));
         Ok(Reply::new(list).with(total.doubt(name)))
     }
 
-    /// The functions that a field can have. For any other name, its definition.
+    /// The calls that can reach a function through a pointer, also when a field is copied to another one.
+    fn through_pointers(
+        &self,
+        mut search: c_ide::PointerSearch,
+        id: &RequestId,
+    ) -> io::Result<Vec<Call>> {
+        let mut all: Vec<Call> = Vec::new();
+        loop {
+            let files: Vec<usize> = (0..search.count()).collect();
+            let found = in_parallel(&files, |&number| {
+                if !self.editor.client.is_waiting(id) {
+                    return Err(io::Error::other("cancelled by the editor"));
+                }
+                Ok(search.in_file(number))
+            })?;
+            let mut copies = Vec::new();
+            for one in found {
+                all.extend(one.calls);
+                copies.extend(one.copies);
+            }
+            match search.with_copies(copies) {
+                Some(next) => search = next,
+                None => break,
+            }
+        }
+        // The same call can be found through a field and through a variable.
+        let mut seen = HashSet::new();
+        all.retain(|call| {
+            let first = call.places.first().map(|place| place.start);
+            seen.insert((call.other.path.clone(), first))
+        });
+        Ok(all)
+    }
+
+    /// The functions that a field or a called variable can have. For any other name, its definition.
     fn find_stored(&self, code: &Code, question: &Question) -> io::Result<Reply> {
         let text = question.text.bytes();
         let path = &question.path;

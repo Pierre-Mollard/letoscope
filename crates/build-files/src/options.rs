@@ -1,8 +1,12 @@
 //! The names of the options, as they are written: where Kconfig describes each one, and where Kconfig and the Makefiles use it.
 //! For an editor: nothing is said of the values here.
 
+mod settle;
+
 use std::collections::HashMap;
 use std::ops::Range;
+
+pub use settle::{SettledOption, settle_option};
 
 /// The name of an option in a file, without `CONFIG_`.
 #[derive(Clone, Debug, PartialEq, Eq)]

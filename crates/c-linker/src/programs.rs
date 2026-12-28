@@ -314,6 +314,17 @@ impl Programs {
         &self.names[number as usize]
     }
 
+    /// Whether no program has both files. `false` when some programs of one of them are not known.
+    pub fn have_no_common(&self, one: FileId, other: FileId) -> bool {
+        if self.unknown.contains(&one) || self.unknown.contains(&other) {
+            return false;
+        }
+        let own: HashSet<Number> = self.programs_of(one).collect();
+        let mut others = self.programs_of(other).peekable();
+        let are_known = !own.is_empty() && others.peek().is_some();
+        are_known && others.all(|other| !own.contains(&other))
+    }
+
     /// Among some definitions, those that the programs with this file have.
     pub fn choose(&self, file: FileId, candidates: Vec<Candidate>) -> Option<Arc<Chosen>> {
         let key = (Asker::Group(*self.groups.get(&file)?), candidates);

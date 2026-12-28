@@ -227,20 +227,25 @@ own kind, "possible", with the name of the field: `file_operations.read`. So the
 
 - The key is the field of one structure, not its name alone: this needs the type of `file->f_op`, that is followed from file to file.
 - A function is stored there with `.read = f`, `a->read = f`, or in a list of values, `{ 1, f }`. It can also be given to a function
-  that stores its parameter, `register(a, f)`, through three functions at most, or copied from another field.
+  that stores its parameter, `register(a, f)`, or copied from another field.
+- The calls through a variable or a parameter are followed too: `handler = a->read; handler(1);`, `each(list, f)`, and the variables
+  outside of the functions, such as `static handler_t all[] = { f, g };`. (+) In the map, their link has the name of the variable.
+- (+) What is taken from a `void *data` isn't followed: it can be anything.
 - They are never certain: nothing says which of these functions is there when the call is made.
-- (+) They are optional: the types of the whole project have to be followed. Without them, such a call leads to the functions stored
+- They are optional: the types of the whole project have to be followed. Without them, such a call leads to the functions stored
   in any field with this name, as "can't tell".
 
 Measured on 2026-12-28, with 4 threads. "By the name" is what there is without the types: any field with the same name.
 
-| | Calls through a field | With a known field | Functions for each one | By the name | Reading the project | More time |
-|---|---|---|---|---|---|---|
-| Linux | 52,222 | 95.6 % | 12.2 | 213 | 38 s | 53 s |
-| U-Boot | 4,789 | 96.2 % | 10.5 | 31.5 | 11 s | 7 s |
-| ESP-IDF | 3,799 | 83.7 % | 3.6 | 12.1 | 11 s | 8 s |
-| Redis | 563 | 93.3 % | 4.0 | 2.8 | 1 s | 0.5 s |
-| Git | 361 | 98.9 % | 5.8 | 5.7 | 6 s | 0.6 s |
+| | Calls through a field | With a known field | Functions for each one | By the name | Calls through a variable | With functions | Reading the project | More time |
+|---|---|---|---|---|---|---|---|---|
+| Linux | 52,222 | 95.6 % | 12.2 | 213 | 5,334 | 69 % | 38 s | 48 s |
+| U-Boot | 4,789 | 96.2 % | 10.5 | 31.5 | 3,118 | 21 % | 7 s | 4 s |
+| ESP-IDF | 3,799 | 83.7 % | 4.1 | 12.1 | 675 | 70 % | 8 s | 5 s |
+| Redis | 563 | 93.3 % | 4.0 | 2.8 | 5,044 | 4 % | 1 s | 0.4 s |
+| Git | 361 | 98.9 % | 5.9 | 5.7 | 218 | 90 % | 5 s | 0.5 s |
+
+Nearly all the variables of Redis are the functions of its API for modules, that each module finds by their names when it starts: no link can say it.
 
 ## Kinds of links
 
@@ -248,7 +253,7 @@ Measured on 2026-12-28, with 4 threads. "By the name" is what there is without t
 | --- | --- |
 | Certain | only one definition is possible |
 | Depends on the build | each definition is right in some build, and its condition is known |
-| Possible | a call through a pointer: these functions are stored in the field that it calls |
+| Possible | a call through a pointer: these functions are stored in the field or in the variable that it calls |
 | Can't tell | several are possible, and nothing says which one |
 | Outside the project | no definition in the project |
 

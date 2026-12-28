@@ -26,7 +26,7 @@ pub use beyond_c::text_of;
 pub use build_files::VARIABLES;
 pub use disk::{
     BuildFiles, BuildTexts, Difference, Stamp, Stamps, changed_files, committed, difference,
-    index_of, is_built_otherwise, is_ignored, untracked_files,
+    files_with_word, index_of, is_built_otherwise, is_ignored, untracked_files,
 };
 use folders::FolderConditions;
 pub use framework::{Installed, Written};

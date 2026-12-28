@@ -23,6 +23,8 @@ struct Editor {
     said: Vec<String>,
     /// What the user can pick, and the number of what they pick.
     offered: Vec<String>,
+    /// The last change that the server asked for.
+    applied: Value,
     picks: Option<usize>,
     /// What is shown as wrong in each file: the line, then the message.
     wrong: BTreeMap<String, Vec<String>>,
@@ -57,6 +59,7 @@ impl Editor {
             next: 0,
             said: Vec::new(),
             offered: Vec::new(),
+            applied: Value::Null,
             picks: None,
             wrong: BTreeMap::new(),
         }
@@ -193,6 +196,9 @@ impl Editor {
             match message.expect("the server answers") {
                 Message::Request(request) => {
                     let mut answer = Value::Null;
+                    if request.method == "workspace/applyEdit" {
+                        self.applied = request.params["edit"].clone();
+                    }
                     if request.method == "window/showMessageRequest" {
                         let actions = request.params["actions"].as_array().unwrap();
                         let title = |one: &Value| one["title"].as_str().unwrap().to_owned();
@@ -771,6 +777,120 @@ Nothing uses these any more:
     assert_eq!(found, expected, "{found}");
 }
 
+/// Without our plugin, a question comes before the change.
+#[test]
+fn parameters_that_change() {
+    let main = "#include \"queue.h\"\nint (*all[])(int a) = { push };\nint main(void) { return push(1) + push(push(2)); }\n";
+    let files = [
+        ("queue.h", "int push(int a);\n"),
+        (
+            "queue.c",
+            "#include \"queue.h\"\nint push(int a)\n{\n    return a;\n}\n",
+        ),
+        ("main.c", main),
+    ];
+    let mut editor = Editor::ready_in_git(&files);
+    let new = files[1].1.replace("(int a)", "(int a, char *name)");
+    editor.open("queue.c", &new);
+    let place = json!({ "line": 1, "character": 5 });
+    let params = json!({
+        "textDocument": { "uri": editor.uri("queue.c") },
+        "range": { "start": place, "end": place },
+        "context": { "diagnostics": [], "only": ["refactor.rewrite"] },
+    });
+    let found = editor
+        .ask("textDocument/codeAction", params)
+        .response_result
+        .unwrap();
+    assert_eq!(
+        found[0]["title"],
+        "change 3 calls and 1 declaration of `push`"
+    );
+    let command = &found[0]["command"];
+    let added = &command["arguments"][0]["added"][0];
+    assert_eq!(
+        (&added["text"], &added["default"]),
+        (&json!("char *name"), &json!("NULL"))
+    );
+    // The user picks the first answer.
+    editor.picks = Some(0);
+    let params = json!({ "command": command["command"], "arguments": command["arguments"] });
+    let answer = editor.ask("workspace/executeCommand", params.clone());
+    assert!(answer.response_result.unwrap().is_null());
+    assert_eq!(editor.offered, ["Change them", "Change nothing"]);
+    editor.ask("textDocument/hover", editor.at("main.c", 0, 0));
+    let edits = editor.applied["changes"][editor.uri("main.c")]
+        .as_array()
+        .unwrap();
+    let texts: Vec<_> = edits
+        .iter()
+        .map(|one| one["newText"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, [", NULL", ", NULL), NULL"]);
+    let edits = &editor.applied["changes"][editor.uri("queue.h")];
+    assert_eq!(edits[0]["newText"], ", char *name");
+    // With our plugin, the lines are the answer. See `neovim/parameters.lua`.
+}
+
+/// The user picks the file, then sees the places. The project is as it was until the editor makes the change.
+#[test]
+fn function_that_moves() {
+    let queue = "#include \"queue.h\"\nstatic int twice(int a) { return 2 * a; }\nint push(int a) { return twice(a); }\n";
+    let files = [
+        ("queue.h", "int push(int a);\n"),
+        ("queue.c", queue),
+        ("sum.h", "int sum(int a);\n"),
+        (
+            "sum.c",
+            "#include \"sum.h\"\nint sum(int a) { return a; }\n",
+        ),
+    ];
+    let mut editor = Editor::ready_in_git(&files);
+    editor.open("queue.c", queue);
+    let place = json!({ "line": 1, "character": 12 });
+    let params = json!({
+        "textDocument": { "uri": editor.uri("queue.c") },
+        "range": { "start": place, "end": place },
+        "context": { "diagnostics": [], "only": ["refactor.rewrite"] },
+    });
+    let found = editor
+        .ask("textDocument/codeAction", params)
+        .response_result
+        .unwrap();
+    let command = &found[0]["command"];
+    assert_eq!(command["title"], "move `twice` to another file");
+    assert_eq!(command["arguments"][0]["files"], json!(["sum.c"]));
+    let mut asked = command["arguments"][0].clone();
+    let params = json!({ "command": command["command"], "arguments": [asked] });
+    editor.picks = Some(0);
+    editor.ask("workspace/executeCommand", params);
+    editor.ask("textDocument/hover", editor.at("queue.c", 0, 0));
+    assert_eq!(editor.offered, ["Change them", "Change nothing"]);
+    let new = |file: &str| {
+        let edits = editor.applied["changes"][editor.uri(file)]
+            .as_array()
+            .unwrap();
+        let texts = edits
+            .iter()
+            .map(|one| one["newText"].as_str().unwrap().to_owned());
+        texts.collect::<Vec<_>>()
+    };
+    assert_eq!(new("sum.c"), ["\nint twice(int a) { return 2 * a; }\n"]);
+    assert_eq!(new("sum.h"), ["int twice(int a);\n"]);
+    assert_eq!(new("queue.c"), ["#include \"sum.h\"\n", ""]);
+    assert_eq!(editor.definition("queue.c", 2, 26), ["queue.c 1:11"]);
+    asked["to"] = json!("queue.h");
+    let params = json!({ "command": "letoscope.move", "arguments": [asked] });
+    let answer = editor
+        .ask("workspace/executeCommand", params)
+        .response_result
+        .unwrap_err();
+    assert_eq!(
+        answer.message,
+        "`twice` isn't `static inline`: it can't be in a header"
+    );
+}
+
 /// It is written in the other file. An editor that asks for something else when it saves gets nothing.
 #[test]
 fn declaration_of_a_new_function() {
@@ -1000,8 +1120,7 @@ fn pointers_and_errors_of_a_coding_agent() {
         .response_result
         .unwrap();
     let text = hover["contents"]["value"].as_str().unwrap();
-    let summary =
-        "1 use in 1 file: `src` 1\n\nit can also be called through `ops.run`, where it is stored";
+    let summary = "1 use in 1 file: `src` 1\n\nit can also be called through a pointer: `ops.run`";
     assert_eq!(text.rsplit_once("\n---\n\n").unwrap().1, summary);
     // Only what doesn't compile: `old` is not used, and an agent would remove it.
     let wrong = |editor: &mut Editor| {

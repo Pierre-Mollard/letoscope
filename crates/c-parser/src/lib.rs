@@ -26,7 +26,7 @@ mod token;
 mod types;
 mod uses;
 
-pub use comment::comment_of;
+pub use comment::{comment_before, comment_of};
 pub use condition::Condition;
 pub use cursor::{
     Cursor, CursorKind, Expected, OpenCall, OpenSwitch, Other, Purpose, PurposeKind, VisibleName,

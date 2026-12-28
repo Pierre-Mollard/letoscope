@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 
-use c_linker::pointers::CalledField;
+use c_linker::pointers::CalledPointer;
 use c_linker::{FileId, Kind, LinkKind, NameId, Place, Reference, Targets, View};
 use c_parser::{Condition, UseKind};
 
@@ -26,7 +26,7 @@ struct Call {
     possible: usize,
     is_through_field: bool,
     /// For a call through a pointer, the field and the functions that it can have.
-    through: Option<CalledField>,
+    through: Option<CalledPointer>,
 }
 
 /// The calls around each function.

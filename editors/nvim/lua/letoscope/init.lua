@@ -20,6 +20,8 @@ local defaults = {
     needs = "<leader>cw",
     macro = "<leader>ce",
     changes = "<leader>cg",
+    versions = "<leader>cv",
+    paths = "<leader>cp",
   },
   -- The names of the parameters, and the condition after a far `#endif`.
   hints = true,
@@ -48,6 +50,8 @@ local titles = {
   needs = "What this line needs to be compiled",
   macro = "Macro, step by step",
   changes = "What my changes touch",
+  versions = "Versions side by side",
+  paths = "How the program arrives here",
 }
 
 -- The selected build of each client.
@@ -72,6 +76,8 @@ end
 local function command(name, arguments, done)
   local client = M.client()
   if not client then return vim.notify("letoscope is not started", vim.log.levels.WARN) end
+  -- Neovim waits a little before it sends the changes of the files. A notification sends all of them.
+  client:notify("$/setTrace", { value = "off" })
   client:request("workspace/executeCommand", { command = name, arguments = arguments }, function(failed, answer)
     if failed then return vim.notify("letoscope: " .. failed.message, vim.log.levels.ERROR) end
     if done and answer ~= nil and answer ~= vim.NIL then done(answer) end
@@ -90,6 +96,9 @@ function M.rename() vim.lsp.buf.rename() end
 
 function M.macro() require("letoscope.macro").show() end
 
+--- The versions of the function, the macro or the type under the cursor, side by side.
+function M.versions() require("letoscope.versions").show() end
+
 --- Looks at one build. Without a name, a list shows those that are on the disk. An empty one is for all of them.
 function M.build(name) command("letoscope.selectBuild", name and { name } or {}) end
 
@@ -106,19 +115,28 @@ function M.header()
   end, 0)
 end
 
---- What the changes since the last commit touch, in a window. `gF` goes to a place.
-function M.changes()
-  command("letoscope.changes", {}, function(text)
-    vim.cmd("botright new")
-    local buffer = vim.api.nvim_get_current_buf()
-    vim.api.nvim_buf_set_lines(buffer, 0, -1, true, vim.split(vim.trim(text), "\n"))
-    vim.bo[buffer].buftype, vim.bo[buffer].bufhidden = "nofile", "wipe"
-    vim.bo[buffer].filetype, vim.bo[buffer].modifiable = "markdown", false
-    -- `src/a.c:12`, and not `src/a.c:12.`
-    vim.bo[buffer].path = vim.fn.getcwd()
-    vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = buffer, desc = "Close" })
-    vim.api.nvim_win_set_height(0, math.min(vim.api.nvim_buf_line_count(buffer) + 1, 20))
-  end)
+-- A text of the server, in a window. `gF` goes to a place.
+local function show_text(text, client)
+  vim.cmd("botright new")
+  local buffer = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(buffer, 0, -1, true, vim.split(vim.trim(text), "\n"))
+  vim.bo[buffer].buftype, vim.bo[buffer].bufhidden = "nofile", "wipe"
+  vim.bo[buffer].filetype, vim.bo[buffer].modifiable = "markdown", false
+  -- The paths start from the folder of the project.
+  vim.bo[buffer].path = client and client.root_dir or vim.fn.getcwd()
+  vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = buffer, desc = "Close" })
+  vim.api.nvim_win_set_height(0, math.min(vim.api.nvim_buf_line_count(buffer) + 1, 20))
+end
+
+--- What the changes since the last commit touch.
+function M.changes() command("letoscope.changes", {}, function(text) show_text(text, M.client()) end) end
+
+--- The calls from the start of the program to the function under the cursor.
+function M.paths()
+  local client = M.client(0)
+  if not client then return end
+  local place = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  command("letoscope.paths", { place }, function(text) show_text(text, client) end)
 end
 
 --- For the status line: the selected build, or nothing when all of them are there.
@@ -126,6 +144,61 @@ function M.status()
   local client = M.client(0)
   local name = client and builds[client.id]
   return name and ("build: " .. name) or ""
+end
+
+-- The value of each new parameter, one after the other. `done` gets all of them, or nothing when the user gives up.
+local function ask_values(added, values, done)
+  local one = added[#values + 1]
+  if not one then return done(values) end
+  local prompt = ("Value of `%s` in the calls: "):format(one.text)
+  vim.ui.input({ prompt = prompt, default = one.default }, function(value)
+    if not value or vim.trim(value) == "" then return end
+    table.insert(values, value)
+    ask_values(added, values, done)
+  end)
+end
+
+-- Shows a change, then what nothing uses any more after it, until nothing is left.
+local remove
+function remove(name, argument)
+  command(name, { argument }, function(preview)
+    local client = M.client()
+    require("letoscope.preview").show(preview, client, function(things)
+      require("letoscope.unused").show(things, client, function(left) remove("letoscope.delete", { things = left }) end)
+    end)
+  end)
+end
+
+-- Asks the file where a function goes, then shows the change.
+local function move(asked, name, files)
+  local client = M.client(0)
+  if not client then return end
+  local root = client.root_dir or vim.fn.getcwd()
+  -- `<Tab>` completes the paths of the project.
+  _G.letoscope_files = function(start)
+    local found = vim.tbl_filter(function(file) return vim.startswith(file, start) end, files or {})
+    for _, path in ipairs(vim.fn.glob(vim.fs.joinpath(root, start) .. "*", false, true)) do
+      local file = path:sub(#root + 2)
+      local is_folder = vim.fn.isdirectory(path) == 1
+      if is_folder or file:match("%.[ch]$") then table.insert(found, file .. (is_folder and "/" or "")) end
+    end
+    return vim.fn.uniq(vim.fn.sort(found))
+  end
+  local options = { prompt = ("Move `%s` to: "):format(name), default = (files or {})[1], completion = "customlist,v:lua.letoscope_files" }
+  vim.ui.input(options, function(file)
+    if not file or vim.trim(file) == "" then return end
+    command("letoscope.move", { vim.tbl_extend("force", asked, { to = file, files = {} }) }, function(preview)
+      require("letoscope.preview").show(preview, client)
+    end)
+  end)
+end
+
+--- An option that is always on, or always off, goes away from the whole project: `:Letoscope settle CONFIG_SMP on`.
+function M.settle(name, value)
+  if not name or value ~= "on" and value ~= "off" then
+    return vim.notify("letoscope: the name of an option, then on or off", vim.log.levels.ERROR)
+  end
+  remove("letoscope.settle", { name = name, isOn = value == "on" })
 end
 
 local function default_command()
@@ -211,6 +284,31 @@ function M.setup(given)
     vim.api.nvim_win_set_cursor(0, { place.line + 1, place.character })
     M.uses({ without_declarations = true })
   end
+  vim.lsp.commands["letoscope.parameters"] = function(one)
+    local asked = one.arguments[1]
+    ask_values(asked.added or {}, {}, function(values)
+      asked.values = values
+      command("letoscope.parameters", { asked }, function(preview)
+        require("letoscope.preview").show(preview, M.client())
+      end)
+    end)
+  end
+  vim.lsp.commands["letoscope.move"] = function(one)
+    local asked = one.arguments[1]
+    move(asked, asked.name, asked.files)
+  end
+  vim.lsp.commands["letoscope.settle"] = function(one) remove("letoscope.settle", one.arguments[1]) end
+  -- After an extraction: the cursor goes on the new name, to give it a better one.
+  vim.lsp.commands["letoscope.name"] = function(one)
+    local place = one.arguments[1]
+    local window = vim.fn.bufwinid(vim.uri_to_bufnr(place.textDocument.uri))
+    if window == -1 then return end
+    vim.api.nvim_set_current_win(window)
+    -- The old selection is still there.
+    vim.cmd.normal({ vim.keycode("<Esc>"), bang = true })
+    vim.api.nvim_win_set_cursor(window, { place.position.line + 1, place.position.character })
+    M.rename()
+  end
   local group = vim.api.nvim_create_augroup("letoscope", {})
   vim.api.nvim_create_autocmd("LspAttach", {
     group = group,
@@ -230,13 +328,14 @@ function M.setup(given)
   vim.api.nvim_create_user_command("Letoscope", function(one)
     local name, argument = one.fargs[1], one.fargs[2]
     if name == "all-builds" then return M.build("") end
+    if name == "settle" then return M.settle(argument, one.fargs[3]) end
     if not titles[name] then return vim.notify("letoscope: " .. name .. " is not known", vim.log.levels.ERROR) end
     M[name](argument)
   end, {
     nargs = "+",
     desc = "The questions of letoscope",
     complete = function(start)
-      local names = vim.list_extend(vim.tbl_keys(titles), { "all-builds" })
+      local names = vim.list_extend(vim.tbl_keys(titles), { "all-builds", "settle" })
       table.sort(names)
       return vim.tbl_filter(function(name) return vim.startswith(name, start) end, names)
     end,

@@ -1,5 +1,7 @@
 //! The half of a function that is missing: its declaration in the header, or its definition in the `.c` file.
 
+use std::ops::Range;
+
 use c_linker::arguments::parameters;
 use c_linker::{Declared, FileId, Kind, Place, Project};
 use c_parser::{Condition, Source, TokenKind, is_header};
@@ -23,12 +25,7 @@ pub fn missing_half(code: &Code, path: &str, text: &[u8], offset: usize) -> Opti
     let file = project
         .find_file(path)
         .filter(|&file| project.has_text(file, text))?;
-    let mut places = project.places(file);
-    let own = places.find(|&place| {
-        let one = project.declared(place);
-        let head = one.range().start..body_of(text, one).map_or(one.range().end, |body| body + 1);
-        one.kind == Kind::Function && head.contains(&offset)
-    })?;
+    let own = function_at(project, file, text, offset)?;
     let one = project.declared(own);
     let name = project.name(one.name());
     // Not one that a macro writes.
@@ -59,6 +56,64 @@ pub fn missing_half(code: &Code, path: &str, text: &[u8], offset: usize) -> Opti
         at,
         text,
     })
+}
+
+/// The function whose first lines, before its code, are at an offset.
+pub(crate) fn function_at(
+    project: &Project,
+    file: FileId,
+    text: &[u8],
+    offset: usize,
+) -> Option<Place> {
+    let mut places = project.places(file);
+    places.find(|&place| {
+        let one = project.declared(place);
+        let head = one.range().start..body_of(text, one).map_or(one.range().end, |body| body + 1);
+        one.kind == Kind::Function && head.contains(&offset)
+    })
+}
+
+/// `int size(struct queue *queue)`. `None` when it isn't clear.
+pub(crate) fn head_of<'t>(text: &'t [u8], one: &Declared) -> Option<&'t [u8]> {
+    let end = body_of(text, one)?;
+    head_in(text, one.range().start..end)
+}
+
+/// Where the header of a file can declare one more function, after the last ones of this file, and the text to write there. `after` is
+/// the end of the types that it needs in this header.
+pub(crate) fn declaration_at_the_end(
+    project: &Project,
+    file: FileId,
+    (header, text): (FileId, &[u8]),
+    after: usize,
+    line: impl Fn(Option<&str>) -> String,
+) -> Option<(usize, String)> {
+    let half = Half {
+        project,
+        own: Side { file, text: &[] },
+        other: Side { file: header, text },
+    };
+    let mut declared = functions(project, header, false);
+    declared.retain(|near| {
+        let is_always = *project.condition_at(header, near.start()) == Condition::Always;
+        is_always && near.start() >= after
+    });
+    let mine = functions(project, file, true);
+    let mut of_mine = declared.iter().filter(|near| {
+        let mut mine = mine.iter();
+        mine.any(|one| one.name() == near.name())
+    });
+    let last = of_mine.next_back().or(declared.last());
+    let end = last
+        .map(|last| last.range().end)
+        .or((after > 0).then_some(after))?;
+    let at = half.other.line_end(end);
+    // `extern` is there when the neighbour has it.
+    let is_extern = last.is_some_and(|last| half.declared_as(last, "").starts_with("extern"));
+    Some((
+        at,
+        half.after_a_line(at, &line(is_extern.then_some("extern "))),
+    ))
 }
 
 /// Whether the other half of a function is already somewhere, in another language included.
@@ -143,6 +198,35 @@ fn body_of(text: &[u8], one: &Declared) -> Option<usize> {
     None
 }
 
+fn head_in(text: &[u8], range: Range<usize>) -> Option<&[u8]> {
+    let head = text.get(range)?.trim_ascii_end();
+    let head = head.strip_suffix(b";").unwrap_or(head).trim_ascii_end();
+    // Without its last word, it is an old one: `int size(queue) struct queue *queue;`. A comment or an `#if` inside is
+    // something that the user has to look at.
+    let source = Source::new(head);
+    let is_strange =
+        |kind: TokenKind| matches!(kind, TokenKind::LineComment | TokenKind::BlockComment);
+    let tokens = source.tokens();
+    let is_clear = !tokens
+        .iter()
+        .any(|token| is_strange(token.kind) || *source.text(token) == *b"#");
+    (is_clear && head.ends_with(b")")).then_some(head)
+}
+
+/// Some lines with an `#if` around them. Nothing changes when they are always there.
+pub(crate) fn with_condition(when: &Condition, text: &str) -> String {
+    let line = match when {
+        Condition::Always => return text.to_owned(),
+        Condition::Defined(name) => format!("#ifdef {name}"),
+        Condition::Not(inside) => match &**inside {
+            Condition::Defined(name) => format!("#ifndef {name}"),
+            _ => format!("#if {when}"),
+        },
+        _ => format!("#if {when}"),
+    };
+    format!("{line}\n{text}#endif\n")
+}
+
 /// One of the two files.
 struct Side<'t> {
     file: FileId,
@@ -158,18 +242,7 @@ impl Side<'_> {
             None if one.is_defined() => return None,
             None => range.end,
         };
-        let head = self.text.get(range.start..end)?.trim_ascii_end();
-        let head = head.strip_suffix(b";").unwrap_or(head).trim_ascii_end();
-        // Without its last word, it is an old one: `int size(queue) struct queue *queue;`. A comment or an `#if` inside is
-        // something that the user has to look at.
-        let source = Source::new(head);
-        let is_strange =
-            |kind: TokenKind| matches!(kind, TokenKind::LineComment | TokenKind::BlockComment);
-        let tokens = source.tokens();
-        let is_clear = !tokens
-            .iter()
-            .any(|token| is_strange(token.kind) || *source.text(token) == *b"#");
-        (is_clear && head.ends_with(b")")).then_some(head)
+        head_in(self.text, range.start..end)
     }
 
     /// The end of the line that contains an offset, after its line break.
@@ -207,19 +280,9 @@ impl Half<'_, '_> {
         before.or_else(|| after.filter_map(half).next().map(|near| (near, false)))
     }
 
-    /// The condition of a function, as an `#if` around it. Nothing when it is always there.
+    /// The condition of a function, as an `#if` around it.
     fn with_condition(&self, one: &Declared, text: &str) -> String {
-        let when = self.project.condition_at(self.own.file, one.start());
-        let line = match when {
-            Condition::Always => return text.to_owned(),
-            Condition::Defined(name) => format!("#ifdef {name}"),
-            Condition::Not(inside) => match &**inside {
-                Condition::Defined(name) => format!("#ifndef {name}"),
-                _ => format!("#if {when}"),
-            },
-            _ => format!("#if {when}"),
-        };
-        format!("{line}\n{text}#endif\n")
+        with_condition(self.project.condition_at(self.own.file, one.start()), text)
     }
 
     /// Where to write the declaration in the header, and its text.

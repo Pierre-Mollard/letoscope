@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use gen_lsp_types::{
-    CodeLensRefreshRequest, Diagnostic, InlayHintRefreshRequest, MessageActionItem, MessageType,
-    Notification, ProgressNotification, ProgressParams, ProgressToken,
-    PublishDiagnosticsNotification, PublishDiagnosticsParams, Request,
+    ApplyWorkspaceEditRequest, CodeLensRefreshRequest, Diagnostic, InlayHintRefreshRequest,
+    MessageActionItem, MessageType, Notification, ProgressNotification, ProgressParams,
+    ProgressToken, PublishDiagnosticsNotification, PublishDiagnosticsParams, Request,
     SemanticTokensRefreshRequest, ShowMessageNotification, ShowMessageParams, ShowMessageRequest,
     ShowMessageRequestParams, Uri, WorkDoneProgressBegin, WorkDoneProgressCreateParams,
     WorkDoneProgressCreateRequest, WorkDoneProgressEnd, WorkDoneProgressReport,
@@ -49,8 +49,26 @@ pub struct Choice {
     pub message: String,
     /// What is shown, and the answer. The best one is the first.
     pub options: Vec<(String, Value)>,
-    /// The answer is the name of a build, that the server then has to select.
-    pub is_build: bool,
+    pub then: Then,
+}
+
+/// What the server has to do with it.
+pub enum Picked {
+    Build(RequestId, String),
+    Move(RequestId, Value),
+}
+
+/// What is done with what the user picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// It is the answer.
+    Answer,
+    /// It is the name of a build, that the server has to select.
+    Select,
+    /// It is a change of the code, that the editor has to make.
+    Change,
+    /// It is what the server has to ask itself: where a function goes.
+    Move,
 }
 
 /// Every thread can use it. When the editor is gone, what is sent is lost: the server stops soon after.
@@ -166,7 +184,7 @@ impl Client {
     }
 
     /// The editor has answered one of our requests. When the user has picked a build, gives the question and its name.
-    pub fn pick(&self, response: Response) -> Option<(RequestId, String)> {
+    pub fn pick(&self, response: Response) -> Option<Picked> {
         let picked = self.picked.lock().expect(NO_CRASH).remove(&response.id);
         let (id, choice) = picked?;
         let mut options = choice.options.into_iter();
@@ -177,10 +195,20 @@ impl Client {
             Err(_) => options.next(),
         };
         let answer = answer.map(|(_, answer)| answer);
-        if let (true, Some(Value::String(name))) = (choice.is_build, &answer) {
-            return Some((id, name.clone()));
+        match (choice.then, answer) {
+            (Then::Select, Some(Value::String(name))) => return Some(Picked::Build(id, name)),
+            (Then::Move, Some(asked)) => return Some(Picked::Move(id, asked)),
+            (Then::Change, answer) => {
+                if let Some(edit) = answer.filter(|edit| !edit.is_null()) {
+                    let own: RequestId = self.next.fetch_add(1, Ordering::Relaxed).into();
+                    let method = ApplyWorkspaceEditRequest::METHOD.to_string();
+                    let params = serde_json::json!({ "edit": edit });
+                    self.send(lsp_server::Request::new(own, method, params));
+                }
+                self.answer(id, None::<()>);
+            }
+            (_, answer) => self.answer(id, answer),
         }
-        self.answer(id, answer);
         None
     }
 

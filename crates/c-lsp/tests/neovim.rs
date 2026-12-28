@@ -3,7 +3,11 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const LONGEST: Duration = Duration::from_secs(60);
 
 const FILES: [(&str, &str); 12] = [
     ("Kconfig", "config FAST\n\tbool \"Faster\"\n"),
@@ -68,7 +72,7 @@ fn run_with(script: &str, init: &str) {
     }
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/neovim");
     let program = std::env::var("NVIM").unwrap_or_else(|_| "nvim".into());
-    let output = Command::new(program)
+    let mut child = Command::new(program)
         .args(["--headless", "-u"])
         .arg(tests.join(init))
         .arg("-c")
@@ -77,7 +81,19 @@ fn run_with(script: &str, init: &str) {
         .env("XDG_CACHE_HOME", folder.join(".cache"))
         .env("XDG_RUNTIME_DIR", folder.join(".run"))
         .current_dir(&folder)
-        .output();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Neovim starts");
+    // A question that nothing answers would stop it for ever.
+    let start = Instant::now();
+    while child.try_wait().expect("it is a child").is_none() {
+        if start.elapsed() > LONGEST {
+            child.kill().expect("it is a child");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output();
     let _ = fs::remove_dir_all(&folder);
     let output = output.expect("Neovim is there");
     let said = String::from_utf8_lossy(&output.stderr);
@@ -144,4 +160,29 @@ fn beside_clangd() {
 #[ignore = "needs Neovim"]
 fn plugin() {
     run_with("plugin.lua", "with-plugin.lua");
+}
+
+/// The changes that are shown before they are made.
+#[test]
+#[ignore = "needs Neovim"]
+fn parameters() {
+    run_with("parameters.lua", "with-plugin.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn settle() {
+    run_with("settle.lua", "with-plugin.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn extract() {
+    run_with("extract.lua", "with-plugin.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn moving() {
+    run_with("moving.lua", "with-plugin.lua");
 }

@@ -125,9 +125,19 @@ int g(struct other *a) {{ return a->read(1); }}
         let search = callers(code, &file.path, file.code.as_bytes(), offset).unwrap();
         let found = (0..search.count()).flat_map(|number| search.in_file(number).addresses);
         let addresses: Vec<_> = found.collect();
-        let search = search.through_pointers(&addresses);
-        let calls = (0..search.count()).flat_map(|number| search.in_file(number));
-        let calls = calls.map(|call| {
+        let mut search = search.through_pointers(&addresses);
+        let mut all = Vec::new();
+        loop {
+            let found = (0..search.count()).map(|number| search.in_file(number));
+            let (calls, copies): (Vec<_>, Vec<_>) =
+                found.map(|one| (one.calls, one.copies)).unzip();
+            all.extend(calls.concat());
+            match search.with_copies(copies.concat()) {
+                Some(next) => search = next,
+                None => break,
+            }
+        }
+        let calls = all.into_iter().map(|call| {
             assert!(call.is_possible);
             format!(
                 "{} {} {}",
@@ -179,4 +189,149 @@ int f^(struct io *a, struct loop *b) {{ return a->read(1) + a->read(2) + b->run(
 fn file_that_is_a_part() {
     let files = "// file: ops.h\nstruct ops { void (*run)(void); };\n// file: rt.c\nstatic void run_rt(void) { }\nstruct ops rt = { .run = run_rt };\n// file: all.c\n#include \"ops.h\"\n#include \"rt.c\"\nvoid go(struct ops *a) { a->ru^n(); }\n";
     assert_eq!(found(files), ["run_rt"]);
+}
+
+/// All that can call the function under the cursor through a pointer: `go: ops.run`.
+fn found_callers(text: &str) -> Vec<String> {
+    let files = read(text);
+    let (file, offset) = cursor(&files);
+    World::new(&files).ask(|code| {
+        let search = callers(code, &file.path, file.code.as_bytes(), offset).unwrap();
+        let found = (0..search.count()).flat_map(|number| search.in_file(number).addresses);
+        let mut search = search.through_pointers(&found.collect::<Vec<_>>());
+        let mut all = Vec::new();
+        loop {
+            let found = (0..search.count()).map(|number| search.in_file(number));
+            let mut copies = Vec::new();
+            for one in found {
+                let calls = one.calls.into_iter();
+                all.extend(
+                    calls.map(|call| format!("{}: {}", call.other.name, call.through.unwrap())),
+                );
+                copies.extend(one.copies);
+            }
+            match search.with_copies(copies) {
+                Some(next) => search = next,
+                None => break,
+            }
+        }
+        all.sort();
+        all
+    })
+}
+
+#[test]
+fn callers_through_the_type_that_a_function_gives() {
+    let code = "// file: hash.h
+struct tfm { int a; };
+struct alg { int (*export)(int a); };
+static inline struct alg *__alg_of(struct tfm *a) { return container_of(a, struct alg, base); }
+static inline struct alg *alg_of(struct tfm *tfm) { return __alg_of(tfm); }
+// file: nx.c
+#include \"hash.h\"
+static int nx_ex^port(int a) { return a; }
+static struct alg nx = { .export = nx_export, };
+// file: shash.c
+#include \"hash.h\"
+int hash_export(struct tfm *tfm) { struct alg *alg = alg_of(tfm); if (alg->export) return alg->export(1); return 0; }
+";
+    assert_eq!(found_callers(code), ["hash_export: alg.export"]);
+}
+
+const RUN: &str = "// file: run.h
+typedef int (*run_t)(int a);
+struct ops { int size; run_t run; };
+struct job { run_t start; };
+// file: ops.c
+#include \"run.h\"
+int o^ne(int a) { return a; }
+struct ops ops = { 1, one };
+";
+
+/// `handler = a->run; handler(1);`, and what gives it to another function or to another field.
+#[test]
+fn callers_through_a_variable() {
+    let code = format!(
+        "{RUN}// file: use.c
+#include \"run.h\"
+int direct(struct ops *a) {{ return a->run(1); }}
+int kept(struct ops *a, int b) {{ run_t run = b ? a->run : 0; return run(b); }}
+static int each(int count, run_t what) {{ return what(count); }}
+int given(struct ops *a) {{ return each(3, a->run); }}
+static run_t hook;
+void set(struct ops *a) {{ hook = a->run; }}
+int hooked(void) {{ return hook(1); }}
+void copy(struct job *a, struct ops *b) {{ a->start = b->run; }}
+int later(struct job *a) {{ return a->start(1); }}
+int other(struct ops *a) {{ int run = a->size; return run; }}
+"
+    );
+    let expected = [
+        "direct: ops.run",
+        "each: ops.run",
+        "hooked: ops.run",
+        "kept: ops.run",
+        "later: job.start",
+    ];
+    assert_eq!(found_callers(&code), expected);
+}
+
+#[test]
+fn callers_that_get_it_directly() {
+    let code = "// file: a.c
+typedef int (*run_t)(int a);
+static int o^ne(int a) { return a; }
+static int each(int count, run_t what) { return what(count); }
+static int twice(run_t todo) { return each(2, todo); }
+int go(void) { return twice(one); }
+static const run_t all[] = { [0] = one };
+int by_number(int a) { return all[a](a); }
+int here(void) { run_t run; run = &one; return (*run)(1); }
+";
+    assert_eq!(
+        found_callers(code),
+        ["by_number: all", "each: what", "here: run"]
+    );
+}
+
+/// What the call of a variable reaches.
+#[test]
+fn functions_of_a_variable() {
+    let code = "// file: a.c
+typedef int (*run_t)(int a);
+struct ops { run_t run; };
+int one(int a) { return a; } int two(int a) { return a; } int three(int a) { return a; }
+struct ops ops = { .run = three };
+int each(run_t what, struct ops *a) { if (!what) what = a->run; return wh^at(1); }
+int go(void) { return each(one, 0) + each(two, 0); }
+";
+    assert_eq!(found(code), ["one", "three", "two"]);
+    let local = "// file: a.c\nint one(int a) { return a; }\nint go(void) { int (*run)(int a) = one; return ru^n(1); }\n";
+    assert_eq!(found(local), ["one"]);
+}
+
+/// Nothing is searched for a field that can't have a function, also behind the name of a type.
+#[test]
+fn fields_that_are_not_pointers() {
+    let is_searched = |field: &str| {
+        let text = format!(
+            "// file: a.c\ntypedef unsigned char u8;\ntypedef u8 state_t;\ntypedef int run_t(int a);\ntypedef run_t *run_p;\nstruct one {{ {field} }};\n"
+        );
+        let files = read(&text);
+        let (file, offset) = cursor(&files);
+        World::new(&files)
+            .ask(|code| stored(code, &file.path, file.code.as_bytes(), offset).is_some())
+    };
+    for field in ["int ^a;", "state_t ^a;", "struct one *^a;", "void *^a;"] {
+        assert!(!is_searched(field), "{field}");
+    }
+    for field in [
+        "int (*^a)(int b);",
+        "run_t *^a;",
+        "run_p ^a;",
+        "run_p ^a[2];",
+        "unknown_t ^a;",
+    ] {
+        assert!(is_searched(field), "{field}");
+    }
 }

@@ -129,6 +129,21 @@ pub fn untracked_files(folder: &Path) -> Vec<String> {
     found.map(str::to_owned).collect()
 }
 
+/// The files with a whole word, those that git doesn't track included. `None` when the folder isn't in git.
+pub fn files_with_word(folder: &Path, word: &str) -> Option<Vec<String>> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(folder);
+    command.args(["grep", "--untracked", "-lwIzF", "-e", word]);
+    let output = command.output().ok()?;
+    // 1 is for no file at all.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let found = String::from_utf8_lossy(&output.stdout).into_owned();
+    let found = found.split('\0').filter(|path| !path.is_empty());
+    Some(found.map(str::to_owned).collect())
+}
+
 /// The files that are not the same as in the last commit: those that changed, those that are gone, and those that git doesn't track
 /// yet. `None` when the folder isn't in git, or when there is no commit.
 pub fn changed_files(folder: &Path) -> Option<Vec<String>> {

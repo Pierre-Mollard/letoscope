@@ -125,12 +125,9 @@ pub struct Parameter {
     pub is_named: bool,
 }
 
-/// The parameters of a function, from the code after its name. `None` for those without a name.
-pub fn parameters(signature: &[u8]) -> Vec<Option<Parameter>> {
-    const NEVER: [&[u8]; 12] = [
-        b"struct",
-        b"union",
-        b"enum",
+/// Whether a word is the type of a number, alone or with others: `unsigned long`.
+pub fn is_type_of_number(word: &[u8]) -> bool {
+    const ALL: [&[u8]; 9] = [
         b"int",
         b"char",
         b"long",
@@ -141,6 +138,13 @@ pub fn parameters(signature: &[u8]) -> Vec<Option<Parameter>> {
         b"float",
         b"double",
     ];
+    ALL.contains(&word)
+}
+
+/// The parameters of a function, from the code after its name. `None` for those without a name.
+pub fn parameters(signature: &[u8]) -> Vec<Option<Parameter>> {
+    let is_never =
+        |word: &[u8]| is_type_of_number(word) || matches!(word, b"struct" | b"union" | b"enum");
     const NOT_A_TYPE: [&[u8]; 7] = [
         b"const",
         b"volatile",
@@ -160,9 +164,9 @@ pub fn parameters(signature: &[u8]) -> Vec<Option<Parameter>> {
             let words = |end: usize| words.clone().take_while(move |token| token.start() < end);
             let mut all = words(usize::MAX).map(|token| source.text(token));
             let mut types = words(name.start).map(|token| source.text(token));
-            let is_type = NEVER.contains(&&signature[name.clone()]);
+            let is_type = is_never(&signature[name.clone()]);
             Some(Parameter {
-                can_be_function: is_pointer || !all.any(|word| NEVER.contains(&&*word)),
+                can_be_function: is_pointer || !all.any(|word| is_never(&word)),
                 is_named: !is_type && types.any(|word| !NOT_A_TYPE.contains(&&*word)),
                 name: signature[name].into(),
             })

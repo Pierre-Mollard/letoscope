@@ -7,23 +7,43 @@
 //! - `{ 1, f }`: the type of the list says which field has this number;
 //! - `a->read = handler`, where `handler` is a parameter: what is given to this function is stored there.
 //!
+//! A function can also be called through a variable or a parameter, that got it directly or from a field: see [`variables`].
+//!
 //! A list can always be too long, or miss something: it is never certain.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+mod links;
+mod variables;
+
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use c_parser::{OpenCall, Source, Token, TokenKind, UseKind};
 
-use crate::arguments::{
-    Parameter, argument, names_given, parameter_name, parameter_number, parameters,
-};
+use crate::arguments::{argument, is_type_of_number, parameter_name, parameter_number, parameters};
 use crate::types::{FieldPlace, FileTypes, Follower, Spot, Typed};
-use crate::words::words;
+use crate::words::{word_around, word_at, words};
 use crate::{FileId, Kind, LinkKind, NameId, Place, Project, Reference, Targets, Used, View};
+pub use links::{CalledNames, CalledPointer, FilePointers, PointerLinks};
+use variables::{target_of, values_after};
 
-/// How many times a function can give to another one what it was given.
-const DEEPEST: usize = 3;
+/// How many variables and parameters are followed for one place.
+const MOST_VARIABLES: usize = 100;
+
+/// Something that can have a function, besides the fields.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Variable {
+    /// A parameter of a function, from its number.
+    Parameter(Place, usize),
+    /// A variable of a function.
+    Local(Place, Box<str>),
+    /// A variable outside of the functions.
+    Global(Place),
+}
+
+/// A function that everybody calls says nothing. The same for a variable.
+const MOST_FILES: usize = 300;
 
 /// How many fields can be copied into each other.
 const MOST_COPIES: usize = 20;
@@ -32,6 +52,8 @@ const MOST_COPIES: usize = 20;
 pub struct StoredSearch<'p> {
     known: Typed<'p>,
     name: String,
+    /// It is a variable: the only place to follow is the one where it is called.
+    variable: Option<(FileId, Value)>,
     fields: Vec<FieldPlace>,
     /// The numbers of the fields in their structures.
     numbers: Vec<usize>,
@@ -77,6 +99,24 @@ impl StoredIn {
         let name = known.word_at(places.first()?)?;
         Some(Self { name, places })
     }
+
+    /// Whether its type can be the one of a function. `void *data` can have one too, but what is taken from there can be anything:
+    /// following it only leads to wrong answers.
+    pub fn can_be_function(&self, known: &Typed) -> bool {
+        self.places.iter().any(|place| {
+            let types = known.file(place.file);
+            let mut fields = types
+                .iter()
+                .flat_map(|types| &types.types.structures)
+                .flat_map(|one| &one.fields);
+            // Not found: it is inside a function.
+            fields
+                .find(|field| field.at == place.at)
+                .is_none_or(|field| {
+                    Follower::new(known, None).can_be_function(place.file, &field.kind)
+                })
+        })
+    }
 }
 
 impl<'p> StoredSearch<'p> {
@@ -91,7 +131,16 @@ impl<'p> StoredSearch<'p> {
         let mut numbers = Vec::new();
         let mut with_lists = HashSet::new();
         for place in &fields {
-            let types = known.file(place.file)?;
+            let mut types = known.file(place.file)?;
+            let is_there = |types: &FileTypes| {
+                let mut all = types.types.structures.iter().flat_map(|one| &one.fields);
+                all.any(|field| field.at == place.at)
+            };
+            // Inside a function, only its own file knows it.
+            if !place.file.is_system && !is_there(&types) {
+                let text = known.text(place.file)?;
+                types = Arc::new(FileTypes::read_with(project, place.file.file, &text, &name));
+            }
             for one in &types.types.structures {
                 let Some(number) = one.fields.iter().position(|field| field.at == place.at) else {
                     continue;
@@ -113,6 +162,7 @@ impl<'p> StoredSearch<'p> {
         Some(Self {
             known,
             name,
+            variable: None,
             fields,
             numbers,
             others: Vec::new(),
@@ -122,18 +172,42 @@ impl<'p> StoredSearch<'p> {
         })
     }
 
+    /// The functions that a variable or a parameter can have, where it is used. `None` when it is something else.
+    pub fn of_variable(known: &Typed<'p>, file: FileId, word: Range<usize>) -> Option<Self> {
+        let text = known.text(Spot::own(file))?;
+        let name = String::from_utf8_lossy(text.get(word.clone())?).into_owned();
+        let value = Value {
+            word,
+            is_field: false,
+        };
+        Some(Self {
+            known: known.again(),
+            name,
+            variable: Some((file, value)),
+            fields: Vec::new(),
+            numbers: Vec::new(),
+            others: Vec::new(),
+            files: vec![file],
+            with_lists: HashSet::new(),
+            seen: Vec::new(),
+        })
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The field, such as `file_operations.read`.
+    /// The field, such as `file_operations.read`, or the name of the variable.
     pub fn through(&self) -> Arc<str> {
-        through(&self.known, &self.seen[0])
+        match self.seen.first() {
+            Some(first) if self.variable.is_none() => through(&self.known, first),
+            _ => self.name.as_str().into(),
+        }
     }
 
     /// The same for all the places that are the same field.
     pub fn key(&self) -> String {
-        format!("{} {:?}", self.name, self.fields)
+        format!("{} {:?} {:?}", self.name, self.fields, self.variable)
     }
 
     pub fn count(&self) -> usize {
@@ -144,8 +218,15 @@ impl<'p> StoredSearch<'p> {
     pub fn in_file(&self, number: usize) -> StoredFunctions {
         let file = self.files[number];
         let mut found = StoredFunctions::default();
-        for value in self.stored_at(file) {
-            follow(&self.known, file, value, DEEPEST, &mut found);
+        match &self.variable {
+            Some((file, value)) => {
+                follow(&self.known, vec![(*file, value.clone())], &mut found);
+            }
+            None => {
+                let values = self.stored_at(file).into_iter();
+                let values = values.map(|value| (file, value)).collect();
+                follow(&self.known, values, &mut found);
+            }
         }
         found.list.sort_by_key(|one| (one.function, one.word.start));
         found.list.dedup_by_key(|one| one.function);
@@ -217,10 +298,9 @@ impl<'p> StoredSearch<'p> {
             text.get(word) == Some(name.as_bytes())
         });
         for used in uses {
-            if let Some(value) = Value::after(&text, used.name.end())
-                && is_it(&follower.fields(file, name, &used.of))
-            {
-                found.push(value);
+            let values = values_after(&text, used.name.end());
+            if !values.is_empty() && is_it(&follower.fields(file, name, &used.of)) {
+                found.extend(values);
             }
         }
         for placed in &types.types.placed {
@@ -243,16 +323,8 @@ fn is_assigned(text: &[u8], name: &[u8]) -> bool {
     })
 }
 
-/// Whether a text has `= name`, or `= &name` and `= (type)name`.
-fn is_value(text: &[u8], name: &[u8]) -> bool {
-    words(text, name).any(|word| {
-        let before = text[..word.start].trim_ascii_end().last();
-        matches!(before, Some(b'=' | b'&' | b')' | b'('))
-    })
-}
-
 /// A name that is stored somewhere.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Value {
     word: Range<usize>,
     /// `a->run`: what this other field has.
@@ -260,33 +332,7 @@ struct Value {
 }
 
 impl Value {
-    /// The value in `= f;`, that starts at an offset. `None` when it isn't only a name.
-    fn after(text: &[u8], start: usize) -> Option<Self> {
-        /// A value that is only a name isn't longer.
-        const LONGEST: usize = 400;
-        let source = Source::new(&text[start..text.len().min(start + LONGEST)]);
-        let tokens = source.tokens();
-        let mut tokens = tokens.iter().filter(|token| token.kind.is_significant());
-        if *source.text(tokens.next()?) != *b"=" {
-            return None;
-        }
-        let mut depth = 0;
-        let mut value = Vec::new();
-        for token in tokens {
-            match &*source.text(token) {
-                b"(" | b"[" => depth += 1,
-                b")" | b"]" if depth > 0 => depth -= 1,
-                b";" | b"," | b"}" | b")" if depth == 0 => {
-                    return Self::of(&source, &value, start);
-                }
-                b"{" | b"?" | b"=" => return None,
-                _ => {}
-            }
-            value.push(token);
-        }
-        None
-    }
-
+    /// The value between two signs, when it is only a name.
     fn of(source: &Source, value: &[&Token], start: usize) -> Option<Self> {
         let is = |token: &Token, all: &[&[u8]]| all.contains(&&*source.text(token));
         // `(handler)`
@@ -297,6 +343,12 @@ impl Value {
             .count();
         let (last, before) = value[..value.len() - count].split_last()?;
         if last.kind != TokenKind::Word {
+            return None;
+        }
+        // `get(a)` gives something else.
+        let mut pairs = before.windows(2);
+        let is_call = |pair: &[&Token]| pair[0].kind == TokenKind::Word && is(pair[1], &[b"("]);
+        if count > 0 && pairs.any(is_call) {
             return None;
         }
         let is_field = before.last().is_some_and(|token| is(token, &[b".", b"->"]));
@@ -352,13 +404,15 @@ fn files_with(known: &Typed, file: Spot, structure: usize) -> Vec<FileId> {
     names.dedup();
     let mut found = Vec::new();
     for name in names {
-        for &user in project.used_in(name) {
+        let users = project.used_in(name);
+        for &user in users {
             let mut places = project.places(user);
             let has_list = places.any(|place| {
                 let one = project.declared(place);
                 one.kind == Kind::Variable && one.is_defined() && !one.range().is_empty()
             });
-            if has_list {
+            // `struct help help = { handler, data };` in a function: looking at all of them is only possible when they are few.
+            if has_list || users.len() <= MOST_FILES {
                 found.push(user);
             }
         }
@@ -366,40 +420,193 @@ fn files_with(known: &Typed, file: Spot, structure: usize) -> Vec<FileId> {
     found
 }
 
-/// The functions that a value can be. A parameter is what is given to its function.
-fn follow(known: &Typed, file: FileId, value: Value, depth: usize, found: &mut StoredFunctions) {
+/// The functions that some values can be. A variable is all that it gets, and a parameter is what is given to its function.
+fn follow(known: &Typed, mut left: Vec<(FileId, Value)>, found: &mut StoredFunctions) {
     let project = known.project;
-    let uses = project.file(file).uses();
-    let view = View::new(project, file);
-    if value.is_field {
-        found.copies.extend(copied(known, file, &value));
-        return;
+    let mut seen: HashSet<Variable> = HashSet::new();
+    while let Some((file, value)) = left.pop() {
+        if value.is_field {
+            found.copies.extend(copied(known, file, &value));
+            continue;
+        }
+        let uses = project.file(file).uses();
+        let used = uses.binary_search_by_key(&value.word.start, Used::start);
+        let used = used.ok().map(|at| &uses[at]);
+        let mut variables = Vec::new();
+        if let Some(used) = used.filter(|used| !used.is_local()) {
+            let links = View::new(project, file).links(used);
+            for link in links.iter().flat_map(|links| &links.list) {
+                match project.declared(link.place).kind {
+                    Kind::Function => found.list.push(StoredFunction {
+                        function: link.place,
+                        file,
+                        word: value.word.clone(),
+                    }),
+                    Kind::Variable => variables.push(Variable::Global(link.place)),
+                    _ => {}
+                }
+            }
+            if variables.is_empty() {
+                continue;
+            }
+        } else {
+            let local = Local::at(known, file, value.word);
+            variables.extend(local.map(|local| local.variable()));
+        }
+        for variable in variables {
+            if seen.len() < MOST_VARIABLES && seen.insert(variable.clone()) {
+                left.extend(values_of_variable(known, &variable));
+            }
+        }
     }
-    let used = uses.binary_search_by_key(&value.word.start, Used::start);
-    if let Some(used) = used
-        .ok()
-        .map(|at| &uses[at])
-        .filter(|used| !used.is_local())
-    {
-        let links = view.links(used);
-        let links = links.iter().flat_map(|links| &links.list);
-        let functions = links.filter(|link| project.declared(link.place).kind == Kind::Function);
-        found.list.extend(functions.map(|link| StoredFunction {
-            function: link.place,
-            file,
-            word: value.word.clone(),
-        }));
-        return;
+}
+
+/// All that a variable gets.
+fn values_of_variable(known: &Typed, variable: &Variable) -> Vec<(FileId, Value)> {
+    if let Variable::Global(place) = variable {
+        return values_of_global(known, *place);
     }
-    let Some(depth) = depth.checked_sub(1) else {
-        return;
+    let Some(local) = Local::of_variable(known, variable) else {
+        return Vec::new();
     };
-    let Some((function, number)) = parameter(known, file, &value) else {
-        return;
-    };
-    for (file, given) in given(known, function, number) {
-        follow(known, file, given, depth, found);
+    let file = local.function.file;
+    let own = local.values().into_iter().map(|value| (file, value));
+    let mut found: Vec<_> = own.collect();
+    if let Variable::Parameter(function, number) = variable {
+        found.extend(given(known, *function, *number));
     }
+    found
+}
+
+/// A variable or a parameter of a function.
+struct Local {
+    function: Place,
+    name: String,
+    /// The code of its function, after its name.
+    inside: Range<usize>,
+    text: Arc<[u8]>,
+}
+
+impl Local {
+    /// `None` outside of the functions.
+    fn at(known: &Typed, file: FileId, word: Range<usize>) -> Option<Self> {
+        let project = known.project;
+        let mut places = project.places(file);
+        let function = places.find(|&place| {
+            let one = project.declared(place);
+            one.kind == Kind::Function && one.range().contains(&word.start)
+        })?;
+        let text = known.text(Spot::own(file))?;
+        let name = String::from_utf8_lossy(text.get(word)?).into_owned();
+        Self::of(known, function, name)
+    }
+
+    fn of(known: &Typed, function: Place, name: String) -> Option<Self> {
+        let text = known.text(Spot::own(function.file))?;
+        let declared = known.project.declared(function);
+        let inside = declared.word().end..declared.range().end;
+        text.get(inside.clone())?;
+        Some(Self {
+            function,
+            name,
+            inside,
+            text,
+        })
+    }
+
+    /// `None` for a variable that is outside of the functions.
+    fn of_variable(known: &Typed, variable: &Variable) -> Option<Self> {
+        match variable {
+            Variable::Global(_) => None,
+            Variable::Local(function, name) => Self::of(known, *function, name.to_string()),
+            Variable::Parameter(function, number) => {
+                let text = known.text(Spot::own(function.file))?;
+                let declared = known.project.declared(*function);
+                let signature = text.get(declared.word().end..declared.range().end)?;
+                let name = parameter_name(signature, *number)?;
+                Self::of(known, *function, name)
+            }
+        }
+    }
+
+    fn variable(&self) -> Variable {
+        match self.parameter() {
+            Some(number) => Variable::Parameter(self.function, number),
+            None => Variable::Local(self.function, self.name.as_str().into()),
+        }
+    }
+
+    /// All that it gets in its function.
+    fn values(&self) -> Vec<Value> {
+        let found = variables::values_of(&self.text, &self.inside, self.name.as_bytes());
+        found.into_iter().map(|(_, value)| value).collect()
+    }
+
+    /// Its number, when it is a parameter.
+    fn parameter(&self) -> Option<usize> {
+        parameter_number(&self.text[self.inside.clone()], &self.name)
+    }
+
+    /// The uses that call it.
+    fn calls<'u>(&self, uses: &'u [Used], project: &Project) -> impl Iterator<Item = &'u Used> {
+        let name = project.find_name(&self.name);
+        let first = uses.partition_point(|used| used.start() < self.inside.start);
+        let end = self.inside.end;
+        let inside = uses[first..]
+            .iter()
+            .take_while(move |used| used.start() < end);
+        inside.filter(move |used| {
+            used.is_local() && is_called(used) && Some(used.name()) == name && !used.is_in_macro()
+        })
+    }
+}
+
+fn is_called(used: &Used) -> bool {
+    matches!(used.kind, UseKind::Call | UseKind::PointerCall)
+}
+
+/// The files that see a variable outside of the functions, and what refers to it there.
+fn uses_of_global(known: &Typed, variable: Place) -> (Targets, Vec<FileId>) {
+    let project = known.project;
+    let declared = project.declared(variable);
+    let own = View::new(project, variable.file).links_of(declared);
+    let places = own.list.iter().map(|link| link.place);
+    let targets = Targets::new(
+        project,
+        [variable].into_iter().chain(places).chain(own.declared),
+    );
+    let mut files = targets.files(project);
+    if declared.is_static() || !project.declared(variable).is_symbol() {
+        files.retain(|&file| file == variable.file);
+    }
+    files.truncate(MOST_FILES);
+    (targets, files)
+}
+
+/// All that a variable outside of the functions gets, in all the files.
+fn values_of_global(known: &Typed, variable: Place) -> Vec<(FileId, Value)> {
+    let project = known.project;
+    let name = project.name_of(variable).as_bytes();
+    let (targets, files) = uses_of_global(known, variable);
+    let mut found = Vec::new();
+    for file in files {
+        let Some(text) = known.text(Spot::own(file)) else {
+            continue;
+        };
+        let values = variables::values_of(&text, &(0..text.len()), name);
+        if values.is_empty() {
+            continue;
+        }
+        let used = View::new(project, file).uses_of(&targets);
+        let used = used.into_iter().map(|one| one.used.start());
+        let own = project.places(file).map(|place| project.declared(place));
+        let own = own.filter(|one| project.name(one.name()).as_bytes() == name);
+        // A local variable can have the same name.
+        let places: HashSet<usize> = used.chain(own.map(|one| one.word().start)).collect();
+        let values = values.into_iter().filter(|(at, _)| places.contains(at));
+        found.extend(values.map(|(_, value)| (file, value)));
+    }
+    found
 }
 
 /// The field that a value is, in `= a->run`.
@@ -414,29 +621,12 @@ fn copied(known: &Typed, id: FileId, value: &Value) -> Option<StoredIn> {
     let places = follower.fields(file, &name, &used.of).into_iter();
     let mut places: Vec<_> = places.map(|(place, _)| place).collect();
     places.sort();
-    (!places.is_empty()).then_some(StoredIn { name, places })
-}
-
-/// The function of a parameter, and its number. `None` for another local name.
-fn parameter(known: &Typed, file: FileId, value: &Value) -> Option<(Place, usize)> {
-    let project = known.project;
-    let mut places = project.places(file);
-    let function = places.find(|&place| {
-        let one = project.declared(place);
-        one.kind == Kind::Function && one.range().contains(&value.word.start)
-    })?;
-    let declared = project.declared(function);
-    let text = known.text(Spot::own(file))?;
-    let name = String::from_utf8_lossy(text.get(value.word.clone())?);
-    let signature = text.get(declared.word().end..declared.range().end)?;
-    let number = parameter_number(signature, &name)?;
-    Some((function, number))
+    let found = (!places.is_empty()).then_some(StoredIn { name, places });
+    found.filter(|found| found.can_be_function(known))
 }
 
 /// What the calls of a function give for one of its parameters.
 fn given(known: &Typed, function: Place, number: usize) -> Vec<(FileId, Value)> {
-    /// A function that everybody calls says nothing.
-    const MOST_FILES: usize = 300;
     let project = known.project;
     // The callers see its declaration.
     let own = View::new(project, function.file).links_of(project.declared(function));
@@ -462,35 +652,168 @@ fn given(known: &Typed, function: Place, number: usize) -> Vec<(FileId, Value)> 
     found
 }
 
-/// The fields where a function is stored, from the places where its address is taken.
-pub fn fields_of(known: &Typed, uses: &[(FileId, Reference)]) -> Vec<StoredIn> {
-    let mut found = HashSet::new();
-    for (file, one) in uses {
-        fields_with(known, *file, &one.used, DEEPEST, &mut found);
+/// Where a function goes: the fields that have it, and the variables that call it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spread {
+    pub fields: BTreeSet<StoredIn>,
+    pub calls: BTreeSet<VariableCall>,
+}
+
+/// `handler(1)`, where `handler` is a variable or a parameter.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VariableCall {
+    pub file: FileId,
+    /// The offset of the name that is called.
+    pub start: usize,
+    /// The field where the variable takes the function, or else its own name.
+    pub through: Arc<str>,
+}
+
+/// What one variable does with its value.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Step {
+    fields: Vec<StoredIn>,
+    /// The files of the calls, and the offsets of the names that are called.
+    calls: Vec<(FileId, usize)>,
+    /// The other variables that get it.
+    next: Vec<Variable>,
+}
+
+impl Spread {
+    /// Follows what a place does, until nothing new is found. `through` is the name of the calls, or else each variable gives its own.
+    fn follow(&mut self, known: &Typed, first: Step, through: Option<&Arc<str>>) {
+        let mut seen: HashSet<Variable> = HashSet::new();
+        let mut left = first.next;
+        self.fields.extend(first.fields);
+        while let Some(variable) = left.pop() {
+            if seen.len() >= MOST_VARIABLES || !seen.insert(variable.clone()) {
+                continue;
+            }
+            let step = known.kept().step(&variable, || step_of(known, &variable));
+            self.fields.extend(step.fields.iter().cloned());
+            left.extend(step.next.iter().cloned());
+            if step.calls.is_empty() {
+                continue;
+            }
+            let own = || name_of_variable(known, &variable);
+            let through: Arc<str> = through.cloned().unwrap_or_else(own);
+            self.calls
+                .extend(step.calls.iter().map(|&(file, start)| VariableCall {
+                    file,
+                    start,
+                    through: through.clone(),
+                }));
+        }
     }
-    let mut found: Vec<_> = found.into_iter().collect();
-    found.sort();
+}
+
+fn name_of_variable(known: &Typed, variable: &Variable) -> Arc<str> {
+    match variable {
+        Variable::Global(place) => known.project.name_of(*place).into(),
+        Variable::Local(_, name) => (&**name).into(),
+        Variable::Parameter(..) => {
+            let local = Local::of_variable(known, variable);
+            local.map_or_else(String::new, |local| local.name).into()
+        }
+    }
+}
+
+/// What a variable does with its value: the calls, and where it goes.
+fn step_of(known: &Typed, variable: &Variable) -> Step {
+    let project = known.project;
+    let mut found = Step::default();
+    if let Variable::Global(place) = variable {
+        let (targets, files) = uses_of_global(known, *place);
+        for file in files {
+            let uses = View::new(project, file).uses_of(&targets).into_iter();
+            let calls = uses.filter(|one| is_called(&one.used));
+            found
+                .calls
+                .extend(calls.map(|one| (file, one.used.start())));
+        }
+        return found;
+    }
+    let Some(local) = Local::of_variable(known, variable) else {
+        return found;
+    };
+    if let Variable::Parameter(_, number) = variable {
+        let all = parameters(&local.text[local.inside.clone()]);
+        let own = all.into_iter().nth(*number).flatten();
+        if own.is_some_and(|own| !own.can_be_function) {
+            return found;
+        }
+    }
+    let file = local.function.file;
+    let calls = local.calls(project.file(file).uses(), project);
+    found.calls.extend(calls.map(|used| (file, used.start())));
+    let looked = Looked::with_word(known, file, local.text.clone(), &local.name);
+    let body = &local.text[local.inside.clone()];
+    for word in words(body, local.name.as_bytes()) {
+        let after = body[word.end..].trim_ascii_start().first();
+        if matches!(after, Some(b',' | b')' | b';' | b'}' | b':' | b'?')) {
+            looked.goes_on(local.inside.start + word.start, &mut found);
+        }
+    }
     found
 }
 
-/// The fields where a value goes: directly, or through a function that gets it.
-fn fields_with(
-    known: &Typed,
-    id: FileId,
-    used: &Used,
-    depth: usize,
-    found: &mut HashSet<StoredIn>,
-) {
-    let Some(text) = known.text(Spot::own(id)) else {
-        return;
-    };
-    let word = known.project.name(used.name());
-    let types = FileTypes::read_with(known.project, id, &text, word);
-    let looked = Looked::new(known, id, text, types);
-    let uses = known.project.file(id).uses();
-    if let Ok(number) = uses.binary_search_by_key(&used.start(), Used::start) {
-        looked.fields_with(number, depth, found);
+/// Where a function goes, from the places where its address is taken.
+pub fn spread_of(known: &Typed, uses: &[(FileId, Reference)]) -> Spread {
+    let mut found = Spread::default();
+    let mut first = Step::default();
+    for (file, one) in uses {
+        let Some(text) = known.text(Spot::own(*file)) else {
+            continue;
+        };
+        let word = known.project.name(one.used.name());
+        let looked = Looked::with_word(known, *file, text, word);
+        let uses = known.project.file(*file).uses();
+        if let Ok(number) = uses.binary_search_by_key(&one.used.start(), Used::start)
+            && !looked.stored_with(number, &mut found.fields)
+        {
+            looked.goes_on(one.used.start(), &mut first);
+        }
     }
+    found.follow(known, first, None);
+    found
+}
+
+/// Where a file puts what it takes from a field: `handler = a->run`, `b->run = a->run` or `start(a->run)`.
+pub fn taken_from(known: &Typed, file: FileId, field: &StoredIn) -> Spread {
+    let mut found = Spread::default();
+    let Some(text) = known.text(Spot::own(file)) else {
+        return found;
+    };
+    let is_taken = |word: Range<usize>| {
+        let after = text[word.end..].trim_ascii_start().first();
+        let is_value = !matches!(after, Some(b'(' | b'=' | b'.' | b'-' | b'['));
+        let is_it = is_value && variables::is_field(&text, word.start);
+        let given = || {
+            let call = OpenCall::read(&text, word.start)?;
+            let (given, _) = argument(&text, call.name.end, call.argument)?;
+            (given.start == word.start).then_some(())
+        };
+        let all = 0..text.len();
+        is_it && (target_of(&text, &all, word.start).is_some() || given().is_some())
+    };
+    let taken: Vec<usize> = words(&text, field.name.as_bytes())
+        .filter(|word| is_taken(word.clone()))
+        .map(|word| word.start)
+        .collect();
+    if taken.is_empty() {
+        return found;
+    }
+    let looked = Looked::with_word(known, file, text.clone(), &field.name);
+    let through = through(known, field);
+    for at in taken {
+        let places = looked.fields_at(at);
+        if places.iter().any(|place| field.places.contains(place)) {
+            let mut first = Step::default();
+            looked.goes_on(at, &mut first);
+            found.follow(known, first, Some(&through));
+        }
+    }
+    found
 }
 
 /// A file whose values are followed.
@@ -498,33 +821,59 @@ struct Looked<'k, 'p> {
     known: &'k Typed<'p>,
     id: FileId,
     text: Arc<[u8]>,
-    types: Arc<FileTypes>,
-    follower: Follower<'k, 'p>,
+    /// Only what is around this word is read.
+    word: String,
+    types: OnceCell<(Arc<FileTypes>, Follower<'k, 'p>)>,
     view: View<'p>,
 }
 
 impl<'k, 'p> Looked<'k, 'p> {
-    fn new(known: &'k Typed<'p>, id: FileId, text: Arc<[u8]>, types: FileTypes) -> Self {
-        let types = Arc::new(types);
+    fn with_word(known: &'k Typed<'p>, id: FileId, text: Arc<[u8]>, word: &str) -> Self {
         Self {
-            follower: Follower::new(known, Some((Spot::own(id), types.clone()))),
+            types: OnceCell::new(),
             view: View::new(known.project, id),
+            word: word.to_owned(),
             known,
             id,
             text,
-            types,
         }
     }
 
-    fn fields_with(&self, number: usize, depth: usize, found: &mut HashSet<StoredIn>) {
-        if !self.stored_with(number, found) {
-            let start = self.known.project.file(self.id).uses()[number].start();
-            given_at(self.known, &self.view, &self.text, start, depth, found);
-        }
+    fn new(known: &'k Typed<'p>, id: FileId, text: Arc<[u8]>, types: FileTypes) -> Self {
+        let looked = Self::with_word(known, id, text, "");
+        looked.types.get_or_init(|| looked.follow(types));
+        looked
+    }
+
+    fn follow(&self, types: FileTypes) -> (Arc<FileTypes>, Follower<'k, 'p>) {
+        let types = Arc::new(types);
+        let own = Some((Spot::own(self.id), types.clone()));
+        (types, Follower::new(self.known, own))
+    }
+
+    fn read(&self) -> &(Arc<FileTypes>, Follower<'k, 'p>) {
+        self.types.get_or_init(|| {
+            let project = self.known.project;
+            self.follow(FileTypes::read_with(
+                project, self.id, &self.text, &self.word,
+            ))
+        })
+    }
+
+    /// What the word at this offset is, when it is the name of a field.
+    fn fields_at(&self, start: usize) -> Vec<FieldPlace> {
+        let (types, follower) = self.read();
+        let mut fields = types.types.fields.iter();
+        let Some(used) = fields.find(|one| one.name.start() == start) else {
+            return Vec::new();
+        };
+        let name = String::from_utf8_lossy(&self.text[start..used.name.end()]);
+        let places = follower.fields(Spot::own(self.id), &name, &used.of);
+        places.into_iter().map(|(place, _)| place).collect()
     }
 
     /// The field where a value is directly stored. `false` when it goes elsewhere.
-    fn stored_with(&self, number: usize, found: &mut HashSet<StoredIn>) -> bool {
+    fn stored_with(&self, number: usize, found: &mut BTreeSet<StoredIn>) -> bool {
         let (known, file) = (self.known, Spot::own(self.id));
         let content = known.project.file(self.id);
         let used = &content.uses()[number];
@@ -533,103 +882,122 @@ impl<'k, 'p> Looked<'k, 'p> {
             found.extend(StoredIn::at(known, places));
         };
         if let Some(field) = content.field_of(number as u32) {
+            let (types, follower) = self.read();
             let field = known.project.name(field);
-            let before = self.types.types.fields.iter().filter(|one| {
+            let before = types.types.fields.iter().filter(|one| {
                 let word = one.name.start()..one.name.end();
                 one.name.start() < used.start() && self.text.get(word) == Some(field.as_bytes())
             });
             if let Some(last) = before.max_by_key(|one| one.name.start()) {
-                add(self.follower.fields(file, field, &last.of));
+                add(follower.fields(file, field, &last.of));
             }
             return true;
         }
-        let mut placed = self.types.types.placed.iter();
+        let (types, follower) = self.read();
+        let mut placed = types.types.placed.iter();
         if let Some(placed) = placed.find(|one| one.name.start() == used.start()) {
-            add(self.follower.field_of(file, placed));
-            return true;
+            let places = follower.field_of(file, placed);
+            let is_known = !places.is_empty();
+            add(places);
+            return is_known;
         }
         false
     }
-}
 
-/// `register(a, f)`: the fields where this function stores what it gets there.
-fn given_at(
-    known: &Typed,
-    view: &View,
-    text: &[u8],
-    at: usize,
-    depth: usize,
-    found: &mut HashSet<StoredIn>,
-) {
-    let project = known.project;
-    let uses = view.file().uses();
-    let Some((depth, call)) = depth.checked_sub(1).zip(OpenCall::read(text, at)) else {
-        return;
-    };
-    // `register(a, f(1))` gives something else.
-    let word = argument(text, call.name.end, call.argument);
-    let called = uses.binary_search_by_key(&call.name.start, Used::start);
-    let (Some(_), Ok(called)) = (word.filter(|(word, _)| word.start == at), called) else {
-        return;
-    };
-    let links = view.links(&uses[called]);
-    let links = links.iter().flat_map(|links| &links.list);
-    for link in links.filter(|link| project.declared(link.place).kind == Kind::Function) {
-        let key = (link.place, call.argument, depth);
-        let fields = known.kept().fields_of_parameter(key, || {
-            let mut found = HashSet::new();
-            fields_of_parameter(known, link.place, call.argument, depth, &mut found);
-            found.into_iter().collect()
+    /// Where the value at this offset goes: to a field, a variable, or the function that gets it.
+    fn goes_on(&self, at: usize, found: &mut Step) {
+        self.given_at(at, found);
+        let project = self.known.project;
+        let function = project.places(self.id).find(|&place| {
+            let one = project.declared(place);
+            one.kind == Kind::Function && one.range().contains(&at)
         });
-        found.extend(fields.iter().cloned());
+        let range = function.map_or(0..self.text.len(), |function| {
+            let one = project.declared(function);
+            one.word().end..one.range().end.min(self.text.len())
+        });
+        let target = target_of(&self.text, &range, at);
+        // `struct help help = { handler, data };`
+        let after = words_after(&self.text, at);
+        if matches!(after, Some(b',' | b'}'))
+            && target.as_ref().is_none_or(|(_, is_field)| !is_field)
+        {
+            let (types, follower) = self.read();
+            let mut placed = types.types.placed.iter();
+            if let Some(placed) = placed.find(|one| one.name.start() == at) {
+                let places = follower.field_of(Spot::own(self.id), placed).into_iter();
+                let places: Vec<_> = places.map(|(place, _)| place).collect();
+                if !places.is_empty() {
+                    found.fields.extend(StoredIn::at(self.known, places));
+                    return;
+                }
+            }
+        }
+        let Some((word, is_field)) = target else {
+            return;
+        };
+        if is_field {
+            let field = StoredIn::at(self.known, self.fields_at(word.start));
+            found.fields.extend(field);
+            return;
+        }
+        let globals = self.globals_at(word.start);
+        if !globals.is_empty() {
+            found.next.extend(globals.into_iter().map(Variable::Global));
+            return;
+        }
+        // `unsigned long start = a->start;`
+        let before = word_around(&self.text, self.text[..word.start].trim_ascii_end().len());
+        if before.is_some_and(|before| is_type_of_number(&self.text[before])) {
+            return;
+        }
+        let name = String::from_utf8_lossy(&self.text[word]).into_owned();
+        let local = function.and_then(|function| Local::of(self.known, function, name));
+        found.next.extend(local.map(|local| local.variable()));
+    }
+
+    /// The variables outside of the functions that the word at this offset is.
+    fn globals_at(&self, start: usize) -> Vec<Place> {
+        let project = self.known.project;
+        let is_variable = |place: &Place| project.declared(*place).kind == Kind::Variable;
+        let uses = project.file(self.id).uses();
+        if let Ok(number) = uses.binary_search_by_key(&start, Used::start)
+            && !uses[number].is_local()
+        {
+            let links = self.view.links(&uses[number]);
+            let places = links.iter().flat_map(|links| &links.list);
+            return places.map(|link| link.place).filter(is_variable).collect();
+        }
+        let own = project.places(self.id).filter(is_variable);
+        own.filter(|&place| project.declared(place).word().start == start)
+            .collect()
+    }
+
+    /// `register(a, f)`: the parameter of this function that gets it.
+    fn given_at(&self, at: usize, found: &mut Step) {
+        let project = self.known.project;
+        let uses = self.view.file().uses();
+        let Some(call) = OpenCall::read(&self.text, at) else {
+            return;
+        };
+        // `register(a, f(1))` gives something else.
+        let word = argument(&self.text, call.name.end, call.argument);
+        let called = uses.binary_search_by_key(&call.name.start, Used::start);
+        let (Some(_), Ok(called)) = (word.filter(|(word, _)| word.start == at), called) else {
+            return;
+        };
+        let links = self.view.links(&uses[called]);
+        let links = links.iter().flat_map(|links| &links.list);
+        let links = links.filter(|link| project.declared(link.place).kind == Kind::Function);
+        let parameters = links.map(|link| Variable::Parameter(link.place, call.argument));
+        found.next.extend(parameters);
     }
 }
 
-/// The fields where a function stores one of its parameters, itself or through another one.
-fn fields_of_parameter(
-    known: &Typed,
-    function: Place,
-    number: usize,
-    depth: usize,
-    found: &mut HashSet<StoredIn>,
-) {
-    let project = known.project;
-    let declared = project.declared(function);
-    let (word, range) = (declared.word(), declared.range());
-    let file = Spot::own(function.file);
-    let Some(text) = known.text(file) else {
-        return;
-    };
-    let signature = text.get(word.end..range.end).unwrap_or_default();
-    let Some(name) = parameter_name(signature, number) else {
-        return;
-    };
-    // Reading the types takes much longer than looking for `= name`.
-    if is_value(
-        text.get(word.end..range.end).unwrap_or_default(),
-        name.as_bytes(),
-    ) {
-        let types = FileTypes::read_with(project, function.file, &text, &name);
-        let looked = Looked::new(known, function.file, text.clone(), types);
-        let inside = looked.types.types.fields.iter();
-        for used in inside.filter(|used| range.contains(&used.name.start())) {
-            let value = Value::after(&text, used.name.end());
-            let is_it =
-                |value: Value| !value.is_field && text.get(value.word) == Some(name.as_bytes());
-            if !value.is_some_and(is_it) {
-                continue;
-            }
-            let field = String::from_utf8_lossy(&text[used.name.start()..used.name.end()]);
-            let places = looked.follower.fields(file, &field, &used.of).into_iter();
-            let places = places.map(|(place, _)| place).collect();
-            found.extend(StoredIn::at(known, places));
-        }
-    }
-    let view = View::new(project, function.file);
-    let body = text.get(word.end..range.end).unwrap_or_default();
-    for one in words(body, name.as_bytes()) {
-        given_at(known, &view, &text, word.end + one.start, depth, found);
-    }
+/// The first letter after the word at an offset, and after the spaces.
+fn words_after(text: &[u8], at: usize) -> Option<u8> {
+    let word = word_at(text, at);
+    text[word.end..].trim_ascii_start().first().copied()
 }
 
 /// `file_operations.read`
@@ -644,434 +1012,5 @@ pub fn through(known: &Typed, stored: &StoredIn) -> Arc<str> {
             format!("{structure}.{}", stored.name).into()
         }
         None => stored.name.as_str().into(),
-    }
-}
-
-/// The names of the fields that matter: those that some code calls, and those where a function is stored.
-pub struct CalledNames(HashSet<NameId>);
-
-impl CalledNames {
-    fn has(&self, project: &Project, name: &[u8]) -> bool {
-        let name = std::str::from_utf8(name).ok();
-        let name = name.and_then(|name| project.find_name(name));
-        name.is_some_and(|name| self.0.contains(&name))
-    }
-
-    pub fn new(project: &Project) -> Self {
-        let uses = project.files().flat_map(|file| project.file(file).uses());
-        let called = uses.filter(|used| used.kind == UseKind::FieldCall);
-        let stored = project.files().flat_map(|file| {
-            let content = project.file(file);
-            let stored = content.stored().filter(move |&(_, number)| {
-                let name = content.uses()[number as usize].name();
-                let mut places = project.declared_as(name).iter();
-                places.any(|&place| project.declared(place).kind == Kind::Function)
-            });
-            stored.map(|(field, _)| field)
-        });
-        Self(called.map(Used::name).chain(stored).collect())
-    }
-}
-
-/// A parameter of a function, from its number.
-type Given = (Place, usize);
-
-/// What a file says of the calls through a pointer: the first step of [`PointerLinks`].
-#[derive(Debug, Default)]
-pub struct FilePointers {
-    /// The number of each use that calls a field, and the field.
-    calls: Vec<(u32, StoredIn)>,
-    /// The functions that are stored in a field.
-    stored: Vec<(Place, StoredIn)>,
-    /// `a->run = b->run`: from the second one, to the first one.
-    copies: Vec<(StoredIn, StoredIn)>,
-    /// The functions that are given to another one: `start(loop, f)`.
-    given: Vec<(Place, Given)>,
-    /// The same for what is in a field: `start(loop, a->run)`.
-    fields_given: Vec<(StoredIn, Given)>,
-    /// The parameters that a function gives to another one.
-    passed: Vec<(Given, Given)>,
-    /// The parameters that a function stores in a field.
-    kept: Vec<(Given, StoredIn)>,
-}
-
-/// A function whose parameters are followed.
-struct WithParameters {
-    function: Place,
-    range: Range<usize>,
-    parameters: Vec<Option<Parameter>>,
-}
-
-impl FilePointers {
-    pub fn read(known: &Typed, id: FileId, called: &CalledNames) -> Self {
-        let project = known.project;
-        let Some(text) = known.text(Spot::own(id)) else {
-            return Self::default();
-        };
-        let mut reading = Reading {
-            known,
-            uses: project.file(id).uses(),
-            functions: with_parameters(project, id, &text),
-            view: View::new(project, id),
-            text: &text,
-            fields_given: Vec::new(),
-            found: Self::default(),
-        };
-        let left = reading.arguments(called);
-        if left.is_empty() && reading.fields_given.is_empty() && !reading.has_fields(called) {
-            return reading.found;
-        }
-        let types = FileTypes::read(project, id, &text);
-        let looked = Looked::new(known, id, text.clone(), types);
-        reading.fields(&looked, called);
-        for (number, functions) in left {
-            let mut fields = HashSet::new();
-            looked.stored_with(number, &mut fields);
-            for function in functions {
-                let fields = fields.iter().cloned();
-                let fields = fields.map(|field| (function, field));
-                reading.found.stored.extend(fields);
-            }
-        }
-        reading.found
-    }
-}
-
-impl FilePointers {
-    /// The calls through a field: the number of each use, and the field.
-    pub fn calls(&self) -> impl Iterator<Item = (u32, &StoredIn)> {
-        self.calls.iter().map(|(number, field)| (*number, field))
-    }
-}
-
-/// The functions of a file that have a parameter that can be a function, in order.
-fn with_parameters(project: &Project, file: FileId, text: &[u8]) -> Vec<WithParameters> {
-    let all = project.places(file).filter_map(|function| {
-        let one = project.declared(function);
-        let is_there = one.kind == Kind::Function && one.is_defined();
-        let signature = text.get(one.word().end..one.range().end);
-        let parameters = parameters(signature.filter(|_| is_there)?);
-        let mut each = parameters.iter().flatten();
-        each.any(|one| one.can_be_function).then(|| WithParameters {
-            function,
-            range: one.range(),
-            parameters,
-        })
-    });
-    let mut all: Vec<_> = all.collect();
-    all.sort_by_key(|one| one.range.start);
-    all
-}
-
-/// A file that is being read, without its types when they are not needed.
-struct Reading<'r, 'p> {
-    known: &'r Typed<'p>,
-    text: &'r [u8],
-    uses: &'p [Used],
-    functions: Vec<WithParameters>,
-    view: View<'p>,
-    /// Where the fields that are given to a function are.
-    fields_given: Vec<(usize, Given)>,
-    found: FilePointers,
-}
-
-impl Reading<'_, '_> {
-    /// The functions that a use refers to.
-    fn functions_of(&self, number: usize) -> Vec<Place> {
-        let project = self.known.project;
-        let is_function = |place: &Place| project.declared(*place).kind == Kind::Function;
-        let used = &self.uses[number];
-        // Most names are something else, and this is much faster.
-        if used.is_local() || !project.declared_as(used.name()).iter().any(is_function) {
-            return Vec::new();
-        }
-        let links = self.view.links(used);
-        let places = links.iter().flat_map(|links| &links.list);
-        places.map(|link| link.place).filter(is_function).collect()
-    }
-
-    /// The parameter that is written at a place, inside its function.
-    fn parameter(&self, start: usize, end: usize) -> Option<Given> {
-        let after = self
-            .functions
-            .partition_point(|one| one.range.start <= start);
-        let own = self.functions[..after]
-            .last()
-            .filter(|one| one.range.contains(&start))?;
-        let name = self.text.get(start..end)?;
-        let number = own.parameters.iter().position(|one| {
-            let one = one.as_ref().filter(|one| one.can_be_function);
-            one.is_some_and(|one| *one.name == *name)
-        })?;
-        Some((own.function, number))
-    }
-
-    /// What is given to a function. The functions that go elsewhere are left, with the number of their uses.
-    fn arguments(&mut self, names: &CalledNames) -> Vec<(usize, Vec<Place>)> {
-        let source = Source::new(self.text);
-        let given = names_given(&source, &source.tokens());
-        let number_of = |start: usize| self.uses.binary_search_by_key(&start, Used::start).ok();
-        let mut called: HashMap<usize, Vec<Place>> = HashMap::new();
-        let mut gone = HashSet::new();
-        let (mut functions, mut passed, mut fields) = (Vec::new(), Vec::new(), Vec::new());
-        for one in given {
-            let mut callees = || -> Vec<Given> {
-                let callees = called.entry(one.call).or_insert_with(|| {
-                    let number = number_of(one.call);
-                    number.map_or_else(Vec::new, |number| self.functions_of(number))
-                });
-                callees.iter().map(|&place| (place, one.number)).collect()
-            };
-            if one.is_field {
-                if names.has(self.known.project, &self.text[one.start..one.end]) {
-                    fields.extend(callees().into_iter().map(|callee| (one.start, callee)));
-                }
-                continue;
-            }
-            if let Some(parameter) = self.parameter(one.start, one.end) {
-                passed.extend(callees().into_iter().map(|callee| (parameter, callee)));
-                continue;
-            }
-            let Some(number) = number_of(one.start) else {
-                continue;
-            };
-            let own = self.functions_of(number);
-            if !own.is_empty() && self.uses[number].kind == UseKind::Value {
-                gone.insert(number);
-                for callee in callees() {
-                    functions.extend(own.iter().map(|&function| (function, callee)));
-                }
-            }
-        }
-        let is_left = |(number, used): &(usize, &Used)| {
-            used.kind == UseKind::Value && !used.is_in_macro() && !gone.contains(number)
-        };
-        let left = self.uses.iter().enumerate().filter(is_left);
-        let left = left.map(|(number, _)| (number, self.functions_of(number)));
-        let left = left
-            .filter(|(_, functions)| !functions.is_empty())
-            .collect();
-        (self.found.given, self.found.passed) = (functions, passed);
-        self.fields_given = fields;
-        left
-    }
-
-    /// Whether the types say something: a field is called, or something that can be a function is written in one.
-    fn has_fields(&self, called: &CalledNames) -> bool {
-        let is_call = |used: &Used| used.kind == UseKind::FieldCall;
-        self.uses.iter().any(is_call) || {
-            let source = Source::new(self.text);
-            let tokens = source.tokens();
-            let tokens: Vec<&Token> = tokens
-                .iter()
-                .filter(|token| token.kind.is_significant())
-                .collect();
-            tokens.windows(3).any(|part| {
-                let is = |at: usize, all: &[&[u8]]| all.contains(&&*source.text(part[at]));
-                is(0, &[b".", b"->"])
-                    && is(2, &[b"="])
-                    && called.has(self.known.project, &source.text(part[1]))
-            })
-        }
-    }
-
-    /// The fields that are called, and those that get a parameter or another field.
-    fn fields(&mut self, looked: &Looked, called: &CalledNames) {
-        let (known, file) = (self.known, Spot::own(looked.id));
-        let types = &looked.types.types;
-        let field_at = |name: &Token, of| {
-            let name = std::str::from_utf8(self.text.get(name.start()..name.end())?).ok()?;
-            let places = looked.follower.fields(file, name, of).into_iter();
-            StoredIn::at(known, places.map(|(place, _)| place).collect())
-        };
-        // `{ a, handler }`, where `handler` is a parameter.
-        for placed in &types.placed {
-            if let Some(parameter) = self.parameter(placed.name.start(), placed.name.end()) {
-                let places = looked.follower.field_of(file, placed).into_iter();
-                let field = StoredIn::at(known, places.map(|(place, _)| place).collect());
-                self.found
-                    .kept
-                    .extend(field.map(|field| (parameter, field)));
-            }
-        }
-        let given: HashMap<usize, Vec<Given>> = std::mem::take(&mut self.fields_given)
-            .into_iter()
-            .fold(HashMap::new(), |mut all, (start, callee)| {
-                all.entry(start).or_insert_with(Vec::new).push(callee);
-                all
-            });
-        for used in &types.fields {
-            let (start, end) = (used.name.start(), used.name.end());
-            if let Some(callees) = given.get(&start)
-                && let Some(field) = field_at(&used.name, &used.of)
-            {
-                let callees = callees.iter().map(|&callee| (field.clone(), callee));
-                self.found.fields_given.extend(callees);
-            }
-            let number = self.uses.binary_search_by_key(&start, Used::start).ok();
-            if let Some(number) = number.filter(|&at| self.uses[at].kind == UseKind::FieldCall) {
-                let field = field_at(&used.name, &used.of);
-                self.found
-                    .calls
-                    .extend(field.map(|field| (number as u32, field)));
-                continue;
-            }
-            let after = self.text[end..].trim_ascii_start();
-            if !after.starts_with(b"=") || after.starts_with(b"==") {
-                continue;
-            }
-            let Some(value) = Value::after(self.text, end) else {
-                continue;
-            };
-            let is_called = |word: Range<usize>| {
-                self.text
-                    .get(word)
-                    .is_some_and(|name| called.has(known.project, name))
-            };
-            if !value.is_field {
-                let parameter = self.parameter(value.word.start, value.word.end);
-                let kept = parameter.and_then(|one| Some((one, field_at(&used.name, &used.of)?)));
-                self.found.kept.extend(kept);
-            } else if is_called(start..end) || is_called(value.word.clone()) {
-                let mut all = types.fields.iter();
-                let from = all.find(|one| one.name.start() == value.word.start);
-                let from = from.and_then(|from| field_at(&from.name, &from.of));
-                let copy = from.and_then(|from| Some((from, field_at(&used.name, &used.of)?)));
-                self.found.copies.extend(copy);
-            }
-        }
-    }
-}
-
-/// All the calls through a pointer of a project, and the functions that each one can reach.
-#[derive(Debug, Default)]
-pub struct PointerLinks {
-    /// The fields that are called.
-    fields: Vec<CalledField>,
-    /// The number of the field that each use calls.
-    calls: HashMap<(FileId, u32), usize>,
-}
-
-/// A field that is called.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CalledField {
-    /// `file_operations.read`
-    pub name: Arc<str>,
-    /// Those that are stored there.
-    pub functions: Vec<Place>,
-}
-
-/// Follows what is given to the functions, until it is stored in a field.
-fn given_to_fields(files: &mut [(FileId, FilePointers)]) {
-    let (mut kept, mut passed) = (HashMap::new(), HashMap::new());
-    for (_, file) in files.iter_mut() {
-        for (parameter, field) in std::mem::take(&mut file.kept) {
-            kept.entry(parameter).or_insert_with(Vec::new).push(field);
-        }
-        for (from, to) in std::mem::take(&mut file.passed) {
-            passed.entry(from).or_insert_with(Vec::new).push(to);
-        }
-    }
-    let mut known: HashMap<Given, Vec<StoredIn>> = HashMap::new();
-    let mut fields_of = |parameter: Given| {
-        let find = || {
-            let (mut seen, mut last) = (HashSet::from([parameter]), vec![parameter]);
-            // The first function is one of them.
-            for _ in 1..DEEPEST {
-                let next = last.iter().filter_map(|one| passed.get(one)).flatten();
-                let next = next.copied().filter(|one| seen.insert(*one));
-                last = next.collect();
-            }
-            let fields = seen.iter().filter_map(|one| kept.get(one)).flatten();
-            fields.cloned().collect()
-        };
-        known.entry(parameter).or_insert_with(find).clone()
-    };
-    for (_, file) in files {
-        for (function, parameter) in std::mem::take(&mut file.given) {
-            let fields = fields_of(parameter).into_iter();
-            file.stored.extend(fields.map(|field| (function, field)));
-        }
-        for (from, parameter) in std::mem::take(&mut file.fields_given) {
-            let fields = fields_of(parameter).into_iter();
-            file.copies
-                .extend(fields.map(|field| (from.clone(), field)));
-        }
-    }
-}
-
-impl PointerLinks {
-    pub fn new(known: &Typed, mut files: Vec<(FileId, FilePointers)>) -> Self {
-        given_to_fields(&mut files);
-        let mut stored: HashMap<FieldPlace, BTreeSet<Place>> = HashMap::new();
-        let mut copies: HashMap<FieldPlace, HashSet<FieldPlace>> = HashMap::new();
-        for (_, file) in &files {
-            for (function, field) in &file.stored {
-                for &place in &field.places {
-                    stored.entry(place).or_default().insert(*function);
-                }
-            }
-            for (from, to) in &file.copies {
-                for &place in &from.places {
-                    copies.entry(place).or_default().extend(&to.places);
-                }
-            }
-        }
-        // What is copied can be copied again.
-        let mut left: Vec<FieldPlace> = stored.keys().copied().collect();
-        while let Some(from) = left.pop() {
-            let functions = stored[&from].clone();
-            for &to in copies.get(&from).into_iter().flatten() {
-                let own = stored.entry(to).or_default();
-                let count = own.len();
-                own.extend(&functions);
-                if own.len() > count {
-                    left.push(to);
-                }
-            }
-        }
-        let mut numbers: HashMap<StoredIn, usize> = HashMap::new();
-        let mut found = Self::default();
-        for (file, one) in files {
-            for (number, field) in one.calls {
-                let field = *numbers.entry(field).or_insert_with_key(|field| {
-                    let functions = field.places.iter().filter_map(|place| stored.get(place));
-                    let functions: BTreeSet<Place> = functions.flatten().copied().collect();
-                    found.fields.push(CalledField {
-                        name: through(known, field),
-                        functions: functions.into_iter().collect(),
-                    });
-                    found.fields.len() - 1
-                });
-                found.calls.insert((file, number), field);
-            }
-        }
-        found
-    }
-
-    /// The field that a use calls.
-    pub fn called(&self, project: &Project, file: FileId, used: &Used) -> Option<&CalledField> {
-        let uses = project.file(file).uses();
-        let number = uses.binary_search_by_key(&used.start(), Used::start).ok()?;
-        let field = self.calls.get(&(file, number as u32))?;
-        Some(&self.fields[*field])
-    }
-
-    /// Each call: the file, the number of the use, and the field.
-    pub fn calls(&self) -> impl Iterator<Item = (FileId, u32, &CalledField)> {
-        let calls = self.calls.iter();
-        calls.map(|(&(file, number), &field)| (file, number, &self.fields[field]))
-    }
-
-    /// The calls that can reach one of these functions, in order.
-    pub fn calls_to(&self, functions: &HashSet<Place>) -> Vec<(FileId, u32, &CalledField)> {
-        let is_there =
-            |field: &CalledField| field.functions.iter().any(|one| functions.contains(one));
-        let mut found: Vec<_> = self
-            .calls()
-            .filter(|(_, _, field)| is_there(field))
-            .collect();
-        found.sort_by_key(|&(file, number, _)| (file, number));
-        found
     }
 }

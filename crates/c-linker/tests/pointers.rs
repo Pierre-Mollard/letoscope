@@ -7,13 +7,18 @@ use std::sync::Arc;
 
 use c_linker::pointers::{CalledNames, FilePointers, PointerLinks};
 use c_linker::types::Typed;
-use c_linker::{LinkKind, View};
+use c_linker::{LinkKind, Used, View};
 use c_parser::UseKind;
 use common::project;
 
 /// Each call through a field, by the function that contains it: `call: ops.run, one two`.
 #[track_caller]
 fn check(files: &[(&str, &str)], expected: &[&str]) {
+    check_all(files, expected, |used| used.kind == UseKind::FieldCall);
+}
+
+#[track_caller]
+fn check_all(files: &[(&str, &str)], expected: &[&str], is_wanted: impl Fn(&Used) -> bool) {
     let mut project = project(files);
     let read = |path: &str| -> Option<Arc<[u8]>> {
         let (_, text) = files.iter().find(|(one, _)| *one == path)?;
@@ -33,12 +38,13 @@ fn check(files: &[(&str, &str)], expected: &[&str]) {
         let view = View::new(&project, file);
         for used in view.file().uses() {
             let called = project.pointers().unwrap().called(&project, file, used);
-            let Some(called) = called.filter(|_| used.kind == UseKind::FieldCall) else {
+            let Some(called) = called.filter(|_| is_wanted(used)) else {
                 continue;
             };
-            let links = view.links(used).unwrap();
-            assert_eq!(links.kind, LinkKind::Possible);
-            let names = links.list.iter().map(|link| project.name_of(link.place));
+            if used.kind == UseKind::FieldCall {
+                assert_eq!(view.links(used).unwrap().kind, LinkKind::Possible);
+            }
+            let names = called.functions.iter().map(|&place| project.name_of(place));
             let names: BTreeSet<_> = names.collect();
             let names: Vec<_> = names.into_iter().collect();
             let inside = project.name_of(view.around_use(used).unwrap());
@@ -103,4 +109,48 @@ fn without_the_types() {
     let used = uses.find(|used| used.kind == UseKind::FieldCall).unwrap();
     let links = view.links(used).unwrap();
     assert_eq!((links.kind, links.list.len()), (LinkKind::CantTell, 1));
+}
+
+/// The variables that are called, and what goes through them: `call: run, one two`.
+#[track_caller]
+fn check_variables(code: &str, expected: &[&str]) {
+    let declared = "typedef void (*run_t)(int a);\nstruct ops { run_t run; };\nvoid one(int a) { }\nvoid two(int a) { }\nvoid three(int a) { }\n";
+    let code = format!("{declared}{code}");
+    check_all(&[("a.c", &code)], expected, |used| {
+        used.kind != UseKind::FieldCall
+    });
+}
+
+#[test]
+fn variables() {
+    check_variables(
+        "void call(int is_one) { run_t run = is_one ? one : &two; run(1); (*run)(2); }\n",
+        &["call: run, one two", "call: run, one two"],
+    );
+    // From a field, and another variable. A variable with the same name in another function is something else.
+    check_variables(
+        "struct ops ops = { .run = one };\nvoid call(struct ops *a) { run_t first = a->run; run_t run = first; if (a) run(1); }\nvoid other(void) { run_t run; run = three; run(1); }\n",
+        &["call: run, one", "other: run, three"],
+    );
+    // To a field.
+    check_all(
+        &[(
+            "a.c",
+            "struct ops { void (*run)(int a); };\nvoid one(int a) { }\nvoid set(struct ops *a) { void (*run)(int a) = one; a->run = run; a->run(1); }\n",
+        )],
+        &["set: ops.run, one"],
+        |_| true,
+    );
+}
+
+#[test]
+fn parameters_and_global_variables() {
+    check_variables(
+        "static void each(int count, run_t run) { while (count--) run(count); }\nstatic void twice(void (*run)(int a)) { each(2, run); }\nvoid start(void) { each(3, one); twice(two); }\n",
+        &["each: run, one two"],
+    );
+    check_variables(
+        "static run_t hook = one;\nrun_t hooks[] = { [0] = two, three };\nvoid set(run_t run) { hook = run; }\nvoid start(void) { set(three); hook(1); hooks[1](2); }\n",
+        &["start: hook, one three", "start: hooks, three two"],
+    );
 }

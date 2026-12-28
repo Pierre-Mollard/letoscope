@@ -61,6 +61,14 @@ assert_eq!(found.places[0].word, 5..9);
 | `touched`, `names_left`, `reach`, `left_of` | what a change does to several files, and what uses it |
 | `missing_half` | the declaration of a function, or its empty definition, and where to write it |
 | `macro_steps` | what a macro becomes, step by step, for each of its definitions |
+| `extract_variable`, `extract_function` | some code in a variable or in a function of its own |
+| `move_function`, `movable` | what changes when a function goes to another file, and where it could go |
+| `meanings`, `differences` | what the names of a file are, to compare them after a change |
+| `settle`, `tested_macro` | an option that is always on, or always off: what changes in a file |
+| `unused_without`, `delete` | what only some code used, and how to delete it |
+| `changed_parameters` | what follows when the parameters of a function changed since the last commit: the calls and the declarations, file by file |
+| `paths` | the calls from the start of the program down to a function. The caller gives the threads, as `Threads` |
+| `versions` | all the versions of a function, a macro or a type, to put them side by side |
 | `about_place` | what is at a place, for a list: its condition, and the function around it |
 | `named`, `needed_by`, `file_links` | questions by name, for somebody who has no cursor |
 | `functions` | the functions that a file defines, to show something above each one |

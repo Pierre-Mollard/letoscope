@@ -32,7 +32,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 6] = [
     Tool {
         name: "find_name",
         own: "find",
@@ -49,6 +49,15 @@ name, gives the close ones.",
 call has its line of code and its #if condition. For the callers, also the calls through function pointers that can reach it, such as \
 file_operations.read.",
         arguments: &["name", "path", "direction", "depth", "folder"],
+        required: &["name"],
+    },
+    Tool {
+        name: "paths_to",
+        own: "paths",
+        about: "How the program arrives at a C function: the shortest chains of calls from main, a system call, an interrupt or a callback \
+down to it, each through another caller, with the line of each call. Goes through function pointers, and says which calls are only possible. \
+Instead of asking call_tree again and again.",
+        arguments: &["name", "path"],
         required: &["name"],
     },
     Tool {
@@ -70,7 +79,7 @@ the signature of each function, macro, type and variable that it uses. Instead o
         name: "change_impact",
         own: "impact",
         about: "With a name: what a change of it can break. Its uses by folder and by #if condition, the calls through pointers, and its \
-other definitions. Without a name: everything that changed in the C code since the last commit of git, what uses it, and what is not \
+other definitions. For a field, with the path of its structure: the files that use it. Without a name: everything that changed in the C code since the last commit of git, what uses it, and what is not \
 used any more.",
         arguments: &["name", "path"],
         required: &[],

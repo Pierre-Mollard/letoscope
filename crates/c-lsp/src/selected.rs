@@ -17,6 +17,24 @@ pub const NEEDS: &str = "letoscope.needs";
 /// What changed since the last commit, and what uses it. The answer is a text in Markdown.
 pub const CHANGES: &str = "letoscope.changes";
 
+/// How the program arrives at the function under the cursor.
+pub const PATHS: &str = "letoscope.paths";
+
+/// The calls and the declarations follow the parameters of a function.
+pub const PARAMETERS: &str = "letoscope.parameters";
+
+/// An option that is always on, or always off, goes away.
+pub const SETTLE: &str = "letoscope.settle";
+
+/// Deletes what nothing uses.
+pub const DELETE: &str = "letoscope.delete";
+
+/// Moves a function to another file.
+pub const MOVE: &str = "letoscope.move";
+
+/// Asks a better name for the one at a place. Only our plugin does something.
+pub const NAME: &str = "letoscope.name";
+
 /// The kinds of code that the editor can show in another way: the parts that are left out look like comments, as with clangd.
 pub const KINDS: [&str; 5] = ["comment", "macro", "enumMember", "type", "parameter"];
 

@@ -34,13 +34,15 @@ use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::de::DeserializeOwned;
 
 use crate::calls;
-use crate::client::{Abilities, Client};
+use crate::client::{Abilities, Client, Picked};
 use crate::completion;
 use crate::hints;
 use crate::lens;
 use crate::options;
 use crate::own;
-use crate::selected::{CHANGES, KINDS, NEEDS, SELECT};
+use crate::selected::{
+    CHANGES, DELETE, KINDS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE,
+};
 use crate::signature;
 use crate::text::{Encoding, Text};
 use crate::uri;
@@ -223,7 +225,11 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         document_range_formatting_provider: Some(true.into()),
         implementation_provider: Some(true.into()),
         execute_command_provider: Some(ExecuteCommandOptions {
-            commands: [SELECT, NEEDS, CHANGES].map(str::to_owned).to_vec(),
+            commands: [
+                SELECT, NEEDS, CHANGES, PATHS, PARAMETERS, SETTLE, DELETE, NAME,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             ..ExecuteCommandOptions::default()
         }),
         semantic_tokens_provider: Some(
@@ -246,6 +252,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
             CodeActionOptions {
                 code_action_kinds: Some(vec![
                     CodeActionKind::QuickFix,
+                    CodeActionKind::RefactorExtract,
                     CodeActionKind::RefactorRewrite,
                 ]),
                 ..CodeActionOptions::default()
@@ -347,14 +354,24 @@ impl Server {
                         eprintln!("letoscope: {method}: {error}");
                     }
                 }
-                Message::Response(response) => {
-                    if let Some((id, name)) = self.client.pick(response) {
-                        self.select(id, Some(name));
+                Message::Response(response) => match self.client.pick(response) {
+                    Some(Picked::Build(id, name)) => self.select(id, Some(name)),
+                    Some(Picked::Move(id, asked)) => {
+                        self.change_all(id, read(asked).map(own::WholeChange::Move))
                     }
-                }
+                    None => {}
+                },
             }
         }
         Err("the editor is gone".into())
+    }
+
+    fn change_all(&self, id: RequestId, asked: Result<own::WholeChange, String>) {
+        match (asked, &self.work) {
+            (Ok(asked), Some(work)) => work.worker.change_all(id, asked),
+            (Ok(_), None) => self.client.answer(id, None::<()>),
+            (Err(error), _) => self.client.fail(id, ErrorCode::InvalidParams, error),
+        }
     }
 
     fn request(&mut self, request: lsp_server::Request) {
@@ -500,8 +517,25 @@ impl Server {
                         None => self.client.answer(id, None::<()>),
                     };
                 }
+                NAME => return self.client.answer(id, None::<()>),
+                SETTLE | DELETE | MOVE => {
+                    let argument = argument.unwrap_or_default();
+                    let asked = match &*params.command {
+                        SETTLE => read(argument).map(own::WholeChange::Settle),
+                        DELETE => read(argument).map(own::WholeChange::Delete),
+                        _ => read(argument).map(own::WholeChange::Move),
+                    };
+                    return self.change_all(id, asked);
+                }
                 NEEDS => read(argument.unwrap_or_default())
                     .map(|place: TextDocumentPositionParams| (Asked::Needs, place)),
+                PATHS => read(argument.unwrap_or_default())
+                    .map(|place: TextDocumentPositionParams| (Asked::Paths, place)),
+                PARAMETERS => {
+                    read(argument.unwrap_or_default()).map(|one: own::ParametersParams| {
+                        (Asked::Parameters(one.values.unwrap_or_default()), one.place)
+                    })
+                }
                 other => Err(format!("{other} is not a command of letoscope")),
             }
         } else if method == SWITCH {
@@ -517,6 +551,8 @@ impl Server {
             };
         } else if method == own::MACRO {
             read(request.params).map(|place: TextDocumentPositionParams| (Asked::Macro, place))
+        } else if method == own::VERSIONS {
+            read(request.params).map(|place: TextDocumentPositionParams| (Asked::Versions, place))
         } else if method == own::PLACES {
             return match read(request.params) {
                 Ok(own::PlacesParams {

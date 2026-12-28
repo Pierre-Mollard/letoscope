@@ -8,6 +8,13 @@ A small plugin, for what a standard LSP client can't show. Without it, everythin
   the quickfix list of Neovim.
 - **The selected build in the status line.**
 - **A macro step by step**, in a window.
+- **The changes in many files are shown before they are made**: the lines before and after, `Enter` to change them, `a` for those that are not
+  sure too, `q` to leave.
+- **The selected code goes to a variable or to a function**: ask for the actions on it, then give the new name.
+- **A function goes to another file**: ask for the actions on its first line, then give the file. `<Tab>` completes it.
+- **An old option goes away from the whole project**, then what only it used: `:Letoscope settle CONFIG_SMP on`, or the actions of the line.
+- **How the program arrives at a function**, from `main` down to it, also through the pointers.
+- **The versions of a function side by side**, with their differences: the two sides of an `#if`, or two processors.
 - **All the settings in one line.**
 
 ## To install it
@@ -45,8 +52,10 @@ They are only in the C files, and replace the ones of LazyVim there.
 | `<leader>cw` | what this line needs to be compiled |
 | `<leader>ce` | the macro, step by step: `n` and `p` for the next step and the one before, `d` for another definition, `q` to close |
 | `<leader>cg` | what the changes since the last commit touch. `gF` goes to a place, `q` closes |
+| `<leader>cv` | the versions of the function, the macro or the type, side by side. `Enter` goes to the line, `o` shows another version there, `q` closes |
+| `<leader>cp` | how the program arrives at this function: the calls from `main` down to it. `gF` goes to a line, `q` closes |
 
-`:Letoscope` has the same ones by their names: `:Letoscope build .config`, `:Letoscope changes`. `:Letoscope all-builds` comes back to all of
+`:Letoscope` has the same ones by their names: `:Letoscope build .config`, `:Letoscope changes`. `:Letoscope settle USE_X off` removes an option. `:Letoscope all-builds` comes back to all of
 them.
 
 ## The settings
@@ -57,7 +66,7 @@ With the values that they have without anything:
 opts = {
   -- `keys = false` for none of them. `{ uses = false }` leaves the one of LazyVim, `{ macro = "gM" }` takes another one.
   keys = { definition = "gd", uses = "gr", declaration = "gD", implementation = "gI", callers = "gC", header = "gH",
-    rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg" },
+    rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp" },
   hints = true,         -- the names of the parameters, and the condition after a far `#endif`
   counts = true,        -- how many times each function is used
   completion = false,   -- `true` without a plugin such as blink.cmp, that does it alone

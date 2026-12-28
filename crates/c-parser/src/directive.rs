@@ -93,6 +93,13 @@ pub struct Branch {
 }
 
 impl Directives {
+    /// The macros that protect a header against double inclusion.
+    pub fn guards(&self) -> impl Iterator<Item = &str> {
+        self.branches
+            .iter()
+            .filter_map(|branch| branch.guard.as_deref())
+    }
+
     pub fn read(source: &Source, tokens: &[Token]) -> Self {
         let mut reader = Reader {
             code: Code { source, tokens },

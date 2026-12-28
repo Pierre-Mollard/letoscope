@@ -115,6 +115,7 @@ fn tools() {
         [
             "find_name",
             "call_tree",
+            "paths_to",
             "read_code",
             "file_links",
             "change_impact"
@@ -131,7 +132,7 @@ declaration of the function, queue.h:3
 
 3 uses in 1 file: `src` 3
 
-it can also be called through `ops.run`, where it is stored";
+it can also be called through a pointer: `ops.run`";
     assert_eq!((&*found, is_error), (expected, false), "{found}");
     let (found, _) = agent.call(
         "call_tree",
@@ -141,7 +142,7 @@ it can also be called through `ops.run`, where it is stored";
 what calls `push`, queue.c:3, when `defined(FAST)`; `push`, queue.c:5, when `!defined(FAST)`:
 - `go`, src/main.c:5: push(2); (and 1 call more in it)
   - `main`, src/main.c:10: int main(void) { go(); start(&ops); }
-it can also be called through a pointer: it is stored in `ops.run`
+it can also be called through a pointer: `ops.run`
 - `start`, src/main.c:3, through `ops.run`: static void start(struct ops *a) { a->run(1); }
 ";
     assert!(found.starts_with(expected), "{found}");
@@ -153,6 +154,19 @@ it can also be called through a pointer: it is stored in `ops.run`
         found.contains("- `go`, src/main.c:4, called at line 10\n"),
         "{found}"
     );
+    let (found, _) = agent.call("paths_to", json!({ "name": "push" }));
+    let expected = "\
+How the program arrives at `push`
+
+From `main`, in 2 calls:
+- `main`, src/main.c:10: int main(void) { go(); start(&ops); }
+- `go`, src/main.c:5: push(2);
+
+From `main`, in 2 calls, 1 of them possible:
+- `main`, src/main.c:10: int main(void) { go(); start(&ops); }
+- `start`, src/main.c:3: static void start(struct ops *a) { a->run(1); } (possible, through `ops.run`)
+";
+    assert_eq!(found, expected, "{found}");
     let (found, _) = agent.call("read_code", json!({ "name": "go" }));
     assert!(
         found.starts_with("src/main.c, lines 4 to 9\n```c\nstatic void go(void) {\n    push(2);\n"),
@@ -169,6 +183,9 @@ it can also be called through a pointer: it is stored in `ops.run`
     );
     let (found, _) = agent.call("change_impact", json!({ "name": "struct ops" }));
     assert!(found.starts_with("struct `ops`, queue.h:1\n"), "{found}");
+    let (found, _) = agent.call("change_impact", json!({ "name": "run", "path": "queue.h" }));
+    let expected = "field of `struct ops`, queue.h:1\n1 use in 1 file:\n- src/main.c 1\n";
+    assert_eq!(found, expected);
     // A field, and only one folder.
     let (found, _) = agent.call("find_name", json!({ "name": "run" }));
     let expected = "field of `struct ops`, queue.h:1: struct ops { void (*run)(int a); };\n    it can have 1 function: `push`\n";

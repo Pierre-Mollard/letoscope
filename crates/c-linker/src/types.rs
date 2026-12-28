@@ -1072,6 +1072,34 @@ impl<'k, 'p> Follower<'k, 'p> {
         found
     }
 
+    /// Whether a type can be the one of a function, or of a pointer to one. The name of a type that isn't found can be anything.
+    pub fn can_be_function(&self, file: Spot, kind: &Type) -> bool {
+        self.steps.set(0);
+        let value = Value {
+            kind: kind.clone(),
+            scope: Scope::of(file),
+            sure: LinkKind::Certain,
+        };
+        self.leads_to_function(value, 0)
+    }
+
+    /// `typedef run_t *run_p;`: what is around each name counts too.
+    fn leads_to_function(&self, mut value: Value, depth: usize) -> bool {
+        if value.kind.derived.contains(&Derived::Function) {
+            return true;
+        }
+        if !matches!(value.kind.base, Base::Name(_) | Base::Of(_)) {
+            return false;
+        }
+        if depth > MOST_DEEP {
+            return true;
+        }
+        value.kind.derived.clear();
+        let found = self.expanded(value, depth);
+        let mut all = found.iter();
+        found.is_empty() || all.any(|one| self.leads_to_function(one.clone(), depth + 1))
+    }
+
     /// Goes through `typedef` and `typeof`, until something is around the type, or it is a structure.
     fn expanded(&self, value: Value, depth: usize) -> Vec<Value> {
         if !value.kind.derived.is_empty() || depth > MOST_DEEP {

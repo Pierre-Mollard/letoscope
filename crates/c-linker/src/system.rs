@@ -25,8 +25,21 @@ pub struct System<'p> {
 
 /// What a macro of the system is, when it is nearly always the same.
 fn is_defined(name: &str) -> Option<bool> {
-    const NEVER: [&str; 16] = [
+    const NEVER: [&str; 30] = [
         "_WIN32",
+        "_WIN64",
+        "WIN32",
+        "__sun",
+        "__sun__",
+        "sun",
+        "__FreeBSD__",
+        "__NetBSD__",
+        "__OpenBSD__",
+        "__DragonFly__",
+        "_AIX",
+        "__hpux",
+        "__HAIKU__",
+        "__MINGW64__",
         "_MSC_VER",
         "__CYGWIN__",
         "__MINGW32__",
@@ -35,6 +48,7 @@ fn is_defined(name: &str) -> Option<bool> {
         "__GNUG__",
         "__OBJC__",
         "__ASSEMBLER__",
+        "__ASSEMBLY__",
         "NDEBUG",
         "__STRICT_ANSI__",
         "__OPTIMIZE__",
@@ -197,10 +211,28 @@ impl<'p> System<'p> {
     /// The headers of the system that a file of the project sees.
     pub fn seen_from(&self, project: &Project, file: FileId) -> HashSet<FileId> {
         let files = project.headers_of(file).chain([file]);
-        let includes = files.flat_map(|file| project.file(file).includes());
-        let headers: HashSet<&str> = includes
-            .filter_map(|include| self.header(&include.path))
-            .collect();
+        // Not the ones for another system.
+        self.seen_by(project, files, |when| value(when) != Some(false))
+    }
+
+    /// The same, each time that the file is compiled here.
+    pub fn surely_seen_from(&self, project: &Project, file: FileId) -> HashSet<FileId> {
+        let files = project.surely_seen_from(file).into_iter().chain([file]);
+        self.seen_by(project, files, |when| value(when) == Some(true))
+    }
+
+    fn seen_by(
+        &self,
+        project: &Project,
+        files: impl Iterator<Item = FileId>,
+        is_there: impl Fn(&Condition) -> bool,
+    ) -> HashSet<FileId> {
+        let mut headers: HashSet<&str> = HashSet::new();
+        for file in files {
+            let all = project.file(file).includes().iter();
+            let own = all.filter(|one| is_there(project.condition_at(file, one.start)));
+            headers.extend(own.filter_map(|one| self.header(&one.path)));
+        }
         let headers = headers.into_iter();
         let files = headers.filter_map(|header| self.project.find_file(header));
         let files = files.flat_map(|file| self.project.headers_of(file).chain([file]));
