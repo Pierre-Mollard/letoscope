@@ -8,6 +8,7 @@ use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::hash::{HashMap, HashSet};
 use crate::headers::{HeaderId, Headers, Includes};
+use crate::saved_struct;
 use crate::search_path::SearchPath;
 use crate::source::Source;
 
@@ -261,5 +262,24 @@ impl Macros {
             }
             words = new;
         }
+    }
+}
+
+saved_struct!(Macros {
+    headers,
+    definitions,
+    functions,
+    has_templates
+});
+
+impl Macros {
+    /// Whether no number leads outside the list of the headers.
+    pub fn is_right(&self) -> bool {
+        let count = self.headers.len();
+        let is_header = |context| !matches!(context, Context::Header(id) if id >= count);
+        let mut definitions = self.definitions.values().flatten();
+        definitions.all(|shared| is_header(shared.definition.context))
+            && self.functions.values().flatten().all(|&id| id < count)
+            && self.headers.has_ways()
     }
 }

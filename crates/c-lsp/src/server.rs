@@ -9,30 +9,39 @@ use gen_lsp_types::{
     CallHierarchyIncomingCallsParams, CallHierarchyIncomingCallsRequest, CallHierarchyItem,
     CallHierarchyOutgoingCallsParams, CallHierarchyOutgoingCallsRequest,
     CallHierarchyPrepareParams, CallHierarchyPrepareRequest, CancelNotification, CancelParams,
-    CompletionParams, CompletionRequest, CompletionResolveRequest, DeclarationParams,
-    DeclarationRequest, DefinitionParams, DefinitionRequest, DidChangeTextDocumentNotification,
+    CodeActionKind, CodeActionOptions, CodeActionParams, CodeActionRequest, CompletionParams,
+    CompletionRequest, CompletionResolveRequest, DeclarationParams, DeclarationRequest,
+    DefinitionParams, DefinitionRequest, DidChangeTextDocumentNotification,
     DidChangeTextDocumentParams, DidCloseTextDocumentNotification, DidCloseTextDocumentParams,
     DidOpenTextDocumentNotification, DidOpenTextDocumentParams, DidSaveTextDocumentNotification,
-    DidSaveTextDocumentParams, DocumentHighlightParams, DocumentHighlightRequest,
-    DocumentSymbolParams, DocumentSymbolRequest, ExitNotification, HoverParams, HoverRequest, Id,
-    InitializeParams, InitializeResult, InlayHint, InlayHintParams, InlayHintRequest, MessageType,
-    Notification, Position, ReferenceParams, ReferencesRequest, Request, ServerCapabilities,
-    ServerInfo, ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
+    DidSaveTextDocumentParams, DocumentFormattingParams, DocumentFormattingRequest,
+    DocumentHighlightParams, DocumentHighlightRequest, DocumentLinkOptions, DocumentLinkParams,
+    DocumentLinkRequest, DocumentRangeFormattingParams, DocumentRangeFormattingRequest,
+    DocumentSymbolParams, DocumentSymbolRequest, ExecuteCommandOptions, ExecuteCommandParams,
+    ExecuteCommandRequest, ExitNotification, FoldingRangeParams, FoldingRangeRequest, HoverParams,
+    HoverRequest, Id, ImplementationParams, ImplementationRequest, InitializeParams,
+    InitializeResult, InlayHintParams, InlayHintRequest, MessageType, Notification, Position,
+    PrepareRenameParams, PrepareRenameRequest, ReferenceParams, ReferencesRequest, RenameOptions,
+    RenameParams, RenameRequest, Request, SelectionRangeParams, SelectionRangeRequest,
+    SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams, SemanticTokensRequest,
+    ServerCapabilities, ServerInfo, ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
     TextDocumentContentChangeEvent as Change, TextDocumentIdentifier, TextDocumentPositionParams,
-    TextDocumentSyncKind, TextDocumentSyncOptions, WorkspaceFolders, WorkspaceSymbolParams,
-    WorkspaceSymbolRequest,
+    TextDocumentSyncKind, TextDocumentSyncOptions, Uri, WorkDoneProgressOptions, WorkspaceFolders,
+    WorkspaceSymbolParams, WorkspaceSymbolRequest,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::de::DeserializeOwned;
 
+use crate::beyond;
 use crate::calls;
 use crate::client::{Abilities, Client};
 use crate::completion;
-use crate::hover::shortened;
+use crate::hints;
+use crate::selected::{KINDS, NEEDS, SELECT};
 use crate::signature;
 use crate::text::{Encoding, Text};
 use crate::uri;
-use crate::worker::{Asked, Question, Worker, without_crash};
+use crate::worker::{Asked, First, Question, Worker, without_crash};
 
 /// A file that is open in the editor.
 struct Document {
@@ -80,13 +89,43 @@ pub fn serve(connection: Connection) -> Result<(), String> {
     let parameters = help.and_then(|help| help.parameter_information.as_ref());
     let options = params.initialization_options.as_ref();
     let is_agent = options.and_then(|options| options.get("agent")?.as_bool());
+    let shown = text.and_then(|text| text.publish_diagnostics.as_ref());
+    let shown = shown.and_then(|shown| shown.diagnostics_capabilities.related_information);
+    let workspace = params.capabilities.workspace.as_ref();
+    let tokens = workspace.and_then(|workspace| workspace.semantic_tokens.as_ref());
+    let can_dim = tokens.and_then(|tokens| tokens.refresh_support);
+    let inlay = workspace.and_then(|workspace| workspace.inlay_hint.as_ref());
+    let can_hint = inlay.and_then(|inlay| inlay.refresh_support);
+    let text_of = |name: &str| {
+        options
+            .and_then(|options| options.get(name)?.as_str())
+            .map(str::to_owned)
+    };
+    let first = First {
+        build: text_of("build"),
+        style: text_of("style"),
+        index: text_of("index"),
+        is_beside: text_of("beside").as_deref() == Some(OTHER),
+    };
+    // Neovim warns when two servers of a file count in another way, and clangd often only has this one.
+    let encoding = if first.is_beside {
+        Encoding::Utf16
+    } else {
+        encoding
+    };
     let abilities = Abilities {
+        has_other_places: shown == Some(true),
         is_agent: is_agent == Some(true),
         has_progress: has_progress == Some(true),
         has_offsets: parameters.and_then(|one| one.label_offset_support) == Some(true),
+        can_dim: can_dim == Some(true),
+        can_hint: can_hint == Some(true),
     };
     let result = InitializeResult {
-        capabilities: capabilities(encoding),
+        capabilities: match first.is_beside {
+            true => beside(capabilities(encoding)),
+            false => capabilities(encoding),
+        },
         server_info: Some(ServerInfo {
             name: "letoscope".into(),
             version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -102,7 +141,7 @@ pub fn serve(connection: Connection) -> Result<(), String> {
         client.say(MessageType::Warning, NO_FOLDER);
     }
     let work = folder.map(|folder| Work {
-        worker: Worker::start(client.clone(), folder.clone(), encoding),
+        worker: Worker::start(client.clone(), folder.clone(), encoding, first),
         folder,
     });
     let mut server = Server {
@@ -117,6 +156,9 @@ pub fn serve(connection: Connection) -> Result<(), String> {
 /// From a `.c` file to its header, and back. It isn't in LSP: this is the message of clangd, so that what is made for it
 /// works here too.
 const SWITCH: &str = "textDocument/switchSourceHeader";
+
+/// The only server that this one can be beside.
+const OTHER: &str = "clangd";
 
 const NO_FOLDER: &str = "the editor doesn't say which folder is the project";
 
@@ -139,11 +181,60 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         references_provider: Some(true.into()),
         document_highlight_provider: Some(true.into()),
         inlay_hint_provider: Some(true.into()),
+        folding_range_provider: Some(true.into()),
+        selection_range_provider: Some(true.into()),
+        document_link_provider: Some(DocumentLinkOptions::default()),
+        document_formatting_provider: Some(true.into()),
+        document_range_formatting_provider: Some(true.into()),
+        implementation_provider: Some(true.into()),
+        execute_command_provider: Some(ExecuteCommandOptions {
+            commands: [SELECT, NEEDS].map(str::to_owned).to_vec(),
+            ..ExecuteCommandOptions::default()
+        }),
+        semantic_tokens_provider: Some(
+            SemanticTokensOptions {
+                legend: SemanticTokensLegend::new(KINDS.map(str::to_owned).to_vec(), Vec::new()),
+                full: Some(true.into()),
+                range: None,
+                work_done_progress_options: WorkDoneProgressOptions::default(),
+            }
+            .into(),
+        ),
+        rename_provider: Some(
+            RenameOptions {
+                prepare_provider: Some(true),
+                ..RenameOptions::default()
+            }
+            .into(),
+        ),
+        code_action_provider: Some(
+            CodeActionOptions {
+                code_action_kinds: Some(vec![CodeActionKind::QuickFix]),
+                ..CodeActionOptions::default()
+            }
+            .into(),
+        ),
         document_symbol_provider: Some(true.into()),
         workspace_symbol_provider: Some(true.into()),
         completion_provider: Some(completion::options()),
         signature_help_provider: Some(signature::options()),
         ..ServerCapabilities::default()
+    }
+}
+
+/// Without what the other server does as well: the editor would show it twice, or do it twice.
+fn beside(all: ServerCapabilities) -> ServerCapabilities {
+    ServerCapabilities {
+        completion_provider: None,
+        signature_help_provider: None,
+        document_highlight_provider: None,
+        inlay_hint_provider: None,
+        folding_range_provider: None,
+        selection_range_provider: None,
+        document_link_provider: None,
+        document_formatting_provider: None,
+        document_range_formatting_provider: None,
+        ..all
     }
 }
 
@@ -210,7 +301,11 @@ impl Server {
                         eprintln!("letoscope: {method}: {error}");
                     }
                 }
-                Message::Response(response) => self.client.pick(response),
+                Message::Response(response) => {
+                    if let Some((id, name)) = self.client.pick(response) {
+                        self.select(id, Some(name));
+                    }
+                }
             }
         }
         Err("the editor is gone".into())
@@ -275,10 +370,81 @@ impl Server {
                 (Asked::Highlights, params.text_document_position_params)
             })
         } else if method == InlayHintRequest::METHOD.as_str() {
+            read(request.params).map(|params: InlayHintParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, params.range.start);
+                (Asked::Hints(params.range), place)
+            })
+        } else if method == DocumentLinkRequest::METHOD.as_str() {
+            read(request.params).map(|params: DocumentLinkParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Asked::Links, place)
+            })
+        } else if method == FoldingRangeRequest::METHOD.as_str() {
             return match read(request.params) {
-                Ok(params) => self.show_branches(id, &params),
+                Ok(params) => self.fold(id, &params),
                 Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
             };
+        } else if method == SelectionRangeRequest::METHOD.as_str() {
+            return match read(request.params) {
+                Ok(params) => self.around(id, &params),
+                Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
+        } else if method == CodeActionRequest::METHOD.as_str() {
+            read(request.params).map(|params: CodeActionParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, params.range.start);
+                (Asked::Fixes(params.range.end), place)
+            })
+        } else if method == ImplementationRequest::METHOD.as_str() {
+            read(request.params).map(|params: ImplementationParams| {
+                (Asked::Implementation, params.text_document_position_params)
+            })
+        } else if method == DocumentFormattingRequest::METHOD.as_str() {
+            read(request.params).map(|params: DocumentFormattingParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Asked::Format(None), place)
+            })
+        } else if method == DocumentRangeFormattingRequest::METHOD.as_str() {
+            read(request.params).map(|params: DocumentRangeFormattingParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, params.range.start);
+                (Asked::Format(Some(params.range)), place)
+            })
+        } else if method == PrepareRenameRequest::METHOD.as_str() {
+            read(request.params).map(|params: PrepareRenameParams| {
+                (Asked::Renamable, params.text_document_position_params)
+            })
+        } else if method == RenameRequest::METHOD.as_str() {
+            read(request.params).map(|params: RenameParams| {
+                (
+                    Asked::Rename(params.new_name),
+                    params.text_document_position_params,
+                )
+            })
+        } else if method == SemanticTokensRequest::METHOD.as_str() {
+            read(request.params).map(|params: SemanticTokensParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Asked::Dimmed, place)
+            })
+        } else if method == ExecuteCommandRequest::METHOD.as_str() {
+            let params: ExecuteCommandParams = match read(request.params) {
+                Ok(params) => params,
+                Err(error) => return self.client.fail(id, ErrorCode::InvalidParams, error),
+            };
+            let argument = params.arguments.into_iter().flatten().next();
+            match &*params.command {
+                SELECT => {
+                    let name = argument.as_ref().and_then(|name| name.as_str());
+                    return self.select(id, name.map(str::to_owned));
+                }
+                NEEDS => read(argument.unwrap_or_default())
+                    .map(|place: TextDocumentPositionParams| (Asked::Needs, place)),
+                other => Err(format!("{other} is not a command of letoscope")),
+            }
         } else if method == SWITCH {
             read(request.params).map(|file: TextDocumentIdentifier| {
                 let place = TextDocumentPositionParams::new(file, Position::default());
@@ -332,33 +498,37 @@ impl Server {
     }
 
     /// Shows which `#if` ends, far from it. It only needs the text, so it doesn't wait for the project.
-    fn show_branches(&self, id: RequestId, params: &InlayHintParams) {
-        /// The end of a line can't take more.
-        const MOST: usize = 80;
+    /// What can be folded only needs the text.
+    fn fold(&self, id: RequestId, params: &FoldingRangeParams) {
         let Some(document) = self.documents.get(&params.text_document.uri.0) else {
             return self.client.answer(id, None::<()>);
         };
         let text = &document.text;
         let path = document.path.as_deref().unwrap_or_default();
-        let found = without_crash(|| Ok(c_ide::far_branches(path, text.bytes())));
-        let found = found.unwrap_or_else(|error| {
-            eprintln!("letoscope: {path}: {error}");
-            Vec::new()
+        if beyond::language_of(path).is_some() {
+            return self.client.answer(id, None::<()>);
+        }
+        let found = without_crash(|| Ok(c_ide::folds(path, text.bytes()))).unwrap_or_default();
+        self.client
+            .answer(id, hints::folds(&found, text, self.encoding));
+    }
+
+    fn around(&self, id: RequestId, params: &SelectionRangeParams) {
+        let Some(document) = self.documents.get(&params.text_document.uri.0) else {
+            return self.client.answer(id, None::<()>);
+        };
+        let text = &document.text;
+        let path = document.path.as_deref().unwrap_or_default();
+        if beyond::language_of(path).is_some() {
+            return self.client.answer(id, None::<()>);
+        }
+        let found = params.positions.iter().map(|&position| {
+            let offset = text.offset(position, self.encoding);
+            let found =
+                without_crash(|| Ok(c_ide::around(path, text.bytes(), offset))).unwrap_or_default();
+            hints::steps(&found, position, text, self.encoding)
         });
-        let shown = text.offset(params.range.start, self.encoding)
-            ..=text.offset(params.range.end, self.encoding);
-        let found = found.into_iter().filter(|one| shown.contains(&one.end));
-        let hints = found.map(|one| InlayHint {
-            position: text.position(one.end, self.encoding),
-            label: shortened(&one.when, MOST).into(),
-            kind: None,
-            text_edits: None,
-            tooltip: None,
-            padding_left: Some(true),
-            padding_right: None,
-            data: None,
-        });
-        self.client.answer(id, hints.collect::<Vec<_>>());
+        self.client.answer(id, found.collect::<Vec<_>>());
     }
 
     fn search(&self, id: RequestId, params: WorkspaceSymbolParams) {
@@ -370,6 +540,20 @@ impl Server {
             (None, _) => NO_FOLDER.to_owned(),
             (_, Some(percentage)) => format!("still reading the project: {percentage}%"),
             (Some(work), None) => return work.worker.search(id, params.query),
+        };
+        self.client.refuse(id, MessageType::Info, message);
+    }
+
+    /// Without a name, the user picks one.
+    fn select(&self, id: RequestId, name: Option<String>) {
+        let percentage = self.work.as_ref().map(|work| work.worker.percentage());
+        let percentage = percentage
+            .flatten()
+            .filter(|_| !self.client.abilities.is_agent);
+        let message = match (&self.work, percentage) {
+            (None, _) => NO_FOLDER.to_owned(),
+            (_, Some(percentage)) => format!("still reading the project: {percentage}%"),
+            (Some(work), None) => return work.worker.select(id, name),
         };
         self.client.refuse(id, MessageType::Info, message);
     }
@@ -419,12 +603,15 @@ impl Server {
                 path: path.and_then(|path| inside(folder?, &path)),
                 text: Arc::new(Text::new(file.text.into())),
             };
-            self.tell(&document);
+            self.tell(&file.uri, &document);
             self.documents.insert(file.uri.0, document);
         } else if is(DidChangeTextDocumentNotification::METHOD.as_str()) {
             let params: DidChangeTextDocumentParams = read(message.params)?;
-            let uri = &params.text_document.text_document_identifier.uri.0;
-            let mut document = self.documents.remove(uri).ok_or("the file is not open")?;
+            let uri = &params.text_document.text_document_identifier.uri;
+            let mut document = self
+                .documents
+                .remove(&uri.0)
+                .ok_or("the file is not open")?;
             for change in params.content_changes {
                 let text = match change {
                     Change::TextDocumentContentChangePartial(change) => {
@@ -438,13 +625,15 @@ impl Server {
                 };
                 document.text = Arc::new(text);
             }
-            self.tell(&document);
-            self.documents.insert(uri.clone(), document);
+            self.tell(uri, &document);
+            self.documents.insert(uri.0.clone(), document);
         } else if is(DidCloseTextDocumentNotification::METHOD.as_str()) {
             let params: DidCloseTextDocumentParams = read(message.params)?;
             let document = self.documents.remove(&params.text_document.uri.0);
             let path = document.and_then(|document| document.path);
-            if let (Some(work), Some(path)) = (&self.work, path) {
+            if let (Some(work), Some(path)) = (&self.work, path)
+                && beyond::language_of(&path).is_none()
+            {
                 work.worker.close(&path);
             }
         } else if is(DidSaveTextDocumentNotification::METHOD.as_str()) {
@@ -468,9 +657,12 @@ impl Server {
     }
 
     /// Gives the text of a file to the thread that has the project.
-    fn tell(&self, document: &Document) {
-        if let (Some(work), Some(path)) = (&self.work, &document.path) {
-            work.worker.open(path, document.text.clone());
+    fn tell(&self, uri: &Uri, document: &Document) {
+        // The names of the other files are read from the disk.
+        if let (Some(work), Some(path)) = (&self.work, &document.path)
+            && beyond::language_of(path).is_none()
+        {
+            work.worker.open(path, uri, document.text.clone());
         }
     }
 }

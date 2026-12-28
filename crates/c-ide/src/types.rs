@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use c_linker::{FileId, Kind, Place, Project, View};
 use c_parser::{
-    Argument, Base, Derived, Expression, Field, FieldOf, Source, Structure, Type, Types, UseKind,
-    Written,
+    Argument, Base, Derived, Expression, Field, FieldOf, Placed, Source, Structure, Type, Types,
+    UseKind, Written,
 };
 
 use crate::Code;
@@ -228,6 +228,13 @@ impl<'p> Known<'p> {
         self.project(file).file(file.file).path()
     }
 
+    /// The name of a field, from its place.
+    pub fn word_at(&self, place: &FieldPlace) -> Option<String> {
+        let text = self.text(place.file)?;
+        let word = crate::field::word_around(&text, place.at)?;
+        Some(String::from_utf8_lossy(&text[word]).into_owned())
+    }
+
     /// The text of a file.
     pub fn text(&self, file: Spot) -> Option<Arc<[u8]>> {
         (self.code.read)(self.path(file))
@@ -367,6 +374,19 @@ impl<'k, 'p> Follower<'k, 'p> {
             places = self.field_macros(file, name, value);
         }
         places
+    }
+
+    /// The field of a value in a list: the second one for `f` in `{ 1, f }`.
+    pub fn field_of(&self, file: Spot, placed: &Placed) -> Vec<(FieldPlace, Sure)> {
+        self.steps.set(0);
+        let lists = self.values(&placed.of, &Scope::of(file), 0).into_iter();
+        let lists = lists.flat_map(|one| self.structures(&one, 0));
+        let fields = lists.filter_map(|(file, types, at, sure)| {
+            let field = types.structure(at)?.fields.get(placed.number)?;
+            field.name.as_ref()?;
+            Some((FieldPlace { file, at: field.at }, sure))
+        });
+        fields.collect()
     }
 
     /// All the fields that can be written at a place: the ones of `a` after `a->`.

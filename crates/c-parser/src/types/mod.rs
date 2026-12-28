@@ -29,6 +29,8 @@ pub struct Types {
     pub fields: Vec<FieldUse>,
     /// The calls whose arguments can be the name of a field.
     pub calls: Vec<Expression>,
+    /// The names that are alone in a list of values, without the name of their field: `f` in `{ 1, f }`.
+    pub placed: Vec<Placed>,
     pub structures: Vec<Structure>,
     /// The variables, the parameters, the functions and the types defined with `typedef`.
     pub declared: Vec<TypedName>,
@@ -40,6 +42,16 @@ pub struct Types {
 pub struct FieldUse {
     pub name: Token,
     pub of: FieldOf,
+}
+
+/// A name in a list of values.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    pub name: Token,
+    /// What the list is for: a structure or an array.
+    pub of: Expression,
+    /// The number of the value in the list, from 0.
+    pub number: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +220,7 @@ impl Types {
         let types = Self {
             fields,
             calls,
+            placed: reader.placed(),
             structures: definitions.structures,
             declared: definitions.declared,
             macros: values,

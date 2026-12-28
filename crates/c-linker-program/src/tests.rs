@@ -9,7 +9,8 @@ use c_linker::View;
 use crate::ask::Asked;
 use crate::load::files::is_configured;
 use crate::load::{
-    Difference, Modes, Prepared, Reader, difference, project_and_build, read_project,
+    Difference, IndexFile, Modes, Old, Prepared, Reader, difference, project_and_build,
+    read_project, read_with_index,
 };
 use crate::name::name;
 
@@ -98,7 +99,11 @@ fn makefile_made_by_configure() {
     let folder = Folder::new("makefile", &files);
     let answer = |modes, place| {
         let (project, built) = project_and_build(&folder.0, modes).unwrap();
-        name(&Asked::new(&project, &folder.0, built.as_ref()), place).unwrap()
+        name(
+            &Asked::new(&project, &folder.0, built.as_ref(), None),
+            place,
+        )
+        .unwrap()
     };
     let modes = Modes::default();
     for place in ["a.c:1", "b.c:1"] {
@@ -172,7 +177,7 @@ fn build_files() {
     let folder = Folder::new("build", &files);
     let answer = |modes| {
         let (project, built) = project_and_build(&folder.0, modes).unwrap();
-        let asked = Asked::new(&project, &folder.0, built.as_ref());
+        let asked = Asked::new(&project, &folder.0, built.as_ref(), None);
         name(&asked, "a.c:2").unwrap()
     };
     let modes = Modes::default();
@@ -238,14 +243,73 @@ fn only_what_can_have_changed_is_read() {
     let old = read_project(&reader, modes).unwrap();
     assert_eq!(old.count, 4);
     let prepare = || Prepared::read(&reader, modes).unwrap();
-    let same = prepare().finish(&reader, Some(old.project)).unwrap();
+    let same = prepare()
+        .finish(&reader, Old::Project(old.project.into()))
+        .unwrap();
     assert_eq!(same.count, 0);
     let makefile = files[0].1.replace("-Ione", "-Itwo");
     fs::write(folder.0.join("Makefile"), makefile).unwrap();
-    let new = prepare().finish(&reader, Some(same.project)).unwrap();
+    let new = prepare()
+        .finish(&reader, Old::Project(same.project.into()))
+        .unwrap();
     assert_eq!(new.count, 1);
     let main = new.project.find_file("main.c").unwrap();
     let (_, headers) = View::new(&new.project, main).include_at(0).unwrap();
     let paths = headers.iter().map(|(id, _)| new.project.file(*id).path());
     assert_eq!(paths.collect::<Vec<_>>(), ["two/size.h"]);
+}
+
+/// The second reading only reads what has changed, even when the project was closed.
+#[test]
+fn the_index_on_the_disk() {
+    let files = [
+        ("api.h", "#define API static\n"),
+        ("main.c", "#include \"api.h\"\nAPI int a;\n"),
+        ("other.c", "int b;\n"),
+    ];
+    let folder = Folder::new("index", &files);
+    let place = Folder::new("index-of-the-user", &[]);
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let index = IndexFile::in_folder(&place.0, &folder.0).unwrap();
+    let count = || read_with_index(&reader, modes, &index).unwrap().count;
+    let save = || {
+        let found = read_with_index(&reader, modes, &index).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        index
+            .clone()
+            .save(&found.project, move || sender.send(()).unwrap());
+        receiver.recv().unwrap();
+    };
+    assert_eq!(count(), 3);
+    save();
+    assert_eq!(count(), 0);
+    fs::write(folder.0.join("api.h"), "#define API extern\n").unwrap();
+    assert_eq!(count(), 2);
+    fs::write(folder.0.join("new.c"), "int c;\n").unwrap();
+    assert_eq!(count(), 3);
+    save();
+    assert_eq!(count(), 0);
+    // Something else than what was written.
+    let bytes = fs::read(index.path()).unwrap();
+    for (at, last) in [
+        (bytes.len() - 1, true),
+        (3, true),
+        (30, true),
+        (bytes.len() / 2, false),
+    ] {
+        let mut bytes = bytes.clone();
+        match last {
+            true => bytes[at] ^= 1,
+            false => bytes.truncate(at),
+        }
+        fs::write(index.path(), bytes).unwrap();
+        assert_eq!(count(), 4);
+    }
+    // The one of another folder.
+    let other = Folder::new("index-other", &files);
+    let index_of_other = IndexFile::in_folder(&place.0, &other.0).unwrap();
+    fs::write(index_of_other.path(), bytes).unwrap();
+    let reader = Reader::new(&other.0);
+    let found = read_with_index(&reader, modes, &index_of_other).unwrap();
+    assert_eq!(found.count, 3);
 }

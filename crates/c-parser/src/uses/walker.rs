@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use super::check::Checker;
 use super::record::{AtCursor, Recorder};
 use super::state::*;
 use super::{Use, UseKind, Uses};
@@ -14,17 +15,13 @@ use crate::cursor::{self, Around, CURSOR};
 use crate::declaration::flow::{Flow, Place, Side, Step};
 use crate::declaration::words;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
+use crate::file::Asked;
 use crate::hash::{HashMap, HashSet};
 use crate::mark::Mark;
 use crate::problem::{Problem, ProblemKind};
 use crate::token::TokenKind;
 
-pub(super) fn read(
-    code: Code,
-    flow: &Flow,
-    declarations: &Declarations,
-    with_locals: bool,
-) -> Uses {
+pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations, asked: Asked) -> Uses {
     let mut walker = Walker {
         code,
         flow,
@@ -38,7 +35,8 @@ pub(super) fn read(
         lone_arguments: HashSet::default(),
         possible_types: HashSet::default(),
         found: Uses::default(),
-        recorder: Recorder::new(with_locals),
+        recorder: Recorder::new(asked >= Asked::Locals),
+        checker: (asked == Asked::Mistakes).then(Checker::default),
     };
     for declaration in &declarations.list {
         if has_code(declaration)
@@ -71,7 +69,7 @@ pub(super) fn read(
 
 /// Declarations that have some code in common, such as the two versions of a function whose first
 /// line depends on an `#if`.
-struct Region {
+pub(super) struct Region {
     range: Range<usize>,
     /// It contains the code of a function, or of a macro that defines one.
     has_code: bool,
@@ -115,8 +113,10 @@ pub(super) struct Walker<'s, 'a> {
     lone_arguments: HashSet<usize>,
     /// The offsets of the names between parentheses that look like a macro, but can be a type.
     possible_types: HashSet<usize>,
-    found: Uses,
+    pub found: Uses,
     recorder: Recorder<'a>,
+    /// When the mistakes are asked.
+    pub checker: Option<Checker>,
 }
 
 /// What C says about a word.
@@ -230,7 +230,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         self.recorder.label(state.region, name, start, is_there);
     }
 
-    fn region_has_code(&self, state: &State) -> bool {
+    pub fn region_has_code(&self, state: &State) -> bool {
         state
             .region
             .is_some_and(|region| self.regions[region].has_code)
@@ -249,6 +249,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                         self.recorder.cursor(self.at_cursor(&state));
                     }
                     if self.is_read(&state, index) {
+                        if self.checker.is_some() {
+                            self.check(&mut state, place, index);
+                        }
                         self.token(&mut state, place, index);
                     }
                     place = place.after();

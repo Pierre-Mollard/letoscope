@@ -31,6 +31,7 @@ use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::file::{Asked, read_code};
 use crate::headers::Includes;
+use crate::mistake::MistakeKind;
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
 use crate::token::Token;
@@ -86,8 +87,7 @@ pub(crate) fn read(
         let source = Source::made(&replaced.text.bytes, can_have_unknowns);
         let tokens = source.tokens();
         let directives = Directives::read(&source, &tokens);
-        let (declarations, uses) =
-            read_code(&source, &tokens, &directives, first.asked >= Asked::Locals);
+        let (declarations, uses) = read_code(&source, &tokens, &directives, first.asked);
         let mut calls =
             replaced.calls_with_problems(&declarations.problems, &first.declarations.problems);
         calls.extend(replaced.calls_with_problems(&uses.problems, &first.uses.problems));
@@ -121,6 +121,15 @@ pub(crate) fn read(
             continue;
         }
         wrong.refused.extend(calls);
+    }
+    for mistake in &mut first.uses.mistakes {
+        // `MACRO(return a)`, `MACRO(a, ==, b)`: what it does with its arguments counts.
+        let is_around = mistake.open.is_some() || mistake.kind == MistakeKind::MissingValue;
+        let after = mistake.at;
+        mistake.names.retain(|&name| {
+            let is_value = !is_around && replacer.is_value(name, name == after);
+            wrong.refused.contains(&name) || !is_value
+        });
     }
     let has_project = !macros.headers().is_empty();
     add_problems(&mut first, &replacer, wrong, has_project);

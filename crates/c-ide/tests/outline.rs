@@ -41,6 +41,7 @@ fn outline_of(text: &str) -> Vec<String> {
         project: &project,
         system: None,
         read: &read,
+        build: None,
         cache: None,
     };
     let found = outline(&code, "a.h").unwrap();
@@ -167,6 +168,7 @@ fn found(files: &[(&str, &str)], typed: &str) -> Vec<String> {
         project: &project,
         system: None,
         read: &|_| None,
+        build: None,
         cache: None,
     };
     let search = search(&code, typed);

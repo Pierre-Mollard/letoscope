@@ -52,6 +52,10 @@ impl Reading {
             .unwrap_or_default()
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.built.is_finished()
+    }
+
     /// Waits for the rest.
     pub fn end(self) -> Option<Built> {
         self.built.join().expect("Kbuild is always read to the end")
@@ -99,6 +103,17 @@ impl Built {
     pub fn is_never(&self, one: &str, other: &str) -> bool {
         let is_known = |file: &str| !self.others.contains(file);
         is_known(one) && is_known(other) && !self.together.can_be(one, other)
+    }
+
+    /// When each C file is compiled, once for each Makefile.
+    pub fn whens(&self) -> impl Iterator<Item = (&str, &[Condition])> {
+        let all = self.whens.iter();
+        all.map(|(file, whens)| (&**file, whens.as_slice()))
+    }
+
+    /// Whether a plain Makefile also compiles a file.
+    pub fn is_compiled_otherwise(&self, file: &str) -> bool {
+        self.others.contains(file)
     }
 
     /// The options that a file needs. `None` when Kbuild always compiles it, or never does.

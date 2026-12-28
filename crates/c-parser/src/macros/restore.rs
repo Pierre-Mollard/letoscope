@@ -10,6 +10,7 @@ use crate::code::Code;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
 use crate::file::Asked;
 use crate::hash::HashSet;
+use crate::mistake::{Mistake, MistakeKind};
 use crate::problem::Problem;
 use crate::token::Token;
 use crate::uses::{LocalNames, SetId, Use, UseKind, Uses};
@@ -51,8 +52,12 @@ pub(super) fn restore(
     }
     let locals =
         (first.asked >= Asked::Locals).then(|| restorer.locals(&uses.locals, &first.uses.locals));
+    let mut uses = uses;
+    let mistakes = std::mem::take(&mut uses.mistakes).into_iter();
+    let mistakes = mistakes.filter_map(|one| restorer.mistake(one)).collect();
     let mut uses = restorer.uses(uses, &declarations, &first.uses);
     uses.locals = locals.unwrap_or_default();
+    uses.mistakes = mistakes;
     first.declarations = declarations;
     first.uses = uses;
 }
@@ -229,6 +234,53 @@ impl Restorer<'_, '_, '_> {
         text
     }
 
+    /// `None` when all of it comes from a macro.
+    fn mistake(&self, found: Mistake) -> Option<Mistake> {
+        let names = found.names.into_iter();
+        let names = names.map(|name| self.written(name).or(self.origin(name).1));
+        // The name comes from the definition of a macro: nobody can say what is wrong.
+        let names: Option<Vec<usize>> = names.collect();
+        // A macro that gives nothing is there.
+        let mut between = self.replaced.text.between(found.range.start, found.at);
+        let has_macro = between.any(|part| {
+            matches!(
+                part,
+                Part::Replaced {
+                    origin: Origin::Definition,
+                    ..
+                }
+            )
+        });
+        if found.kind == MistakeKind::MissingValue && has_macro {
+            return None;
+        }
+        let is_from_macro = |offset: usize| {
+            let part = self.replaced.text.part_at(offset).1;
+            matches!(
+                part,
+                Part::Replaced {
+                    origin: Origin::Definition,
+                    ..
+                }
+            )
+        };
+        let is_made = is_from_macro(found.range.start) && found.is_in_fields;
+        if is_from_macro(found.at) || is_made {
+            return None;
+        }
+        // It is wrong in the macro, and not here.
+        if found.open.is_some_and(|open| self.written(open).is_none()) {
+            return None;
+        }
+        Some(Mistake {
+            range: self.range(&found.range),
+            at: self.range(&(found.at..found.at + 1)).start,
+            open: found.open.and_then(|open| self.written(open)),
+            names: names?,
+            ..found
+        })
+    }
+
     fn problems(&self, problems: Vec<Problem>) -> Vec<Problem> {
         let mut list: Vec<_> = problems
             .into_iter()
@@ -350,6 +402,7 @@ impl Restorer<'_, '_, '_> {
             problems: self.problems(found.problems),
             macro_arguments: Vec::new(),
             locals: LocalNames::default(),
+            mistakes: Vec::new(),
         }
     }
 

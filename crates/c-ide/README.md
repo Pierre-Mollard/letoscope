@@ -26,6 +26,7 @@ let asked = Code {
     system: None,
     // The text of the other files, when a type has to be followed.
     read: &|_| None,
+    build: None,
     cache: None,
 };
 let found = definition(&asked, "main.c", code.as_bytes(), offset).unwrap();
@@ -39,18 +40,29 @@ assert_eq!(found.places[0].word, 5..9);
 |---|---|
 | `definition` | where the name at a place is defined, or the file that an `#include` gives |
 | `declaration` | where it is announced: the prototypes, or the `extern`. Without any, the definition |
-| `callables`, `callers`, `calls` | the function at a place, who calls it, and what it calls. The callers are a `CallerSearch`, cut into files as `Search` |
-| `hover` | what a name is: its signature or its content, its comment, where it is and when. It needs the text of the other files: the caller gives a function that reads them |
+| `callables`, `callers`, `calls` | the function at a place, who calls it, and what it calls. The callers are a `CallerSearch`, cut into files as `Search`. It then gives a `PointerSearch`, for the calls through a pointer |
+| `stored` | the functions that a field can have. It is a `StoredSearch`, cut into files, with the fields that are copied into this one to search next. `with_same_name` is for when nothing says which structure it is |
+| `hover` | what a name is: its signature or its content, its comment, where it is and when. For a macro, also what it becomes there. It needs the text of the other files: the caller gives a function that reads them |
 | `complete` | what can be written at the cursor, the best name first: the fields after `a->`, the tags after `struct`, the paths of an `#include`, or any name. A name whose header isn't included comes with the line to add |
 | `signatures` | the parameters of the function whose arguments are being written, and which one is at the cursor. It also follows a pointer, a field, a macro, or the type of a function |
+| `uses_of_name`, `shared` | the same from a name alone, for a file that isn't C: where it is used, and the functions and variables that the linker sees |
 | `uses` | a `Search` of the places where this name is used. It is cut into files: `Search::in_file` can be called by several threads, and be stopped before the end |
+| `diagnostics` | what is wrong in a file, with the message, when it is wrong, and sometimes how to repair it |
+| `left_out`, `needs` | with a selected build: the parts of a file that it doesn't compile, and what a line needs to be compiled |
+| `parameter_names`, `kinds`, `includes` | what is shown around the code: the names of the parameters before the arguments, the names to color, and the files of the `#include`s |
+| `folds`, `around` | what can be folded, and what can be selected step by step. They only need the text |
+| `format_file` | the spaces and the line ends to change so that the code follows a `Style`, from the text of a `.clang-format`. Never anything else: the result is checked. `format` does it without a project |
 | `far_branches` | the `#else` and the `#endif` that are far from their `#if`, with their condition. It only needs the text |
 | `highlights` | the places of the same name in the same file, for the one under the cursor |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
 | `partners` | the header that goes with a `.c` file, or the `.c` file that goes with a header. Several when nothing chooses between them |
+| `renamable`, `rename` | whether a name can be changed, and the places to change, file by file. It says why when it can't, and gives apart the places that it isn't sure about |
 | `search` | the names of the project that match some letters: `mli` finds `mutex_lock_io`. It is a `NameSearch`, cut into parts for several threads |
 
 After the change of a macro, `needed` gives the files that have to be read again before a question.
+
+`Code::build` is the build that the user has selected. The definitions of the other builds are then left out of the answers, and
+counted. Without it, all of them are there.
 
 An answer always says how sure it is: `Certain`, `DependsOnBuild`, `CantTell` or `Outside`, the kinds
 of links of `docs/c-linker.md`.

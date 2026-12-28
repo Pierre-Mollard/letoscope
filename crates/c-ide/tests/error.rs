@@ -1,0 +1,272 @@
+//! What is shown as wrong while the code is written.
+
+mod common;
+
+use c_ide::{Diagnostic, diagnostics};
+
+use common::{World, read};
+
+/// Each one with the code that is underlined, in the file that has the cursor.
+fn wrong(text: &str) -> Vec<String> {
+    let found = ask(text);
+    found
+        .into_iter()
+        .map(|(code, one)| format!("{code}: {}", one.message))
+        .collect()
+}
+
+fn ask(text: &str) -> Vec<(String, Diagnostic)> {
+    let files = read(text);
+    let last = files.last().unwrap();
+    let found = World::new(&files).ask(|code| diagnostics(code, &last.path, last.code.as_bytes()));
+    found
+        .into_iter()
+        .map(|one| (last.code[one.range.clone()].to_owned(), one))
+        .collect()
+}
+
+const HEADER: &str = "// file: a.h
+int run(int a, int b);
+int say(const char *text, ...);
+void stop(void);
+struct shape { int size; struct shape *next; };
+#define LIMIT 10
+#define PAIR(a) a, 1
+#define CHECK(a, b, c) stop()
+// file: a.c
+#include \"a.h\"
+";
+
+fn in_function(code: &str) -> Vec<String> {
+    wrong(&format!(
+        "{HEADER}int f(struct shape *s, int a) {{\n    {code}\n}}\n"
+    ))
+}
+
+#[test]
+fn code_that_is_right() {
+    for code in [
+        "return run(a, 1);",
+        "int b = a ? 1 : 2, c[2] = { 1, [1] = 2 }; return b * (a) + c[0];",
+        "for (int i = 0; i < LIMIT; i++) if (i) stop(); else run(1, 2);",
+        "do { a--; } while (a); switch (a) { case 1: default: break; } return (int)a;",
+        "return say(\"a\" \"b\", (char)a, sizeof a, s->next->size);",
+        "struct shape t = { .size = 1 }; t = (struct shape){ .size = a }; return t.size;",
+        "run(PAIR(a)); CHECK(a, ==, b); return ({ int d = 1; d; });",
+        "goto end; end: return !a ?: 2;",
+        // Some code for another system.
+        "#ifdef _WIN32\n    WaitForSingleObject(a);\n#endif\n    return 0;",
+    ] {
+        assert_eq!(in_function(code), [] as [&str; 0], "{code}");
+    }
+}
+
+#[test]
+fn code_that_is_not_c() {
+    for (code, expected) in [
+        ("a = 1\n    return a;", "1: a `;` is missing after this"),
+        ("int b\n    b = 2;", "b: a `;` is missing after this"),
+        ("return a", "a: a `;` is missing after this"),
+        ("if (a) { stop() }", "): a `;` is missing after this"),
+        ("run(a, 1;", "1: a `)` is missing after this"),
+        ("if (a { stop(); }", "a: a `)` is missing after this"),
+        ("run(a, 1));", "): this `)` closes nothing"),
+        (
+            "run(a 1);",
+            "a: a comma or an operator is missing after this",
+        ),
+        ("return a + ;", "+: a value is missing after this"),
+        (
+            "switch (a) { case 1 stop(); }",
+            "1: a `:` is missing after this",
+        ),
+        ("int c[2]; c[1 = 2;", "2: a `]` is missing after this"),
+        ("if (a) { stop();", "{: this `{` is never closed"),
+        (
+            "#ifdef FAST\n    a = 1\n    stop();\n#endif",
+            "1: a `;` is missing after this, when defined(FAST)",
+        ),
+    ] {
+        assert_eq!(in_function(code), [expected], "{code}");
+    }
+}
+
+#[test]
+fn braces() {
+    let code = |code: &str| wrong(&format!("// file: a.c\n{code}"));
+    let last = "int g(void) {\n    return 1;\n}\n";
+    assert_eq!(
+        code(&format!(
+            "int f(int a) {{\n    if (a) {{\n        a = 1;\n    return a;\n}}\n{last}"
+        )),
+        ["{: this `{` is never closed"]
+    );
+    assert_eq!(
+        code(&format!(
+            "int f(int a) {{\n    if (a)\n        a = 1;\n    }}\n    return a;\n}}\n{last}"
+        )),
+        ["}: this `}` closes nothing: a `{` is missing before it"]
+    );
+    assert_eq!(
+        code(&format!(
+            "int f(int a)\n    a = 1;\n    return a;\n}}\n{last}"
+        )),
+        ["): a `{` is missing after this"]
+    );
+    assert_eq!(
+        code(&format!("#ifdef A\n{last}")),
+        ["#ifdef A: its `#endif` is missing"]
+    );
+}
+
+#[test]
+fn arguments() {
+    for (code, expected) in [
+        ("run(a);", "run: `run` takes 2 arguments, and not 1"),
+        (
+            "run(a, run(1, 2), 3);",
+            "run: `run` takes 2 arguments, and not 3",
+        ),
+        ("stop(1);", "stop: `stop` takes 0 arguments, and not 1"),
+        ("say();", "say: `say` takes at least 1 arguments, and not 0"),
+    ] {
+        assert_eq!(in_function(code), [expected], "{code}");
+    }
+}
+
+#[test]
+fn names() {
+    assert_eq!(
+        in_function("return s->sise;"),
+        ["sise: there is no field `sise` in this structure"]
+    );
+    assert_eq!(
+        in_function("return rnu(a, 1);"),
+        ["rnu: `rnu` is not declared anywhere"]
+    );
+    // Its header is known.
+    let files = "// file: queue.h
+void push(int a);
+// file: b.c
+#include \"queue.h\"
+void b(void) { push(1); }
+// file: a.c
+#include <stdio.h>
+void a(void) { push(2); }
+// file: /usr/include/stdio.h
+";
+    let files = files.replace("// file: /usr/include/stdio.h\n", "");
+    let found = ask(&format!(
+        "// file: /usr/include/stdio.h\nint puts(const char *a);\n{files}"
+    ));
+    let [(_, one)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        one.message,
+        "`push` is not declared here: `queue.h` gives it"
+    );
+    let fix = one.fix.as_ref().unwrap();
+    assert_eq!(fix.title, "include `queue.h`");
+    assert!(fix.edits[0].1.contains("#include \"queue.h\"\n"), "{fix:?}");
+}
+
+#[test]
+fn includes() {
+    let files = "// file: queue.h
+void push(int a);
+// file: b.c
+#include \"queue.h\"
+// file: a.c
+#include \"quue.h\"
+#include \"config.h\"
+";
+    let found = ask(files);
+    let [(code, one)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        (&**code, &*one.message),
+        ("quue.h", "`quue.h` is not found: is it `queue.h`?")
+    );
+    assert_eq!(
+        one.fix.as_ref().unwrap().edits,
+        [(one.range.clone(), "queue.h".into())]
+    );
+}
+
+const HEADERS: &str = "// file: a.h
+#ifndef A_H
+#define A_H
+void a(void);
+#endif
+// file: b.h
+#ifndef B_H
+#define B_H
+void b(void);
+#endif
+// file: main.c
+";
+
+/// What compiles, and does nothing.
+#[test]
+fn useless() {
+    let nothing = [] as [&str; 0];
+    let wrong = |code: &str| wrong(&format!("{HEADERS}{code}"));
+    assert_eq!(wrong("#include \"a.h\"\nvoid f(void) { a(); }\n"), nothing);
+    assert_eq!(
+        wrong("#include \"a.h\"\n#include \"b.h\" // b\nvoid f(void) { a(); }\n"),
+        ["#include \"b.h\": nothing needs `b.h` here"]
+    );
+    assert_eq!(
+        wrong("#include \"a.h\"\n#include \"a.h\"\nvoid f(void) { a(); }\n"),
+        ["#include \"a.h\": `a.h` is already included"]
+    );
+    // It can be for another build.
+    let code = "#include \"b.h\"\nvoid f(void) {\n#ifdef FAST\n    b();\n#endif\n}\n";
+    assert_eq!(wrong(code), nothing);
+    let found = ask(&format!(
+        "{HEADERS}#include \"b.h\"\nint f(void) {{ return 1; }}\n"
+    ));
+    let fix = found[0].1.fix.as_ref().unwrap();
+    assert_eq!(fix.edits, [(0..15, String::new())]);
+    // Functions.
+    assert_eq!(
+        wrong("static void g(void) { }\nstatic void h(void) { }\nvoid f(void) { h(); }\n"),
+        ["g: nothing uses `g`, in any build"]
+    );
+    for used in [
+        "#ifdef FAST\nvoid f(void) { g(); }\n#endif\n",
+        "#define module_init(a) int a##_there;\nmodule_init(g);\n",
+        "#define CALL() g()\nvoid f(void) { CALL(); }\n",
+    ] {
+        let code = format!("static void g(void) {{ }}\n{used}");
+        assert_eq!(wrong(&code), nothing, "{used}");
+    }
+    // The sides of an `#if`.
+    let sides = "#ifndef A\nint a;\n#endif\n#if 0\nint b;\n#endif\n#ifdef B\nint c;\n#endif\n";
+    assert_eq!(
+        wrong(&format!("#ifdef A\n{sides}#endif\n")),
+        ["#ifndef A: this is never compiled: it is inside `defined(A)`"]
+    );
+}
+
+#[test]
+fn guard_that_protects_nothing() {
+    let code = "#ifndef QUEUE_H\n#define QUEU_H\nvoid a(void);\n#endif\n";
+    let found = ask(&format!("// file: queue.h\n{code}"));
+    let [(code, one)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(code, "#ifndef QUEUE_H");
+    assert_eq!(
+        one.message,
+        "`QUEUE_H` is never defined: this doesn't protect the header"
+    );
+    assert_eq!(
+        one.fix.as_ref().unwrap().edits,
+        [(24..30, "QUEUE_H".into())]
+    );
+    let code = "// file: a.h\n#ifndef A_H\n#define A_H\nvoid a(void);\n#endif\n";
+    assert_eq!(wrong(code), [] as [&str; 0]);
+}

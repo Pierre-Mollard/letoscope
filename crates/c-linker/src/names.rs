@@ -1,5 +1,6 @@
 //! The names of a project, each one kept once and replaced by a number everywhere else.
 
+use c_parser::Saved;
 use std::ops::Range;
 
 /// The number of a name in [`Names`].
@@ -21,7 +22,7 @@ impl NameId {
 pub(crate) struct Names {
     text: String,
     /// Where each name ends in the text.
-    ends: Vec<usize>,
+    ends: Vec<u32>,
     /// A hash table. Its length is a power of two.
     table: Vec<Slot>,
 }
@@ -52,7 +53,7 @@ impl Names {
     fn place(&self, name: NameId) -> Range<usize> {
         let at = name.0 as usize;
         let start = at.checked_sub(1).map_or(0, |before| self.ends[before]);
-        start..self.ends[at]
+        start as usize..self.ends[at] as usize
     }
 
     /// All of them, in the order of their numbers.
@@ -114,7 +115,7 @@ impl Names {
             return known;
         }
         self.text += name;
-        self.ends.push(self.text.len());
+        self.ends.push(self.text.len() as u32);
         let number = self.ends.len() as u32;
         self.table[slot] = Slot { number, hash };
         NameId(number - 1)
@@ -135,9 +136,15 @@ impl Names {
         }
     }
 
-    /// Makes the table bigger if needed. Half of it stays empty, so that a name is found quickly.
+    /// Gives back the memory that was only there to add names quickly.
+    pub fn shrink(&mut self) {
+        self.text.shrink_to_fit();
+        self.ends.shrink_to_fit();
+    }
+
+    /// Makes the table bigger if needed. A quarter of it stays empty, so that a name is found quickly.
     fn make_room(&mut self, count: usize) {
-        let needed = 2 * (self.ends.len() + count);
+        let needed = (self.ends.len() + count).div_ceil(3) * 4;
         if self.table.len() >= needed {
             return;
         }
@@ -172,6 +179,58 @@ fn hash(name: &str) -> u32 {
         hash = product as u64 ^ (product >> 64) as u64;
     }
     hash as u32
+}
+
+impl Saved for NameId {
+    fn save(&self, out: &mut Vec<u8>) {
+        self.0.save(out);
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        u32::load(from).map(Self)
+    }
+}
+
+/// The text, then the length of each name.
+impl Saved for Names {
+    fn save(&self, out: &mut Vec<u8>) {
+        self.text.save(out);
+        self.len().save(out);
+        let mut start = 0;
+        for &end in &self.ends {
+            (end - start).save(out);
+            start = end;
+        }
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        let text = String::load(from)?;
+        let count = usize::load(from)?;
+        if count > from.len() {
+            return None;
+        }
+        let mut names = Self {
+            text,
+            ends: Vec::with_capacity(count),
+            table: Vec::new(),
+        };
+        names.make_room(count);
+        let mask = names.table.len() - 1;
+        let mut start = 0;
+        for number in 1..=count as u32 {
+            let end = start + usize::load(from)?;
+            let hash = hash(names.text.get(start..end)?);
+            // They are all different.
+            let mut at = hash as usize & mask;
+            while names.table[at].number != 0 {
+                at = (at + 1) & mask;
+            }
+            names.table[at] = Slot { number, hash };
+            names.ends.push(end as u32);
+            start = end;
+        }
+        (start == names.text.len()).then_some(names)
+    }
 }
 
 #[cfg(test)]

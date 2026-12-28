@@ -1,6 +1,6 @@
 //! Where a name is used.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -58,6 +58,16 @@ pub struct Use {
     pub is_sure: bool,
     /// The name that is written there, when it is another one: `s_malloc` for `zmalloc`, after `#define s_malloc zmalloc`.
     pub through: Option<Arc<str>>,
+}
+
+impl Search<'_> {
+    /// How many of the places of a file are not in the selected build. 0 when all the builds are there.
+    pub fn left_out(&self, number: usize, places: &[Use]) -> usize {
+        let path = self.known.code.project.file(self.files[number]).path();
+        let places = places.iter().map(|one| (path, one.word.start));
+        let are_there = self.known.code.are_there(places).unwrap_or_default();
+        are_there.iter().filter(|one| **one == Some(false)).count()
+    }
 }
 
 /// The places of the same file where the name at this offset is written, in order: to show them when the cursor is on one.
@@ -232,6 +242,67 @@ fn macro_of_field(known: &Known, view: &View, at: &At, text: &[u8]) -> Option<Fi
     })
 }
 
+/// All that has a name outside the functions, for a name that comes from a file that isn't C. `None` when no file has it.
+pub fn uses_of_name<'p>(code: &Code<'p>, name: &str) -> Option<Search<'p>> {
+    let project = code.project;
+    let id = project.find_name(name)?;
+    let targets = Targets::named(project, id);
+    let declared = project.declared_as(id).to_vec();
+    let mut files = targets.files(project);
+    files.extend(declared.iter().map(|place| place.file));
+    files.sort();
+    files.dedup();
+    Some(Search {
+        name: name.to_owned(),
+        known: Known::new(*code),
+        subject: Subject::Name {
+            targets: vec![targets],
+            others: Vec::new(),
+            declared,
+            field: None,
+        },
+        files,
+    })
+}
+
+/// The functions and the variables with this name that the other files of a program can use, where they are defined.
+pub fn shared(code: &Code, name: &str) -> Vec<Place> {
+    let project = code.project;
+    let id = project.find_name(name);
+    let places = id
+        .map_or(&[][..], |id| project.declared_as(id))
+        .iter()
+        .copied();
+    let is_shared = |place: &Place| {
+        let one = project.declared(*place);
+        matches!(one.kind, Kind::Function | Kind::Variable) && !one.is_static() && one.is_defined()
+    };
+    places.filter(is_shared).collect()
+}
+
+/// Whether a name can be one that is defined outside the C code: nothing in it is only for its own file.
+pub fn can_be_shared(code: &Code, name: &str) -> bool {
+    let project = code.project;
+    let id = project.find_name(name);
+    let places = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+    let mut declared = places.map(|&place| project.declared(place)).peekable();
+    declared.peek().is_none()
+        || declared
+            .any(|one| matches!(one.kind, Kind::Function | Kind::Variable) && !one.is_static())
+}
+
+/// The files where a field is written, from their folder in the project.
+pub fn files_with_field(code: &Code, name: &str) -> Vec<String> {
+    let project = code.project;
+    let files = project
+        .find_name(name)
+        .map(|name| project.files_with_field(name));
+    let files = files.unwrap_or_default().into_iter();
+    files
+        .map(|file| project.file(file).path().to_owned())
+        .collect()
+}
+
 /// What the project uses of the system, from the header of the system.
 fn from_system<'p>(
     code: &Code<'p>,
@@ -277,6 +348,157 @@ fn from_system<'p>(
 }
 
 impl<'p> Search<'p> {
+    /// Whether the project declares it.
+    pub(crate) fn is_declared(&self) -> bool {
+        match &self.subject {
+            Subject::Name { declared, .. } => !declared.is_empty(),
+            Subject::Local(places) => places.iter().any(|one| one.is_declaration),
+            Subject::Field(places) => !places.iter().any(|place| place.file.is_system),
+        }
+    }
+
+    pub fn is_field(&self) -> bool {
+        matches!(self.subject, Subject::Field(_))
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.subject, Subject::Local(_))
+    }
+
+    /// What declares it, outside the functions.
+    pub(crate) fn kinds(&self, project: &Project) -> Vec<Kind> {
+        match &self.subject {
+            Subject::Name { declared, .. } => declared
+                .iter()
+                .map(|&place| project.declared(place).kind)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Adds all that is the same thing for some file: the definitions on the other sides of an `#if`, and what another file
+    /// sees instead. The files that write the same name without anybody knowing what it is are looked at too.
+    pub(crate) fn join(&mut self) {
+        let project = self.known.code.project;
+        let Subject::Name {
+            targets, declared, ..
+        } = &mut self.subject
+        else {
+            return;
+        };
+        let Some(&first) = declared.first() else {
+            return;
+        };
+        let name = project.declared(first).name();
+        let mut views: HashMap<FileId, View> = HashMap::new();
+        let mut places: HashSet<Place> = declared.iter().copied().collect();
+        loop {
+            let before = places.len();
+            let own = Targets::new(project, places.iter().copied());
+            let mut add = |links: &Links| {
+                if links.kind != LinkKind::CantTell {
+                    let all = links.list.iter().map(|link| link.place);
+                    let all = all.chain(links.declared.iter().copied());
+                    places.extend(all.filter(|&place| project.declared(place).name() == name));
+                }
+            };
+            for file in own.files(project) {
+                let view = views
+                    .entry(file)
+                    .or_insert_with(|| View::new(project, file));
+                for one in view.uses_of(&own) {
+                    if let Some(links) = view.links(&one.used) {
+                        add(&links);
+                    }
+                }
+            }
+            for place in declared.iter() {
+                let view = views
+                    .entry(place.file)
+                    .or_insert_with(|| View::new(project, place.file));
+                add(&view.links_of(project.declared(*place)));
+            }
+            *declared = places.iter().copied().collect();
+            declared.sort();
+            if places.len() == before {
+                targets.push(own);
+                break;
+            }
+        }
+        self.files.extend(declared.iter().map(|place| place.file));
+        self.files
+            .extend(targets.iter().flat_map(|targets| targets.files(project)));
+        self.files.extend_from_slice(project.used_in(name));
+        self.files.sort();
+        self.files.dedup();
+    }
+
+    /// The places of a file where the name is written, and where nothing says that it is another thing.
+    pub(crate) fn left_in(&self, number: usize, found: &[Use]) -> Vec<Range<usize>> {
+        let project = self.known.code.project;
+        let Subject::Name { declared, .. } = &self.subject else {
+            return Vec::new();
+        };
+        let Some(name) = declared
+            .first()
+            .map(|&place| project.declared(place).name())
+        else {
+            return Vec::new();
+        };
+        let view = View::new(project, self.files[number]);
+        let uses = view.file().uses().iter();
+        let uses = uses.filter(|used| used.name() == name && !used.is_local());
+        let uses = uses.filter(|used| !found.iter().any(|one| one.word == used.word()));
+        let left = uses.filter(|used| {
+            let Some(links) = view.links(used) else {
+                return true;
+            };
+            let places = links.list.iter().map(|link| link.place);
+            let mut places = places.chain(links.declared.iter().copied());
+            // A header that doesn't include it takes what the file that includes it has: maybe several things.
+            let is_seen = places.any(|place| project.sees(self.files[number], place.file));
+            !is_seen || matches!(links.kind, LinkKind::CantTell | LinkKind::Outside)
+        });
+        left.map(|used| used.word()).collect()
+    }
+
+    /// Whether it is a field, and no other structure has one with this name.
+    pub(crate) fn is_only_field(&self) -> bool {
+        let Subject::Field(places) = &self.subject else {
+            return false;
+        };
+        let code = self.known.code;
+        // The structures of the system are not known.
+        let Some(system) = code.system else {
+            return false;
+        };
+        let in_system = system.project.find_name(&self.name);
+        if in_system.is_some_and(|name| !system.project.with_field(name).is_empty()) {
+            return false;
+        }
+        let Some(name) = code.project.find_name(&self.name) else {
+            return false;
+        };
+        code.project.with_field(name).iter().all(|&file| {
+            let file = Spot::own(file);
+            let Some(types) = self.known.file(file) else {
+                return false;
+            };
+            let fields = types.types.structures.iter().flat_map(|one| &one.fields);
+            let mut own = fields.filter(|field| field.name.as_deref() == Some(&*self.name));
+            own.all(|field| places.contains(&FieldPlace { file, at: field.at }))
+        })
+    }
+
+    /// Whether only its file has it.
+    pub(crate) fn is_static(&self, project: &Project) -> bool {
+        match &self.subject {
+            Subject::Name { declared, .. } => declared
+                .iter()
+                .all(|&place| project.declared(place).is_static()),
+            _ => true,
+        }
+    }
     /// The number of files where the name can be: [`Self::in_file`] has to look at each one.
     pub fn count(&self) -> usize {
         self.files.len()

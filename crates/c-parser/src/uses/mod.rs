@@ -4,12 +4,15 @@
 //! - `walker` reads the tokens in order, and updates the state.
 //! - `ahead` answers questions about what follows a token.
 //! - `record` keeps the local names, when they are asked.
+//! - `check` finds what no compiler accepts, when it is asked.
 
 mod ahead;
+mod check;
 mod record;
 mod state;
 mod walker;
 
+use crate::saved_enum;
 use std::ops::Range;
 
 pub(crate) use record::LocalNames;
@@ -19,6 +22,8 @@ use crate::code::Code;
 use crate::declaration::Declarations;
 use crate::declaration::flow::Flow;
 use crate::directive::Directives;
+use crate::file::Asked;
+use crate::mistake::Mistake;
 use crate::problem::Problem;
 use crate::source::Source;
 use crate::token::Token;
@@ -36,6 +41,8 @@ pub struct Uses {
     pub(crate) macro_arguments: Vec<usize>,
     /// Nothing when they are not asked.
     pub(crate) locals: LocalNames,
+    /// The same.
+    pub(crate) mistakes: Vec<Mistake>,
 }
 
 /// One name, at one place. Where it is defined is not known: it can be in another file.
@@ -83,17 +90,17 @@ impl Uses {
         declarations: &Declarations,
     ) -> Self {
         let code = Code { source, tokens };
-        Self::read_flow(code, &Flow::new(code, directives), declarations, false)
+        let flow = Flow::new(code, directives);
+        Self::read_flow(code, &flow, declarations, Asked::Nothing)
     }
 
-    /// `with_locals` also records the local names.
     pub(crate) fn read_flow(
         code: Code,
         flow: &Flow,
         declarations: &Declarations,
-        with_locals: bool,
+        asked: Asked,
     ) -> Self {
-        walker::read(code, flow, declarations, with_locals)
+        walker::read(code, flow, declarations, asked)
     }
 
     /// The uses in a part of the file, such as the range or the body of a declaration.
@@ -111,3 +118,16 @@ fn within<'u>(list: &'u [Use], range: &Range<usize>) -> &'u [Use] {
     let at = |offset| list.partition_point(|used| used.name.start() < offset);
     &list[at(range.start)..at(range.end).max(at(range.start))]
 }
+
+saved_enum!(UseKind {
+    Call = 0,
+    PointerCall = 1,
+    FieldCall = 2,
+    Value = 3,
+    Type = 4,
+    Struct = 5,
+    Union = 6,
+    Enum = 7,
+    Macro = 8,
+    ValueOrType = 9,
+});

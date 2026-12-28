@@ -1,3 +1,4 @@
+use crate::saved_enum;
 use std::borrow::Cow;
 use std::fmt;
 
@@ -606,3 +607,17 @@ impl Lexer<'_, '_> {
         is_one
     }
 }
+
+saved_enum!(TokenKind {
+    Word = 0,
+    Number = 1,
+    String = 2,
+    Character = 3,
+    HeaderName = 4,
+    Symbol = 5,
+    LineComment = 6,
+    BlockComment = 7,
+    Space = 8,
+    Newline = 9,
+    Unknown = 10,
+});

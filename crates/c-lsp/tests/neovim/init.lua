@@ -14,10 +14,13 @@ vim.o.hidden = true
 vim.lsp.config("letoscope", {
   cmd = { program, "lsp" },
   filetypes = { "c" },
-  -- A header of the system is in no project: the server that is already there answers for it.
   root_dir = function(buffer, on_dir)
+    -- A submodule only has a file `.git`: it is read with the project around it.
+    local file = vim.api.nvim_buf_get_name(buffer)
+    local git = vim.fs.find(".git", { path = vim.fs.dirname(file), upward = true, type = "directory" })[1]
+    -- A header of the system is in no project: the server that is already there answers for it.
     local client = vim.lsp.get_clients({ name = "letoscope" })[1]
-    on_dir(vim.fs.root(buffer, ".git") or client and client.root_dir)
+    on_dir(git and vim.fs.dirname(git) or vim.fs.root(buffer, ".git") or client and client.root_dir)
   end,
 })
 vim.lsp.enable("letoscope")
@@ -27,7 +30,19 @@ vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
 vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
 -- Who calls the function, then the search of a name in the project.
 vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
+vim.keymap.set("n", "gI", vim.lsp.buf.implementation)
+vim.keymap.set("n", "<leader>cr", vim.lsp.buf.rename)
 vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
+-- Looks at one build, among those that are found on the disk.
+vim.keymap.set("n", "<leader>cb", function()
+  vim.lsp.get_clients({ name = "letoscope" })[1]:exec_cmd({ command = "letoscope.selectBuild", title = "" })
+end)
+-- What the line needs to be compiled.
+vim.keymap.set("n", "<leader>cw", function()
+  local client = vim.lsp.get_clients({ name = "letoscope" })[1]
+  local place = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  client:exec_cmd({ command = "letoscope.needs", title = "", arguments = { place } })
+end)
 -- From a `.c` file to its header, and back. Neovim has nothing for it.
 vim.keymap.set("n", "gH", function()
   local file = vim.lsp.util.make_text_document_params()
@@ -55,6 +70,7 @@ vim.o.completeopt = "menuone,noselect,popup,fuzzy"
 vim.api.nvim_create_autocmd("LspAttach", {
   callback = function(event)
     local client = assert(vim.lsp.get_client_by_id(event.data.client_id))
+    if not client.server_capabilities.completionProvider then return end
     local characters = client.server_capabilities.completionProvider.triggerCharacters
     if not vim.list_contains(characters, "a") then
       for letter in ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"):gmatch(".") do

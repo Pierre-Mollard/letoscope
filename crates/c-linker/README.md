@@ -56,6 +56,8 @@ They are in their own crate, `c-linker-program`, which also reads the disk and t
 | `files <folder> <file>` | the files that a file really uses, and those that use it |
 | `includes <folder> <file>` | what each `#include` of a file is good for. For a folder, those whose own content isn't used |
 | `check <folder>` | the share of each kind of link, and the headers that are missing |
+| `builds <folder>` | the files that describe a build: `.config`, `sdkconfig`, `compile_commands.json` |
+| `left-out <folder> <file>` | the lines of a file that the selected build doesn't compile, and those that nobody can tell |
 | `ask <folder>` | reads the project once, then answers the questions that are typed |
 
 `<what>` is a name, `mutex_lock`, for everything that has this name, or a place, `src/main.c:12:4`,
@@ -63,6 +65,20 @@ for only what the name means there.
 
 In `ask`, the same questions are typed without the folder: `callers mutex_lock 2`. After a change
 in a file, `update src/main.c` reads it again, with only the files that depend on it.
+
+### One build
+
+`--build`, before the command, looks at one build. The definitions of the other builds are counted, not listed:
+
+```text
+c-linker --build .config where linux mutex_lock_io
+c-linker --build "BUILD_TLS=yes MALLOC=libc" name redis src/zmalloc.c:80
+```
+
+In `ask`, `build .config` selects one, and `build` alone comes back to all of them.
+
+In the library, `Selected` does it, from a `GivenBuild`: the macros and the options that are known, and which files are compiled.
+It answers `Some(true)`, `Some(false)`, or `None` when nobody can tell. The index is the same for all the builds.
 
 ## How it works
 
@@ -109,5 +125,6 @@ in a file, `update src/main.c` reads it again, with only the files that depend o
 - After a change, a macro whose name is only made with `##`, and written nowhere, is not seen as
   changed by the files that use it.
 - When a file is added, or when something else than a `.h` file starts to be included, or stops,
-  the project is made again from the files that would be read in the same way (`Project::keep`). A header that is only
+  the project is made again from the files that would be read in the same way (`Project::keep`). `Project::save` and `SavedProject`
+  do the same when the program was closed in the meantime. A header that is only
   there as a template is in this case. A new `#include` of a `.h` file never needs it.

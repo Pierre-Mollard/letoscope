@@ -1,0 +1,415 @@
+//! What is wrong in a file, while it is being written.
+//!
+//! Not all that a compiler says: only what is wrong on every computer, on all the `#if` sides.
+
+mod names;
+mod sure;
+
+use std::ops::Range;
+
+use c_linker::{FileId, Kind, Place, Project, View};
+use c_parser::{
+    Condition, Directives, Mistake, MistakeKind, Mistakes, Problem, ProblemKind, Source, TokenKind,
+    UseKind,
+};
+
+use crate::Code;
+use crate::definition::shown_condition;
+use crate::types::Known;
+use names::Names;
+use sure::Sure;
+
+/// Something to show under the code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// The offsets of what is underlined, in bytes.
+    pub range: Range<usize>,
+    pub kind: DiagnosticKind,
+    pub message: String,
+    /// On all the `#if` sides. The message says when, if it isn't.
+    pub is_always: bool,
+    /// The other place to look at in the same file, and why.
+    pub other: Option<(Range<usize>, String)>,
+    pub fix: Option<Fix>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticKind {
+    /// It isn't C.
+    Syntax,
+    /// An `#include` that leads nowhere.
+    MissingFile,
+    UnknownName,
+    UnknownField,
+    /// A call with too many arguments, or not enough.
+    Arguments,
+    /// It compiles, but the header is not protected against being read twice.
+    BrokenGuard,
+    /// It compiles, and does nothing.
+    UselessInclude,
+    /// The side of an `#if` that no build has.
+    NeverTrue,
+    /// A `static` function.
+    Unused,
+}
+
+impl DiagnosticKind {
+    /// Whether the compiler refuses it. The others compile, and are only useless or dangerous.
+    pub fn is_error(self) -> bool {
+        match self {
+            Self::Syntax
+            | Self::MissingFile
+            | Self::UnknownName
+            | Self::UnknownField
+            | Self::Arguments => true,
+            Self::BrokenGuard | Self::UselessInclude | Self::NeverTrue | Self::Unused => false,
+        }
+    }
+}
+
+/// A change that repairs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    pub title: String,
+    /// What replaces each part of the text.
+    pub edits: Vec<(Range<usize>, String)>,
+}
+
+/// `text` is the one of the editor. In order, and nothing for a header of the system.
+pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
+    let Some(file) = code.project.find_file(path) else {
+        return Vec::new();
+    };
+    let source = Source::of_file(path, text);
+    let found = Mistakes::read(&source, path, code.project.macros());
+    let is_strange = |one: &&Problem| one.kind == ProblemKind::NotUnderstood;
+    let checker = Checker {
+        code,
+        file,
+        text,
+        can_be_strange: path.ends_with(".c")
+            && found.problems.iter().filter(is_strange).count() <= 3,
+    };
+    let mistakes = found.list.iter().filter_map(|one| checker.mistake(one));
+    let mut list: Vec<Diagnostic> = mistakes.collect();
+    let is_of_braces = |one: &Problem| {
+        use ProblemKind::*;
+        matches!(
+            one.kind,
+            BraceNeverClosed | StatementOutsideFunction | UnexpectedClosing
+        )
+    };
+    let brace = found
+        .problems
+        .iter()
+        .any(is_of_braces)
+        .then(|| wrong_brace(&source))
+        .flatten();
+    // The other ones come from it.
+    let has_brace = brace.is_some();
+    let problems = found.problems.iter();
+    let problems = problems.filter(|one| !has_brace || !is_of_braces(one));
+    let problems = problems.filter_map(|one| checker.problem(one)).chain(brace);
+    for one in problems.collect::<Vec<_>>() {
+        // The same thing, seen in another way.
+        let is_near = |other: &Diagnostic| checker.is_same_line(other.range.start, one.range.start);
+        if !list.iter().any(is_near) {
+            list.push(one);
+        }
+    }
+    // What comes after a mistake isn't read as it will be.
+    let line = |at: usize| {
+        text[..at]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |end| end + 1)
+    };
+    let end = list.iter().map(|one| line(one.range.start)).min();
+    let known = Known::new(*code);
+    let names = Names {
+        known: &known,
+        file,
+        text,
+    };
+    // A line that isn't finished is not in the project.
+    let others = if code.project.has_text(file, text) {
+        let all = [
+            names.includes(),
+            names.names(),
+            names.arguments(),
+            names.fields(),
+        ];
+        let directives = Directives::read(&source, &source.tokens());
+        let sure = Sure {
+            project: code.project,
+            system: code.system,
+            file,
+            text,
+            directives: &directives,
+        };
+        let repeated = sure.repeated_includes();
+        let is_repeated = |one: &Diagnostic| repeated.iter().any(|other| other.range == one.range);
+        let mut includes = sure.includes();
+        includes.retain(|one| !is_repeated(one));
+        let useless = [
+            includes,
+            repeated,
+            sure.guard().into_iter().collect(),
+            sure.never_true(),
+            sure.unused(),
+        ];
+        [all.concat(), useless.concat()].concat()
+    } else {
+        Vec::new()
+    };
+    let others = others.into_iter();
+    list.extend(others.filter(|one| end.is_none_or(|end| one.range.start < end)));
+    list.sort_by_key(|one| (one.range.start, one.range.end));
+    list
+}
+
+/// The brace that is probably wrong, when there are too many of one kind. The two of a pair are on lines with the same
+/// indentation, so the first pair that isn't, in the function where the count is wrong, says where it is.
+fn wrong_brace(source: &Source) -> Option<Diagnostic> {
+    let bytes = source.bytes();
+    let tokens = source.tokens();
+    let directives = Directives::read(source, &tokens);
+    let mut lines = directives.list.iter().peekable();
+    let line_of = |offset: usize| {
+        let end = bytes[..offset].iter().rposition(|byte| *byte == b'\n');
+        end.map_or(0, |end| end + 1)
+    };
+    let indentation = |offset: usize| -> usize {
+        let line = bytes[line_of(offset)..].iter();
+        let spaces = line.take_while(|byte| matches!(byte, b' ' | b'\t'));
+        spaces.map(|byte| if *byte == b'\t' { 8 } else { 1 }).sum()
+    };
+    let is_first = |at: usize| bytes[line_of(at)..at].iter().all(u8::is_ascii_whitespace);
+    let diagnostic = |range: Range<usize>, message: &str| Diagnostic {
+        range,
+        kind: DiagnosticKind::Syntax,
+        message: message.to_owned(),
+        is_always: true,
+        other: None,
+        fix: None,
+    };
+    let mut open: Vec<usize> = Vec::new();
+    // Since the end of the last function that is right.
+    let mut wrong: Option<Diagnostic> = None;
+    let mut last_end = 0;
+    for token in &tokens {
+        while lines.next_if(|line| line.end <= token.start()).is_some() {}
+        let is_directive = lines.peek().is_some_and(|line| line.start <= token.start());
+        if is_directive || token.kind != TokenKind::Symbol {
+            continue;
+        }
+        let at = token.start();
+        match bytes[at] {
+            b'{' => open.push(at),
+            b'}' => {
+                let Some(start) = open.pop() else {
+                    return wrong.or_else(|| {
+                        let head = head_without_brace(source, last_end..at);
+                        let head = head.map(|head| diagnostic(head, "a `{` is missing after this"));
+                        head.or_else(|| Some(diagnostic(at..at + 1, "this `}` closes nothing")))
+                    });
+                };
+                if !is_first(at) || line_of(start) == line_of(at) {
+                    continue;
+                }
+                let (first, last) = (indentation(start), indentation(at));
+                if last < first {
+                    let found = || diagnostic(start..start + 1, "this `{` is never closed");
+                    wrong.get_or_insert_with(found);
+                } else if last > first {
+                    let message = "this `}` closes nothing: a `{` is missing before it";
+                    wrong.get_or_insert_with(|| diagnostic(at..at + 1, message));
+                } else if open.is_empty() {
+                    wrong = None;
+                    last_end = at + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let last = open.pop()?;
+    wrong.or_else(|| Some(diagnostic(last..last + 1, "this `{` is never closed")))
+}
+
+/// `int f(int a)`, before the code of the function. The code to look at ends with the brace that closes it.
+fn head_without_brace(source: &Source, range: Range<usize>) -> Option<Range<usize>> {
+    let bytes = source.bytes();
+    let mut lines = bytes[range.clone()].split_inclusive(|byte| *byte == b'\n');
+    let mut start = range.start;
+    let mut head = None;
+    for line in &mut lines {
+        let text = line.trim_ascii_end();
+        if text.ends_with(b")") && !text.starts_with(b"#") {
+            head = Some(start + text.len() - 1..start + text.len());
+        } else if text.first().is_some_and(u8::is_ascii_whitespace) && head.is_some() {
+            return head;
+        }
+        start += line.len();
+    }
+    head
+}
+
+struct Checker<'a> {
+    code: &'a Code<'a>,
+    file: FileId,
+    text: &'a [u8],
+    /// Not the table of values that another file includes.
+    can_be_strange: bool,
+}
+
+impl Checker<'_> {
+    fn mistake(&self, found: &Mistake) -> Option<Diagnostic> {
+        if !found
+            .names
+            .iter()
+            .all(|&name| self.is_not_macro(name, name == found.at))
+            || is_assembly(&found.when)
+        {
+            return None;
+        }
+        let what = match found.kind {
+            MistakeKind::MissingSemicolon => "a `;` is missing",
+            MistakeKind::MissingColon => "a `:` is missing",
+            MistakeKind::MissingOperator => "a comma or an operator is missing",
+            MistakeKind::MissingValue => "a value is missing",
+            MistakeKind::MissingRound => "a `)` is missing",
+            MistakeKind::MissingSquare => "a `]` is missing",
+            MistakeKind::ExtraRound => "this `)` closes nothing",
+        };
+        let after = if found.kind == MistakeKind::ExtraRound {
+            ""
+        } else {
+            " after this"
+        };
+        let other = found
+            .open
+            .map(|open| (open..open + 1, "this one is not closed".to_owned()));
+        Some(Diagnostic {
+            range: found.range.clone(),
+            kind: DiagnosticKind::Syntax,
+            message: with_condition(format!("{what}{after}"), &found.when),
+            is_always: found.when == Condition::Always,
+            other,
+            fix: None,
+        })
+    }
+
+    fn problem(&self, found: &Problem) -> Option<Diagnostic> {
+        let message = match found.kind {
+            ProblemKind::WithoutIf => "there is no `#if` before it",
+            ProblemKind::AfterElse => "it comes after the `#else`",
+            ProblemKind::IfNeverClosed => "its `#endif` is missing",
+            ProblemKind::BraceNeverClosed => "this `{` is never closed",
+            ProblemKind::StatementOutsideFunction => "this statement is outside the functions",
+            ProblemKind::NotUnderstood
+                if self.can_be_strange
+                    && !matches!(self.text.get(found.offset), Some(b'{' | b'}')) =>
+            {
+                "this isn't a declaration in C"
+            }
+            ProblemKind::UnexpectedClosing if self.text.get(found.offset) == Some(&b'}') => {
+                "this `}` closes nothing"
+            }
+            _ => return None,
+        };
+        let line = self.text[found.offset..]
+            .split(|byte| *byte == b'\n')
+            .next()?;
+        let length = if matches!(line.first(), Some(b'{' | b'}')) {
+            1
+        } else {
+            line.trim_ascii_end().len()
+        };
+        Some(Diagnostic {
+            range: found.offset..found.offset + length,
+            kind: DiagnosticKind::Syntax,
+            message: message.to_owned(),
+            is_always: true,
+            other: None,
+            fix: None,
+        })
+    }
+
+    /// Whether the name at this offset is known, and not as a macro: a macro can make right what is around it. `is_after`
+    /// tells that it is after what is missing: it can be the type of the next declaration.
+    fn is_not_macro(&self, start: usize, is_after: bool) -> bool {
+        const CONSTANTS: [&str; 9] = [
+            "NULL", "EOF", "true", "false", "errno", "stdin", "stdout", "stderr", "SIZE_MAX",
+        ];
+        let name = self.name_at(start);
+        let is_right = |kind: Kind| match kind {
+            Kind::Function | Kind::Variable | Kind::EnumValue => true,
+            Kind::Typedef => is_after,
+            _ => false,
+        };
+        let kinds = |project: &Project, places: &[Place]| -> Vec<Kind> {
+            places
+                .iter()
+                .map(|&place| project.declared(place).kind)
+                .collect()
+        };
+        let project = self.code.project;
+        let found = project.find_name(&name).map(|id| {
+            let links = View::new(project, self.file).links_to(id, UseKind::Call);
+            let seen: Vec<Place> = links.list.iter().map(|link| link.place).collect();
+            let seen = kinds(project, &[&seen[..], &links.declared].concat());
+            if seen.is_empty() {
+                kinds(project, project.declared_as(id))
+            } else {
+                seen
+            }
+        });
+        if let Some(kinds) = found.filter(|kinds| !kinds.is_empty()) {
+            return kinds.into_iter().all(is_right);
+        }
+        let system = self.code.system.map(|system| system.project);
+        let found = system.and_then(|project| Some((project, project.find_name(&name)?)));
+        let found = found.map_or_else(Vec::new, |(project, id)| {
+            kinds(project, project.declared_as(id))
+        });
+        let is_field = || {
+            let id = project.find_name(&name);
+            id.is_some_and(|id| !project.with_field(id).is_empty())
+        };
+        let is_limit = || name.ends_with("_MAX") || name.ends_with("_MIN");
+        // `putc` is a function and a macro.
+        found.into_iter().any(is_right) || CONSTANTS.contains(&&*name) || is_limit() || is_field()
+    }
+
+    fn name_at(&self, start: usize) -> String {
+        let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_' || !byte.is_ascii();
+        let length = self.text[start..]
+            .iter()
+            .take_while(|byte| is_word(byte))
+            .count();
+        String::from_utf8_lossy(&self.text[start..start + length]).into_owned()
+    }
+
+    fn is_same_line(&self, one: usize, other: usize) -> bool {
+        let (first, last) = (one.min(other), one.max(other));
+        !self.text[first..last].contains(&b'\n')
+    }
+}
+
+/// Says when it is wrong, if it isn't always.
+fn with_condition(message: String, when: &Condition) -> String {
+    match shown_condition(when) {
+        Some(when) => format!("{message}, when {when}"),
+        None => message,
+    }
+}
+
+/// The headers that assembly files include have code that isn't C.
+fn is_assembly(when: &Condition) -> bool {
+    let is_name = |name: &str| ["__ASSEMBLY__", "__ASSEMBLER__", "_ASMLANGUAGE"].contains(&name);
+    match when {
+        Condition::Defined(name) => is_name(name),
+        Condition::All(parts) => parts.iter().any(is_assembly),
+        _ => false,
+    }
+}

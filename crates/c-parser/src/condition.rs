@@ -1,3 +1,4 @@
+use crate::saved_enum;
 use std::fmt;
 
 /// Expressions nested deeper than this are not split: nobody writes them by hand.
@@ -342,3 +343,13 @@ impl fmt::Display for Condition {
         }
     }
 }
+
+saved_enum!(Condition {
+    Always = 0,
+    Never = 1,
+    Defined(name) = 2,
+    Test(text) = 3,
+    Not(inner) = 4,
+    All(list) = 5,
+    Any(list) = 6,
+});

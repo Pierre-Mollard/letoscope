@@ -3,6 +3,7 @@
 //! What a definition does depends on the other macros in it. For the macros of the headers, it is
 //! the same for all the files, except those that define one of these other macros again.
 
+use crate::{Saved, saved_struct};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -576,4 +577,24 @@ fn distinct<'l>(candidates: impl IntoIterator<Item = Candidate<'l>>) -> Vec<Cand
         kept.clear();
     }
     kept
+}
+
+saved_struct!(Scope {
+    is_everywhere,
+    numbers,
+    is_computed
+});
+
+/// What it does is found again when somebody needs it.
+impl Saved for Shared {
+    fn save(&self, out: &mut Vec<u8>) {
+        self.definition.save(out);
+        self.scope.save(out);
+        self.is_replacement.save(out);
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        let definition = Definition::load(from)?;
+        Some(Self::new(definition, Scope::load(from)?, bool::load(from)?))
+    }
 }

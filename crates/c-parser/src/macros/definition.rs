@@ -1,5 +1,6 @@
 //! What is written after `#define`.
 
+use crate::{saved_enum, saved_struct};
 use std::borrow::Cow;
 
 use super::local::hash;
@@ -177,7 +178,6 @@ impl Definition {
         depth > 0
     }
 
-    /// The hashes of the names in it.
     /// Whether it does the same as another one, whatever the number of its header is.
     pub fn is_same_text(&self, other: &Self) -> bool {
         self.parameters == other.parameters
@@ -187,6 +187,7 @@ impl Definition {
             && self.body == other.body
     }
 
+    /// The hashes of the names in it.
     pub fn words(&self) -> impl Iterator<Item = u64> {
         self.body.iter().filter_map(|part| match part {
             Part::Token(TokenKind::Word, _, text) => Some(hash(text)),
@@ -424,3 +425,18 @@ fn paste<'t>(left: &Piece<'t>, right: &Piece<'t>, context: Context, hidden: u32)
         hidden,
     }
 }
+
+saved_struct!(Definition {
+    context,
+    parameters,
+    is_variadic,
+    body,
+    is_default,
+    is_useful
+});
+saved_enum!(Part {
+    Token(kind, mark, text) = 0,
+    Parameter(number) = 1,
+    Text = 2,
+    Paste = 3,
+});

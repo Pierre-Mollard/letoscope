@@ -3,14 +3,18 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_linker::{Kind, LinkKind, Reference, Targets, View};
+use c_linker::{FileId, Kind, LinkKind, Reference, Targets, View};
 use c_parser::UseKind;
 
 use crate::at::At;
 use crate::definition::{self, Sure, shown_condition, sure_of};
 use crate::outline::SymbolKind;
+use crate::pointers::{self, PointerSearch};
 use crate::uses::{Search, Subject, uses};
 use crate::{Around, Code};
+
+/// When a call through a pointer can reach more functions than this, it is only counted.
+const MOST_REACHED: usize = 20;
 
 /// A function, or a macro. Outside any of them, what contains the call: a variable, or the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,19 +39,25 @@ pub struct Call {
     /// The names of the function that is called, in the file of the one that calls. In order.
     pub places: Vec<Range<usize>>,
     pub sure: Sure,
-    /// The name that is called, when it is another one: `s_malloc` for `zmalloc`, after `#define s_malloc zmalloc`.
+    /// The name that is called, when it is another one: `s_malloc` for `zmalloc`, after `#define s_malloc zmalloc`. For a call
+    /// through a pointer, the field: `file_operations.read`.
     pub through: Option<Arc<str>>,
+    /// The call goes through a pointer that can have this function. Never sure.
+    pub is_possible: bool,
 }
 
 /// The search of the calls to a function, in all the project. It is cut into files, as [`Search`].
 pub struct CallerSearch<'p>(Search<'p>);
 
+/// How a function is given or stored somewhere.
+pub type Address = (FileId, Reference);
+
 /// Who calls a function in one file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct FileCalls {
     pub calls: Vec<Call>,
-    /// How many times the function is stored or given: it can then be called through a pointer.
-    pub addresses: usize,
+    /// Where the function is stored or given: it can then be called through a pointer.
+    pub addresses: Vec<Address>,
 }
 
 /// What a function calls.
@@ -100,7 +110,7 @@ fn callable_at(
     Some(callable(&code, place))
 }
 
-fn callable(code: &Code, place: c_linker::Place) -> Callable {
+pub(crate) fn callable(code: &Code, place: c_linker::Place) -> Callable {
     let project = code.project;
     let declared = project.declared(place);
     let (word, range) = (declared.word(), declared.range());
@@ -112,6 +122,25 @@ fn callable(code: &Code, place: c_linker::Place) -> Callable {
         when: shown_condition(&project.condition(place)),
         word,
     }
+}
+
+/// What contains a call: a function, or the file.
+pub(crate) fn callable_around(
+    code: &Code,
+    file: FileId,
+    inside: Option<c_linker::Place>,
+    word: &Range<usize>,
+) -> Callable {
+    let path = code.project.file(file).path();
+    let of_file = || Callable {
+        name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+        kind: None,
+        path: path.to_owned(),
+        range: word.clone(),
+        word: word.clone(),
+        when: None,
+    };
+    inside.map_or_else(of_file, |place| callable(code, place))
 }
 
 /// Prepares the search of what calls the function whose name is at this offset. `None` when it isn't a function nor a macro.
@@ -142,7 +171,13 @@ pub fn callers<'p>(
     Some(CallerSearch(search))
 }
 
-impl CallerSearch<'_> {
+impl<'p> CallerSearch<'p> {
+    /// The calls through the pointers that can have this function, from all its addresses.
+    pub fn through_pointers(&self, addresses: &[Address]) -> PointerSearch<'p> {
+        let stored = pointers::fields_of(&self.0.known, addresses);
+        PointerSearch::new(&self.0.known.code, stored)
+    }
+
     pub fn name(&self) -> &str {
         &self.0.name
     }
@@ -178,7 +213,11 @@ impl CallerSearch<'_> {
             one.used.kind == UseKind::Value && is_function && !one.used.is_whole_value()
         };
         let mut found = FileCalls {
-            addresses: uses.iter().filter(is_address).count(),
+            addresses: uses
+                .iter()
+                .filter(is_address)
+                .map(|(one, _)| (file, one.clone()))
+                .collect(),
             calls: Vec::new(),
         };
         let mut known = Vec::new();
@@ -193,23 +232,13 @@ impl CallerSearch<'_> {
                 continue;
             }
             known.push(key);
-            let path = code.project.file(file).path();
             let word = one.used.word();
-            let of_file = || Callable {
-                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-                kind: None,
-                path: path.to_owned(),
-                range: word.clone(),
-                word: word.clone(),
-                when: None,
-            };
             found.calls.push(Call {
-                other: one
-                    .inside
-                    .map_or_else(of_file, |place| callable(&code, place)),
+                other: callable_around(&code, file, one.inside, &word),
                 places: vec![word],
                 sure,
                 through: through.cloned(),
+                is_possible: false,
             });
         }
         found
@@ -238,7 +267,32 @@ pub fn calls(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Call
         }
         match used.kind {
             UseKind::Call if !used.is_local() => {}
-            UseKind::Call | UseKind::PointerCall | UseKind::FieldCall => {
+            UseKind::FieldCall => {
+                let word = used.word();
+                match pointers::reached(code, path, text, word.start, MOST_REACHED) {
+                    Some((through, functions)) => {
+                        for other in functions {
+                            let same = found
+                                .list
+                                .iter_mut()
+                                .find(|one| one.is_possible && one.other == other);
+                            match same {
+                                Some(same) => same.places.push(word.clone()),
+                                None => found.list.push(Call {
+                                    other,
+                                    places: vec![word.clone()],
+                                    sure: Sure::CantTell,
+                                    through: Some(through.clone()),
+                                    is_possible: true,
+                                }),
+                            }
+                        }
+                    }
+                    None => found.through_pointers += 1,
+                }
+                continue;
+            }
+            UseKind::Call | UseKind::PointerCall => {
                 found.through_pointers += 1;
                 continue;
             }
@@ -264,6 +318,7 @@ pub fn calls(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Call
                 places: vec![used.word()],
                 sure: others.as_ref().map_or(Sure::CantTell, |others| others.sure),
                 through: None,
+                is_possible: false,
             });
         }
         let links = view.links(used);

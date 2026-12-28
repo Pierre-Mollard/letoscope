@@ -10,7 +10,9 @@ const MOST_LINES: usize = 20;
 /// `line` gives the line of a definition, from 1.
 pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> String {
     let mut parts = Vec::new();
-    if let Some(doubt) = doubt(found) {
+    if found.is_left_out {
+        parts.push("Not in the selected build".into());
+    } else if let Some(doubt) = doubt(found) {
         parts.push(doubt);
     }
     parts.extend(found.shown.iter().enumerate().map(|(number, one)| {
@@ -31,6 +33,21 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
             // As it is written: a star or a line of it means nothing in Markdown.
             block(&mut out, "text", &kept.join("\n"));
         }
+        if let Some(becomes) = &one.becomes {
+            block(
+                &mut out,
+                "c",
+                &shortened_lines(&format!("// becomes\n{becomes}")),
+            );
+        }
+        if let Some(value) = one.value {
+            let hexadecimal = if value > 9 {
+                format!(" ({value:#x})")
+            } else {
+                String::new()
+            };
+            let _ = write!(out, "= {value}{hexadecimal}\n\n");
+        }
         out += &quoted(&match line(one).filter(|_| !one.code.is_empty()) {
             Some(line) => format!("{}:{line}", one.path),
             None => one.path.clone(),
@@ -47,7 +64,49 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
     if left > 0 && !found.shown.is_empty() {
         parts.push(format!("and {left} more"));
     }
+    if found.others > 0 {
+        parts.push(format!("{} in other builds", found.others));
+    }
     parts.join("\n\n---\n\n")
+}
+
+/// Only what a server that reads one build can't say: the other builds, and the doubts. `None` when there is nothing of it.
+pub fn of_builds(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Option<String> {
+    let has_builds = found.is_left_out
+        || found.others > 0
+        || matches!(found.sure, Sure::DependsOnBuild | Sure::CantTell)
+        || found.shown.iter().any(|one| one.when.is_some());
+    if !has_builds {
+        return None;
+    }
+    let without_code = |one: &Shown| Shown {
+        code: String::new(),
+        comment: None,
+        becomes: None,
+        value: None,
+        path: line(one).map_or_else(|| one.path.clone(), |line| format!("{}:{line}", one.path)),
+        ..one.clone()
+    };
+    let shown = found.shown.iter().map(without_code).collect();
+    let found = Hover {
+        shown,
+        ..found.clone()
+    };
+    Some(to_markdown(&found, |_| None).replace("\n\n---\n\n", "\n\n"))
+}
+
+/// The first lines of a long text.
+fn shortened_lines(text: &str) -> String {
+    let count = text.lines().count();
+    if count <= MOST_LINES {
+        return text.to_owned();
+    }
+    let kept: Vec<_> = text.lines().take(MOST_LINES).collect();
+    format!(
+        "{}\n// ... {} more lines",
+        kept.join("\n"),
+        count - MOST_LINES
+    )
 }
 
 /// Why the answer isn't sure.
@@ -108,6 +167,8 @@ mod tests {
             comment: comment.map(Into::into),
             when: when.map(Into::into),
             inside: None,
+            becomes: None,
+            value: None,
         }
     }
 
@@ -119,6 +180,8 @@ mod tests {
             sure,
             shown,
             count,
+            others: 0,
+            is_left_out: false,
         };
         to_markdown(&found, |_| Some(12))
     }

@@ -4,6 +4,7 @@
 //! many times for each token, and only has to compare two small numbers.
 
 use crate::code::{Bracket, Shape};
+use crate::saved_enum;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mark {
@@ -253,3 +254,9 @@ impl Mark {
         matches!(self, Storage | Qualifier | Type | Tag | Statement | Assert)
     }
 }
+
+saved_enum!(Mark {
+    None = 0, Type = 1, Tag = 2, TypeOf = 3, Storage = 4, Qualifier = 5, Attribute = 6, AlignAs = 7, AsmInline = 8,
+    LoneAttribute = 9, Assert = 10, Statement = 11, SizeOf = 12, AlignOf = 13, Macro = 14, Value = 15, Open(shape) = 16,
+    Close(shape) = 17, Access = 18, Star = 19, Semicolon = 20, Comma = 21,
+});

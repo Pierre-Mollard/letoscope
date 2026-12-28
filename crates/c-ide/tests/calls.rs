@@ -11,7 +11,7 @@ fn callers(text: &str) -> Option<(Vec<String>, usize)> {
     let files = read(text);
     let (file, offset) = cursor(&files);
     let found = World::new(&files).callers(&file.path, offset)?;
-    let addresses = found.iter().map(|one| one.addresses).sum();
+    let addresses = found.iter().map(|one| one.addresses.len()).sum();
     let calls = found.iter().flat_map(|one| &one.calls);
     Some((calls.map(show).collect(), addresses))
 }

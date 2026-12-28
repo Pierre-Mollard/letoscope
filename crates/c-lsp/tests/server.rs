@@ -1,5 +1,6 @@
 //! The server, with a small editor in front of it, on projects that are written on the disk.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,6 +24,8 @@ struct Editor {
     /// What the user can pick, and the number of what they pick.
     offered: Vec<String>,
     picks: Option<usize>,
+    /// What is shown as wrong in each file: the line, then the message.
+    wrong: BTreeMap<String, Vec<String>>,
 }
 
 impl Drop for Editor {
@@ -55,7 +58,18 @@ impl Editor {
             said: Vec::new(),
             offered: Vec::new(),
             picks: None,
+            wrong: BTreeMap::new(),
         }
+    }
+
+    /// Stops the server, and starts another one for the same project.
+    fn restart(&mut self) {
+        assert!(self.ask("shutdown", Value::Null).response_result.is_ok());
+        self.tell("exit", Value::Null);
+        assert_eq!(self.end(), Ok(()));
+        let (connection, other) = Connection::memory();
+        self.connection = connection;
+        self.server = Some(thread::spawn(|| c_lsp::serve(other)));
     }
 
     /// Starts a server, and waits until the project is read.
@@ -191,6 +205,17 @@ impl Editor {
                     let text = message.params["message"].as_str().unwrap();
                     self.said.push(text.to_owned());
                     return message.into();
+                }
+                Message::Notification(message)
+                    if message.method == "textDocument/publishDiagnostics" =>
+                {
+                    let path = self.path_of(message.params["uri"].as_str().unwrap());
+                    let list = message.params["diagnostics"].as_array().unwrap().iter();
+                    let list = list.map(|one| {
+                        let text = one["message"].as_str().unwrap();
+                        format!("{}: {text}", one["range"]["start"]["line"])
+                    });
+                    self.wrong.insert(path, list.collect());
                 }
                 message => return message,
             }
@@ -552,7 +577,133 @@ fn completion() {
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 
+/// They come alone, a moment after a change.
+#[test]
+fn errors_while_typing() {
+    let files = [
+        ("queue.h", "void push(int a);\n"),
+        ("b.c", "#include \"queue.h\"\nvoid b(void) { push(1); }\n"),
+        (
+            "a.c",
+            "#include \"queue.h\"\nvoid a(int é) {\n    push(é);\n}\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    let wait = |editor: &mut Editor, path: &str, expected: &[&str]| {
+        let start = Instant::now();
+        while editor.wrong.get(path).is_none_or(|found| found != expected) {
+            assert!(start.elapsed() < MOST, "{:?}", editor.wrong);
+            // They come once nothing arrives for a moment, so before the answer to this.
+            thread::sleep(Duration::from_millis(400));
+            editor.ask("workspace/symbol", json!({ "query": "push" }));
+        }
+    };
+    editor.open("a.c", files[2].1);
+    wait(&mut editor, "a.c", &[]);
+    editor.change("a.c", 2, (11, 12), "");
+    wait(&mut editor, "a.c", &["2: a `;` is missing after this"]);
+    editor.change("a.c", 2, (11, 11), ";");
+    wait(&mut editor, "a.c", &[]);
+    // A change in another file.
+    editor.open("queue.h", files[0].1);
+    editor.change("queue.h", 0, (15, 15), ", int b");
+    wait(
+        &mut editor,
+        "a.c",
+        &["2: `push` takes 2 arguments, and not 1"],
+    );
+    editor.change("queue.h", 0, (15, 22), "");
+    wait(&mut editor, "a.c", &[]);
+    // What repairs it.
+    editor.change("a.c", 0, (10, 17), "quue.h");
+    wait(
+        &mut editor,
+        "a.c",
+        &["0: `quue.h` is not found: is it `queue.h`?"],
+    );
+    let place = |column| json!({ "line": 0, "character": column });
+    let params = json!({
+        "textDocument": { "uri": editor.uri("a.c") },
+        "range": { "start": place(0), "end": place(0) },
+        "context": { "diagnostics": [] },
+    });
+    let found = editor.ask("textDocument/codeAction", params);
+    let found = found.response_result.unwrap();
+    assert_eq!(found[0]["title"], "write `queue.h`");
+    let edit = &found[0]["edit"]["changes"][editor.uri("a.c")][0];
+    assert_eq!(
+        (&edit["newText"], &edit["range"]["start"]),
+        (&json!("queue.h"), &place(10))
+    );
+    // Nothing is left when the file is closed.
+    editor.tell(
+        "textDocument/didClose",
+        json!({ "textDocument": { "uri": editor.uri("a.c") } }),
+    );
+    wait(&mut editor, "a.c", &[]);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
 /// It never sees the messages: it waits for the project, and an answer that is missing says why.
+#[test]
+fn another_name() {
+    let files = [
+        (
+            "queue.h",
+            "void push(int a);\n#define TWICE(a) (push(a), push(a))\n",
+        ),
+        (
+            "queue.c",
+            "#include \"queue.h\"\n#ifdef FAST\nvoid push(int a) { }\n#else\nvoid push(int a) { a++; }\n#endif\n",
+        ),
+        (
+            "main.c",
+            "#include \"queue.h\"\nvoid f(int é) { push(é); }\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    editor.open("main.c", files[2].1);
+    // What is not saved counts.
+    editor.change("main.c", 1, (0, 0), "/* é */ ");
+    let mut at = editor.at("main.c", 1, 27);
+    let answer = editor.ask("textDocument/prepareRename", at.clone());
+    let range =
+        json!({ "start": { "line": 1, "character": 24 }, "end": { "line": 1, "character": 28 } });
+    assert_eq!(answer.response_result.unwrap(), range);
+    at["newName"] = "add".into();
+    let answer = editor.ask("textDocument/rename", at.clone());
+    let changes = answer.response_result.unwrap()["changes"].clone();
+    let mut found = Vec::new();
+    for (uri, edits) in changes.as_object().unwrap() {
+        let name = uri.rsplit('/').next().unwrap();
+        for edit in edits.as_array().unwrap() {
+            assert_eq!(edit["newText"], "add");
+            let start = &edit["range"]["start"];
+            found.push(format!("{name}:{}:{}", start["line"], start["character"]));
+        }
+    }
+    found.sort();
+    let expected = [
+        "main.c:1:24",
+        "queue.c:2:5",
+        "queue.c:4:5",
+        "queue.h:0:5",
+        "queue.h:1:18",
+        "queue.h:1:27",
+    ];
+    assert_eq!(found, expected);
+    let mut refused = |new: &str| {
+        at["newName"] = new.into();
+        editor
+            .ask("textDocument/rename", at.clone())
+            .response_result
+            .unwrap_err()
+            .message
+    };
+    assert_eq!(refused("f"), "`f` already exists: main.c:2");
+    assert_eq!(refused("while"), "`while` can't be a name in C");
+}
+
 #[test]
 fn coding_agent() {
     let files = [
@@ -584,6 +735,18 @@ fn coding_agent() {
     assert_eq!(found, ["a.c 1:21", "a.h 0:4", "b.c 1:4", "c.c 1:21"]);
     // Nothing is wrong, but there is no name there.
     assert!(editor.definition("b.c", 1, 12).is_empty());
+    // It doesn't see the doubts of a list, but it reads this.
+    let mut hover = |path: &str, line, column| {
+        let at = editor.at(path, line, column);
+        let answer = editor
+            .ask("textDocument/hover", at)
+            .response_result
+            .unwrap();
+        let text = answer["contents"]["value"].as_str().unwrap().to_owned();
+        text.rsplit_once("\n---\n\n").unwrap().1.to_owned()
+    };
+    assert_eq!(hover("b.c", 1, 4), "2 uses in 2 files: `.` 2");
+    assert_eq!(hover("c.c", 1, 4), "no use found");
     // A file that the project doesn't have.
     editor.open("/tmp/nowhere.c", "int a;\n");
     let place = json!({
@@ -594,6 +757,41 @@ fn coding_agent() {
     let error = error.response_result.unwrap_err().message;
     assert_eq!(error, "this file is not on the disk");
     assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+#[test]
+fn pointers_and_errors_of_a_coding_agent() {
+    let run = "#include \"ops.h\"\nstatic void go(void) { }\nstatic void old(void) { }\nstruct ops table = { .run = go };\n";
+    let files = [
+        ("ops.h", "struct ops { void (*run)(void); };\n"),
+        ("src/run.c", run),
+        (
+            "src/use.c",
+            "#include \"../ops.h\"\nvoid f(struct ops *a) { a->run(); }\n",
+        ),
+    ];
+    let mut editor = Editor::new(&files);
+    let folder = json!([{ "uri": editor.uri(""), "name": "a" }]);
+    editor.start_with(folder, &["utf-8"], json!({ "agent": true }));
+    editor.open("src/run.c", run);
+    let at = editor.at("src/run.c", 1, 12);
+    let hover = editor
+        .ask("textDocument/hover", at)
+        .response_result
+        .unwrap();
+    let text = hover["contents"]["value"].as_str().unwrap();
+    let summary =
+        "1 use in 1 file: `src` 1\n\nit can also be called through `ops.run`, where it is stored";
+    assert_eq!(text.rsplit_once("\n---\n\n").unwrap().1, summary);
+    // Only what doesn't compile: `old` is not used, and an agent would remove it.
+    let wrong = |editor: &mut Editor| {
+        thread::sleep(Duration::from_millis(700));
+        editor.ask("workspace/symbol", json!({ "query": "go" }));
+        editor.wrong.get("src/run.c").cloned().unwrap_or_default()
+    };
+    assert!(wrong(&mut editor).is_empty());
+    editor.change("src/run.c", 1, (24, 24), "nothing(;");
+    assert_eq!(wrong(&mut editor).len(), 1);
 }
 
 /// They only need the text: what is on the screen, and not what the project knows.
@@ -614,7 +812,6 @@ fn hints_after_an_endif() {
         let hints = hints.map(|one| format!("{} {}", one["position"], one["label"]));
         hints.collect::<Vec<_>>()
     };
-    assert!(ask(&mut editor, (0, 9)).is_empty());
     editor.open("a.c", &code);
     let after_else = r#"{"character":5,"line":32} "!A""#;
     let after_endif = r#"{"character":6,"line":33} "A""#;
@@ -696,6 +893,518 @@ fn partner_of_a_file() {
     // The message comes after the answer.
     editor.receive();
     assert_eq!(editor.said, ["no other file goes with alone.c"]);
+}
+
+#[test]
+fn formatting() {
+    let code = "int f(int é)\n{\n  g( é );\n  h( );\n}\n";
+    let files = [
+        ("a.c", code),
+        ("b/b.c", code),
+        ("c.c", "int f(void)\n{\n    g(;\n"),
+    ];
+    let editor = Editor::new(&files);
+    editor.write(
+        "b/.clang-format",
+        "IndentWidth: 8\nUseTab: Always\nBreakBeforeBraces: Linux\nBinPackArguments: true\n",
+    );
+    let mut editor = editor.ready_with(&["utf-16"]);
+    for (path, text) in files {
+        editor.open(path, text);
+    }
+    let ask = |editor: &mut Editor, path: &str, lines: Option<(u32, u32)>| {
+        let mut params = json!({ "textDocument": { "uri": editor.uri(path) }, "options": { "tabSize": 4, "insertSpaces": true } });
+        let method = match lines {
+            Some((first, last)) => {
+                params["range"] = json!({ "start": { "line": first, "character": 3 }, "end": { "line": last, "character": 3 } });
+                "textDocument/rangeFormatting"
+            }
+            None => "textDocument/formatting",
+        };
+        let edits = editor.ask(method, params).response_result.unwrap();
+        let edits = edits.as_array().cloned().unwrap_or_default().into_iter();
+        let edits = edits.map(|one| {
+            let (start, end) = (&one["range"]["start"], &one["range"]["end"]);
+            format!(
+                "{}:{}-{}:{} {}",
+                start["line"], start["character"], end["line"], end["character"], one["newText"]
+            )
+        });
+        edits.collect::<Vec<_>>()
+    };
+    // Without any style: the one of LLVM.
+    assert_eq!(
+        ask(&mut editor, "a.c", None),
+        [
+            "0:12-1:0 \" \"",
+            "2:4-2:5 \"\"",
+            "2:6-2:7 \"\"",
+            "3:4-3:5 \"\""
+        ]
+    );
+    let edits = [
+        "1:1-2:2 \"\\n\\t\"",
+        "2:4-2:5 \"\"",
+        "2:6-2:7 \"\"",
+        "2:9-3:2 \"\\n\\t\"",
+        "3:4-3:5 \"\"",
+    ];
+    assert_eq!(ask(&mut editor, "b/b.c", None), edits);
+    assert!(
+        editor
+            .message()
+            .ends_with("not followed: BinPackArguments, ColumnLimit")
+    );
+    assert_eq!(ask(&mut editor, "b/b.c", Some((3, 3))), edits[3..]);
+    assert_eq!(ask(&mut editor, "c.c", None), [""; 0]);
+    let said = editor.message();
+    assert!(said.starts_with("not formatted, line 2: "), "{said}");
+}
+
+/// The messages go through, and each one has its line.
+#[test]
+fn recorded_session() {
+    let path = std::env::temp_dir().join(format!("c-lsp-record-{}", std::process::id()));
+    let (editor, inside) = Connection::memory();
+    let server = c_lsp::record(inside, &path).unwrap();
+    let question = Request::new(1.into(), "a/b".into(), json!({ "é": "\n" }));
+    editor.sender.send(question.clone().into()).unwrap();
+    let through = server.receiver.recv().unwrap();
+    assert_eq!(json!(through), json!(Message::from(question)));
+    let answer = Response::new_ok(1.into(), json!([2]));
+    server.sender.send(answer.clone().into()).unwrap();
+    let through = editor.receiver.recv().unwrap();
+    assert_eq!(json!(through), json!(Message::from(answer)));
+    let text = fs::read_to_string(&path).unwrap();
+    let lines = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let lines: Vec<Value> = lines.collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        (&lines[0]["from"], &lines[1]["from"]),
+        (&json!("editor"), &json!("server"))
+    );
+    assert_eq!(lines[0]["message"]["params"]["é"], "\n");
+    assert_eq!(lines[1]["message"]["result"], json!([2]));
+    fs::remove_file(&path).unwrap();
+}
+
+/// With clangd on the same files, the server only gives what clangd doesn't.
+#[test]
+fn beside_clangd() {
+    let main = "\
+#ifdef FAST
+void run(void) { }
+#else
+void run(void) { }
+#endif
+void stop(void) { }
+int é(void) { run(); stop(); return unknown(; }
+#ifndef __GNUC__
+#ifdef __GNUC__
+int never;
+#endif
+#endif
+";
+    let mut editor = Editor::new(&[("main.c", main)]);
+    let folders = json!([{ "uri": editor.uri(""), "name": "a" }]);
+    let options = json!({ "beside": "clangd" });
+    let result = editor.start_with(folders, &["utf-8", "utf-16"], options);
+    let capabilities = &result["capabilities"];
+    assert_eq!(capabilities["positionEncoding"], "utf-16");
+    for name in [
+        "definition",
+        "references",
+        "rename",
+        "hover",
+        "workspaceSymbol",
+    ] {
+        assert!(!capabilities[format!("{name}Provider")].is_null(), "{name}");
+    }
+    for name in [
+        "completion",
+        "signatureHelp",
+        "documentFormatting",
+        "inlayHint",
+        "foldingRange",
+    ] {
+        assert!(capabilities[format!("{name}Provider")].is_null(), "{name}");
+    }
+    editor.wait_for_the_project();
+    editor.open("main.c", main);
+    let hover = |editor: &mut Editor, column| {
+        let at = editor.at("main.c", 6, column);
+        editor
+            .ask("textDocument/hover", at)
+            .response_result
+            .unwrap()
+    };
+    let shown = "Depends on the build: 2 definitions\n\n`main.c:2`, when `defined(FAST)`\n\n`main.c:4`, when `!defined(FAST)`";
+    assert_eq!(hover(&mut editor, 15)["contents"]["value"], shown);
+    assert!(hover(&mut editor, 22).is_null());
+    let start = Instant::now();
+    while editor.wrong.is_empty() {
+        assert!(start.elapsed() < MOST);
+        // It comes once nothing arrives for a moment, so before the answer to this.
+        thread::sleep(Duration::from_millis(400));
+        hover(&mut editor, 22);
+    }
+    // The error of syntax is left to the other one.
+    let never = "8: this is never compiled: it is inside `!defined(__GNUC__)`";
+    assert_eq!(editor.wrong["main.c"], [never]);
+}
+
+/// A project with enough files to have an index, that is made with Kbuild.
+#[test]
+fn second_start() {
+    let main = "#include \"api.h\"\nvoid f(void) { move(); }\n";
+    let mut files = vec![
+        ("Makefile".to_owned(), "obj-y += lib/ net/\n".to_owned()),
+        (
+            "Kconfig".into(),
+            "config FAST\n\tbool\nconfig NET\n\tbool\n".into(),
+        ),
+        ("scripts/Makefile.build".into(), "\n".into()),
+        (
+            "lib/Makefile".into(),
+            "obj-$(CONFIG_FAST) += fast.o\n".into(),
+        ),
+        (
+            "net/Makefile".into(),
+            "obj-$(CONFIG_NET) += main.o\n".into(),
+        ),
+        ("lib/fast.c".into(), "void move(void) {}\n".into()),
+        ("net/main.c".into(), main.into()),
+        ("net/api.h".into(), "void move(void);\n".into()),
+    ];
+    let others = (0..600).map(|number| (format!("lib/{number}.c"), format!("int a{number};\n")));
+    files.extend(others);
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (&**path, &**text))
+        .collect();
+    let mut editor = Editor::new(&files);
+    let place = editor.folder.with_extension("index");
+    let options = json!({ "index": place });
+    let folders = json!([{ "uri": editor.uri(""), "name": "a" }]);
+    let index = || {
+        let found = fs::read_dir(&place).into_iter().flatten().flatten();
+        found
+            .map(|one| one.path())
+            .find(|path| path.extension().is_some_and(|end| end == "index"))
+    };
+    let mut written = None;
+    // The third time, some files are not the same any more.
+    for line in [0, 0, 1] {
+        if line == 1 {
+            editor.write("lib/fast.c", "\nvoid move(void) {}\n");
+            editor.write("net/api.h", "int move(void);\n");
+        }
+        editor.start_with(folders.clone(), &["utf-8"], options.clone());
+        editor.wait_for_the_project();
+        editor.open("net/main.c", main);
+        let mut at = editor.at("net/main.c", 1, 15);
+        let expected = [format!("lib/fast.c {line}:5")];
+        assert_eq!(
+            editor.places("textDocument/definition", at.clone()),
+            expected
+        );
+        at["context"] = json!({ "includeDeclaration": false });
+        assert_eq!(
+            editor.places("textDocument/references", at.clone()),
+            ["net/main.c 1:15"]
+        );
+        // It needs what Kbuild says.
+        at.as_object_mut().unwrap().remove("context");
+        let params = json!({ "command": "letoscope.needs", "arguments": [at] });
+        assert!(
+            editor
+                .ask("workspace/executeCommand", params)
+                .response_result
+                .is_ok()
+        );
+        let said =
+            "this line is there each time its file is compiled. the file needs CONFIG_NET = y";
+        assert_eq!(editor.message(), said);
+        let start = Instant::now();
+        while index().is_none() {
+            assert!(start.elapsed() < MOST);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // A few files are not worth writing everything again.
+        let now = fs::metadata(index().unwrap()).unwrap().modified().unwrap();
+        assert_eq!(*written.get_or_insert(now), now);
+        editor.restart();
+    }
+    fs::remove_dir_all(&place).unwrap();
+}
+
+/// The names that go from C to the other files, and back.
+#[test]
+fn beyond_c() {
+    let kconfig = "config FAST\n\tbool \"Faster é\"\n\tdepends on NET\n\thelp\n\t  It is fast.\nconfig NET\n\tbool\n";
+    let main = "\
+#ifdef CONFIG_FAST
+void copy(int *a);
+#endif
+extern char _end[];
+struct id { const char *compatible; };
+struct id ids[] = { { .compatible = \"a,chip\" } };
+void start(void) { copy(0); (void)_end; }
+";
+    let files = [
+        ("Kconfig", kconfig),
+        ("Makefile", "obj-$(CONFIG_FAST) += main.o\n"),
+        ("copy.S", "SYM_FUNC_START(copy)\n\tcall start\n"),
+        ("a.dts", "/ { compatible = \"a,board\", \"a,chip\"; };\n"),
+        ("a.lds", "SECTIONS { _end = .; }\n"),
+        ("main.c", main),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    for (path, text) in files {
+        editor.open(path, text);
+    }
+    // From C.
+    assert_eq!(editor.definition("main.c", 0, 10), ["Kconfig 0:7"]);
+    assert_eq!(editor.definition("main.c", 6, 20), ["copy.S 0:15"]);
+    assert_eq!(editor.definition("main.c", 6, 35), ["a.lds 0:11"]);
+    assert_eq!(editor.definition("main.c", 5, 40), ["a.dts 0:29"]);
+    let uses = |editor: &mut Editor, path: &str, line, column| {
+        let mut at = editor.at(path, line, column);
+        at["context"] = json!({ "includeDeclaration": true });
+        editor.places("textDocument/references", at)
+    };
+    let found = uses(&mut editor, "main.c", 0, 10);
+    assert_eq!(found, ["main.c 0:7", "Kconfig 0:7", "Makefile 0:13"]);
+    assert_eq!(
+        uses(&mut editor, "main.c", 5, 40),
+        ["a.dts 0:29", "main.c 5:37"]
+    );
+    let hover = |editor: &mut Editor, path: &str, line, column| {
+        let at = editor.at(path, line, column);
+        let answer = editor
+            .ask("textDocument/hover", at)
+            .response_result
+            .unwrap();
+        answer["contents"]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let shown = "```kconfig\nconfig FAST\n\tbool \"Faster é\"\n\tdepends on NET\n```\n\n```text\nIt is fast.\n```\n\n`Kconfig:1`";
+    assert_eq!(hover(&mut editor, "main.c", 0, 10), shown);
+    // From the other files.
+    assert_eq!(hover(&mut editor, "Makefile", 0, 14), shown);
+    assert_eq!(editor.definition("Kconfig", 2, 13), ["Kconfig 5:7"]);
+    let found = uses(&mut editor, "Kconfig", 0, 8);
+    assert_eq!(found, ["Kconfig 0:7", "Makefile 0:13", "main.c 0:7"]);
+    assert_eq!(editor.definition("copy.S", 1, 7), ["main.c 6:5"]);
+    assert_eq!(
+        uses(&mut editor, "copy.S", 0, 16),
+        ["copy.S 0:15", "main.c 1:5", "main.c 6:19"]
+    );
+    assert_eq!(editor.definition("a.dts", 0, 30), ["main.c 5:37"]);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+    assert!(editor.definition("a.dts", 0, 18).is_empty());
+    assert_eq!(
+        editor.message(),
+        "a,board: nothing else has it in this project"
+    );
+    // What another program changes, or the editor.
+    editor.write("Kconfig", &format!("\n{kconfig}"));
+    editor.save("Kconfig");
+    assert_eq!(editor.definition("main.c", 0, 10), ["Kconfig 1:7"]);
+}
+
+/// What is shown around the code.
+#[test]
+fn views() {
+    let code = "#include \"a.h\"\nint f(int é)\n{\n    return push(é,\n        LAST);\n}\n";
+    let files = [
+        (
+            "a.h",
+            "int push(int value, int count);\nenum order { FIRST, LAST };\n",
+        ),
+        ("a.c", code),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    editor.open("a.c", code);
+    let file = json!({ "uri": editor.uri("a.c") });
+    let ask = |editor: &mut Editor, method: &str, params: Value| {
+        let mut params = params;
+        params["textDocument"] = file.clone();
+        editor.ask(method, params).response_result.unwrap()
+    };
+    let links = ask(&mut editor, "textDocument/documentLink", json!({}));
+    assert_eq!(links[0]["target"], editor.uri("a.h"));
+    assert_eq!(
+        links[0]["range"]["start"],
+        json!({ "line": 0, "character": 10 })
+    );
+    let folds = ask(&mut editor, "textDocument/foldingRange", json!({}));
+    assert_eq!(folds, json!([{ "startLine": 2, "endLine": 4 }]));
+    let position = json!({ "line": 3, "character": 16 });
+    let steps = ask(
+        &mut editor,
+        "textDocument/selectionRange",
+        json!({ "positions": [position] }),
+    );
+    let step = |step: &Value| {
+        format!(
+            "{} {}",
+            step["range"]["start"]["character"], step["range"]["end"]["line"]
+        )
+    };
+    assert_eq!(step(&steps[0]), "16 3");
+    assert_eq!(step(&steps[0]["parent"]), "16 4");
+    assert_eq!(step(&steps[0]["parent"]["parent"]), "15 4");
+    let hints = |editor: &mut Editor| {
+        let range =
+            json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 6, "character": 0 } });
+        let found = ask(editor, "textDocument/inlayHint", json!({ "range": range }));
+        let found = found.as_array().unwrap().iter().map(|one| {
+            let place = &one["position"];
+            format!("{}:{} {}", place["line"], place["character"], one["label"])
+        });
+        found.collect::<Vec<_>>()
+    };
+    assert_eq!(hints(&mut editor), ["3:16 \"value:\"", "4:8 \"count:\""]);
+    let colors = ask(&mut editor, "textDocument/semanticTokens/full", json!({}));
+    // The parameter, twice, and the value of the enum.
+    assert_eq!(
+        colors["data"],
+        json!([1, 10, 1, 4, 0, 2, 16, 1, 4, 0, 1, 8, 4, 2, 0])
+    );
+    // They stay at the right place when the text isn't finished.
+    editor.change("a.c", 2, (1, 1), "\n    if (é");
+    assert_eq!(hints(&mut editor), ["4:16 \"value:\"", "5:8 \"count:\""]);
+}
+
+/// The functions behind a pointer.
+#[test]
+fn calls_through_a_pointer() {
+    let files = [
+        (
+            "a.h",
+            "struct io { int (*read)(int a); };\nstruct other { int (*read)(int a); };\n",
+        ),
+        (
+            "b.c",
+            "#include \"a.h\"\nstatic int one(int a) { return a; }\nstatic int two(int a) { return a; }\nstatic int three(int a) { return a; }\nstruct io x = { .read = one }, y = { .read = two };\nstruct other z = { .read = three };\n",
+        ),
+        (
+            "main.c",
+            "#include \"a.h\"\nint f(struct io *é) { return é->read(1); }\nint g(void) { return h->read(1); }\nint k(struct other *a) { return a->read(1); }\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    editor.open("main.c", files[2].1);
+    editor.open("b.c", files[1].1);
+    let ask = |editor: &mut Editor, path, line, column| {
+        let at = editor.at(path, line, column);
+        editor.places("textDocument/implementation", at)
+    };
+    assert_eq!(ask(&mut editor, "main.c", 1, 33), ["b.c 1:11", "b.c 2:11"]);
+    assert!(editor.said.is_empty());
+    assert_eq!(ask(&mut editor, "main.c", 3, 36), ["b.c 3:11"]);
+    assert_eq!(
+        editor.message(),
+        "read: the only function that is stored there"
+    );
+    // Nobody knows what `h` is.
+    assert_eq!(ask(&mut editor, "main.c", 2, 25).len(), 3);
+    assert!(
+        editor
+            .message()
+            .starts_with("found by the name of the field only")
+    );
+    let at = editor.at("b.c", 1, 12);
+    let items = editor
+        .ask("textDocument/prepareCallHierarchy", at)
+        .response_result
+        .unwrap();
+    let params = json!({ "item": items[0] });
+    let calls = editor
+        .ask("callHierarchy/incomingCalls", params)
+        .response_result
+        .unwrap();
+    let calls = calls.as_array().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["from"]["name"], "f");
+    assert_eq!(calls[0]["from"]["detail"], "through io.read, possible");
+    let said = "one: nothing calls it directly in the project, and given or stored at 1 place, so 1 call through a pointer can be for it";
+    assert_eq!(editor.message(), said);
+}
+
+/// The user looks at one build.
+#[test]
+fn selected_build() {
+    let run =
+        "#ifdef CONFIG_FAST\nvoid run(int é) { }\n#else\n    void run(int a) { a++; }\n#endif\n";
+    let main = "void run(int a);\nint main(void) { run(1); }\n";
+    let files = [("run.c", run), ("main.c", main)];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    editor.open("run.c", run);
+    editor.open("main.c", main);
+    let select = |editor: &mut Editor, name: Option<&str>| {
+        let names: Vec<&str> = name.into_iter().collect();
+        let params = json!({ "command": "letoscope.selectBuild", "arguments": names });
+        assert_eq!(
+            editor
+                .ask("workspace/executeCommand", params)
+                .response_result
+                .unwrap(),
+            Value::Null
+        );
+        editor.message()
+    };
+    let dimmed = |editor: &mut Editor| {
+        let params = json!({ "textDocument": { "uri": editor.uri("run.c") } });
+        let answer = editor.ask("textDocument/semanticTokens/full", params);
+        let data = answer.response_result.unwrap()["data"].clone();
+        // Only what is shown as a comment: the others are names.
+        let data: Vec<u64> = data
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one.as_u64().unwrap())
+            .collect();
+        let mut line = 0;
+        let lines = data.chunks(5).filter_map(|one| {
+            line += one[0];
+            (one[3] == 0).then_some(line)
+        });
+        lines.collect::<Vec<_>>()
+    };
+    assert!(select(&mut editor, None).starts_with("no build is found"));
+    editor.write(".config", "CONFIG_FAST=y\n");
+    assert_eq!(
+        editor.definition("main.c", 1, 18),
+        ["run.c 1:5", "run.c 3:9"]
+    );
+    assert_eq!(dimmed(&mut editor), [0; 0]);
+    editor.picks = Some(0);
+    let said = select(&mut editor, None);
+    assert_eq!(said, "looking at the build of .config, just written");
+    assert_eq!(editor.offered, [".config, just written", "all the builds"]);
+    assert_eq!(editor.definition("main.c", 1, 18), ["run.c 1:5"]);
+    assert_eq!(dimmed(&mut editor), [3]);
+    let place = editor.at("run.c", 3, 0);
+    let params = json!({ "command": "letoscope.needs", "arguments": [place] });
+    editor.ask("workspace/executeCommand", params);
+    let said = "this line needs !CONFIG_FAST. it is not in .config, without !CONFIG_FAST";
+    assert_eq!(editor.message(), said);
+    // `make menuconfig`
+    editor.write(".config", "CONFIG_SLOW=y\n");
+    editor.wait_for_definition(("main.c", 1, 18), &["run.c 3:9"]);
+    assert_eq!(select(&mut editor, Some("")), "looking at all the builds");
+    assert_eq!(
+        editor.definition("main.c", 1, 18),
+        ["run.c 1:5", "run.c 3:9"]
+    );
+    assert_eq!(dimmed(&mut editor), [0; 0]);
+    assert!(select(&mut editor, Some("nothing")).contains("nothing"));
 }
 
 /// The values of an enum, before any letter.

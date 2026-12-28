@@ -61,8 +61,40 @@ path, not only the one they happen to build.
 - When several files define the same function (one per target, for example), all of them are
   linked. The link says whether it "depends on the build" or whether we "can't tell". The kinds of
   links are in [c-linker.md](c-linker.md).
-- The first version doesn't separate the targets: it shows all the paths together, with their
-  `#ifdef` conditions. Later, the user can describe the targets in the config file.
+- By default, all the paths are shown together, with their `#ifdef` conditions. The user can also select one build. Later, they
+  can describe the targets in the config file.
+
+## Selected build
+
+By default, letoscope shows all the compilation paths at once. The user can also select one build, to see what belongs to it:
+"what could my change break anywhere?" becomes "what is really used in my build?".
+
+Decided:
+
+- All the paths stay the default, and the user can always come back to them.
+- What a build left behind never changes the view of all the paths. It is only used to describe the build that the user selects.
+- On the map, the files and the links outside of the selected build are greyed out, not hidden.
+- The linker gives the answers. The map and the editor only display them.
+
+Proposed:
+
+- A build is only used when the user selects it, never by itself. letoscope can list those that it finds.
+- A selected build is a way to look at the project: nothing is read again in the code, and the points of the map don't move.
+- There are three answers: in this build, not in this build, and can't tell. When a condition depends on something unknown, such
+  as a macro of the compiler, the answer is "can't tell", and it is shown differently from the two others.
+- The build that is shown is always named, with the file that describes it and the date of this file, since it can be older than
+  the code.
+- What describes a build:
+
+| Project | Described by |
+|---|---|
+| Linux, U-Boot | `.config` |
+| ESP-IDF | `sdkconfig` of the application |
+| Others | `compile_commands.json`, or values given by the user, such as `BUILD_TLS=yes` |
+
+- Files that only one project has, such as the `.make-settings` of Redis, are not read for this: the user gives the values.
+- One build at a time. Comparing two builds, and hiding what is outside of the build, come later.
+- (+) These files are searched in the folder of the project and in 4 levels of folders under it.
 
 ## C parser
 
@@ -197,7 +229,6 @@ For the components of ESP-IDF:
 
 Proposed:
 
-- Later: use what a real build says, when there is one, such as `compile_commands.json`.
 - For a BSP, linker scripts, device trees and assembly say more about the links than the shell
   scripts, so they come before them.
 
@@ -305,6 +336,38 @@ Proposed, and already done, to be reviewed by Pierre:
   more than 200 of them, or when nothing is found, a message says that some files are not read yet.
 - (+) What was there before stays while the user writes: the lines that are not finished and hide the rest, such as `/*`
   or `{`, are left out until they are. Saving the file reads them as they are, and so does a question about them.
+- The most common errors are shown while typing: code that isn't C, a wrong number of arguments, a field or a name that doesn't
+  exist, an `#include` that leads nowhere. (+) They come after a pause of 0.3 s. An error on some `#if` sides only is a warning,
+  and says when. (+) A name is unknown only when no other file uses it, and when all that the file includes is known.
+- A name can be changed everywhere, on all the `#if` sides. (+) The places that are not sure are left as they are, and a message
+  lists them. (+) It is refused when the new name is already used where it goes, or when a file would not declare and use the
+  same things after the change. (+) The comments are not changed.
+- On a call through a field, the functions that can be called are listed: those that are stored in this field of this structure.
+  The callers of a function include the calls through a pointer that can be for it, marked "possible". (+) It is never said to be
+  sure, even with only one function. (+) Without the structure, the functions of all the fields with this name are shown, with a
+  message.
+- The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. Only
+  spaces and line ends change, and this is checked each time. (+) The lines are not cut nor joined, except for the braces. (+) The
+  settings that are not followed are said once. (+) Without any `.clang-format`, the style is the one of LLVM, as `clangd` does.
+  (+) A file with a syntax error is left as it is.
+- The hover of a macro shows what it becomes where it is used, for each of its definitions, and its value when it is a constant.
+  (+) A macro inside it that has several definitions stays as it is.
+- (+) As with `clangd`: the names of the parameters in the calls, the folding, the selection step by step, the links of the
+  `#include`s, and the colors that need the other files. How many times a function is used isn't shown above it.
+- The server works alone, or beside clangd: it then only gives what clangd can't, and the configuration of the editor says it. (+) Alone is
+  the default.
+- What was read is kept on the disk, to start quickly the next time: Linux in less than 5 s, and with less than 2 GB. The answers are the
+  same as after a complete reading. (+) It is a file of our own, without any database: the server always needs all of it. (+) It is in
+  the cache folder of the user, not in the project.
+- The names that leave the C code are followed in both directions: the options of Kconfig, the `compatible` texts of the device
+  trees, the functions in assembly, and the names of the linker scripts. (+) Only the names are read, not these languages. (+) They
+  are in their own crate, `beyond-c`, that the map can use too.
+- The user can look at one build: the lines that it doesn't compile are greyed out, and only its definitions are shown. (+) The
+  build is picked in a list, with a command, and the choice is kept until the editor stops. (+) The uses of the other builds stay
+  in the list, with a message. (+) Another command says what a line needs to be compiled.
+- What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
+  side of an `#if` that no build can have. A guard that protects nothing is a warning. (+) A useless `#include` is only shown in
+  a `.c` file: for a header, all the files that include it would have to be looked at.
 - A coding agent can use the server: `editors/claude-code` is a plugin for Claude Code. (+) It says that it is an agent when it
   starts the server. Its questions then wait until the project is read, and a missing answer is an error with its reason, as
   an agent doesn't see the messages.

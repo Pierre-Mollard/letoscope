@@ -3,6 +3,7 @@
 //! `#include <a/b.h>` is then the first `a/b.h` in these folders. A header has the folders of all the
 //! files that include it: the same `#include` can be another header for each of them.
 
+use crate::{saved_enum, saved_struct};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -141,3 +142,23 @@ impl CompiledFile {
         numbers
     }
 }
+
+saved_struct!(SearchPath {
+    folders,
+    when,
+    is_open,
+    has_unknown_folder,
+    is_unknown
+});
+saved_struct!(SearchFolder {
+    path,
+    when,
+    is_quoted
+});
+saved_struct!(Compiled { ways, files });
+saved_struct!(CompiledFile { includes, ways });
+saved_enum!(BuildWhen {
+    Always = 0,
+    If(number) = 1,
+    Sometimes = 2,
+});

@@ -38,6 +38,18 @@ local ok, wrong = pcall(function()
   vim.wait(300)
   edit("main.c")
   gd("push", "queue.c", 4)
+  -- To another language, and back.
+  edit("option.c")
+  gd("CONFIG_FAST", "Kconfig", 1)
+  edit("option.c")
+  -- The only function that a field has.
+  edit("run.c")
+  vim.fn.search("a->step", "w")
+  vim.fn.search("step")
+  vim.api.nvim_feedkeys("gI", "mx", false)
+  local is_at_stored = function() return vim.fn.getline("."):find("void walk_twice", 1, true) ~= nil end
+  check(vim.wait(5000, is_at_stored, 5), "gI doesn't lead to the function that is stored")
+  edit("main.c")
   local function list(keys, word, count)
     vim.cmd("silent! cclose")
     vim.fn.setqflist({})

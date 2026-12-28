@@ -36,10 +36,13 @@ vim.g.c_syntax_for_h = 1
 vim.lsp.config("letoscope", {
   cmd = { "/path/to/letoscope/target/release/letoscope", "lsp" },
   filetypes = { "c" },
-  -- A header of the system is in no project: the server that is already there answers for it.
   root_dir = function(buffer, on_dir)
+    -- A submodule only has a file `.git`: it is read with the project around it.
+    local file = vim.api.nvim_buf_get_name(buffer)
+    local git = vim.fs.find(".git", { path = vim.fs.dirname(file), upward = true, type = "directory" })[1]
+    -- A header of the system is in no project: the server that is already there answers for it.
     local client = vim.lsp.get_clients({ name = "letoscope" })[1]
-    on_dir(vim.fs.root(buffer, ".git") or client and client.root_dir)
+    on_dir(git and vim.fs.dirname(git) or vim.fs.root(buffer, ".git") or client and client.root_dir)
   end,
 })
 vim.lsp.enable("letoscope")
@@ -48,7 +51,19 @@ vim.keymap.set("n", "gd", vim.lsp.buf.definition)
 vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
 vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
 vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
+vim.keymap.set("n", "gI", vim.lsp.buf.implementation)
 vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
+vim.keymap.set("n", "<leader>cr", vim.lsp.buf.rename)
+-- Looks at one build, among those that are found on the disk.
+vim.keymap.set("n", "<leader>cb", function()
+  vim.lsp.get_clients({ name = "letoscope" })[1]:exec_cmd({ command = "letoscope.selectBuild", title = "" })
+end)
+-- What the line needs to be compiled.
+vim.keymap.set("n", "<leader>cw", function()
+  local client = vim.lsp.get_clients({ name = "letoscope" })[1]
+  local place = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  client:exec_cmd({ command = "letoscope.needs", title = "", arguments = { place } })
+end)
 -- From a `.c` file to its header, and back. Neovim has nothing for it.
 vim.keymap.set("n", "gH", function()
   local file = vim.lsp.util.make_text_document_params()
@@ -58,15 +73,101 @@ vim.keymap.set("n", "gH", function()
 end)
 ```
 
-With LazyVim, only the last key is needed, for example on `<leader>ch`. It has its own ones for the others: `gd`, `gr` and
-`gD`, `<leader>ss` for the outline, `<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
+With LazyVim, only the last ones are needed: `<leader>cb`, `<leader>cw`, and `gH`, for example on `<leader>ch`. It has its own ones for the others: `gd`, `gr`,
+`gD`, `gI` and `<leader>cr`, `<leader>ss` for the outline, `<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
 nvim-cmp asks the server by itself. Without any plugin, copy the part of
 [init.lua](tests/neovim/init.lua) about it.
- With clangd on the same file, `gd` shows a list: Neovim puts the answers of both together, and doesn't
-remove what is there twice.
+
+## Beside clangd
+
+Neovim puts the answers of all the servers together, and doesn't remove what is there twice. So with clangd on the same files, each
+question has to go to only one of them:
+
+| | Who answers |
+|---|---|
+| definition, declaration, uses, callers, outline, search, renaming | `letoscope`: it sees all the builds |
+| completion, signature, formatting, colors, hints, folding | clangd: it knows the types of one build |
+| `K` | both. `letoscope` only says what clangd can't: the other builds and their conditions |
+| what is wrong | both. `letoscope` only shows the broken guards, and the sides of the `#if`s that no build has |
+
+```lua
+vim.lsp.config("letoscope", { init_options = { beside = "clangd" } })
+
+-- What `letoscope` answers, clangd doesn't.
+vim.api.nvim_create_autocmd("LspAttach", {
+  callback = function(event)
+    local client = vim.lsp.get_client_by_id(event.data.client_id)
+    if client.name ~= "clangd" or vim.bo[event.buf].filetype ~= "c" then return end
+    for _, name in ipairs({
+      "definition", "declaration", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
+    }) do
+      client.server_capabilities[name .. "Provider"] = false
+    end
+  end,
+})
+```
+
+The columns are then in UTF-16, as clangd often counts them: Neovim warns when two servers of a file don't agree. In a project that also has
+C++ files, clangd doesn't answer these questions for them either, once a C file is open.
 
 `:checkhealth vim.lsp` says whether the server is started. What goes wrong is written in the log of
 Neovim, `:lua vim.cmd.edit(vim.lsp.log.get_filename())`.
+
+## Formatting
+
+`:lua vim.lsp.buf.format()`, or `<leader>cf` in LazyVim, formats the file, or the lines that are selected. No other program is
+needed: letoscope reads the `.clang-format` of the project, and formats by itself.
+
+- **Only spaces and line ends change.** The result is read again, and nothing is changed if one word or one symbol is not the same.
+- All the `#if` sides are formatted.
+- It does the indentation, the spaces inside the lines, the empty lines, and the braces at the end of a line or on the next one.
+- It doesn't cut nor join the other lines, whatever their length is, and it leaves the macros, `asm`, and the order of the
+  `#include`s as they are. The first time, a message says which settings of `.clang-format` are not followed.
+- When something isn't finished, such as a parenthesis that is never closed, nothing is changed, and a message says where.
+- `// clang-format off` and `on` work.
+
+**Without any `.clang-format`, the style is the one of LLVM**, with 2 spaces, as clangd does. This changes nearly all the lines of a
+project such as Redis. **LazyVim formats each file when it is saved**, so either turn it off there, with `vim.g.autoformat = false`,
+or tell letoscope to format nothing without a `.clang-format`:
+
+```lua
+vim.lsp.config("letoscope", { init_options = { style = "none" } })
+```
+
+It can also be the name of another style: `Google`, `Mozilla`, `WebKit`, `Microsoft`, `GNU`.
+
+## The errors while typing
+
+Once you stop typing for a moment, what is wrong is underlined. The server doesn't compile: it only shows what is wrong on
+every computer, and it looks at all the `#if` sides. An error that is only on one side is a warning, and says when: "a `;` is
+missing after this, when `defined(CONFIG_SMP)`".
+
+| It shows | Its code |
+|---|---|
+| code that isn't C: a `;`, a bracket, a comma or a value that is missing, a brace that is never closed, an `#if` without its `#endif` | `syntax` |
+| a call with too many arguments, or not enough | `arguments` |
+| a field that the structure doesn't have | `unknown-field` |
+| a name that nothing declares, or whose header isn't included. It can add the `#include` | `unknown-name` |
+| an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
+
+**What compiles, but does nothing**, is greyed out:
+
+| It shows | Its code |
+|---|---|
+| an `#include` that nothing needs, on any `#if` side, or that is there twice. Only in the `.c` files | `useless-include` |
+| a `static` function that nothing uses, in any build | `unused` |
+| the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
+| the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
+
+A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, and corrects a path or a
+guard.
+
+**What it doesn't show.** The mistakes on types, such as a pointer given to an `int`: the compiler says them. And what can come
+from something that the project doesn't know, such as a library that isn't installed or a header that the build makes: a name
+that another file also uses is never shown as unknown.
+
+Projects that compile show almost nothing: 28 files with a report of `syntax` on the 58,000 of Linux, and several of them are
+real mistakes, in code that nobody compiles.
 
 ## For a coding agent
 
@@ -74,7 +175,88 @@ Neovim, `:lua vim.cmd.edit(vim.lsp.log.get_filename())`.
 `"agent": true` in the `initializationOptions`. An agent never sees the messages, and believes an empty answer:
 
 - its questions wait until the project is read, and until what has changed on the disk is read again;
-- when there is no answer, it gets an error with the reason, such as "this file is not on the disk".
+- when there is no answer, it gets an error with the reason, such as "this file is not on the disk";
+- `K` ends with how the name is used: the number of uses in each folder, the doubts, and the fields where a function is stored. A list of
+  places can't say it, and a list of thousands of places takes all its memory;
+- only what doesn't compile is shown as wrong. It would "repair" a function that is not used.
+
+## From C to the other files
+
+A name often leaves the C code. `gd`, `gr` and `K` follow it, in both directions:
+
+| From | `gd` goes to | `gr` also lists |
+|---|---|---|
+| `CONFIG_SMP`, in C, a Makefile or Kconfig | its `config SMP` in Kconfig. `K` shows its help | the Makefiles, Kconfig and the C code |
+| `"vendor,chip"` in the `compatible` of a device tree | the drivers with `.compatible = "vendor,chip"` | the other device trees |
+| the same text in a driver | the device trees that use it | the other drivers |
+| a function written in assembly | its `SYM_FUNC_START` or its label, in a `.S` | the calls in assembly |
+| a `call` or a `bl` in a `.S` | the function, in C or in assembly | the calls in C |
+| `_etext`, `__bss_start` | the line of the linker script | the other linker scripts |
+
+Only the names are read, not the languages: a text made by a macro isn't found. When a file is for one processor, in `arch/x86`, the
+definitions of the other ones are left out.
+
+This works in C without anything to do. To start from the other files, Neovim has to give them to the server:
+
+```lua
+vim.lsp.config("letoscope", { filetypes = { "c", "kconfig", "make", "dts", "asm", "ld" } })
+```
+
+What is written in these files counts once it is saved.
+
+## The second start
+
+What was read is written on the disk, in `~/.cache/letoscope` or in `$XDG_CACHE_HOME/letoscope`. The next time, only what has
+changed since is read, and the answers are the same as after a complete reading.
+
+| | First start | Second start | Memory, some seconds later | Index |
+|---|---|---|---|---|
+| U-Boot | 8 s | 4.7 s | 0.3 GB | 56 MB |
+| ESP-IDF | 8 s | 6 s | 0.6 GB | 93 MB |
+| Linux | 30 s | 4.5 s | 1.5 to 1.8 GB | 480 MB |
+
+- A project with less than 500 C files has no index: reading it takes less than a second.
+- What Kbuild says of Linux comes 3 s later. Until then, `gd` can show some definitions that are never in the same build. A
+  renaming, a selected build and a coding agent wait for it.
+- The index is only for one version of `letoscope`: after an update, the next start is a first one.
+- Nothing removes the index of a project that is not there anymore. The whole folder can be deleted at any time.
+
+To put it somewhere else, or to have none:
+
+```lua
+vim.lsp.config("letoscope", { init_options = { index = "none" } })  -- or the path of a folder
+```
+
+## Looking at one build
+
+By default, all the `#if` sides are there at once. `<leader>cb` shows the builds that are on the disk, and the one that you pick
+is the only one that counts, until you pick "all the builds":
+
+- the lines that it doesn't compile are greyed out, as comments. When it doesn't compile the file at all, all of it is;
+- `gd`, `gD` and `K` leave out the definitions of the other builds. `K` says how many there are, and when they are all in other
+  builds, they are shown with a message;
+- `gr` still lists all the uses, and says how many are not in this build.
+
+A build is a file that it left behind: `.config` for Linux and U-Boot, `sdkconfig` for ESP-IDF, and `compile_commands.json` for
+anything else. They are searched in the project, 4 folders deep. When the file changes, for example after `make menuconfig`, it is
+read again 2 s later.
+
+What isn't sure is never greyed out: a macro of the compiler, or one that a generated header gives.
+
+`<leader>cw` says what the line under the cursor needs to be compiled, and why it isn't in the selected build:
+
+```text
+this line needs CONFIG_SMP && !CONFIG_NUMA. it is not in .config, without CONFIG_SMP
+```
+
+The choice is forgotten when Neovim stops. To always start with the same build, or to give a build that isn't found, add it to the
+configuration, from the folder of the project. It can also be values of the Makefiles, such as `BUILD_TLS=yes`:
+
+```lua
+vim.lsp.config("letoscope", { init_options = { build = "build/sdkconfig" } })
+```
+
+For another editor, the commands are `letoscope.selectBuild`, with a name or nothing, and `letoscope.needs`, with a place.
 
 ## What `gd` does
 
@@ -112,11 +294,43 @@ When the type of a variable isn't known, a message says how many uses were left 
 
 The functions called through a field (`a->run()`) are not in the list of the uses of the function.
 
+## Another name
+
+`<leader>cr` gives another name to what is under the cursor, everywhere in the project and on all the `#if` sides: a function, a
+variable, a type, a macro, a field, a value of an enum, a parameter, a label. In several files, the changes are not saved:
+`:wall` does it.
+
+When it can't be sure that a place is the same thing, it leaves it as it is, and a message says where it is: `sds` in a
+header that doesn't include `sds.h`, or `a->size` in a macro when two structures have a `size`.
+
+It refuses, and changes nothing, when:
+
+- the new name is already there, in a file that would use it or in a header that it sees, or it is a word of C;
+- the name comes from the system, from Kconfig, or from a macro that makes it in several pieces, such as `run_##a`;
+- a file read again with the new name doesn't declare and use the same things as before.
+
+The comments and the files that are not C, such as the assembly or the scripts of the linker, are not changed.
+
 ## The name under the cursor
 
 When the cursor stays on a name, its other places in the file light up: the same thing on all the `#if` sides, and not another
 one with the same name. LazyVim does it alone, and `]]` and `[[` go to the next one and to the previous one. In Neovim alone,
 copy the part of [init.lua](tests/neovim/init.lua) about it.
+
+## Colors, hints and folding
+
+These are asked by the editor by itself, and each one can be turned off there:
+
+- **Colors:** Neovim already colors C, and letoscope adds what it can't know: a macro that looks like a function or a constant,
+  the values of an enum, the types defined with `typedef`, and the parameters. The groups are `@lsp.type.macro.c`,
+  `@lsp.type.enumMember.c`, `@lsp.type.type.c` and `@lsp.type.parameter.c`.
+- **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
+  `:lua vim.lsp.inlay_hint.enable(false)` turns them off. LazyVim has `<leader>uh`, and shows them from the start.
+- **Folding:** the blocks, the sides of the `#if`s, the comments and the `#include`s, with
+  `vim.wo.foldmethod = "expr"` and `vim.wo.foldexpr = "v:lua.vim.lsp.foldexpr()"`.
+- **Selection step by step:** the word, the argument, what is between the parentheses, the statement, the block, the side of an
+  `#if`. `an` makes it larger, and `in` smaller, when something is selected in Neovim 0.12.
+- **`gx` on an `#include`** gives its file to the program that the system uses for it. To open it in Neovim, use `gd`.
 
 ## After a far `#endif`
 
@@ -134,13 +348,26 @@ an `#if` are there. A plugin that shows a tree can go further: the callers of th
 - A call of `s_malloc` is one of `zmalloc` after `#define s_malloc zmalloc`. A plugin that shows the details says "through
   s_malloc".
 - A call that is in a macro belongs to this macro: its own callers are one level further.
-- When the function is given or stored somewhere, a message says at how many places: it can then be called through a
-  pointer, and these calls are not in the list.
-- In the other direction, a message says how many calls go through a pointer, and which functions are not in the project.
+- When the function is given or stored somewhere, the calls through a pointer that can be for it are in the list too. A plugin
+  that shows the details says "through file_operations.read_iter, possible".
+- In the other direction, a call through a field gives the functions that it can reach, when there are 20 of them or less. A
+  message says how many calls go through another pointer, and which functions are not in the project.
 - When a function has several definitions, the editor first asks which one.
 
 `gD` goes to the prototype of a function, or to the `extern` of a variable: the one that the file sees, or else all of them.
 Without any, it does the same as `gd`.
+
+## The functions behind a pointer
+
+On `file->f_op->read(...)`, `gI` lists the functions that can be called: those that the project stores in the field `read` of a
+`struct file_operations`, and not in the one of another structure. It works from the declaration of the field too. They are found
+in `.read = f`, `a->read = f`, `{ 1, f }`, through a function such as `set_read(a, f)`, and in a field that is copied from another
+one.
+
+A list is never sure: a function that comes through a macro, a `void *` or a list of structures can be missing. When nothing says
+which structure it is, or when nothing is stored in it, the functions of all the fields with this name are shown, with a message.
+
+On anything else, `gI` does the same as `gd`.
 
 ## From a `.c` file to its header, and back
 
@@ -163,6 +390,8 @@ It shows, in a window:
 
 - the signature of a function, the content of a type, a macro, or the declaration of a variable. What is long
   is cut;
+- for a macro, what it becomes where the cursor is, with its arguments and once all the macros inside are replaced too, and its
+  value when it is a constant: `= 4096 (0x1000)`. A macro inside that has several definitions stays as it is;
 - the comment written just before it, or on the same line. Without any, the one of its declaration;
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
 - why the answer isn't sure: "Depends on the build: 2 definitions", with each of them, up to 4.
@@ -282,7 +511,7 @@ Only the files whose meaning can have changed are read again. When files come an
 | ESP-IDF | 5 s | 2 s | 9 s |
 | Linux | 8 s | 2.5 s | 38 s |
 
-The memory is higher for this moment: 4.3 GB instead of 3.5 for Linux.
+The memory is higher for this moment: 1.5 GB instead of 0.6 for ESP-IDF.
 
 ## What it doesn't do yet
 
@@ -295,13 +524,14 @@ The memory is higher for this moment: 4.3 GB instead of 3.5 for Linux.
   the editor.
 - Adding an `#include` of something else than a `.h` file takes the time of the second table above. The server says it.
 - When the editor gives several folders, only the first one is read.
+- Neovim can't show the condition of each place in a list of definitions: LSP has no text for a place. A small plugin could.
 
 ## Speed
 
 Measured on 4 cores, for one letter: 3 ms on Redis, 4 ms on U-Boot, 6 ms on ESP-IDF, and 7 ms on Linux, where the
 first question in a new file can take 0.1 s. A search takes 5 ms on Redis, 20 ms on ESP-IDF and 0.1 s on Linux. The callers of a
 function take 1 to 50 ms, and 2 s for `kfree` in Linux, with its 39,000 calls. An outline takes 1 to 2 ms, and up to 1 s for a file of Linux full of macros. `gr` on a field that thousands of files of Linux use takes 1 to 5 s.
-Reading Linux takes 35 s and 3.3 GB. A small application for ESP-IDF is ready in 0.7 s, with the 2,600 headers of
+Reading Linux takes 30 s, and up to 3.2 GB for this moment. A small application for ESP-IDF is ready in 0.7 s, with the 2,600 headers of
 ESP-IDF, and a letter takes 5 ms.
 
 After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less on the others.
@@ -317,17 +547,71 @@ After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less
    looks at the dates of all the files, and prepares the new version of the project if it is needed.
 3. **`text.rs`** turns the lines and the columns of the editor into offsets in bytes, and back. The
    editor chooses how a column is counted: UTF-8, UTF-16 or UTF-32.
-4. **`client.rs`** sends the answers. Each question gets exactly one, even when it is cancelled or when
+4. **`memory.rs`** gives the memory back after a reading. Without it, a third of the memory would be holes between what is still used.
+5. **`client.rs`** sends the answers. Each question gets exactly one, even when it is cancelled or when
    the answer crashes.
 
 An editor jumps when the answer comes, whatever the user is doing then. So while the project is being
 read, the server answers at once that it isn't ready, instead of later.
 
-## Tests
+## When something looks wrong
 
-`tests/server.rs` puts a small editor in front of the server. `tests/neovim.rs` uses the real Neovim,
-only when it is asked:
+The server can write the whole session in a file:
+
+```lua
+vim.lsp.config("letoscope", { cmd = { "/path/to/letoscope", "lsp", "--record", "/tmp/session.jsonl" } })
+```
+
+**This file contains the code of all the files that were open**, so it is only written when it is asked, and it stays on the computer. To
+play it again, and to see which answers are not the same and which ones take the longest:
 
 ```bash
-cargo test -p c-lsp --test neovim -- --ignored
+cargo run --release -p c-lsp --example replay -- /tmp/session.jsonl
 ```
+
+The project has to be as it was at the start of the session.
+
+## Tests
+
+The small cases are in the tests of `c-ide`: each one is a text, with `^` for the cursor and `[[...]]` for what must be found. Here,
+`tests/server.rs` puts a small editor in front of the server.
+
+The others are only run when they are asked, because they need something more:
+
+| | What it checks | What it needs |
+|---|---|---|
+| `tests/neovim.rs` | the keys, in the real Neovim, alone and beside clangd | Neovim 0.11, clangd |
+| `random_edits` | after any edits of a real project, the answers are those of a server that has just started | a project |
+| `compared_with_clangd` | the definitions that clangd finds in its build are in our answer | a project with a `compile_commands.json`, clangd |
+
+All of them at once, on Redis:
+
+```bash
+PROJECT=~/redis cargo test --release -p c-ide -p c-lsp -- --include-ignored --nocapture
+```
+
+The project is copied, so nothing changes in it. `NVIM` and `CLANGD` give other programs, `SEED` other edits and other questions, and
+`COUNT` more of them.
+
+The speed and the memory, to compare with an older table. Nothing else has to run at the same time:
+
+```bash
+cargo run --release -p c-lsp --example measure -- ~/redis ~/esp-idf ~/linux
+```
+
+On 4 cores, on 2026-12-28:
+
+| | redis | esp-idf | linux-6.8 |
+|---|---|---|---|
+| C files | 848 | 11228 | 58112 |
+| First start | 855 ms | 8.8 s | 29.4 s |
+| Second start | 629 ms | 6.9 s | 4.3 s |
+| Definition: half of them | 0.5 ms | 0.8 ms | 0.6 ms |
+| Definition: 99 of 100 | 31 ms | 18 ms | 31 ms |
+| Definition: the worst | 42 ms | 52 ms | 158 ms |
+| Uses of a common name | `size_t`, 8,419: 117 ms | `uint32_t`, 173,056: 2.8 s | `ENOMEM`, 49,371: 1.5 s |
+| A letter, then the completion: half | 1.3 ms | 1.2 ms | 4.9 ms |
+| A letter, then the completion: the worst | 13 ms | 13 ms | 36 ms |
+| Memory after the start | 75 MB | 550 MB | 1470 MB |
+| Memory at the end | 101 MB | 908 MB | 1688 MB |
+| The most memory | 139 MB | 1647 MB | 2061 MB |

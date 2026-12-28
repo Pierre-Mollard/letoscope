@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ask::Asked;
+use ask::{Asked, OneBuild};
 use c_linker::Project;
 use c_linker_load as load;
 
@@ -35,21 +35,41 @@ Usage:
                                        After a change in a file, `update src/main.c` reads it again,
                                        and only the files that depend on it
 
+  c-linker builds <folder>             list the files that describe a build: .config, sdkconfig and
+                                       compile_commands.json
+  c-linker left-out <folder> <file>    print the lines of a file that a build doesn't compile
+
+`--build <file>`, before the question, looks at one build: --build .config where linux mutex_lock_io.
+Values also describe one: --build \"BUILD_TLS=yes MALLOC=libc\". For `ask`, `build <file>` selects one,
+and `build` alone comes back to all of them.
+
 A place is a file from the folder, and a line: src/main.c:12, or src/main.c:12:4 for only one name.
 <what> is a place, or a name for everything that has this name.";
 
-const QUESTIONS: [&str; 6] = ["name", "where", "callers", "calls", "files", "includes"];
+const QUESTIONS: [&str; 7] = [
+    "name", "where", "callers", "calls", "files", "includes", "left-out",
+];
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
-    let result = match arguments[..] {
+    let (build, arguments) = match &arguments[..] {
+        ["--build", build, rest @ ..] => (Some(*build), rest),
+        rest => (None, rest),
+    };
+    let result = match *arguments {
+        ["builds", folder] => {
+            load::builds(Path::new(folder))
+                .iter()
+                .for_each(|path| println!("{path}"));
+            Ok(())
+        }
         ["check", folder] => check(Path::new(folder)),
-        ["ask", folder] => ask(Path::new(folder)),
+        ["ask", folder] => ask(Path::new(folder), build),
         [question, folder, ref about @ ..]
             if QUESTIONS.contains(&question) && !about.is_empty() =>
         {
-            answer(Path::new(folder), question, &about.join(" "))
+            answer(Path::new(folder), build, question, &about.join(" "))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -72,9 +92,15 @@ fn check(folder: &Path) -> io::Result<()> {
     io::stdout().write_all(check::check(&project)?.as_bytes())
 }
 
-fn answer(folder: &Path, question: &str, about: &str) -> io::Result<()> {
-    let (project, built) = load::project_and_build(folder, load::Modes::default())?;
-    let asked = Asked::new(&project, folder, built.as_ref());
+fn answer(folder: &Path, build: Option<&str>, question: &str, about: &str) -> io::Result<()> {
+    let found = load::read_project(&load::Reader::new(folder), load::Modes::default())?;
+    let build = build
+        .map(|name| OneBuild::read(folder, &found, name, None))
+        .transpose()?;
+    let asked = Asked::new(&found.project, folder, found.built.as_ref(), build.as_ref());
+    if let Some(build) = &build {
+        println!("{}", build.title());
+    }
     io::stdout().write_all(answer_to(&asked, question, about)?.as_bytes())
 }
 
@@ -86,17 +112,21 @@ fn answer_to(asked: &Asked, question: &str, about: &str) -> io::Result<String> {
         "calls" => calls::calls(asked, about),
         "files" => files::files(asked, about),
         "includes" => includes::includes(asked, about),
+        "left-out" => name::left_out(asked, about),
         _ => Ok(format!("unknown question: {question}\n")),
     }
 }
 
-fn ask(folder: &Path) -> io::Result<()> {
-    let (mut project, mut built) = read(folder)?;
+fn ask(folder: &Path, build: Option<&str>) -> io::Result<()> {
+    let mut found = read(folder)?;
+    let mut build = build
+        .map(|name| OneBuild::read(folder, &found, name, None))
+        .transpose()?;
     let mut lines = io::stdin().lock().lines();
     loop {
         // Each change of the project needs a new one: it keeps the lines of the files.
-        let asked = Asked::new(&project, folder, built.as_ref());
-        let changed = loop {
+        let asked = Asked::new(&found.project, folder, found.built.as_ref(), build.as_ref());
+        let (question, about) = loop {
             let Some(line) = lines.next() else {
                 return Ok(());
             };
@@ -104,7 +134,10 @@ fn ask(folder: &Path) -> io::Result<()> {
             let (question, about) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
             match question {
                 "" => {}
-                "update" => break about.trim().trim_start_matches("./").to_owned(),
+                "update" | "build" => {
+                    let about = about.trim().trim_start_matches("./");
+                    break (question.to_owned(), about.to_owned());
+                }
                 _ => {
                     let answer = answer_to(&asked, question, about.trim())?;
                     io::stdout().write_all(answer.as_bytes())?;
@@ -113,6 +146,24 @@ fn ask(folder: &Path) -> io::Result<()> {
             }
         };
         let start = Instant::now();
+        if question == "build" {
+            let one = match &*about {
+                "" => Ok(None),
+                name => OneBuild::read(folder, &found, name, build.as_ref()).map(Some),
+            };
+            match one {
+                Ok(one) => {
+                    let title = one
+                        .as_ref()
+                        .map_or("all the builds".into(), OneBuild::title);
+                    println!("{title}, in {:.0?}", start.elapsed());
+                    build = one;
+                }
+                Err(error) => println!("{error}"),
+            }
+            continue;
+        }
+        let changed = about;
         let reader = load::Reader::new(folder);
         let update = |project: &mut Project| -> io::Result<Option<usize>> {
             let Some(count) = load::update(project, &reader, &changed)? else {
@@ -122,23 +173,23 @@ fn ask(folder: &Path) -> io::Result<()> {
             let changed = load::read_old(project, &reader, &old);
             Ok(changed.is_empty().then_some(count + old.len()))
         };
-        match update(&mut project) {
+        match update(&mut found.project) {
             Ok(Some(count)) => {
                 let (count, time) = (ask::count(count, "file"), start.elapsed().as_secs_f32());
                 println!("{count} read again in {time:.2} s");
             }
-            Ok(None) => (project, built) = read(folder)?,
+            Ok(None) => found = read(folder)?,
             Err(error) => println!("{error}"),
         }
     }
 }
 
 /// Reads the project, and says how long it took.
-fn read(folder: &Path) -> io::Result<(Project, Option<load::Built>)> {
+fn read(folder: &Path) -> io::Result<load::Found> {
     let start = Instant::now();
-    let (project, built) = load::project_and_build(folder, load::Modes::default())?;
-    let count = project.files().count();
+    let found = load::read_project(&load::Reader::new(folder), load::Modes::default())?;
+    let count = found.project.files().count();
     let time = start.elapsed().as_secs_f32();
     eprintln!("{count} files read in {time:.1} s. Ask a question, such as: name src/main.c:12");
-    Ok((project, built))
+    Ok(found)
 }

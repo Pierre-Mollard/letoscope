@@ -212,6 +212,12 @@ impl System {
     /// A file that includes all the headers: it sees what a file of the user can see.
     pub const MAIN: &str = "/letoscope.c";
 
+    /// Whether one of its headers gives a name.
+    pub fn has(&self, name: &str) -> bool {
+        let name = self.project.find_name(name);
+        name.is_some_and(|name| !self.project.declared_as(name).is_empty())
+    }
+
     /// Reads the headers that a project includes and doesn't have.
     pub fn read(project: &Project, folders: SystemFolders) -> io::Result<Self> {
         let files = project.files();

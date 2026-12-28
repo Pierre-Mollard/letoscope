@@ -1,0 +1,521 @@
+//! How the code of a project is written, from its `.clang-format`.
+
+use std::collections::BTreeSet;
+
+/// Where the braces of blocks go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Braces {
+    pub after_function: bool,
+    pub after_control: bool,
+    pub after_struct: bool,
+    pub after_union: bool,
+    pub after_enum: bool,
+    pub after_extern: bool,
+    pub after_case: bool,
+    pub before_else: bool,
+    pub before_while: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tabs {
+    Never,
+    /// For the indentation, and spaces to align.
+    Indentation,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointers {
+    Left,
+    Right,
+    Middle,
+}
+
+/// When there is a space before a parenthesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeforeParens {
+    Never,
+    Always,
+    /// After `if`, `for`, and the macros that are like `for`.
+    Control,
+    /// Not after these macros.
+    ControlExceptMacros,
+}
+
+/// The settings that are followed. A few others only say that some spaces must stay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Style {
+    pub is_off: bool,
+    /// A line that is not longer than this is not made longer than this. 0 when nothing says it.
+    pub columns: usize,
+    pub indent: usize,
+    pub tab: usize,
+    pub tabs: Tabs,
+    pub continuation: usize,
+    pub indents_case: bool,
+    pub indents_labels: bool,
+    pub indents_directives: bool,
+    /// After an open parenthesis, the next lines start below what comes after it.
+    pub aligns_after_open: bool,
+    pub aligns_operands: bool,
+    /// `None` when each file decides.
+    pub pointers: Option<Pointers>,
+    pub space_after_cast: bool,
+    pub space_after_not: bool,
+    pub space_before_assignment: bool,
+    pub before_parens: BeforeParens,
+    pub before_comments: usize,
+    /// The comments at the end of the lines are below each other: they stay where they are.
+    pub aligns_comments: bool,
+    pub space_before_square: bool,
+    /// `( a )` and `[ a ]`: these spaces stay as they are.
+    pub keeps_inside: bool,
+    /// `{1, 2}`, and not `{ 1, 2 }`.
+    pub has_tight_lists: bool,
+    pub space_before_case_colon: bool,
+    pub bit_field: (bool, bool),
+    pub braces: Braces,
+    pub most_empty_lines: usize,
+    pub keeps_first_empty_lines: bool,
+    pub space_in_empty_block: bool,
+    /// The names or the values of the lines that follow each other are aligned: the longer spaces stay.
+    pub aligns_lines: bool,
+    /// `for_each(a) {`
+    pub loops: BTreeSet<String>,
+    /// `if_error(a) {`
+    pub conditions: BTreeSet<String>,
+}
+
+/// One line of the file: a name and its value, and what is under it.
+#[derive(Debug, Default)]
+struct Entry<'t> {
+    name: &'t str,
+    value: &'t str,
+    inside: Vec<(&'t str, &'t str)>,
+    list: Vec<&'t str>,
+}
+
+/// The settings that change where the lines are cut. They matter, but the lines are not cut nor joined here, so the user has to
+/// know it.
+const NOT_FOLLOWED: [&str; 24] = [
+    "ColumnLimit",
+    "SortIncludes",
+    "ReflowComments",
+    "AllowShortBlocksOnASingleLine",
+    "AllowShortCaseLabelsOnASingleLine",
+    "AllowShortEnumsOnASingleLine",
+    "AllowShortFunctionsOnASingleLine",
+    "AllowShortIfStatementsOnASingleLine",
+    "AllowShortLoopsOnASingleLine",
+    "AlwaysBreakAfterReturnType",
+    "AlwaysBreakAfterDefinitionReturnType",
+    "BreakAfterReturnType",
+    "AlwaysBreakBeforeMultilineStrings",
+    "BinPackArguments",
+    "BinPackParameters",
+    "BreakBeforeBinaryOperators",
+    "BreakBeforeTernaryOperators",
+    "BreakStringLiterals",
+    "AlignEscapedNewlines",
+    "IndentWrappedFunctionNames",
+    "InsertBraces",
+    "RemoveBracesLLVM",
+    "InsertNewlineAtEOF",
+    "LineEnding",
+];
+
+impl Default for Style {
+    /// LLVM, as `clang-format` does when nothing says it.
+    fn default() -> Self {
+        Self {
+            is_off: false,
+            columns: 80,
+            indent: 2,
+            tab: 8,
+            tabs: Tabs::Never,
+            continuation: 4,
+            indents_case: false,
+            indents_labels: true,
+            indents_directives: false,
+            aligns_after_open: true,
+            aligns_operands: true,
+            pointers: Some(Pointers::Right),
+            space_after_cast: false,
+            space_after_not: false,
+            space_before_assignment: true,
+            before_parens: BeforeParens::Control,
+            before_comments: 1,
+            aligns_comments: true,
+            space_before_square: false,
+            keeps_inside: false,
+            has_tight_lists: true,
+            space_before_case_colon: false,
+            bit_field: (true, true),
+            braces: Braces::default(),
+            most_empty_lines: 1,
+            keeps_first_empty_lines: true,
+            space_in_empty_block: false,
+            aligns_lines: false,
+            loops: BTreeSet::from(["foreach", "Q_FOREACH", "BOOST_FOREACH"].map(str::to_owned)),
+            conditions: BTreeSet::from(["KJ_IF_MAYBE".to_owned()]),
+        }
+    }
+}
+
+impl Style {
+    /// Another style that has a name. `None` when it isn't known.
+    fn named(name: &str) -> Option<Self> {
+        let base = Self::default();
+        let found = match name.to_ascii_lowercase().as_str() {
+            "llvm" => base,
+            "google" | "chromium" => Self {
+                pointers: match name.eq_ignore_ascii_case("google") {
+                    true => None,
+                    false => Some(Pointers::Left),
+                },
+                indents_case: true,
+                before_comments: 2,
+                keeps_first_empty_lines: false,
+                ..base
+            },
+            "mozilla" => Self {
+                pointers: Some(Pointers::Left),
+                indents_case: true,
+                continuation: 2,
+                has_tight_lists: false,
+                braces: Braces::named("Mozilla"),
+                ..base
+            },
+            "webkit" => Self {
+                pointers: Some(Pointers::Left),
+                indent: 4,
+                has_tight_lists: false,
+                aligns_after_open: false,
+                aligns_operands: false,
+                aligns_comments: false,
+                space_in_empty_block: true,
+                braces: Braces::named("WebKit"),
+                ..base
+            },
+            "microsoft" => Self {
+                indent: 4,
+                tab: 4,
+                braces: Braces {
+                    after_function: true,
+                    after_control: true,
+                    after_struct: true,
+                    after_enum: true,
+                    after_extern: true,
+                    before_else: true,
+                    ..Braces::default()
+                },
+                ..base
+            },
+            // Its blocks are indented twice: only the rest is followed.
+            "gnu" => Self {
+                has_tight_lists: false,
+                before_parens: BeforeParens::Always,
+                braces: Braces::named("Allman"),
+                ..base
+            },
+            _ => return None,
+        };
+        Some(found)
+    }
+
+    /// The one with this name, for the files without any `.clang-format`: `LLVM`. `None` for any other name, such as `none`.
+    pub fn of_name(name: &str) -> Option<Self> {
+        Self::named(name)
+    }
+
+    /// From the text of a `.clang-format`. The settings that matter and that are not followed are given apart.
+    pub fn read(text: &str) -> (Self, Vec<String>) {
+        let mut all = entries(text);
+        // The base is there first, wherever it is written.
+        all.sort_by_key(|one| one.name != "BasedOnStyle");
+        let mut style = Self::default();
+        let mut unknown = Vec::new();
+        for one in &all {
+            if one.name == "BasedOnStyle" {
+                match Self::named(one.value) {
+                    Some(base) => style = base,
+                    None => unknown.push(format!("{}: {}", one.name, one.value)),
+                }
+            } else if one.name == "ColumnLimit" {
+                style.columns = one.value.parse().unwrap_or(style.columns);
+            } else if !style.set(one) && NOT_FOLLOWED.contains(&one.name) && !is_no(one.value) {
+                unknown.push(one.name.to_owned());
+            }
+        }
+        // Without a limit, the lines are not cut: as here.
+        if style.columns > 0 {
+            unknown.push("ColumnLimit".to_owned());
+        }
+        (style, unknown)
+    }
+
+    /// `false` when nothing follows this setting.
+    fn set(&mut self, one: &Entry) -> bool {
+        let is_yes = one.value.eq_ignore_ascii_case("true");
+        let number = |known: usize| one.value.parse().unwrap_or(known);
+        match one.name {
+            "DisableFormat" => self.is_off = is_yes,
+            "IndentWidth" => self.indent = number(self.indent),
+            "TabWidth" => self.tab = number(self.tab).max(1),
+            "UseTab" => {
+                self.tabs = match one.value {
+                    "Never" | "false" => Tabs::Never,
+                    "Always" | "true" | "ForContinuationAndIndentation" => Tabs::Always,
+                    _ => Tabs::Indentation,
+                }
+            }
+            "ContinuationIndentWidth" => self.continuation = number(self.continuation),
+            "IndentCaseLabels" => self.indents_case = is_yes,
+            "IndentGotoLabels" => self.indents_labels = is_yes,
+            "IndentPPDirectives" => {
+                self.indents_directives = !matches!(one.value, "None" | "false")
+            }
+            "AlignAfterOpenBracket" => {
+                self.aligns_after_open = matches!(one.value, "Align" | "true");
+            }
+            "AlignOperands" => self.aligns_operands = !is_no(one.value) && one.value != "DontAlign",
+            "PointerAlignment" => {
+                let pointers = match one.value {
+                    "Left" => Pointers::Left,
+                    "Middle" => Pointers::Middle,
+                    _ => Pointers::Right,
+                };
+                // Before or after this one.
+                self.pointers = Some(pointers);
+            }
+            "DerivePointerAlignment" => {
+                if is_yes {
+                    self.pointers = None;
+                }
+            }
+            "SpaceAfterCStyleCast" => self.space_after_cast = is_yes,
+            "SpaceAfterLogicalNot" => self.space_after_not = is_yes,
+            "SpaceBeforeAssignmentOperators" => self.space_before_assignment = is_yes,
+            "SpaceBeforeParens" => {
+                self.before_parens = match one.value {
+                    "Never" => BeforeParens::Never,
+                    "Always" | "NonEmptyParentheses" => BeforeParens::Always,
+                    "ControlStatementsExceptForEachMacros"
+                    | "ControlStatementsExceptControlMacros" => BeforeParens::ControlExceptMacros,
+                    _ => BeforeParens::Control,
+                }
+            }
+            "SpacesBeforeTrailingComments" => self.before_comments = number(self.before_comments),
+            "AlignTrailingComments" => {
+                let mut inside = one.inside.iter();
+                let kind = inside
+                    .find(|(name, _)| *name == "Kind")
+                    .map(|(_, kind)| *kind);
+                self.aligns_comments = !matches!(kind.unwrap_or(one.value), "false" | "Never");
+            }
+            "SpaceBeforeSquareBrackets" => self.space_before_square = is_yes,
+            "SpacesInParentheses"
+            | "SpacesInSquareBrackets"
+            | "SpacesInCStyleCastParentheses"
+            | "SpacesInConditionalStatement" => self.keeps_inside |= is_yes,
+            "SpacesInParens" => self.keeps_inside |= one.value != "Never",
+            "Cpp11BracedListStyle" => self.has_tight_lists = is_yes,
+            "SpaceBeforeCaseColon" => self.space_before_case_colon = is_yes,
+            "BitFieldColonSpacing" => {
+                self.bit_field = match one.value {
+                    "None" => (false, false),
+                    "Before" => (true, false),
+                    "After" => (false, true),
+                    _ => (true, true),
+                }
+            }
+            "BreakBeforeBraces" => {
+                if one.value != "Custom" {
+                    self.braces = Braces::named(one.value);
+                }
+            }
+            "BraceWrapping" => {
+                for (name, value) in &one.inside {
+                    let is_yes = !matches!(*value, "false" | "Never");
+                    let place = match *name {
+                        "AfterFunction" => &mut self.braces.after_function,
+                        // `MultiLine` is only for a condition on several lines.
+                        "AfterControlStatement" => {
+                            self.braces.after_control = matches!(*value, "true" | "Always");
+                            continue;
+                        }
+                        "AfterStruct" => &mut self.braces.after_struct,
+                        "AfterUnion" => &mut self.braces.after_union,
+                        "AfterEnum" => &mut self.braces.after_enum,
+                        "AfterExternBlock" => &mut self.braces.after_extern,
+                        "AfterCaseLabel" => &mut self.braces.after_case,
+                        "BeforeElse" => &mut self.braces.before_else,
+                        "BeforeWhile" => &mut self.braces.before_while,
+                        _ => continue,
+                    };
+                    *place = is_yes;
+                }
+            }
+            "MaxEmptyLinesToKeep" => self.most_empty_lines = number(self.most_empty_lines),
+            "KeepEmptyLinesAtTheStartOfBlocks" => self.keeps_first_empty_lines = is_yes,
+            "SpaceInEmptyBlock" => self.space_in_empty_block = is_yes,
+            "AlignConsecutiveAssignments"
+            | "AlignConsecutiveDeclarations"
+            | "AlignConsecutiveBitFields" => {
+                let mut inside = one.inside.iter();
+                let is_on = inside.any(|one| *one == ("Enabled", "true"));
+                self.aligns_lines |= is_on || !is_no(one.value) && !one.value.is_empty();
+            }
+            "ForEachMacros" => self
+                .loops
+                .extend(one.list.iter().map(|&name| name.to_owned())),
+            "IfMacros" => self
+                .conditions
+                .extend(one.list.iter().map(|&name| name.to_owned())),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Braces {
+    fn named(name: &str) -> Self {
+        let function = Self {
+            after_function: true,
+            ..Self::default()
+        };
+        match name {
+            "Linux" | "WebKit" => function,
+            "Stroustrup" => Self {
+                before_else: true,
+                ..function
+            },
+            "Mozilla" => Self {
+                after_struct: true,
+                after_union: true,
+                after_enum: true,
+                after_extern: true,
+                ..function
+            },
+            "Allman" | "Whitesmiths" | "GNU" => Self {
+                after_function: true,
+                after_control: true,
+                after_struct: true,
+                after_union: true,
+                after_enum: true,
+                after_extern: true,
+                after_case: true,
+                before_else: true,
+                before_while: name == "GNU",
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+fn is_no(value: &str) -> bool {
+    matches!(value, "false" | "Never" | "None" | "Leave" | "No" | "0")
+}
+
+/// The part of YAML that these files use. Only what is for C is read, when there are several languages.
+fn entries(text: &str) -> Vec<Entry<'_>> {
+    let mut parts: Vec<Vec<Entry>> = vec![Vec::new()];
+    for line in text.lines() {
+        let line = line.split(" #").next().unwrap_or_default();
+        let line = if line.starts_with('#') {
+            ""
+        } else {
+            line.trim_end()
+        };
+        if line == "---" || line == "..." {
+            parts.push(Vec::new());
+            continue;
+        }
+        let Some(part) = parts.last_mut() else {
+            continue;
+        };
+        let inside = line.trim_start();
+        if let Some(value) = inside.strip_prefix("- ") {
+            if let Some(last) = part.last_mut() {
+                last.list.push(unquoted(value));
+            }
+            continue;
+        }
+        let Some((name, value)) = inside.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), unquoted(value.trim()));
+        if inside.len() < line.len() {
+            if let Some(last) = part.last_mut() {
+                last.inside.push((name, value));
+            }
+            continue;
+        }
+        let list = value
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'));
+        let list = list.into_iter().flat_map(|list| list.split(','));
+        part.push(Entry {
+            name,
+            value,
+            list: list.map(unquoted).filter(|one| !one.is_empty()).collect(),
+            inside: Vec::new(),
+        });
+    }
+    parts.retain(|part| !part.is_empty());
+    let language = |part: &[Entry]| {
+        let mut part = part.iter();
+        part.find(|one| one.name == "Language")
+            .map(|one| one.value.to_owned())
+    };
+    // `C` is for newer versions. A part without a language is for all of them.
+    let is_for = |part: &Vec<Entry>, name: &str| language(part).as_deref() == Some(name);
+    let own = parts.iter().position(|part| is_for(part, "C"));
+    let own = own.or_else(|| parts.iter().position(|part| is_for(part, "Cpp")));
+    let mut found = Vec::new();
+    let mut number = 0;
+    parts.retain_mut(|part| {
+        if language(part).is_none() || Some(number) == own {
+            found.append(part);
+        }
+        number += 1;
+        false
+    });
+    found
+}
+
+fn unquoted(text: &str) -> &str {
+    text.trim().trim_matches(['\'', '"'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux() {
+        let text = "# SPDX\n---\nBraceWrapping:\n  AfterFunction: true\n  AfterEnum: false\nBreakBeforeBraces: Custom\nColumnLimit: 80\nForEachMacros:\n  - 'list_for_each'\n  - \"hash_for\"\nIndentWidth: 8\nUseTab: Always\nSortIncludes: false\n#IndentCaseLabels: true\nIndentGotoLabels: false\nSpaceBeforeParens: ControlStatementsExceptForEachMacros\n...\n";
+        let (style, unknown) = Style::read(text);
+        assert!(style.braces.after_function && !style.braces.after_enum);
+        assert_eq!(
+            (style.indent, style.tabs, style.indents_case),
+            (8, Tabs::Always, false)
+        );
+        assert!(style.loops.contains("list_for_each") && style.loops.contains("hash_for"));
+        assert_eq!(style.before_parens, BeforeParens::ControlExceptMacros);
+        assert_eq!(unknown, ["ColumnLimit"]);
+    }
+
+    #[test]
+    fn several_parts() {
+        let text = "BasedOnStyle: Google\n---\nLanguage: JavaScript\nIndentWidth: 7\n---\nLanguage: Cpp\nIndentWidth: 4\nIfMacros: [IF_A, 'IF_B']\n";
+        let (style, _) = Style::read(text);
+        assert_eq!(
+            (style.indent, style.before_comments, style.pointers),
+            (4, 2, None)
+        );
+        assert!(style.conditions.contains("IF_B"));
+        let (_, unknown) = Style::read("BasedOnStyle: mine\n");
+        assert_eq!(unknown, ["BasedOnStyle: mine", "ColumnLimit"]);
+    }
+}

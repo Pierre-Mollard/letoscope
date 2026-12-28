@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use c_linker::{FileContent, FileId, Project, TextHash, View};
+use c_linker::{FileContent, FileId, Kept, Project, SavedProject, TextHash, View};
 use c_parser::{BuildWhen, Includes, Macros, SearchFolder, SearchPath, Source};
 use common::{path, project};
 
@@ -417,13 +417,28 @@ fn header_that_another_part_includes() {
 
 /// Reads another version of a project, and keeps what can be. Gives the files that were read again.
 fn renew(project: Project, files: &Files) -> (Project, Vec<String>) {
+    // What is written on the disk gives the same thing.
+    let parts = project.save();
+    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    let saved = SavedProject::read(&parts).unwrap();
+    let (other, others) = renew_with(files, |macros, texts| saved.keep(macros, texts));
+    let (project, again) = renew_with(files, |macros, texts| project.keep(macros, texts));
+    assert_eq!(again, others);
+    assert_eq!(describe(&project), describe(&other));
+    (project, again)
+}
+
+fn renew_with(
+    files: &Files,
+    keep: impl FnOnce(&Macros, Vec<(&str, TextHash)>) -> Kept,
+) -> (Project, Vec<String>) {
     let mut macros = Macros::default();
     for (path, code) in files.iter().filter(|(path, _)| !path.ends_with(".c")) {
         macros.add(path, &Source::of_file(path, code.as_bytes()));
     }
     let texts = files.iter();
     let texts = texts.map(|(path, code)| (path.as_str(), TextHash::new(code.as_bytes())));
-    let kept = project.keep(&macros, texts);
+    let kept = keep(&macros, texts.collect());
     let others = files.iter().filter(|(path, _)| !kept.has(path));
     let contents = others.map(|(path, code)| {
         FileContent::read(path, &Source::of_file(path, code.as_bytes()), &macros)
@@ -544,6 +559,35 @@ fn files_that_wait() {
             let rest: Vec<_> = project.old_files().collect();
             read_again(&mut project, &files, &rest);
             assert_eq!(describe(&project), expected, "{word}: {to}");
+        }
+    }
+}
+
+/// A file on the disk can be damaged: nothing crashes, and nothing is outside of its list.
+#[test]
+fn damaged_bytes() {
+    let project = read(&files());
+    let parts = project.save();
+    let read = |parts: &[Vec<u8>]| {
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        SavedProject::read(&parts)
+    };
+    assert!(read(&parts).is_some());
+    assert!(read(&parts[..2]).is_none());
+    for (number, part) in parts.iter().enumerate() {
+        for at in 0..part.len() {
+            let mut damaged = parts.clone();
+            damaged[number].truncate(at);
+            assert!(read(&damaged).is_none());
+            // Another number can look right, so there is also a hash of each part. It only has to not crash.
+            for change in [1, 0x40, 0x80] {
+                let mut damaged = parts.clone();
+                damaged[number][at] ^= change;
+                let Some(saved) = read(&damaged) else {
+                    continue;
+                };
+                renew_with(&files(), |macros, texts| saved.keep(macros, texts));
+            }
         }
     }
 }

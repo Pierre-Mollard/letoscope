@@ -14,8 +14,10 @@ mod headers;
 mod locals;
 mod macros;
 mod mark;
+mod mistake;
 mod names;
 mod problem;
+mod saved;
 mod search_path;
 mod source;
 mod system;
@@ -39,14 +41,22 @@ pub use headers::{
 };
 pub use locals::{LocalName, Locals};
 pub use macros::{Changes, Comparison, Macros};
+/// Whether a word is reserved by C.
+pub fn is_keyword(word: &str) -> bool {
+    let mark = mark::Mark::of_word(word.as_bytes());
+    mark.is_keyword() || !matches!(mark, mark::Mark::None)
+}
+
+pub use mistake::{Mistake, MistakeKind, Mistakes};
 pub use problem::{Problem, ProblemKind};
+pub use saved::Saved;
 pub use search_path::{BuildWhen, InFolder, InWay, ReadWhen, SearchFolder, SearchPath};
 pub use source::{Position, Source};
 pub use template::{is_header, is_template};
 pub use token::{Token, TokenKind};
 pub use types::{
-    Argument, Base, Derived, Expression, Field, FieldOf, FieldUse, MacroValue, Structure, Type,
-    TypedName, Types, Written,
+    Argument, Base, Derived, Expression, Field, FieldOf, FieldUse, MacroValue, Placed, Structure,
+    Type, TypedName, Types, Written,
 };
 pub use uses::{Use, UseKind, Uses};
 

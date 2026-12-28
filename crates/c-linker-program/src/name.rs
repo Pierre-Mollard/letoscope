@@ -84,7 +84,8 @@ pub fn name(asked: &Asked, place: &str) -> io::Result<String> {
 }
 
 fn add_links(asked: &Asked, out: &mut String, links: &Links) -> io::Result<()> {
-    let _ = writeln!(out, ": {}", kind_name(links.kind));
+    let kind = asked.with_build(|selected| selected.links(links).kind);
+    let _ = writeln!(out, ": {}", kind_name(kind.unwrap_or(links.kind)));
     if links.is_given {
         let _ = writeln!(out, "    given by the build files, with -D");
     }
@@ -124,6 +125,41 @@ fn shortened(text: &str) -> String {
         short += "...";
     }
     short
+}
+
+/// The lines that the selected build doesn't compile, then those that nobody can tell.
+pub fn left_out(asked: &Asked, path: &str) -> io::Result<String> {
+    let file = match asked.file(path) {
+        Ok(file) => file,
+        Err(error) => return Ok(error),
+    };
+    let text = asked.text(file)?;
+    let project = asked.project();
+    let found = asked.with_build(|selected| {
+        let mut out = match selected.has_file(file) {
+            Some(false) => "this build doesn't compile the file\n".to_owned(),
+            _ => String::new(),
+        };
+        for (range, condition) in project.zones(file) {
+            let is_there = selected.is_true_at(file, range.start);
+            let what = match is_there {
+                Some(true) => continue,
+                Some(false) => "left out",
+                None => "can't tell",
+            };
+            // Without the lines of the `#if` and of what ends it.
+            let line = |offset: usize| text.position(offset).0;
+            let (first, last) = (line(range.start) + 1, line(range.end) - 1);
+            if first > last {
+                continue;
+            }
+            let _ = write!(out, "{first}-{last}  {what}");
+            add_condition(&mut out, condition);
+            out.push('\n');
+        }
+        out
+    });
+    Ok(found.unwrap_or_else(|| "which build? Select one with --build\n".into()))
 }
 
 /// Where something is defined, declared and used.

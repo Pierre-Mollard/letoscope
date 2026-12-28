@@ -1,5 +1,6 @@
 //! A text made from the definitions of macros, that remembers where each part comes from.
 
+use crate::saved_enum;
 use std::borrow::Cow;
 use std::cell::Cell;
 
@@ -223,3 +224,8 @@ impl Text {
         self.last.get()
     }
 }
+
+saved_enum!(Context {
+    File = 0,
+    Header(id) = 1,
+});

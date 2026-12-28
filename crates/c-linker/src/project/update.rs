@@ -31,6 +31,63 @@ impl Kept {
     pub fn has(&self, path: &str) -> bool {
         self.files.contains_key(path)
     }
+
+    /// `old` is the macros of the older reading, and `known` its files, that use these names and conditions. `is_old` says
+    /// which ones are already known to be wrong, by their number.
+    pub(crate) fn new<'f>(
+        old: &Macros,
+        known: (Vec<File>, Names, Conditions),
+        is_old: impl Fn(usize) -> bool + Sync,
+        macros: &Macros,
+        files: impl IntoIterator<Item = (&'f str, TextHash)>,
+    ) -> Self {
+        let (known, names, conditions) = known;
+        let by_path = known.iter().map(|file| (file.path(), file.text));
+        let old_texts: HashMap<&str, TextHash> = by_path.collect();
+        let texts: HashMap<&str, TextHash> = files.into_iter().collect();
+        let is_same = |path: &str| {
+            let old = old_texts.get(path);
+            old.is_some() && old == texts.get(path)
+        };
+        let comparison = macros.compare(old, is_same);
+        let mut is_changed = vec![false; names.len()];
+        let changed = comparison.names();
+        let changed = changed.filter_map(|name| names.find(&String::from_utf8_lossy(name)));
+        changed.for_each(|name| is_changed[name.index()] = true);
+        // The headers have other numbers in the new version.
+        let possible_if_kept = |(number, file): (usize, &File)| {
+            let is_kept = !is_old(number)
+                && is_same(file.path())
+                && !file.names().any(|name| is_changed[name.index()])
+                && comparison.leads_to_the_same(&file.includes, &file.includes);
+            is_kept.then(|| macros.headers().possible(&file.includes))
+        };
+        let count = thread::available_parallelism().map_or(1, |count| count.get());
+        let share = known.len().div_ceil(count).max(1);
+        let found: Vec<Option<Vec<Candidates>>> = thread::scope(|scope| {
+            let parts = known.chunks(share).enumerate().map(|(part, files)| {
+                let numbers = part * share..;
+                scope.spawn(move || Vec::from_iter(numbers.zip(files).map(possible_if_kept)))
+            });
+            let parts: Vec<_> = parts.collect();
+            let parts = parts.into_iter();
+            let parts = parts.map(|part| part.join().expect(NO_CRASH));
+            parts.flatten().collect()
+        });
+        drop(old_texts);
+        let files = known
+            .into_iter()
+            .zip(found)
+            .filter_map(|(mut file, possible)| {
+                file.set_possible(possible?);
+                Some((file.path().into(), file))
+            });
+        Self {
+            files: files.collect(),
+            names,
+            conditions,
+        }
+    }
 }
 
 impl Project {
@@ -103,50 +160,13 @@ impl Project {
         macros: &Macros,
         files: impl IntoIterator<Item = (&'f str, TextHash)>,
     ) -> Kept {
-        let texts: HashMap<&str, TextHash> = files.into_iter().collect();
-        let is_same = |path: &str| {
-            let old = self.find_file(path).map(|id| self.file(id).text);
-            old.is_some() && old.as_ref() == texts.get(path)
-        };
-        let comparison = macros.compare(&self.macros, is_same);
-        let names = comparison.names();
-        let names = names.filter_map(|name| self.names.find(&String::from_utf8_lossy(name)));
-        let mut is_changed = vec![false; self.files.len()];
-        let changed = self.containing(&names.collect::<Vec<_>>());
-        for file in changed.into_iter().chain(self.old_files()) {
-            is_changed[file.index()] = true;
-        }
-        let ids: Vec<FileId> = self.files().collect();
-        // The headers have other numbers in the new version.
-        let possible_if_kept = |id: &FileId| {
-            let file = self.file(*id);
-            let is_kept = !is_changed[id.index()]
-                && is_same(file.path())
-                && comparison.leads_to_the_same(&file.includes, &file.includes);
-            is_kept.then(|| macros.headers().possible(&file.includes))
-        };
-        let count = thread::available_parallelism().map_or(1, |count| count.get());
-        let share = ids.len().div_ceil(count).max(1);
-        let found: Vec<Option<Vec<Candidates>>> = thread::scope(|scope| {
-            let work = |ids| move || Iterator::map(<[_]>::iter(ids), possible_if_kept).collect();
-            let parts: Vec<_> = ids
-                .chunks(share)
-                .map(|ids| scope.spawn(work(ids)))
-                .collect();
-            let parts = parts.into_iter();
-            let parts = parts.map(|part| part.join().expect(NO_CRASH));
-            parts.flat_map(|part: Vec<_>| part).collect()
-        });
-        let files = std::mem::take(&mut self.files).into_iter().zip(found);
-        let files = files.filter_map(|(mut file, possible)| {
-            file.set_possible(possible?);
-            Some((file.path().into(), file))
-        });
-        let kept = Kept {
-            files: files.collect(),
-            names: std::mem::take(&mut self.names),
-            conditions: std::mem::take(&mut self.conditions),
-        };
+        let known = (
+            std::mem::take(&mut self.files),
+            std::mem::take(&mut self.names),
+            std::mem::take(&mut self.conditions),
+        );
+        let is_old = |number: usize| self.old.contains(&FileId(number as u32));
+        let kept = Kept::new(&self.macros, known, is_old, macros, files);
         // It is long for a huge project, and nobody has to wait for it.
         let _ = thread::Builder::new().spawn(move || drop(self));
         kept
@@ -306,7 +326,7 @@ impl Project {
     }
 
     /// Forgets what was found when it was needed.
-    fn forget(&mut self) {
+    pub(super) fn forget(&mut self) {
         self.have_changes = OnceLock::new();
         self.includers = PerFile::new(self.files.len());
         self.always_includers = PerFile::new(self.files.len());

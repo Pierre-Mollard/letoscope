@@ -64,6 +64,7 @@ impl<F: Fn(&str) -> Option<Arc<Text>>> Places<'_, F> {
     pub fn call(&self, call: Call, text: &Text) -> Option<(CallHierarchyItem, Vec<lsp::Range>)> {
         let through = call.through.as_ref().map(|name| format!("through {name}"));
         let doubt = match call.sure {
+            _ if call.is_possible => Some("possible".to_owned()),
             Sure::Certain | Sure::Outside => None,
             Sure::DependsOnBuild if call.other.when.is_some() => None,
             Sure::DependsOnBuild => Some("depends on the build".to_owned()),
@@ -85,6 +86,8 @@ pub struct Count {
     /// Those that can be the ones of something else.
     pub unsure: usize,
     pub addresses: usize,
+    /// The calls through the pointers that can have it. They are in the list, apart from the others.
+    pub possible: usize,
 }
 
 fn times(count: usize, what: &str) -> String {
@@ -107,9 +110,13 @@ impl Count {
         }
         if self.addresses > 0 {
             let places = times(self.addresses, "place");
-            said.push(format!(
-                "given or stored at {places}, so it can be called through a pointer"
-            ));
+            said.push(match self.possible {
+                0 => format!("given or stored at {places}, so it can be called through a pointer"),
+                count => format!(
+                    "given or stored at {places}, so {} through a pointer can be for it",
+                    times(count, "call")
+                ),
+            });
         }
         (!said.is_empty()).then(|| format!("{name}: {}", said.join(", and ")))
     }
@@ -146,6 +153,7 @@ mod tests {
     fn what_the_user_has_to_know() {
         let count = |calls, unsure, addresses| {
             let count = Count {
+                possible: 0,
                 calls,
                 unsure,
                 addresses,

@@ -1131,6 +1131,77 @@ impl<'s, 'a> Reader<'s, 'a> {
         (fields, calls)
     }
 
+    /// The names that are alone in a list of values. A constant, `SIZE`, is left out: tables have thousands of them.
+    pub fn placed(&self) -> Vec<Placed> {
+        let mut found = Vec::new();
+        for open in 0..self.tokens.len() {
+            if !self.is_open(open, Shape::Curly) || !self.is_list(open) {
+                continue;
+            }
+            let close = self.close(open, self.tokens.len());
+            let mut place = open + 1;
+            let mut number = 0;
+            let mut of = None;
+            while place < close {
+                let stop = self.find(place..close, Mark::Comma).unwrap_or(close);
+                // `.a = 1`, then what comes after `a`: nobody writes it.
+                if self.mark(place) == Mark::Access {
+                    break;
+                }
+                let mut value = place;
+                // `[A] = f`
+                while self.is_open(value, Shape::Square) {
+                    value = self.close(value, stop) + 1;
+                }
+                value += usize::from(value > place && self.is(value, "="));
+                // `(handler_t)f`, `&f`
+                if self.is_open(value, Shape::Round) && self.close(value, stop) + 1 < stop {
+                    value = self.close(value, stop) + 1;
+                }
+                value += usize::from(self.is(value, "&"));
+                if value + 1 == stop && self.is_name(value) && !self.is_constant(value) {
+                    let of = of.get_or_insert_with(|| self.in_braces(open, 0)).clone();
+                    found.push(Placed {
+                        name: self.code.tokens[self.index(value)],
+                        of,
+                        number,
+                    });
+                }
+                number += 1;
+                place = stop + 1;
+            }
+        }
+        found
+    }
+
+    /// Whether this brace starts a list of values, and not a block.
+    fn is_list(&self, open: usize) -> bool {
+        let Some(before) = open.checked_sub(1) else {
+            return false;
+        };
+        match self.mark(before) {
+            Mark::Comma | Mark::Open(Shape::Curly) => {
+                let around = self.around(open);
+                around.is_some_and(|around| {
+                    self.is_open(around, Shape::Curly) && self.is_list(around)
+                })
+            }
+            // `(foo_t){ 1, f }`, and not the body of a function.
+            Mark::Close(Shape::Round) => {
+                let first = self.pair(before).and_then(|first| first.checked_sub(1));
+                first.is_some_and(|first| !self.is_word(first) || self.is(first, "return"))
+            }
+            _ => self.is(before, "="),
+        }
+    }
+
+    fn is_constant(&self, place: usize) -> bool {
+        !self
+            .string(place)
+            .bytes()
+            .any(|byte| byte.is_ascii_lowercase())
+    }
+
     /// The arguments that can be a field, for `offsetof` and for the macros that use it.
     fn fields_in_call(
         &self,

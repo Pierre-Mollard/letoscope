@@ -292,6 +292,19 @@ Each answer comes with its kind of link and its `#ifdef` condition.
 - (+) The callers of the callers don't go further from a "can't tell" link: the answers would be
   mostly wrong. The places where the address of the function is taken are given apart.
 
+### In one build
+
+Everything above is for all the builds at once. The caller can also give one build: its macros, the options of its build files,
+and the files that it compiles. Each definition, each link and each line is then in this build, not in this build, or "can't
+tell". Nothing is read again.
+
+- (+) A macro of the project has its value when all the `#define`s that the file can see are known. With `CONFIG_`, an option that
+  isn't there is not defined.
+- (+) What the compiler or the system can also define is "can't tell", unless the commands of the build are known and are for
+  this computer.
+- (+) A line is only said to be left out when it is sure. In a header, what the file that includes it defines before is unknown.
+- (+) What a header has is in the build as soon as the header can be read.
+
 ### What an `#include` is good for
 
 | | Meaning |

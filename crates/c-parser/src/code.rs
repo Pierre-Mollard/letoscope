@@ -1,3 +1,4 @@
+use crate::saved_enum;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -71,3 +72,9 @@ impl<'a> Code<'_, 'a> {
         range.filter(|&index| self.tokens[index].kind.is_significant())
     }
 }
+
+saved_enum!(Shape {
+    Round = 0,
+    Square = 1,
+    Curly = 2,
+});

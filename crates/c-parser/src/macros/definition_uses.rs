@@ -2,7 +2,7 @@
 
 use crate::code::Code;
 use crate::directive::{DirectiveKind, Directives, Macro};
-use crate::file::read_code;
+use crate::file::{Asked, read_code};
 use crate::source::Source;
 use crate::token::Token;
 use crate::uses::{Use, UseKind};
@@ -51,7 +51,7 @@ fn one(code: Code, written: &Macro, found: &mut Vec<Use>) {
     let source = Source::made(&text, code.source.is_template());
     let tokens = source.tokens();
     let directives = Directives::default();
-    let (_, uses) = read_code(&source, &tokens, &directives, false);
+    let (_, uses) = read_code(&source, &tokens, &directives, Asked::Nothing);
     let is_parameter = |token: &Token| {
         let name = code.source.text(token);
         let mut parameters = written.parameters.iter().flatten();

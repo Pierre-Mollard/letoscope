@@ -35,6 +35,8 @@ pub struct Definitions {
     pub sure: Sure,
     /// The best one first. When the definition is outside the project, where it is declared.
     pub places: Vec<Place>,
+    /// They are all in other builds than the one that is selected.
+    pub is_left_out: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +54,10 @@ pub type Links = Vec<(c_linker::Place, Condition)>;
 /// Where the name at this offset of a file is defined, or the file that an `#include` gives. `code` is the text of
 /// the file, as the project knows it. `None` when there is no name there.
 pub fn definition(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Definitions> {
+    in_all_builds(code, path, text, offset).map(|found| code.keep_build(found))
+}
+
+fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Definitions> {
     let around = code.around(path)?;
     let (code, file) = (around.code, around.file);
     let view = View::new(code.project, file);
@@ -121,6 +127,7 @@ pub fn declaration(code: &Code, path: &str, text: &[u8], offset: usize) -> Optio
             Sure::Certain
         },
         places: places.collect(),
+        is_left_out: false,
     })
 }
 
@@ -201,6 +208,7 @@ pub fn of_field(known: &Known, field: FieldAt) -> Definitions {
         places: places.collect(),
         name: field.name,
         sure: sure.unwrap_or(Sure::CantTell),
+        is_left_out: false,
     }
 }
 
@@ -220,6 +228,7 @@ fn of_local(project: &Project, file: FileId, local: Local) -> Definitions {
             Sure::DependsOnBuild
         },
         places: places.collect(),
+        is_left_out: false,
     }
 }
 
@@ -250,6 +259,7 @@ fn of_name(project: &Project, view: &View, at: &At) -> Option<Definitions> {
         name: at.name(project).to_owned(),
         sure,
         places: places.collect(),
+        is_left_out: false,
     })
 }
 
@@ -326,5 +336,6 @@ pub fn of_include(code: &Code, view: &View, text: &[u8], offset: usize) -> Optio
         name: include.path.to_string(),
         sure,
         places,
+        is_left_out: false,
     })
 }

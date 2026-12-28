@@ -1,13 +1,17 @@
 #![doc = include_str!("../README.md")]
 
+mod arguments;
 mod at;
 mod branch;
 mod cache;
 mod calls;
 mod complete;
 mod definition;
+mod error;
+mod expand;
 mod expected;
 mod field;
+mod format;
 mod hover;
 mod include;
 mod local;
@@ -15,33 +19,52 @@ mod matching;
 mod names;
 mod outline;
 mod partner;
+mod pointers;
+mod rename;
 mod search;
+mod selected;
 mod signature;
 mod system;
 mod text;
 mod types;
 mod typing;
 mod uses;
+mod views;
 
 pub use branch::{FarBranch, far_branches};
 pub use cache::Cache;
-pub use calls::{Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls};
+pub use calls::{
+    Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls,
+};
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
 pub use definition::{Definitions, Place, Sure, declaration, definition};
+pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics};
 pub use field::fields_of_file;
+pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
 pub use outline::{Symbol, SymbolKind, outline};
 pub use partner::partners;
+pub use pointers::{
+    PointerSearch, StoredFunction, StoredFunctions, StoredSearch, as_definitions, stored,
+    with_same_name,
+};
+pub use rename::{Renamed, Renaming, renamable, rename, renamed_text};
 pub use search::{FoundName, Match, NameSearch, search};
+pub use selected::{Needs, left_out, needs};
 pub use signature::{Signature, signatures};
 pub use system::{Framework, System};
 pub use typing::{HalfWritten, Written, written};
-pub use uses::{FileUses, Search, Use, highlights, uses};
+pub use uses::{
+    FileUses, Search, Use, can_be_shared, files_with_field, highlights, shared, uses, uses_of_name,
+};
+pub use views::{
+    Fold, FoldKind, NameKind, ParameterName, around, folds, includes, kinds, parameter_names,
+};
 
 use std::sync::Arc;
 
-use c_linker::{FileId, Project};
+use c_linker::{FileId, GivenBuild, Project};
 
 /// Gives the text of a file, as its project knows it, from its path.
 pub type Read<'r> = &'r (dyn Fn(&str) -> Option<Arc<[u8]>> + Sync);
@@ -53,6 +76,8 @@ pub struct Code<'p> {
     /// The headers of the system, when they are known.
     pub system: Option<System<'p>>,
     pub read: Read<'p>,
+    /// The build that the user looks at. Without it, all of them are there.
+    pub build: Option<&'p Arc<GivenBuild>>,
     /// What the last questions about this project have read. Without it, each question reads it again.
     pub cache: Option<&'p Cache>,
 }

@@ -1,0 +1,712 @@
+//! The names that lead nowhere, the calls with a wrong number of arguments, and the fields that a structure doesn't have.
+//!
+//! A project that compiles has none of them. But what the project knows isn't complete: a header that the build makes, a
+//! library that isn't installed here... So a name is only reported when no other file uses it, or when its header is known.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use c_linker::{Declared, FileId, Kind, LinkKind, NameId, Place, Project, Used, View};
+use c_parser::{
+    Condition, Directives, Field, FieldOf, IncludedPath, Source, Token, TokenKind, UseKind,
+    is_header,
+};
+
+use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
+use crate::definition::Sure;
+use crate::include::{AddedInclude, Includer};
+use crate::text::Text;
+use crate::types::{FileTypes, Follower, Known, Spot};
+
+pub struct Names<'c, 'p, 't> {
+    pub known: &'c Known<'p>,
+    pub file: FileId,
+    pub text: &'t [u8],
+}
+
+/// How many arguments a function takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Count {
+    least: usize,
+    /// `None` after `...`.
+    most: Option<usize>,
+}
+
+impl<'p> Names<'_, 'p, '_> {
+    fn project(&self) -> &'p Project {
+        self.known.code.project
+    }
+
+    /// The `#include` lines that lead to no file.
+    pub fn includes(&self) -> Vec<Diagnostic> {
+        let project = self.project();
+        let view = View::new(project, self.file);
+        let includes = view.file().includes().iter();
+        let missing = includes.filter(|include| !self.leads_somewhere(&view, include));
+        let found = missing.filter_map(|include| {
+            // A header that the build makes, or the one of a library that isn't there, looks like no other one.
+            if !include.is_local {
+                return None;
+            }
+            let similar = self.similar_path(&include.path)?;
+            let line = self.text[include.start..]
+                .split(|byte| *byte == b'\n')
+                .next()?;
+            let mut parts = line.windows(include.path.len());
+            let start = include.start + parts.position(|part| part == include.path.as_bytes())?;
+            let range = start..start + include.path.len();
+            let when = project.condition_at(self.file, include.start);
+            Some(Diagnostic {
+                range: range.clone(),
+                kind: DiagnosticKind::MissingFile,
+                message: with_condition(
+                    format!("`{}` is not found: is it `{similar}`?", include.path),
+                    when,
+                ),
+                is_always: *when == Condition::Always,
+                other: None,
+                fix: Some(Fix {
+                    title: format!("write `{similar}`"),
+                    edits: vec![(range, similar)],
+                }),
+            })
+        });
+        found.collect()
+    }
+
+    fn leads_somewhere(&self, view: &View, include: &IncludedPath) -> bool {
+        let found = view.include_at(include.start);
+        let system = self.known.code.system;
+        found.is_some_and(|(_, files)| !files.is_empty())
+            || system.is_some_and(|system| system.header(&include.path).is_some())
+    }
+
+    /// The path of an `#include` of the project that differs by a typing mistake. `None` when another file already has this
+    /// one.
+    fn similar_path(&self, path: &str) -> Option<String> {
+        let included = self.known.cache().included(self.project());
+        let is_other = |file: &FileId| *file != self.file;
+        let mut same = included.with_name(path).filter(|one| *one.path == *path);
+        if same.any(|one| one.files.iter().any(is_other)) {
+            return None;
+        }
+        let similar = included
+            .list
+            .iter()
+            .filter(|one| are_similar(path, &one.path));
+        let best = similar.max_by_key(|one| one.files.len());
+        best.map(|one| one.path.to_string())
+    }
+
+    /// Whether everything that the file includes is known, so that a name that nothing declares is a mistake.
+    fn is_complete(&self) -> bool {
+        let project = self.project();
+        let mut files = project.headers_of(self.file).chain([self.file]);
+        files.all(|file| {
+            let view = View::new(project, file);
+            let is_known = |include: &IncludedPath| {
+                *project.condition_at(file, include.start) != Condition::Always
+                    || self.leads_somewhere(&view, include)
+            };
+            let has_computed = view.file().computed_includes().next().is_some();
+            !has_computed && view.file().includes().iter().all(is_known)
+        })
+    }
+
+    /// Whether it is compiled alone: what a header needs can come from the file that includes it.
+    fn is_alone(&self) -> bool {
+        let project = self.project();
+        let path = project.file(self.file).path();
+        let included = self.known.cache().included(project);
+        path.ends_with(".c") && included.with_name(path).next().is_none()
+    }
+
+    /// The names that nothing declares, or whose header isn't included.
+    pub fn names(&self) -> Vec<Diagnostic> {
+        let project = self.project();
+        let view = View::new(project, self.file);
+        let mut verdicts: HashMap<(NameId, UseKind), Option<Unknown>> = HashMap::new();
+        let mut found = Vec::new();
+        if !self.is_alone() {
+            return found;
+        }
+        let is_complete = Cell::new(None);
+        for used in view.file().uses() {
+            if used.is_local() || used.is_test() || used.is_in_macro() || !is_name(used.kind) {
+                continue;
+            }
+            let verdict = verdicts.entry((used.name(), used.kind));
+            let verdict = verdict.or_insert_with(|| self.unknown(&view, used, &is_complete));
+            let Some(unknown) = verdict else {
+                continue;
+            };
+            let name = project.name(used.name());
+            // A macro can make it from another word.
+            if self.text.get(used.word()) != Some(name.as_bytes()) {
+                continue;
+            }
+            let when = project.condition_at(self.file, used.start());
+            // The code for another system, whose names nobody can know here.
+            if unknown.header.is_none() && *when != Condition::Always {
+                continue;
+            }
+            let message = match &unknown.header {
+                Some(header) => {
+                    format!("`{name}` is not declared here: `{}` gives it", header.path)
+                }
+                None => format!("`{name}` is not declared anywhere"),
+            };
+            found.push(Diagnostic {
+                range: used.word(),
+                kind: DiagnosticKind::UnknownName,
+                message: with_condition(message, when),
+                is_always: *when == Condition::Always,
+                other: None,
+                fix: unknown.header.as_ref().map(|header| Fix {
+                    title: format!("include `{}`", header.path),
+                    edits: vec![(header.at..header.at, header.text.clone())],
+                }),
+            });
+        }
+        only_some(found, self.text)
+    }
+
+    /// `None` when something can declare it.
+    fn unknown(
+        &self,
+        view: &View,
+        used: &Used,
+        is_complete: &Cell<Option<bool>>,
+    ) -> Option<Unknown> {
+        let project = self.project();
+        let name = project.name(used.name());
+        // Kconfig, or the build, gives the options.
+        if name.starts_with("__") || name.starts_with("CONFIG_") || is_known_by_compiler(name) {
+            return None;
+        }
+        if used.kind == UseKind::Type && self.is_typedef_of_macro(name) {
+            return None;
+        }
+        let links = view.links(used)?;
+        let places: Vec<Place> = links.list.iter().map(|link| link.place).collect();
+        let mut places = [&places[..], &links.declared].concat();
+        if places.is_empty() {
+            places = project.declared_as(used.name()).to_vec();
+        }
+        if places
+            .iter()
+            .any(|place| project.sees(self.file, place.file))
+        {
+            return None;
+        }
+        let system = self.known.code.system?;
+        if system.project.find_name(name).is_some() {
+            return None;
+        }
+        let is_all_known = || {
+            let found = is_complete.get().unwrap_or_else(|| self.is_complete());
+            is_complete.set(Some(found));
+            found
+        };
+        if places.is_empty() {
+            let can_be_known =
+                links.kind != LinkKind::Outside || project.used_in(used.name()).len() > 1;
+            return (!can_be_known && is_all_known()).then_some(Unknown { header: None });
+        }
+        // What is `static` somewhere else can't be the one.
+        let is_reachable = |place: &&Place| {
+            let declared: &Declared = project.declared(**place);
+            is_header(project.file(place.file).path()) && !declared.is_static()
+        };
+        let headers: Vec<Place> = places.iter().filter(is_reachable).copied().collect();
+        // The other files that use it all include one of its headers: this one should too.
+        const MOST: usize = 50;
+        let users = project.used_in(used.name()).iter().copied();
+        let mut users =
+            users.filter(|&user| user != self.file && !is_header(project.file(user).path()));
+        let sees = |user: FileId| headers.iter().any(|place| project.sees(user, place.file));
+        let first = users.next()?;
+        if !sees(first) || !users.take(MOST).all(sees) {
+            return None;
+        }
+        if !is_all_known() {
+            return None;
+        }
+        let includer = Includer::new(self.known, self.file, self.text, used.start());
+        let header = includer.for_project(*headers.first()?)?;
+        Some(Unknown {
+            header: Some(header),
+        })
+    }
+
+    /// `typedef LIST(a) name;`: only the macro knows what it is.
+    fn is_typedef_of_macro(&self, name: &str) -> bool {
+        let mut lines = self.text.split(|byte| *byte == b'\n');
+        lines.any(|line| {
+            let line = line.trim_ascii();
+            line.starts_with(b"typedef")
+                && line.windows(name.len()).any(|part| part == name.as_bytes())
+        })
+    }
+
+    /// The calls that don't give as many arguments as the function takes.
+    pub fn arguments(&self) -> Vec<Diagnostic> {
+        let project = self.project();
+        let view = View::new(project, self.file);
+        let source = Source::of_file(project.file(self.file).path(), self.text);
+        let tokens: Vec<Token> = source
+            .tokens()
+            .into_iter()
+            .filter(|token| token.kind.is_significant())
+            .collect();
+        let mut counts: HashMap<NameId, Option<(Count, Place)>> = HashMap::new();
+        let mut found = Vec::new();
+        let uses = view.file().uses().iter();
+        for used in uses
+            .filter(|used| used.kind == UseKind::Call && !used.is_in_macro() && !used.is_local())
+        {
+            let count = counts
+                .entry(used.name())
+                .or_insert_with(|| self.count_of(&view, used));
+            let Some((count, _)) = count else {
+                continue;
+            };
+            let Ok(at) = tokens.binary_search_by_key(&used.start(), Token::start) else {
+                continue;
+            };
+            let Some(given) = count_arguments(&source, &tokens[at + 1..]) else {
+                continue;
+            };
+            // `f(PAIR(a))`: a macro can give several of them.
+            if self.has_list(&source, &tokens[at + 1..]) {
+                continue;
+            }
+            let is_right = given >= count.least && count.most.is_none_or(|most| given <= most);
+            if is_right {
+                continue;
+            }
+            let name = project.name(used.name());
+            let wanted = match count.most {
+                Some(1) => "1 argument".to_owned(),
+                Some(most) => format!("{most} arguments"),
+                None => format!("at least {} arguments", count.least),
+            };
+            let when = project.condition_at(self.file, used.start());
+            found.push(Diagnostic {
+                range: used.word(),
+                kind: DiagnosticKind::Arguments,
+                message: with_condition(format!("`{name}` takes {wanted}, and not {given}"), when),
+                is_always: *when == Condition::Always,
+                other: None,
+                fix: None,
+            });
+        }
+        found
+    }
+
+    /// Whether a macro between the first parentheses can give several arguments: `PAIR(a)`, or a list of numbers.
+    fn has_list(&self, source: &Source, tokens: &[Token]) -> bool {
+        let project = self.project();
+        let mut depth = 0;
+        for (token, next) in tokens.iter().zip(tokens.iter().skip(1)) {
+            match &*source.text(token) {
+                b"(" => depth += 1,
+                b")" => depth -= 1,
+                text if token.kind == TokenKind::Word => {
+                    let is_called = *source.text(next) == *b"(";
+                    let name = project.find_name(&String::from_utf8_lossy(text));
+                    let declared = name.map_or(&[][..], |name| project.declared_as(name));
+                    if declared.iter().any(|&place| self.is_list(place, is_called)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            if depth == 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn is_list(&self, place: Place, is_called: bool) -> bool {
+        let declared = self.project().declared(place);
+        if declared.kind != Kind::Macro || is_called {
+            return declared.kind == Kind::Macro;
+        }
+        let bytes = self.bytes(Spot::own(place.file));
+        let text = bytes.as_ref().and_then(|bytes| bytes.get(declared.range()));
+        text.is_none_or(|text| text.contains(&b','))
+    }
+
+    fn bytes(&self, file: Spot) -> Option<Arc<[u8]>> {
+        if file == Spot::own(self.file) {
+            Some(Arc::from(self.text))
+        } else {
+            self.known.text(file)
+        }
+    }
+
+    /// Whether a place is in the arguments of a macro, that can forget them.
+    fn is_in_macro_call(&self, at: usize) -> bool {
+        const FAR: usize = 2000;
+        let project = self.project();
+        let text = &self.text[at.saturating_sub(FAR)..at];
+        let mut depth = 0;
+        for (index, byte) in text.iter().enumerate().rev() {
+            match byte {
+                b')' => depth += 1,
+                b'(' if depth > 0 => depth -= 1,
+                b'(' => {
+                    let before = text[..index].trim_ascii_end();
+                    let is_word = |byte: &&u8| byte.is_ascii_alphanumeric() || **byte == b'_';
+                    let length = before.iter().rev().take_while(is_word).count();
+                    let name = String::from_utf8_lossy(&before[before.len() - length..]);
+                    let declared = project
+                        .find_name(&name)
+                        .map_or(&[][..], |id| project.declared_as(id));
+                    if declared
+                        .iter()
+                        .any(|&place| project.declared(place).kind == Kind::Macro)
+                    {
+                        return true;
+                    }
+                }
+                b';' | b'{' | b'}' if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// When all the declarations that the file sees say the same thing.
+    fn count_of(&self, view: &View, used: &Used) -> Option<(Count, Place)> {
+        let project = self.project();
+        let links = view.links(used)?;
+        if links.kind == LinkKind::CantTell {
+            return None;
+        }
+        let places: Vec<Place> = links.list.iter().map(|link| link.place).collect();
+        let places = [&places[..], &links.declared].concat();
+        if !places
+            .iter()
+            .any(|place| project.sees(self.file, place.file))
+        {
+            return None;
+        }
+        // A side of an `#if` can have its own one.
+        let all = project.declared_as(used.name()).iter();
+        let here = all.filter(|place| {
+            place.file == self.file || project.declared(**place).kind == Kind::Macro
+        });
+        let places = places.into_iter().chain(here.copied());
+        let mut found = None;
+        for place in places {
+            let declared = project.declared(place);
+            if declared.kind != Kind::Function || declared.is_alias() {
+                return None;
+            }
+            let text = if place.file == self.file {
+                Arc::from(self.text)
+            } else {
+                self.known.text(Spot::own(place.file))?
+            };
+            let code = text.get(declared.word().start..declared.range().end)?;
+            let count = count_parameters(code)?;
+            if found.is_some_and(|(known, _)| known != count) {
+                return None;
+            }
+            found = Some((count, place));
+        }
+        found
+    }
+
+    /// The fields that no structure of this type has.
+    pub fn fields(&self) -> Vec<Diagnostic> {
+        let project = self.project();
+        let own = Spot::own(self.file);
+        let types = Arc::new(FileTypes::read(project, self.file, self.text));
+        let follower = Follower::new(self.known, Some((own, types.clone())));
+        let source = Source::of_file(project.file(self.file).path(), self.text);
+        let directives = Directives::read(&source, &source.tokens());
+        let mut found = Vec::new();
+        for used in &types.types.fields {
+            let word = used.name.start()..used.name.end();
+            let name = String::from_utf8_lossy(&self.text[word.clone()]).into_owned();
+            let mut lines = directives.list.iter();
+            if self.is_in_macro_call(word.start)
+                || lines.any(|line| (line.start..line.end).contains(&word.start))
+            {
+                continue;
+            }
+            if !matches!(used.of, FieldOf::Value(_))
+                || !follower.fields(own, &name, &used.of).is_empty()
+            {
+                continue;
+            }
+            // `#define sk_family __sk_common.skc_family`
+            let id = project.find_name(&name);
+            let declared = id.map_or(&[][..], |id| project.declared_as(id));
+            if declared
+                .iter()
+                .any(|&place| project.declared(place).kind == Kind::Macro)
+            {
+                continue;
+            }
+            // `a->PRIVATE(b)`, with a macro of a library.
+            if self.text[word.end..].trim_ascii_start().starts_with(b"(")
+                && id.is_none_or(|id| project.with_field(id).is_empty())
+            {
+                continue;
+            }
+            let all = follower.all_fields(own, &used.of);
+            if all.is_empty()
+                || !all.iter().all(|(file, field, sure)| {
+                    *sure == Sure::Certain && self.is_whole(*file, field)
+                })
+            {
+                continue;
+            }
+            let when = project.condition_at(self.file, word.start);
+            found.push(Diagnostic {
+                message: with_condition(
+                    format!("there is no field `{name}` in this structure"),
+                    when,
+                ),
+                is_always: *when == Condition::Always,
+                range: word,
+                kind: DiagnosticKind::UnknownField,
+                other: None,
+                fix: None,
+            });
+        }
+        only_some(found, self.text)
+    }
+
+    /// Whether all the fields of the structure that has this one are written there, and not in a macro or in another structure
+    /// without a name.
+    fn is_whole(&self, file: Spot, field: &Field) -> bool {
+        if file.is_system {
+            return false;
+        }
+        let bytes = if file == Spot::own(self.file) {
+            Some(Arc::from(self.text))
+        } else {
+            self.known.text(file)
+        };
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        let text = Text::new(self.known.path(file), &bytes);
+        let Some(range) = text.braces_around(field.at) else {
+            return false;
+        };
+        // Each platform can have its own one.
+        let project = self.known.project(file);
+        let around = project.places(file.file).filter(|&place| {
+            let own = project.declared(place);
+            let is_type = matches!(own.kind, Kind::Struct | Kind::Union | Kind::Typedef);
+            is_type && own.range().start <= range.start && own.range().end >= range.end
+        });
+        let names: Vec<NameId> = around.map(|place| project.declared(place).name()).collect();
+        let is_alone = |name: &NameId| {
+            let all = project.declared_as(*name).iter();
+            let defined = all.filter(|place| project.declared(**place).is_defined());
+            defined
+                .map(|place| place.file)
+                .collect::<HashSet<_>>()
+                .len()
+                == 1
+        };
+        if names.is_empty() || !names.iter().all(is_alone) {
+            return false;
+        }
+        let source = Source::new(&bytes[range]);
+        let tokens: Vec<Token> = source
+            .tokens()
+            .into_iter()
+            .filter(|token| token.kind.is_significant())
+            .collect();
+        let text = |at: usize| source.text(&tokens[at]);
+        // `STAILQ_HEAD(a, b) c;`, and `struct a;`, but not `int (*a)(void)`.
+        !(1..tokens.len()).any(|at| {
+            let is_word = |at: usize| tokens[at].kind == TokenKind::Word;
+            let next = tokens.get(at + 1).map(|next| source.text(next));
+            let is_macro =
+                *text(at) == *b"(" && is_word(at - 1) && next.is_some_and(|next| *next != *b"*");
+            let is_unnamed = at > 2
+                && *text(at) == *b";"
+                && is_word(at - 1)
+                && matches!(&*text(at - 2), b";" | b"{" | b"}" | b"struct" | b"union");
+            // `int (*a)[4];`
+            let is_array = *text(at) == *b"[" && *text(at - 1) == *b")";
+            is_macro || is_unnamed || is_array
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Unknown {
+    /// What to include to have it.
+    header: Option<AddedInclude>,
+}
+
+/// Someone who types makes a few mistakes at a time. When there are more, it is the project that isn't understood: some names
+/// are made by a macro, or by the build.
+fn only_some(found: Vec<Diagnostic>, text: &[u8]) -> Vec<Diagnostic> {
+    const MOST: usize = 4;
+    let names: HashSet<&[u8]> = found.iter().map(|one| &text[one.range.clone()]).collect();
+    if names.len() > MOST {
+        Vec::new()
+    } else {
+        found
+    }
+}
+
+fn is_name(kind: UseKind) -> bool {
+    use UseKind::*;
+    matches!(
+        kind,
+        Call | Value | Type | Struct | Union | Enum | ValueOrType
+    )
+}
+
+/// No header declares them.
+fn is_known_by_compiler(name: &str) -> bool {
+    const NAMES: [&str; 8] = [
+        "defined", "asm", "typeof", "alignof", "alloca", "main", "nullptr", "linux",
+    ];
+    NAMES.contains(&name)
+        || name.starts_with("_") && name[1..].starts_with(|one: char| one.is_ascii_uppercase())
+}
+
+/// Whether two paths differ by a typing mistake in the name of the file.
+fn are_similar(one: &str, other: &str) -> bool {
+    let split = |path: &'_ str| path.rfind('/').map_or(0, |at| at + 1);
+    let (one_name, other_name) = (&one[split(one)..], &other[split(other)..]);
+    if one[..split(one)] != other[..split(other)] {
+        return false;
+    }
+    // `uart1.h` and `uart2.h` are two different files.
+    let letters = |name: &str| name.replace(|one: char| one.is_ascii_digit(), "");
+    if letters(one_name) == letters(other_name) {
+        return false;
+    }
+    // Without the end, `.h`.
+    let most = match one_name.len().saturating_sub(2) {
+        0..=3 => return false,
+        4..=8 => 1,
+        _ => 2,
+    };
+    one_name.len().abs_diff(other_name.len()) <= most
+        && distance(one_name.as_bytes(), other_name.as_bytes()) <= most
+}
+
+/// How many letters to add, to remove, to change, or to swap with the next one.
+fn distance(one: &[u8], other: &[u8]) -> usize {
+    let mut lines: Vec<Vec<usize>> = vec![(0..=other.len()).collect()];
+    for row in 1..=one.len() {
+        let mut line = vec![row; other.len() + 1];
+        for column in 1..=other.len() {
+            let is_same = one[row - 1] == other[column - 1];
+            let changed = lines[row - 1][column - 1] + usize::from(!is_same);
+            line[column] = changed
+                .min(lines[row - 1][column] + 1)
+                .min(line[column - 1] + 1);
+            let is_swapped = row > 1
+                && column > 1
+                && one[row - 1] == other[column - 2]
+                && one[row - 2] == other[column - 1];
+            if is_swapped {
+                line[column] = line[column].min(lines[row - 2][column - 2] + 1);
+            }
+        }
+        lines.push(line);
+    }
+    lines[one.len()][other.len()]
+}
+
+/// The number of arguments between the first parentheses. `None` when something isn't clear.
+fn count_arguments(source: &Source, tokens: &[Token]) -> Option<usize> {
+    let mut depth = 0;
+    let mut commas = 0;
+    let mut is_empty = true;
+    for (at, token) in tokens.iter().enumerate() {
+        let text = source.text(token);
+        match &*text {
+            b"(" | b"[" | b"{" => depth += 1,
+            b")" | b"]" | b"}" => depth -= 1,
+            b"," if depth == 1 => commas += 1,
+            // An `#if` inside, or a call that isn't finished.
+            b"#" | b";" if depth == 1 => return None,
+            _ => {}
+        }
+        if at == 0 && *text != *b"(" {
+            return None;
+        }
+        if depth == 0 {
+            return Some(if is_empty { 0 } else { commas + 1 });
+        }
+        is_empty &= at == 0;
+    }
+    None
+}
+
+/// From `name(int a, int b)`.
+fn count_parameters(code: &[u8]) -> Option<Count> {
+    let source = Source::new(code);
+    let tokens: Vec<Token> = source
+        .tokens()
+        .into_iter()
+        .filter(|token| token.kind.is_significant())
+        .collect();
+    let count = count_arguments(&source, tokens.get(1..)?)?;
+    let inside: Vec<_> = tokens[2..].iter().map(|token| source.text(token)).collect();
+    match &inside.first()?[..] {
+        // `int f()` says nothing, and neither does a macro.
+        b")" => return None,
+        b"void" if **inside.get(1)? == *b")" => {
+            return Some(Count {
+                least: 0,
+                most: Some(0),
+            });
+        }
+        _ => {}
+    }
+    // `int f(a, b) int a; { }`, or parameters that a macro gives.
+    let mut depth = 1;
+    let mut words = 0;
+    for (token, text) in tokens[2..].iter().zip(&inside) {
+        match &text[..] {
+            b"(" => depth += 1,
+            b")" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 || depth == 1 && **text == *b"," {
+            if words < 1 {
+                return None;
+            }
+            words = 0;
+            if depth == 0 {
+                break;
+            }
+        } else if token.kind == TokenKind::Word || **text == *b"..." {
+            words += 1;
+        }
+    }
+    let is_open = inside
+        .windows(2)
+        .any(|two| *two[0] == *b"..." && *two[1] == *b")");
+    Some(if is_open {
+        Count {
+            least: count - 1,
+            most: None,
+        }
+    } else {
+        Count {
+            least: count,
+            most: Some(count),
+        }
+    })
+}

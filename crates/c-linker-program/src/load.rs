@@ -9,8 +9,11 @@ pub mod files;
 mod folders;
 #[path = "framework.rs"]
 mod framework;
+mod index;
 #[path = "modes.rs"]
 mod modes;
+
+mod selected;
 #[path = "system.rs"]
 mod system;
 #[path = "together.rs"]
@@ -22,7 +25,9 @@ pub use disk::{
 };
 use folders::FolderConditions;
 pub use framework::{Installed, Written};
+pub use index::IndexFile;
 pub use modes::Modes;
+pub use selected::{SelectedBuild, Ways, builds};
 pub use system::{System, SystemFolders};
 pub use together::Built;
 use together::Reading;
@@ -39,7 +44,9 @@ use build_files::{
     Build, Compiled, Condition, Folder, FolderKind, Framework, KbuildMacro, KbuildSearches,
     ProductKind, Unknown,
 };
-use c_linker::{FileContent, FileId, GivenMacro, Kept, Part, Program, Project, TextHash};
+use c_linker::{
+    FileContent, FileId, GivenMacro, Kept, Part, Program, Project, SavedProject, TextHash,
+};
 use c_parser::{
     BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template,
 };
@@ -98,6 +105,8 @@ pub fn project_and_build(folder: &Path, modes: Modes) -> io::Result<(Project, Op
 pub struct Found {
     pub project: Project,
     pub built: Option<Built>,
+    /// What the other build files say of each C file.
+    pub ways: Arc<Ways>,
     /// Where its compiler looks for the headers of the system.
     pub system: SystemFolders,
     /// What it uses outside its folder, and that is nowhere on the disk.
@@ -108,11 +117,84 @@ pub struct Found {
     pub build: BuildFiles,
     /// How many C files were really read.
     pub count: usize,
+    /// What Kbuild says, when it is not known yet. Until then, some answers have too many places. It only happens with
+    /// [`read_with_index`].
+    pub late: Option<Late>,
+}
+
+/// What Kbuild says of a project that is already read.
+pub struct Late {
+    reading: Reading,
+    texts: BuildTexts,
+    given: GivenMacros,
+}
+
+/// The same, once it is known.
+pub struct Settled {
+    built: Option<Built>,
+    files: BuildFiles,
+    given: GivenMacros,
+}
+
+/// The macros that the build files give to each file.
+type GivenMacros = HashMap<String, Vec<GivenMacro>>;
+
+impl Late {
+    /// Waits for it.
+    pub fn wait(self) -> Settled {
+        Settled {
+            built: self.reading.end(),
+            files: self.texts.files(),
+            given: self.given,
+        }
+    }
+}
+
+impl Settled {
+    /// Gives it to the project. It is then the same as if Kbuild had been read first.
+    pub fn apply(self, project: &mut Project) -> (Option<Built>, BuildFiles) {
+        set_built(project, self.built.as_ref(), self.given);
+        (self.built, self.files)
+    }
+}
+
+fn set_built(project: &mut Project, built: Option<&Built>, mut given: GivenMacros) {
+    let of_kbuild = built.iter().flat_map(|built| built.macros.iter());
+    for (file, macros) in of_kbuild {
+        add_given(&mut given, file, macros);
+    }
+    let given = given.iter();
+    project.set_given_macros(given.map(|(path, macros)| (path.as_str(), macros.clone())));
+    if let Some(built) = built.cloned() {
+        project.set_apart(move |one, other| built.is_never(one, other));
+    }
 }
 
 /// The same, when some files are open in an editor.
 pub fn read_project(reader: &Reader, modes: Modes) -> io::Result<Found> {
-    Prepared::read(reader, modes)?.finish(reader, None)
+    Prepared::read(reader, modes)?.finish(reader, Old::Nothing)
+}
+
+/// The same with what the last reading left on the disk. The result is the same as without it: a file is read again when it
+/// has changed, or when something that it contains can mean something else.
+pub fn read_with_index(reader: &Reader, modes: Modes, index: &IndexFile) -> io::Result<Found> {
+    thread::scope(|scope| {
+        let saved = scope.spawn(|| index.load());
+        let prepared = Prepared::read(reader, modes)?;
+        // A mistake there is not worth more than a slow start.
+        let saved = saved.join().ok().flatten();
+        prepared.finish(
+            reader,
+            saved.map_or(Old::Nothing, |saved| Old::Saved(Box::new(saved))),
+        )
+    })
+}
+
+/// What is known from an older reading.
+pub enum Old {
+    Nothing,
+    Project(Box<Project>),
+    Saved(Box<SavedProject>),
 }
 
 /// The first part of the reading of a project: everything but the content of its C files, which takes the longest. It
@@ -127,12 +209,13 @@ pub struct Prepared {
     macros: Macros,
     others: Vec<Includes>,
     unused_templates: Vec<String>,
-    given: HashMap<String, Vec<GivenMacro>>,
+    given: GivenMacros,
     programs: Vec<Program>,
     conditions: (Vec<c_parser::Condition>, HashMap<String, usize>),
     /// The files that another tool can put in programs that nobody knows.
     unknown: HashSet<String>,
     built: BuiltLater,
+    ways: Arc<Ways>,
     system: SystemFolders,
     missing: Option<&'static Framework>,
 }
@@ -242,6 +325,7 @@ impl Prepared {
         let programs = programs(&build, &mut conditions);
         // Another tool can put a file in programs that nobody knows.
         let has_other_tool = other_tools(&build, &paths);
+        let ways = Arc::new(Ways::new(&build, &has_other_tool));
         let unknown = paths.iter().filter(|path| has_other_tool(path));
         let unknown = unknown.cloned().collect();
         let system = SystemFolders::new(build.compiler);
@@ -257,6 +341,7 @@ impl Prepared {
             conditions: conditions.end(),
             unknown,
             built: BuiltLater::Reading(built),
+            ways,
             missing: build.framework.filter(|_| framework.is_none()),
             system: system.with(framework),
             paths,
@@ -272,7 +357,7 @@ impl Prepared {
     }
 
     /// The second part. What can't have changed since an older reading is not read again.
-    pub fn finish(self, reader: &Reader, old: Option<Project>) -> io::Result<Found> {
+    pub fn finish(self, reader: &Reader, old: Old) -> io::Result<Found> {
         let macros = self.macros;
         // A file that is not in the first part was included by its extension, or is a template.
         let read = |path: &str| reader.read(path);
@@ -286,7 +371,12 @@ impl Prepared {
             let text = self.texts.get(path).or_else(|| missing.get(path));
             (path.as_str(), *text.expect("all of them are there"))
         });
-        let kept = old.map_or_else(Kept::default, |old| old.keep(&macros, texts));
+        let is_saved = matches!(old, Old::Saved(_));
+        let kept = match old {
+            Old::Nothing => Kept::default(),
+            Old::Project(old) => old.keep(&macros, texts),
+            Old::Saved(old) => old.keep(&macros, texts),
+        };
         let left = self.paths.iter().filter(|path| !kept.has(path));
         let left: Vec<&String> = left.collect();
         let count = AtomicUsize::new(0);
@@ -303,30 +393,34 @@ impl Prepared {
         let count = contents.len();
         let paths = self.paths.iter().map(String::as_str);
         let mut project = Project::with_kept(macros, kept, paths, contents);
-        let mut given = self.given;
-        let built = self.built.end();
-        let of_kbuild = built.iter().flat_map(|built| built.macros.iter());
-        for (file, macros) in of_kbuild {
-            add_given(&mut given, file, macros);
-        }
-        let given = given.iter();
-        project.set_given_macros(given.map(|(path, macros)| (path.as_str(), macros.clone())));
+        let (built, late) = match self.built {
+            // It would be the only thing to wait for.
+            BuiltLater::Reading(Some(reading)) if is_saved && !reading.is_ready() => {
+                let late = Late {
+                    reading,
+                    texts: self.texts_of_build.clone(),
+                    given: self.given.clone(),
+                };
+                (None, Some(late))
+            }
+            built => (built.end(), None),
+        };
+        set_built(&mut project, built.as_ref(), self.given);
         let (conditions, counts) = self.conditions;
         project.set_folder_conditions(conditions, &counts);
         project.set_programs(&self.programs, |path| !self.unknown.contains(path));
-        if let Some(built) = built.clone() {
-            project.set_apart(move |one, other| built.is_never(one, other));
-        }
         project.add_others(self.others);
         project.add_unused_templates(self.unused_templates);
         Ok(Found {
             project,
             built,
+            ways: self.ways,
             system: self.system,
             missing: self.missing,
             stamps: self.stamps,
             build: self.texts_of_build.files(),
             count,
+            late,
         })
     }
 }

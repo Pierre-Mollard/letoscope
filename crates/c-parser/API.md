@@ -457,6 +457,20 @@ something else.
 `is_protected()` is true with a guard or a `#pragma once`. `lines.total()` counts all the lines,
 and `lines.coverage()` gives the share of the code that was understood, from 0 to 1.
 
+## `Mistakes`: what no compiler accepts
+
+`Mistakes::read(&source, path, &macros)` reads one file, for an editor. `CFile` doesn't give it: it only leaves out what it
+can't read. `list` gives the `Mistake`s, and `problems` all that the parser could not read.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `range` | `Range<usize>` | the last word before what is missing |
+| `kind` | `MistakeKind` | a `;`, a `:`, an operator, a value, a `)` or a `]` that is missing, or a `)` too many |
+| `at` | `usize` | what comes after it |
+| `open` | `Option<usize>` | the bracket that is not closed |
+| `names` | `Vec<usize>` | names that make it right if one of them is a macro that the parser doesn't know. The caller has to check them |
+| `when` | `Condition` | when this code is there |
+
 ## `Problem`: what could not be read
 
 | Field | Type | Meaning |

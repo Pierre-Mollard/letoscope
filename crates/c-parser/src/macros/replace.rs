@@ -110,6 +110,25 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         self.lookup.known(&text, Context::File, moment).is_some()
     }
 
+    /// Whether the name at an offset is a macro that is only a value, or a call: the code around it is read as if it was
+    /// one of them.
+    pub fn is_value(&self, start: usize, is_after_value: bool) -> bool {
+        let Ok(index) = self.code.tokens.binary_search_by_key(&start, Token::start) else {
+            return false;
+        };
+        self.lookup.start(false);
+        let (text, moment) = (self.code.text(index), self.local.moment(start));
+        let known = self.lookup.known(&text, Context::File, moment);
+        known.is_some_and(|known| {
+            let mut all = known.definitions.iter();
+            all.all(|(_, summary)| {
+                let is_part = summary.has_end || summary.is_text;
+                let continues = is_after_value && summary.has_operator;
+                summary.shape == Shape::Value && !is_part && !continues
+            })
+        })
+    }
+
     /// `None` when nothing has to be replaced.
     pub fn replace(&self, wrong: &Wrong) -> Option<Replaced> {
         let code = self.code;

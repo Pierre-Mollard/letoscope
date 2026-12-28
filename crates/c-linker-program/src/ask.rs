@@ -8,11 +8,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use c_linker::{
-    Declared, FileId, Kind, LinkKind, NameId, Place, Project, Reference, Targets, View,
+    Declared, FileId, GivenBuild, Kind, Link, LinkKind, NameId, Place, Project, Reference,
+    Selected, Targets, View,
 };
 use c_parser::Condition;
 
-use crate::load::{Built, in_parallel, with_path};
+use crate::load::{Built, Found, SelectedBuild, System, in_parallel, with_path};
 
 /// How many definitions are printed for one name.
 pub const SHOWN: usize = 10;
@@ -22,8 +23,18 @@ pub struct Asked<'p> {
     folder: &'p Path,
     /// What Kbuild says, for Linux and U-Boot.
     built: Option<&'p Built>,
+    /// Without it, all the builds are there.
+    build: Option<&'p OneBuild>,
     /// The files that were read again, to print their lines.
     texts: Mutex<HashMap<FileId, Arc<Text>>>,
+}
+
+/// The build that the user looks at.
+pub struct OneBuild {
+    build: SelectedBuild,
+    given: Arc<GivenBuild>,
+    /// Reading it takes longer than the rest, and it is the same for all the builds.
+    system: Arc<System>,
 }
 
 /// A file, and where its lines start.
@@ -84,12 +95,52 @@ impl Text {
     }
 }
 
+impl OneBuild {
+    pub fn read(
+        folder: &Path,
+        found: &Found,
+        name: &str,
+        before: Option<&Self>,
+    ) -> io::Result<Self> {
+        let build = SelectedBuild::read(folder, name)?;
+        let given = build.given(folder, &found.project, &found.ways, found.built.as_ref());
+        let system = match before {
+            Some(before) => before.system.clone(),
+            None => Arc::new(System::read(&found.project, found.system.clone())?),
+        };
+        Ok(Self {
+            build,
+            given: Arc::new(given),
+            system,
+        })
+    }
+
+    pub fn title(&self) -> String {
+        format!("in the build of {}", self.build.title())
+    }
+}
+
 impl<'p> Asked<'p> {
-    pub fn new(project: &'p Project, folder: &'p Path, built: Option<&'p Built>) -> Self {
+    /// Gives the project as the selected build sees it. `None` for all the builds.
+    pub fn with_build<T>(&self, answer: impl FnOnce(&Selected) -> T) -> Option<T> {
+        let build = self.build?;
+        let read = |path: &str| Some(fs::read(self.folder.join(path)).ok()?.into());
+        let is_system = |name: &str| build.system.has(name);
+        let selected = Selected::new(self.project, build.given.clone(), &read, &is_system);
+        Some(answer(&selected))
+    }
+
+    pub fn new(
+        project: &'p Project,
+        folder: &'p Path,
+        built: Option<&'p Built>,
+        build: Option<&'p OneBuild>,
+    ) -> Self {
         Self {
             project,
             folder,
             built,
+            build,
             texts: Mutex::default(),
         }
     }
@@ -134,10 +185,25 @@ impl<'p> Asked<'p> {
     pub fn definitions<'c>(
         &self,
         out: &mut String,
-        list: impl ExactSizeIterator<Item = (Place, &'c Condition)>,
+        list: impl Iterator<Item = (Place, &'c Condition)>,
     ) -> io::Result<()> {
-        let count = list.len();
-        for (place, condition) in list.take(SHOWN) {
+        let list: Vec<_> = list.collect();
+        let is_there = |selected: &Selected| {
+            let links = list.iter().map(|&(place, condition)| Link {
+                place,
+                condition: condition.clone(),
+            });
+            links
+                .map(|link| selected.has_link(&link))
+                .collect::<Vec<_>>()
+        };
+        let are_there = self.with_build(is_there);
+        let is_there = |at: usize| are_there.as_ref().and_then(|all| all[at]);
+        let left = (0..list.len()).filter(|&at| is_there(at) != Some(false));
+        let left: Vec<usize> = left.collect();
+        let count = left.len();
+        for &at in left.iter().take(SHOWN) {
+            let (place, condition) = list[at];
             let _ = write!(out, "    {}", self.place(place)?);
             if self.project.declared(place).is_weak() {
                 *out += "   weak";
@@ -146,9 +212,16 @@ impl<'p> Asked<'p> {
                 let _ = write!(out, "   another name for {name}");
             }
             add_condition(out, condition);
+            if are_there.is_some() && is_there(at).is_none() {
+                *out += "   (can't tell for this build)";
+            }
             out.push('\n');
         }
         add_rest(out, count);
+        if count < list.len() {
+            let others = list.len() - count;
+            let _ = writeln!(out, "    and {others} in other builds");
+        }
         Ok(())
     }
 

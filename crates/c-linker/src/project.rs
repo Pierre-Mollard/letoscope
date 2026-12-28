@@ -133,7 +133,7 @@ pub(crate) struct Needs {
     pub defaults: Vec<NameId>,
 }
 
-const NO_CRASH: &str = "no thread stops here";
+pub(crate) const NO_CRASH: &str = "no thread stops here";
 
 /// What is found once for a file and kept, for all the threads.
 #[derive(Debug)]
@@ -207,6 +207,15 @@ impl FileId {
 }
 
 impl Project {
+    /// What is known of each file, in order.
+    pub(crate) fn contents(&self) -> &[File] {
+        &self.files
+    }
+
+    pub(crate) fn conditions(&self) -> &Conditions {
+        &self.conditions
+    }
+
     /// `macros` are those that were given to [`FileContent::read`] for all the files.
     pub fn new(macros: Macros, contents: Vec<FileContent>) -> Self {
         let paths: Vec<Box<str>> = contents.iter().map(|one| one.path().into()).collect();
@@ -235,6 +244,7 @@ impl Project {
             kept.remove(path)
         });
         let files: Vec<File> = files.collect();
+        names.shrink();
         let ids = (0..files.len() as u32).map(FileId);
         let by_path: HashMap<_, _> = files
             .iter()
@@ -416,6 +426,7 @@ impl Project {
         let files = files.into_iter();
         self.given =
             Given::new(files.filter_map(|(path, macros)| Some((self.find_file(path)?, macros))));
+        self.forget();
     }
 
     /// Gives what says whether two `.c` files are never compiled for the same build, from their paths.
@@ -423,6 +434,7 @@ impl Project {
     /// built with it, and two definitions that are never together "depend on the build".
     pub fn set_apart(&mut self, are_apart: impl Fn(&str, &str) -> bool + Send + Sync + 'static) {
         self.apart = Apart::new(are_apart);
+        self.forget();
     }
 
     /// Gives the condition of each number of [`BuildWhen::If`], for the folders and for the files. A test is a text: `SMP is on`, or `CHIP = esp32`
@@ -744,6 +756,16 @@ impl Project {
         self.conditions.get(self.file(file).condition_at(offset))
     }
 
+    /// The parts of a file that have the same condition, in order. What comes before the first one is always there. A part
+    /// starts at the end of the line of its `#if`, and the last one has no end.
+    pub fn zones(&self, file: FileId) -> impl Iterator<Item = (Range<usize>, &Condition)> {
+        let zones = &self.file(file).zones;
+        let ends = zones.iter().skip(1).map(|&(start, _)| start as usize);
+        let ends = ends.chain([usize::MAX]);
+        let all = zones.iter().zip(ends);
+        all.map(|(&(start, condition), end)| (start as usize..end, self.get_condition(condition)))
+    }
+
     /// The files that use a name, whatever it means there.
     pub fn used_in(&self, name: NameId) -> &[FileId] {
         self.used_in.get(name.index())
@@ -793,7 +815,7 @@ impl Project {
         own.filter(|&place| self.declared(place).kind == Kind::Macro)
     }
 
-    pub(crate) fn stored_in(&self, field: NameId) -> &[(FileId, u32)] {
+    pub fn stored_in(&self, field: NameId) -> &[(FileId, u32)] {
         self.stored.get(field.index())
     }
 

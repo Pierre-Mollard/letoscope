@@ -5,9 +5,11 @@ mod conditions;
 mod files;
 mod framework;
 mod hash;
+mod json;
 mod kbuild;
 mod kconfig;
 mod make;
+mod one_build;
 mod text;
 
 use std::rc::Rc;
@@ -23,6 +25,7 @@ use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
 pub use framework::{Framework, Visible};
+pub use one_build::{Command, OneBuild};
 
 /// What the build files of a project say.
 #[derive(Debug, Default)]

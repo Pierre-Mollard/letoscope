@@ -6,10 +6,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use gen_lsp_types::{
-    MessageActionItem, MessageType, Notification, ProgressNotification, ProgressParams,
-    ProgressToken, Request, ShowMessageNotification, ShowMessageParams, ShowMessageRequest,
-    ShowMessageRequestParams, WorkDoneProgressBegin, WorkDoneProgressCreateParams,
-    WorkDoneProgressCreateRequest, WorkDoneProgressEnd, WorkDoneProgressReport,
+    Diagnostic, InlayHintRefreshRequest, MessageActionItem, MessageType, Notification,
+    ProgressNotification, ProgressParams, ProgressToken, PublishDiagnosticsNotification,
+    PublishDiagnosticsParams, Request, SemanticTokensRefreshRequest, ShowMessageNotification,
+    ShowMessageParams, ShowMessageRequest, ShowMessageRequestParams, Uri, WorkDoneProgressBegin,
+    WorkDoneProgressCreateParams, WorkDoneProgressCreateRequest, WorkDoneProgressEnd,
+    WorkDoneProgressReport,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::Serialize;
@@ -23,10 +25,16 @@ pub struct Abilities {
     /// It is a program that writes code, such as Claude Code. It never sees the messages, and believes an empty answer: it
     /// would rather wait, or have an error that says why there is no answer.
     pub is_agent: bool,
+    /// It can show another place beside an error.
+    pub has_other_places: bool,
     /// It shows how much of a long work is done.
     pub has_progress: bool,
     /// It takes the places of the parameters in a signature.
     pub has_offsets: bool,
+    /// It can show again the parts of the files that are left out.
+    pub can_dim: bool,
+    /// The same, for what is in grey between the words.
+    pub can_hint: bool,
 }
 
 /// Several answers for one question: the user picks one of them.
@@ -35,6 +43,8 @@ pub struct Choice {
     pub message: String,
     /// What is shown, and the answer. The best one is the first.
     pub options: Vec<(String, Value)>,
+    /// The answer is the name of a build, that the server then has to select.
+    pub is_build: bool,
 }
 
 /// Every thread can use it. When the editor is gone, what is sent is lost: the server stops soon after.
@@ -82,6 +92,12 @@ impl Client {
     fn notify<N: Notification>(&self, params: N::Params) {
         let method = N::METHOD.to_string();
         self.send(lsp_server::Notification::new(method, json(params)));
+    }
+
+    /// Replaces all that is shown as wrong in a file.
+    pub fn show_diagnostics(&self, uri: Uri, diagnostics: Vec<Diagnostic>) {
+        let params = PublishDiagnosticsParams::new(uri, None, diagnostics);
+        self.notify::<PublishDiagnosticsNotification>(params);
     }
 
     /// Asks something whose answer is not needed.
@@ -135,12 +151,10 @@ impl Client {
         self.send(lsp_server::Request::new(own, method, json(params)));
     }
 
-    /// The editor has answered one of our requests.
-    pub fn pick(&self, response: Response) {
+    /// The editor has answered one of our requests. When the user has picked a build, gives the question and its name.
+    pub fn pick(&self, response: Response) -> Option<(RequestId, String)> {
         let picked = self.picked.lock().expect(NO_CRASH).remove(&response.id);
-        let Some((id, choice)) = picked else {
-            return;
-        };
+        let (id, choice) = picked?;
         let mut options = choice.options.into_iter();
         let answer = match response.response_result {
             // `null` when the user leaves the list.
@@ -148,7 +162,26 @@ impl Client {
             // This editor can't show a list.
             Err(_) => options.next(),
         };
-        self.answer(id, answer.map(|(_, answer)| answer));
+        let answer = answer.map(|(_, answer)| answer);
+        if let (true, Some(Value::String(name))) = (choice.is_build, &answer) {
+            return Some((id, name.clone()));
+        }
+        self.answer(id, answer);
+        None
+    }
+
+    /// Asks the editor to show again what is in grey between the words.
+    pub fn hint_again(&self) {
+        if self.abilities.can_hint {
+            self.request::<InlayHintRefreshRequest>(());
+        }
+    }
+
+    /// Asks the editor to show again the parts that are left out.
+    pub fn dim_again(&self) {
+        if self.abilities.can_dim {
+            self.request::<SemanticTokensRefreshRequest>(());
+        }
     }
 
     /// No answer, and why.

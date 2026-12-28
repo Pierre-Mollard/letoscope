@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "beyond-c"
+version = "0.0.0"
+
+[[package]]
 name = "build-files"
 version = "0.0.0"
 
@@ -43,6 +47,7 @@ dependencies = [
 name = "c-lsp"
 version = "0.0.0"
 dependencies = [
+ "beyond-c",
  "c-ide",
  "c-linker",
  "c-linker-program",

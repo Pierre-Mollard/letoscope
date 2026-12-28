@@ -5,7 +5,17 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-const FILES: [(&str, &str); 8] = [
+const FILES: [(&str, &str); 12] = [
+    ("Kconfig", "config FAST\n\tbool \"Faster\"\n"),
+    ("option.c", "#ifdef CONFIG_FAST\nint option;\n#endif\n"),
+    (
+        "views.c",
+        "#define TWICE(a) ((a) * 2)\nint sum(int first, int second);\nint views(void)\n{\n    return sum(TWICE(1),\n        2);\n}\n",
+    ),
+    (
+        "run.c",
+        "#ifdef CONFIG_FAST\nstatic void walk(void) { }\n#else\nstatic void walk(void) { walk(); }\n#endif\nvoid walk_twice(void) { walk(); walk(); }\nstruct walker { void (*step)(void); };\nstruct walker walker = { .step = walk_twice };\nvoid go(struct walker *a) { a->step(); }\n",
+    ),
     (
         "queue.h",
         "void push(int a);\nstruct node { struct node *next, *previous; };\n",
@@ -84,4 +94,41 @@ fn completion() {
 #[ignore = "needs Neovim"]
 fn changes() {
     run("changes.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn errors() {
+    run("errors.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn rename() {
+    run("rename.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn build() {
+    run("build.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn format() {
+    run("format.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
+fn views() {
+    run("views.lua");
+}
+
+/// `CLANGD` gives another program than `clangd`.
+#[test]
+#[ignore = "needs Neovim and clangd"]
+fn beside_clangd() {
+    run("beside.lua");
 }

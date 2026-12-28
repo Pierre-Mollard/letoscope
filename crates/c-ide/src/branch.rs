@@ -57,7 +57,7 @@ pub fn far_branches(path: &str, text: &[u8]) -> Vec<FarBranch> {
 }
 
 /// As in the comments that people write there: `CONFIG_SMP`, and not `defined(CONFIG_SMP)`.
-fn short(when: &Condition) -> String {
+pub(crate) fn short(when: &Condition) -> String {
     match when {
         Condition::Always => return "1".into(),
         Condition::Never => return "0".into(),

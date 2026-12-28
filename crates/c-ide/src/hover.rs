@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use c_linker::{Place, Project, View};
+use c_linker::{Kind, Place, Project, View};
 use c_parser::Condition;
 
 use crate::Code;
@@ -10,11 +10,12 @@ use crate::at::At;
 use crate::definition::{
     Found, Links, Sure, of_include, of_links, shown_condition, sure_of, what_is_at,
 };
+use crate::expand::becomes;
 use crate::field::FieldAt;
 use crate::local::Local;
 use crate::system::InSystem;
 use crate::text::Text;
-use crate::types::Known;
+use crate::types::{Known, Spot};
 
 /// With more definitions than this, only the first ones are shown.
 const MOST_SHOWN: usize = 4;
@@ -30,6 +31,10 @@ pub struct Hover {
     pub shown: Vec<Shown>,
     /// How many there are.
     pub count: usize,
+    /// How many others are in other builds than the one that is selected.
+    pub others: usize,
+    /// All of them are in other builds.
+    pub is_left_out: bool,
 }
 
 /// A definition of the name, or a declaration when it is defined outside the project.
@@ -46,17 +51,25 @@ pub struct Shown {
     pub when: Option<String>,
     /// The structure of a field.
     pub inside: Option<String>,
+    /// What a macro becomes there, once all the macros that are in it are replaced too.
+    pub becomes: Option<String>,
+    /// Its value, when it is a constant.
+    pub value: Option<i64>,
 }
 
 /// What the name at this offset of a file is. `code` is the text of the file, as the project knows it.
 pub fn hover(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Hover> {
+    in_all_builds(code, path, text, offset).map(|found| code.keep_shown(found))
+}
+
+fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Hover> {
     let around = code.around(path)?;
     let (code, project) = (around.code, around.code.project);
     let view = View::new(project, around.file);
     let known = Known::new(code);
     match what_is_at(&view, text, offset, &known)? {
         Found::Name(at) => {
-            let mut found = of_name(&code, &view, &at)?;
+            let mut found = of_name(&known, &view, &at, text, around.is_system)?;
             if let Some(system) = known.at_in_system(&around, &view, &at) {
                 add_system(&code, &mut found, &system);
             }
@@ -71,6 +84,8 @@ pub fn hover(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Hove
                 comment: None,
                 when: place.when.clone(),
                 inside: None,
+                becomes: None,
+                value: None,
             });
             Some(Hover {
                 word: offset..offset,
@@ -78,6 +93,8 @@ pub fn hover(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Hove
                 sure: found.sure,
                 shown: shown.collect(),
                 count: found.places.len(),
+                others: 0,
+                is_left_out: false,
             })
         }
         Found::Local(local) => Some(of_local(project, &view, text, &local)),
@@ -95,6 +112,8 @@ fn of_local(project: &Project, view: &View, code: &[u8], local: &Local) -> Hover
         comment: None,
         when: shown_condition(project.condition_at(view.id(), word.start)),
         inside: None,
+        becomes: None,
+        value: None,
     });
     let is_alone = local.declared.len() < 2;
     Hover {
@@ -107,6 +126,8 @@ fn of_local(project: &Project, view: &View, code: &[u8], local: &Local) -> Hover
         },
         shown: shown.take(MOST_SHOWN).collect(),
         count: local.declared.len(),
+        others: 0,
+        is_left_out: false,
     }
 }
 
@@ -127,6 +148,8 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
                 comment: text.comment(&text.around(place.at)),
                 when: known.condition_at(place),
                 inside: types.and_then(|types| types.structure_of(place.at)),
+                becomes: None,
+                value: None,
             })
         });
     let sure = field.places.iter().map(|(_, sure)| *sure).max();
@@ -136,6 +159,8 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
         sure: sure.unwrap_or(Sure::CantTell),
         shown: shown.collect(),
         count: field.places.len(),
+        others: 0,
+        is_left_out: false,
     }
 }
 
@@ -173,13 +198,22 @@ fn add_system(code: &Code, found: &mut Hover, system: &InSystem) {
             comment: text.comment(&declared.range()),
             when: shown_condition(when),
             inside: None,
+            becomes: None,
+            value: None,
         })
     });
     let left = MOST_SHOWN.saturating_sub(found.shown.len());
     found.shown.extend(shown.take(left));
 }
 
-fn of_name(code: &Code, view: &View, at: &At) -> Option<Hover> {
+fn of_name(
+    types: &Known,
+    view: &View,
+    at: &At,
+    code_text: &[u8],
+    is_system: bool,
+) -> Option<Hover> {
+    let code = &types.code;
     let (project, read) = (code.project, code.read);
     let mut found: Links = Vec::new();
     // Where it is announced: the comment is often there.
@@ -234,6 +268,16 @@ fn of_name(code: &Code, view: &View, at: &At) -> Option<Hover> {
         known.push(start(*place));
         is_new
     });
+    // Only the first ones are shown.
+    let others = code.in_build(|selected| {
+        let is_out = |(place, _): &(Place, Condition)| selected.has(*place) == Some(false);
+        let count = found.iter().filter(|one| is_out(one)).count();
+        if count < found.len() {
+            found.retain(|one| !is_out(one));
+            return count;
+        }
+        0
+    });
     announced.sort();
     announced.dedup();
     let show = |(place, when): &(Place, Condition)| {
@@ -248,6 +292,22 @@ fn of_name(code: &Code, view: &View, at: &At) -> Option<Hover> {
                 Text::new(path, &bytes).comment(&project.declared(*other).range())
             })
         };
+        let declared = project.declared(*place);
+        let becomes = (declared.kind == Kind::Macro).then(|| {
+            let definition = bytes.get(declared.start()..declared.range().end)?;
+            let word = at.word(project);
+            becomes(
+                types,
+                Spot {
+                    is_system,
+                    file: view.id(),
+                },
+                code_text,
+                word,
+                definition,
+            )
+        });
+        let becomes = becomes.flatten();
         Some(Shown {
             path: path.to_owned(),
             start: project.declared(*place).start(),
@@ -255,6 +315,8 @@ fn of_name(code: &Code, view: &View, at: &At) -> Option<Hover> {
             comment: own.or_else(of_announced),
             when: shown_condition(when),
             inside: None,
+            value: becomes.as_ref().and_then(|one| one.value),
+            becomes: becomes.map(|one| one.text),
         })
     };
     let count = found.len();
@@ -265,5 +327,7 @@ fn of_name(code: &Code, view: &View, at: &At) -> Option<Hover> {
         sure,
         shown,
         count,
+        others: others.unwrap_or(0),
+        is_left_out: false,
     })
 }

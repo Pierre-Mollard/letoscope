@@ -10,7 +10,7 @@ use std::sync::Arc;
 use c_ide::{
     Cache, Calls, Code, Definitions, FileCalls, FileUses, Framework, Hover, Signature, System,
 };
-use c_linker::{FileContent, Project};
+use c_linker::{FileContent, GivenBuild, Project};
 use c_parser::{BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source};
 
 /// A file without its marks.
@@ -94,6 +94,8 @@ pub struct World {
     system: Project,
     headers: HashMap<Box<str>, Box<str>>,
     texts: HashMap<String, Arc<[u8]>>,
+    /// The build that is selected.
+    pub build: Option<Arc<GivenBuild>>,
     cache: Cache,
 }
 
@@ -115,6 +117,7 @@ impl World {
             project: project(inside.map(|file| (&*file.path, &*file.code))),
             system: project(others.chain([(MAIN, &*main)])),
             texts: files.iter().map(own).collect(),
+            build: None,
             cache: Cache::default(),
         }
     }
@@ -139,6 +142,7 @@ impl World {
                 headers: &self.headers,
             }),
             read: &read,
+            build: self.build.as_ref(),
             cache: Some(&self.cache),
         })
     }

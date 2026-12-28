@@ -2,7 +2,16 @@
   "letoscope": {
     "command": "letoscope",
     "args": ["lsp"],
-    "extensionToLanguage": { ".c": "c", ".h": "c" },
+    "extensionToLanguage": {
+      ".c": "c",
+      ".h": "c",
+      ".S": "asm",
+      ".dts": "dts",
+      ".dtsi": "dts",
+      ".dtso": "dts",
+      ".lds": "ld",
+      ".ld": "ld"
+    },
     "initializationOptions": { "agent": true },
     "requestTimeout": 300000
   }

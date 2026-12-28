@@ -1,5 +1,6 @@
 //! What the linker keeps of a file: its names and their places, but not its text.
 
+use c_parser::{Saved, saved_enum, saved_struct};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -88,6 +89,13 @@ impl TextHash {
     }
 }
 
+/// As the name of a file.
+impl std::fmt::Display for TextHash {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(out, "{:016x}", self.0)
+    }
+}
+
 /// One file of a project.
 #[derive(Debug)]
 pub struct File {
@@ -122,7 +130,7 @@ pub struct File {
     /// The macros removed by `#undef`, and where.
     pub(crate) undefined: Vec<(NameId, u32)>,
     /// From each offset to the next one, the condition of the code.
-    zones: Vec<(u32, ConditionId)>,
+    pub(crate) zones: Vec<(u32, ConditionId)>,
 }
 
 /// What is read in a file, before it joins its project.
@@ -271,7 +279,7 @@ impl File {
     }
 
     /// The field where a use is stored, from its number.
-    pub(crate) fn field_of(&self, used: u32) -> Option<NameId> {
+    pub fn field_of(&self, used: u32) -> Option<NameId> {
         let at = self.stored.binary_search_by_key(&used, |&(_, used)| used);
         at.ok().map(|at| self.stored[at].0)
     }
@@ -282,6 +290,11 @@ impl File {
         let macros = macros.filter(|one| one.kind == Kind::Macro);
         let undefined = self.undefined.iter().map(|&(name, _)| name);
         macros.map(|one| one.name).chain(undefined)
+    }
+
+    /// Whether including it again changes nothing.
+    pub fn does_nothing_twice(&self) -> bool {
+        self.is_guarded && !self.can_be_read_again
     }
 
     /// Its `#include` lines.
@@ -393,7 +406,7 @@ impl FileContent {
         let Reader {
             names, conditions, ..
         } = reader;
-        Self {
+        let mut read = Self {
             file: File {
                 text: TextHash::new(source.bytes()),
                 includes: found.includes,
@@ -414,11 +427,30 @@ impl FileContent {
             },
             names,
             conditions,
-        }
+        };
+        read.file.shrink();
+        read
     }
 
     pub fn path(&self) -> &str {
         self.file.path()
+    }
+}
+
+impl File {
+    /// Gives back the memory that was only there to fill the lists: a big project has tens of thousands of files.
+    fn shrink(&mut self) {
+        self.includes.list.shrink_to_fit();
+        self.included.shrink_to_fit();
+        self.declared.shrink_to_fit();
+        self.uses.shrink_to_fit();
+        self.used_names.shrink_to_fit();
+        self.stored.shrink_to_fit();
+        self.fields.shrink_to_fit();
+        self.own_fields.shrink_to_fit();
+        self.other_words.shrink_to_fit();
+        self.undefined.shrink_to_fit();
+        self.zones.shrink_to_fit();
     }
 }
 
@@ -823,5 +855,116 @@ impl FileContent {
             .iter_mut()
             .for_each(|one| condition(&mut one.condition));
         file
+    }
+}
+
+saved_enum!(Kind {
+    Function = 0,
+    Variable = 1,
+    Macro = 2,
+    Typedef = 3,
+    Struct = 4,
+    Union = 5,
+    Enum = 6,
+    EnumValue = 7,
+});
+saved_struct!(Declared {
+    name,
+    kind,
+    flags,
+    length,
+    start,
+    range,
+    condition,
+    alias,
+    value
+});
+saved_struct!(Used {
+    name,
+    kind,
+    flags,
+    length,
+    start
+});
+saved_struct!(File {
+    text,
+    includes,
+    included,
+    computed,
+    is_guarded,
+    can_be_read_again,
+    acts_alone,
+    declared,
+    uses,
+    used_names,
+    stored,
+    fields,
+    own_fields,
+    other_words,
+    undefined,
+    zones
+});
+
+/// It is any number, so it takes all its bytes.
+impl Saved for TextHash {
+    fn save(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        let (first, rest) = from.split_first_chunk()?;
+        *from = rest;
+        Some(Self(u64::from_le_bytes(*first)))
+    }
+}
+
+/// The headers that it can be are not written: they have other numbers in another reading.
+impl Saved for Included {
+    fn save(&self, out: &mut Vec<u8>) {
+        let Self {
+            condition,
+            possible: _,
+        } = self;
+        condition.save(out);
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        Some(Self {
+            condition: Saved::load(from)?,
+            possible: Candidates::default(),
+        })
+    }
+}
+
+impl File {
+    /// All the numbers of names in it, some of them many times.
+    pub(crate) fn names(&self) -> impl Iterator<Item = NameId> {
+        let declared = self.declared.iter();
+        let declared = declared.flat_map(|one| [Some(one.name), one.alias]);
+        let uses = self.uses.iter().map(|used| used.name);
+        let lists = [
+            &self.used_names,
+            &self.fields,
+            &self.own_fields,
+            &self.other_words,
+        ];
+        let lists = lists.into_iter().flatten().copied();
+        let stored = self.stored.iter().chain(&self.undefined);
+        let stored = stored.map(|(name, _)| *name);
+        declared.flatten().chain(uses).chain(lists).chain(stored)
+    }
+
+    /// Whether no number leads outside the lists of the project.
+    pub(crate) fn is_right(&self, names: usize, conditions: usize) -> bool {
+        let is_known = |one: &ConditionId| one.index() < conditions;
+        self.names().all(|name| name.index() < names)
+            && self.declared.iter().all(|one| is_known(&one.condition))
+            && self.included.iter().all(|one| is_known(&one.condition))
+            && self.zones.iter().all(|(_, one)| is_known(one))
+            && self
+                .stored
+                .iter()
+                .all(|(_, used)| (*used as usize) < self.uses.len())
+            && self.included.len() == self.includes.list.len()
     }
 }

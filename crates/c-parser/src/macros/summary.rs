@@ -12,7 +12,7 @@ use super::text::{Item, Origin, Piece, Text};
 use crate::code::Code;
 use crate::declaration::words::{ALIAS, WEAK};
 use crate::directive::Directives;
-use crate::file::read_code;
+use crate::file::{Asked, read_code};
 use crate::mark::Mark;
 use crate::source::Source;
 use crate::token::TokenKind;
@@ -43,6 +43,12 @@ pub(super) enum Role {
 #[derive(Debug)]
 pub(super) struct Summary {
     pub shape: Shape,
+    /// The semicolon is in the macro, or it is a block.
+    pub has_end: bool,
+    /// It can continue the value before it: `* 1000`.
+    pub has_operator: bool,
+    /// There is a text in it: the ones around it can be joined to it.
+    pub is_text: bool,
     /// For each parameter.
     roles: Vec<Role>,
     is_variadic: bool,
@@ -112,6 +118,9 @@ impl Summary {
         let count = definition.parameters.unwrap_or(0);
         let mut summary = Self {
             shape: Shape::Syntax,
+            has_end: false,
+            has_operator: false,
+            is_text: false,
             roles: Vec::new(),
             is_variadic: definition.is_variadic,
             effects: Effects::default(),
@@ -144,6 +153,17 @@ impl Summary {
             return summary;
         }
         summary.shape = shape(&items);
+        let piece = |item: Option<&Item<'l>>| match item {
+            Some(Item::Piece(piece)) => (piece.kind, piece.text.to_vec()),
+            _ => (TokenKind::Unknown, Vec::new()),
+        };
+        let (first, last) = (piece(items.first()), piece(items.last()));
+        summary.has_end = matches!(&*last.1, b";" | b"}");
+        let is_start = matches!(&*first.1, b"(" | b"!" | b"~" | b"{");
+        summary.has_operator = first.0 == TokenKind::Symbol && !is_start;
+        let is_text =
+            |item: &Item| matches!(item, Item::Piece(piece) if piece.kind == TokenKind::String);
+        summary.is_text = items.iter().any(is_text);
         if summary.shape == Shape::Attribute {
             summary.effects = Effects::of(&items);
         }
@@ -189,7 +209,7 @@ fn roles(items: &[Item], shape: Shape, count: usize, can_have_unknowns: bool) ->
     let source = Source::made(&text.bytes, can_have_unknowns);
     let tokens = source.tokens();
     let directives = Directives::read(&source, &tokens);
-    let (_, uses) = read_code(&source, &tokens, &directives, false);
+    let (_, uses) = read_code(&source, &tokens, &directives, Asked::Nothing);
     let code = Code {
         source: &source,
         tokens: &tokens,

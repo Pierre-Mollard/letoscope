@@ -10,17 +10,17 @@ use crate::token::Token;
 use crate::types::Definitions;
 use crate::uses::Uses;
 
-/// The declarations and the uses together: both follow the same paths. `with_locals` also records the local names.
+/// The declarations and the uses together: both follow the same paths.
 pub(crate) fn read_code(
     source: &Source,
     tokens: &[Token],
     directives: &Directives,
-    with_locals: bool,
+    asked: Asked,
 ) -> (Declarations, Uses) {
     let code = Code { source, tokens };
     let flow = Flow::new(code, directives);
     let declarations = Declarations::read_flow(code, directives, &flow);
-    let uses = Uses::read_flow(code, &flow, &declarations, with_locals);
+    let uses = Uses::read_flow(code, &flow, &declarations, asked);
     (declarations, uses)
 }
 
@@ -32,6 +32,8 @@ pub(crate) enum Asked {
     Locals,
     /// The local names and the types.
     Types,
+    /// The local names and what is wrong.
+    Mistakes,
 }
 
 /// What is read in a file.
@@ -52,8 +54,7 @@ pub(crate) fn read_file(
     macros: &Macros,
     asked: Asked,
 ) -> Found {
-    let with_locals = asked >= Asked::Locals;
-    let (declarations, uses) = read_code(source, tokens, directives, with_locals);
+    let (declarations, uses) = read_code(source, tokens, directives, asked);
     let first = macros::Read {
         source,
         tokens,

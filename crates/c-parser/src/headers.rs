@@ -8,6 +8,7 @@
 
 pub(crate) mod compare;
 
+use crate::{Saved, saved_struct};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -2209,5 +2210,37 @@ impl Links {
             (folder, other) = (own.parent, original.parent);
         }
         (folder != ROOT).then_some(folder)
+    }
+}
+
+saved_struct!(Includes { path, list });
+saved_struct!(IncludedPath {
+    start,
+    path,
+    is_local
+});
+
+impl Headers {
+    /// Whether no number leads outside the list of the ways to compile.
+    pub(crate) fn has_ways(&self) -> bool {
+        let count = self.compiled.ways.len();
+        let mut ways = self.compiled.files.values().flat_map(|file| &file.ways);
+        ways.all(|(way, _)| (*way as usize) < count)
+    }
+}
+
+/// What is found from the `#include`s is not written.
+impl Saved for Headers {
+    fn save(&self, out: &mut Vec<u8>) {
+        self.files.save(out);
+        self.compiled.save(out);
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        Some(Self {
+            files: Vec::load(from)?,
+            compiled: Compiled::load(from)?,
+            ..Self::default()
+        })
     }
 }
