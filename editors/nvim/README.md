@@ -3,9 +3,20 @@
 A small plugin, for what a standard LSP client can't show. Without it, everything else works the same: see
 [c-lsp/README.md](../../crates/c-lsp/README.md).
 
-- **The conditions in the lists.** `gd` and `gr` say when each place is compiled, and in which function it is:
-  `[in main, when defined(FAST)] run();`. The list is the one of [snacks.nvim](https://github.com/folke/snacks.nvim), that LazyVim has, or
-  the quickfix list of Neovim.
+- **The conditions in the lists.** `gd`, `gr`, `gI` and `gC` group the places by condition, with the function around each one. The list needs
+  [snacks.nvim](https://github.com/folke/snacks.nvim), that LazyVim has. Without it, it is the quickfix list of Neovim:
+
+  ```text
+  Uses of resched_curr · 45 uses · 26 depend on the build · in kernel/sched
+   CONFIG_SCHED_CORE                                              4
+     core.c:266     sched_core_dequeue   resched_curr(rq);
+     core.c:6313    pick_next_task       resched_curr(rq_i);
+     ...
+   always                                                        19
+     core.c:1064    resched_cpu          resched_curr(rq);
+     ...
+  ```
+- **It says when it is searching**, or how far the project is read, and `Esc` stops it.
 - **The selected build in the status line.**
 - **A macro step by step**, in a window.
 - **The changes in many files are shown before they are made**: the lines before and after, `Enter` to change them, `a` for those that are not
@@ -25,7 +36,7 @@ that was built in this repository.
 With LazyVim, or lazy.nvim, in `lua/plugins/letoscope.lua`:
 
 ```lua
-return { dir = "~/letoscope/editors/nvim", main = "letoscope", lazy = false, opts = {} }
+return { dir = "~/letoscope/editors/nvim", name = "letoscope", main = "letoscope", lazy = false, opts = {} }
 ```
 
 Without any plugin manager:
@@ -41,22 +52,17 @@ Remove the configuration of `c-lsp/README.md` if it is there: the plugin has it.
 
 They are only in the C files, and replace the ones of LazyVim there.
 
+All of them are in **[KEYS.md](KEYS.md)**, with the commands, the keys inside the windows, and the ones of LazyVim that letoscope answers. The most
+useful ones:
+
 | Key | |
 |---|---|
-| `gd`, `gD`, `gI` | the definition, the declaration, the functions that a field can have |
-| `gr`, `gC` | the uses, who calls the function |
-| `grx` | on the line `12 uses` above a function: its uses. Neovim 0.12 has this key |
-| `gH` | from a `.c` file to its header, and back |
-| `<leader>cr` | rename |
-| `<leader>cb` | look at one build |
+| `gd`, `gr`, `gI`, `gC` | the definition, the uses, the functions that a field can have, who calls the function |
+| `<leader>sS` | search a name in the project |
 | `<leader>cw` | what this line needs to be compiled |
-| `<leader>ce` | the macro, step by step: `n` and `p` for the next step and the one before, `d` for another definition, `q` to close |
-| `<leader>cg` | what the changes since the last commit touch. `gF` goes to a place, `q` closes |
-| `<leader>cv` | the versions of the function, the macro or the type, side by side. `Enter` goes to the line, `o` shows another version there, `q` closes |
-| `<leader>cp` | how the program arrives at this function: the calls from `main` down to it. `gF` goes to a line, `q` closes |
-
-`:Letoscope` has the same ones by their names: `:Letoscope build .config`, `:Letoscope changes`. `:Letoscope settle USE_X off` removes an option. `:Letoscope all-builds` comes back to all of
-them.
+| `<leader>cv`, `<leader>cp` | the versions side by side, how the program arrives here |
+| `<leader>ca` | the actions: extract, move, change the parameters... |
+| `<leader>cr` | rename |
 
 ## The settings
 
@@ -66,7 +72,8 @@ With the values that they have without anything:
 opts = {
   -- `keys = false` for none of them. `{ uses = false }` leaves the one of LazyVim, `{ macro = "gM" }` takes another one.
   keys = { definition = "gd", uses = "gr", declaration = "gD", implementation = "gI", callers = "gC", header = "gH",
-    rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp" },
+    rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp",
+    search = "<leader>sS", symbols = "<leader>ss" },
   hints = true,         -- the names of the parameters, and the condition after a far `#endif`
   counts = true,        -- how many times each function is used
   completion = false,   -- `true` without a plugin such as blink.cmp, that does it alone

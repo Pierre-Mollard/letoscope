@@ -198,16 +198,23 @@ The file that changes is opened, and not saved.
 ## Renaming
 
 `<leader>cr` changes a name everywhere, on all the `#if` sides at once: in the C code, in the assembly, in the linker scripts, and in the
-comments. It works from an assembly file too.
+comments. It works from an assembly file too. The name can be a function, a variable, a type, a macro, a field, a value of an enum, a parameter
+or a label. In several files, the changes are not saved: `:wall` does it.
 
 - **When some places are not sure, nothing changes before you pick.** The message says how many places are sure, how many are not, and where
-  the first ones are: change only the sure ones, change all of them, or close the list to change nothing.
+  the first ones are: change only the sure ones, change all of them, or close the list to change nothing. A place isn't sure when it can be
+  something else: `sds` in a header that doesn't include `sds.h`, or `a->size` in a macro when two structures have a `size`.
 - In the comments, `old_name`, `old()`, `@old` and `x->old` are sure. A word that can be English, such as `count`, is not.
 - The comments of the files that don't use the name only change when no other thing of the project has the same name.
 - The texts between quotes never change.
 - **An option of Kconfig** can be renamed from any file: `CONFIG_X` in the C code, the Makefiles, the `defconfig`s and the documentation, and
   `X` in Kconfig, all at once. A name that a Makefile builds, such as `CONFIG_$(PHASE_)X`, is not sure.
-- It is refused, with the reason, when the new name already exists, or when the code would not mean the same thing any more.
+
+It refuses, says why, and changes nothing, when:
+
+- the new name is already there, in a file that would use it or in a header that it sees, or it is a word of C;
+- the name comes from the system, or from a macro that makes it in several pieces, such as `run_##a`;
+- a file read again with the new name doesn't declare and use the same things as before.
 
 ## The errors while typing
 
@@ -402,23 +409,6 @@ For a field, only the uses in the same structure are listed: `size` of `struct a
 When the type of a variable isn't known, a message says how many uses were left out.
 
 The functions called through a field (`a->run()`) are not in the list of the uses of the function.
-
-## Another name
-
-`<leader>cr` gives another name to what is under the cursor, everywhere in the project and on all the `#if` sides: a function, a
-variable, a type, a macro, a field, a value of an enum, a parameter, a label. In several files, the changes are not saved:
-`:wall` does it.
-
-When it can't be sure that a place is the same thing, it leaves it as it is, and a message says where it is: `sds` in a
-header that doesn't include `sds.h`, or `a->size` in a macro when two structures have a `size`.
-
-It refuses, and changes nothing, when:
-
-- the new name is already there, in a file that would use it or in a header that it sees, or it is a word of C;
-- the name comes from the system, from Kconfig, or from a macro that makes it in several pieces, such as `run_##a`;
-- a file read again with the new name doesn't declare and use the same things as before.
-
-The comments and the files that are not C, such as the assembly or the scripts of the linker, are not changed.
 
 ## The name under the cursor
 
@@ -735,7 +725,8 @@ The memory is higher for this moment: 1.5 GB instead of 0.6 for ESP-IDF.
   the editor.
 - Adding an `#include` of something else than a `.h` file takes the time of the second table above. The server says it.
 - When the editor gives several folders, only the first one is read.
-- Neovim can't show the condition of each place in a list of definitions: LSP has no text for a place. A small plugin could.
+- Neovim alone can't show the condition of each place in a list of definitions: LSP has no text for a place. [Our plugin](../../editors/nvim/README.md)
+  does it.
 
 ## Speed
 

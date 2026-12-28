@@ -34,22 +34,18 @@ local ok, wrong = pcall(function()
   vim.fn.cursor(8, 18)
   press("gd")
   if vim.env.SNACKS then
-    local picker
+    local picker, shown
     wait(function()
       picker = require("snacks").picker.get()[1]
-      return picker and #picker:items() == 2
+      shown = picker and table.concat(vim.api.nvim_buf_get_lines(picker.list.win.buf, 0, -1, true), "|") or ""
+      return shown:find("!FAST", 1, true)
     end, "the list is not there")
-    local items = picker:items()
-    check(items[1].comment == "when defined(FAST)", "the condition is " .. vim.inspect(items[1].comment))
-    check(items[1].pos[1] == 4 and items[2].pos[1] == 6, "the places are not right")
-    local shown = {}
-    for _, part in ipairs(require("snacks").picker.format.file(items[1], picker)) do table.insert(shown, part[1]) end
-    check(table.concat(shown):find("when defined(FAST)", 1, true), "the line is " .. table.concat(shown))
+    check(shown:find(" FAST|    main.c:4  void run(void) { }|  !FAST|    main.c:6  void run(void) { }", 1, true), "the lines are " .. shown)
     picker:close()
   else
     wait(function() return #vim.fn.getqflist() == 2 end, "the list is not there")
     local texts = vim.tbl_map(function(one) return one.text end, vim.fn.getqflist())
-    check(texts[1] == "[when defined(FAST)] void run(void) { }", "the first line is " .. texts[1])
+    check(texts[1] == "[FAST] void run(void) { }", "the first line is " .. texts[1])
     vim.cmd.cclose()
     -- The uses, with the function around them.
     vim.fn.cursor(8, 18)

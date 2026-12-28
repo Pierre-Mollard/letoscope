@@ -344,9 +344,17 @@ Proposed, and already done, to be reviewed by Pierre:
   a parameter. (+) It is never said to be
   sure, even with only one function. (+) Without the structure, the functions of all the fields with this name are shown, with a
   message.
-- A plugin for Neovim, in `editors/nvim`, shows what LSP can't: the conditions of the places in the lists, in the picker of LazyVim, the
-  selected build in the status line, and what a macro becomes step by step, in a window. It also has all the keys and the settings in one
-  line. (+) At each step, all the macros that are there are replaced once. Nothing of the server needs this plugin.
+- A plugin for Neovim, in `editors/nvim`, shows what LSP can't: the conditions of the places in the lists, the selected build in the status
+  line, and what a macro becomes step by step, in a window. It also has all the keys and the settings in one line. (+) At each step, all the
+  macros that are there are replaced once. (+) It has its own search of the names in the C files, since the one of LazyVim hides the macros and
+  the variables. Its keys win over the ones of LazyVim. Nothing of the server needs this plugin.
+- The definitions, the uses, the functions of a field and the calls have the same list in this plugin: over the whole width, with the code below.
+  The places are in groups, one for each condition, and those that are always there come last. The file, the function and the code are in
+  columns, `defined(CONFIG_X)` is written `CONFIG_X`, and the title says how many places depend on the build. A key groups them by file. (+) The
+  last choice is kept until Neovim stops. (+) Without any condition, there is no group. (+) The largest groups come first. (+) The folder that
+  all the places have is only in the title. (+) Without snacks.nvim, it is the quickfix list, with the condition first.
+- The plugin shows that the server is searching, or how far the project is read. (+) Only after 0.2 s. (+) `Esc` closes the list and stops the
+  question. (+) A list that is asked before the project is read is filled at the end.
 - All the editors of a project use one server, in the background: what an editor starts only passes the messages. What one of them doesn't
   save is only for it, and so are its build and its style. The server stops by itself, 10 minutes after the last editor. (+) Another
   version of letoscope has its own server. The indexes of `~/.cache/letoscope` that nobody opened for 90 days are removed, and those

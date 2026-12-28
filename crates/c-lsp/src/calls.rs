@@ -62,21 +62,26 @@ impl<F: Fn(&str) -> Option<Arc<Text>>> Places<'_, F> {
 
     /// The other function of a call, and the places in `text`, the file that contains them.
     pub fn call(&self, call: Call, text: &Text) -> Option<(CallHierarchyItem, Vec<lsp::Range>)> {
-        let through = call.through.as_ref().map(|name| format!("through {name}"));
-        let doubt = match call.sure {
-            _ if call.is_possible => Some("possible".to_owned()),
-            Sure::Certain | Sure::Outside => None,
-            Sure::DependsOnBuild if call.other.when.is_some() => None,
-            Sure::DependsOnBuild => Some("depends on the build".to_owned()),
-            Sure::Possible | Sure::CantTell => Some("can't tell".to_owned()),
-        };
+        let about = about(&call);
         let places = call.places.iter();
         let places = places.map(|place| text.range(place, self.encoding));
         let places = places.collect();
-        let about: Vec<String> = through.into_iter().chain(doubt).collect();
-        let about = (!about.is_empty()).then(|| about.join(", "));
         Some((self.item(call.other, about)?, places))
     }
+}
+
+/// Through what a call goes, and how sure it is. Nothing for the usual one.
+pub fn about(call: &Call) -> Option<String> {
+    let through = call.through.as_ref().map(|name| format!("through {name}"));
+    let doubt = match call.sure {
+        _ if call.is_possible => Some("possible".to_owned()),
+        Sure::Certain | Sure::Outside => None,
+        Sure::DependsOnBuild if call.other.when.is_some() => None,
+        Sure::DependsOnBuild => Some("depends on the build".to_owned()),
+        Sure::Possible | Sure::CantTell => Some("can't tell".to_owned()),
+    };
+    let about: Vec<String> = through.into_iter().chain(doubt).collect();
+    (!about.is_empty()).then(|| about.join(", "))
 }
 
 /// What the list of the callers doesn't show.

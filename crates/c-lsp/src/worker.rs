@@ -229,7 +229,7 @@ pub enum Asked {
     /// The functions under the cursor, to ask then one of the next questions.
     Callables,
     /// Who calls the function with this name, that is there.
-    Callers(String),
+    Callers(Option<String>),
     /// What it calls.
     Calls(String),
     /// What the macro becomes, step by step.
@@ -1607,7 +1607,7 @@ impl Owner {
                 continue;
             }
             let mut reply = self.reply(&question);
-            if question.is_described {
+            if question.is_described && !matches!(question.asked, Asked::Callers(_)) {
                 reply = reply.map(|reply| self.described(reply));
             }
             if question.asked.is_quiet() && !self.is_agent() {
@@ -1832,7 +1832,7 @@ impl Owner {
                 let found = callables(&code, question);
                 Ok(Reply::new(found.map(|found| self.places().choice(found))))
             }
-            Asked::Callers(ref name) => self.find_callers(&code, question, name),
+            Asked::Callers(ref name) => self.find_callers(&code, question, name.as_deref()),
             Asked::Calls(ref name) => Ok(self.find_calls(&code, question, name)),
         })
     }
@@ -2633,7 +2633,13 @@ impl Owner {
                 let text = self.text(&path)?;
                 let start = text.offset(one.range.start, self.editor.encoding);
                 let about = c_ide::about_place(&code, &path, start);
-                Some(own::Place::new(one.clone(), text.line_at(start), about))
+                let mut place = own::Place::new(one.clone(), text.line_at(start), about);
+                if !place.is_use() {
+                    let end = text.offset(one.range.end, self.editor.encoding);
+                    let name = text.bytes().get(start..end).unwrap_or_default();
+                    place.name = Some(String::from_utf8_lossy(name).into_owned());
+                }
+                Some(place)
             });
             Ok(found.unwrap_or_else(|| own::Place::new(one.clone(), &[], None)))
         });
@@ -3265,9 +3271,15 @@ impl Owner {
         }
     }
 
-    fn find_callers(&self, code: &Code, question: &Question, name: &str) -> io::Result<Reply> {
+    /// `name` is the function of a list that the editor has. Without it, the one at the place.
+    fn find_callers(
+        &self,
+        code: &Code,
+        question: &Question,
+        name: Option<&str>,
+    ) -> io::Result<Reply> {
         let text = question.text.bytes();
-        if !is_still(name, code, question) {
+        if name.is_some_and(|name| !is_still(name, code, question)) {
             return Ok(Reply::nothing(MessageType::Info, CHANGED));
         }
         let search = c_ide::callers(code, &question.path, text, question.offset);
@@ -3279,46 +3291,66 @@ impl Owner {
             if !self.editor.client.is_waiting(&question.id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
-            let found = search.in_file(number);
-            let mut count = calls::Count {
-                addresses: found.addresses.len(),
-                ..calls::Count::default()
-            };
-            for call in &found.calls {
-                count.calls += call.places.len();
-                let is_unsure = call.sure == Sure::CantTell;
-                count.unsure += if is_unsure { call.places.len() } else { 0 };
-            }
-            let places = self.places();
-            let path = found.calls.first().map(|call| call.other.path.clone());
-            let text = path.and_then(|path| self.text(&path));
-            let calls = found.calls.into_iter();
-            let calls = calls.filter_map(|call| places.call(call, text.as_deref()?));
-            let calls = calls.map(|(from, places)| CallHierarchyIncomingCall::new(from, places));
-            Ok((calls.collect::<Vec<_>>(), count, found.addresses))
+            Ok(search.in_file(number))
         })?;
         let mut total = calls::Count::default();
-        let mut list = Vec::new();
+        let mut list: Vec<Call> = Vec::new();
         let mut addresses = Vec::new();
-        for (calls, count, own) in found {
-            list.extend(calls);
-            addresses.extend(own);
-            total.calls += count.calls;
-            total.unsure += count.unsure;
-            total.addresses += count.addresses;
+        for found in found {
+            total.addresses += found.addresses.len();
+            addresses.extend(found.addresses);
+            for call in &found.calls {
+                total.calls += call.places.len();
+                let is_unsure = call.sure == Sure::CantTell;
+                total.unsure += if is_unsure { call.places.len() } else { 0 };
+            }
+            list.extend(found.calls);
         }
         // The same function in a table of each driver: they say the same thing.
         addresses.truncate(MOST_ADDRESSES);
         let through = search.through_pointers(&addresses);
         let calls = self.through_pointers(through, &question.id)?;
         total.possible = calls.iter().map(|call| call.places.len()).sum();
-        let calls = in_parallel(&calls, |call| {
+        list.extend(calls);
+        let called = || {
+            let word = c_ide::word_around(text, question.offset);
+            word.map(|word| String::from_utf8_lossy(&text[word]).into_owned())
+        };
+        let name = name.map(str::to_owned).or_else(called).unwrap_or_default();
+        let doubt = total.doubt(&name);
+        if question.is_described {
+            let found = in_parallel(&list, |call| Ok(self.places_of_call(code, call)))?;
+            let found: Vec<own::Place> = found.into_iter().flatten().collect();
+            return Ok(Reply::new(found).with(doubt));
+        }
+        let calls = in_parallel(&list, |call| {
             let text = self.text(&call.other.path);
             Ok(text.and_then(|text| self.places().call(call.clone(), &text)))
         })?;
         let calls = calls.into_iter().flatten();
-        list.extend(calls.map(|(from, places)| CallHierarchyIncomingCall::new(from, places)));
-        Ok(Reply::new(list).with(total.doubt(name)))
+        let calls = calls.map(|(from, places)| CallHierarchyIncomingCall::new(from, places));
+        Ok(Reply::new(calls.collect::<Vec<_>>()).with(doubt))
+    }
+
+    /// Each place of a call, with its line and its condition.
+    fn places_of_call(&self, code: &Code, call: &Call) -> Vec<own::Place> {
+        let path = &call.other.path;
+        let Some(text) = self.text(path) else {
+            return Vec::new();
+        };
+        let open = self.editor.open.get(path).map(|opened| opened.uri.clone());
+        let uri = open.unwrap_or_else(|| uri::from_path(&self.folder.join(path)));
+        let places = call.places.iter().map(|word| {
+            let location = Location {
+                uri: uri.clone(),
+                range: text.range(word, self.editor.encoding),
+            };
+            let about = c_ide::about_place(code, path, word.start);
+            let mut place = own::Place::new(location, text.line_at(word.start), about);
+            place.doubt = calls::about(call);
+            place
+        });
+        places.collect()
     }
 
     /// The calls that can reach a function through a pointer, also when a field is copied to another one.

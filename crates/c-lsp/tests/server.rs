@@ -936,6 +936,34 @@ fn declaration_of_a_new_function() {
     }
 }
 
+/// The calls of a function for our plugin: each one with its condition, and those that go through a pointer. A definition has its name.
+#[test]
+fn calls_for_the_plugin() {
+    let code = "struct ops { void (*run)(void); };\nstatic void step(void) { }\nstatic struct ops all = { .run = step };\nvoid go(void) { all.run(); }\n#ifdef FAST\nvoid fast(void) { step(); }\n#endif\n";
+    let mut editor = Editor::ready(&[("a.c", code)], &["utf-8"]);
+    editor.open("a.c", code);
+    let ask = |editor: &mut Editor, line: u32, column: u32, what: &str| {
+        let mut at = editor.at("a.c", line, column);
+        at["what"] = json!(what);
+        let found = editor.ask("letoscope/places", at).response_result.unwrap();
+        let found = found.as_array().unwrap().iter().map(|one| {
+            let text = |name: &str| one[name].as_str().unwrap_or("-").to_owned();
+            let parts = ["kind", "when", "inside", "name", "doubt"].map(text);
+            format!("{} {}", one["range"]["start"]["line"], parts.join(" | "))
+        });
+        found.collect::<Vec<_>>()
+    };
+    let calls = [
+        "5 use | defined(FAST) | fast | - | -",
+        "3 use | - | go | - | through ops.run, possible",
+    ];
+    assert_eq!(ask(&mut editor, 1, 13, "callers"), calls);
+    assert_eq!(
+        ask(&mut editor, 3, 20, "implementation"),
+        ["1 definition | - | - | step | -"]
+    );
+}
+
 /// What only our plugin asks: the places with their conditions, and a macro step by step.
 #[test]
 fn for_the_plugin() {

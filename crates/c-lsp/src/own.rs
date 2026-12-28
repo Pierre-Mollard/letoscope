@@ -153,6 +153,8 @@ pub enum What {
     Declaration,
     Implementation,
     References,
+    /// The calls of the function, also through the pointers.
+    Callers,
 }
 
 /// A place of an answer of LSP, and what is there.
@@ -169,9 +171,19 @@ pub struct Place {
     when: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inside: Option<String>,
+    /// What is defined or declared there. Nothing for a use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// For a call: `possible, through ops.run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doubt: Option<String>,
 }
 
 impl Place {
+    pub fn is_use(&self) -> bool {
+        self.kind == Some("use")
+    }
+
     pub fn new(location: Location, line: &[u8], about: Option<AboutPlace>) -> Self {
         let kind = about.as_ref().map(|about| match about.kind {
             PlaceKind::Definition => "definition",
@@ -185,6 +197,8 @@ impl Place {
             kind,
             when,
             inside,
+            name: None,
+            doubt: None,
         }
     }
 }

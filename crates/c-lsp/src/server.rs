@@ -391,7 +391,7 @@ impl Server {
         } else if method == CallHierarchyIncomingCallsRequest::METHOD.as_str() {
             return match read(request.params) {
                 Ok(CallHierarchyIncomingCallsParams { item, .. }) => {
-                    self.ask_calls(id, &item, Asked::Callers)
+                    self.ask_calls(id, &item, |name| Asked::Callers(Some(name)))
                 }
                 Err(error) => self.client.fail(id, ErrorCode::InvalidParams, error),
             };
@@ -567,6 +567,7 @@ impl Server {
                         own::What::References => Asked::Uses {
                             with_declarations: true,
                         },
+                        own::What::Callers => Asked::Callers(None),
                     };
                     let place = TextDocumentPositionParams::new(text_document, position);
                     self.ask_with(id, asked, &place, true);

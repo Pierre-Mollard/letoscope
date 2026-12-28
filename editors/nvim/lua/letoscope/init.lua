@@ -22,6 +22,9 @@ local defaults = {
     changes = "<leader>cg",
     versions = "<leader>cv",
     paths = "<leader>cp",
+    -- Only with snacks.nvim: LazyVim hides the macros and the variables there.
+    search = "<leader>sS",
+    symbols = "<leader>ss",
   },
   -- The names of the parameters, and the condition after a far `#endif`.
   hints = true,
@@ -52,6 +55,8 @@ local titles = {
   changes = "What my changes touch",
   versions = "Versions side by side",
   paths = "How the program arrives here",
+  search = "Names of the project, with the macros",
+  symbols = "Names of this file, with the macros",
 }
 
 -- The selected build of each client.
@@ -67,10 +72,10 @@ function M.ask(method, params, done)
   local client = M.client(0)
   if not client then return vim.notify("letoscope is not there for this file", vim.log.levels.WARN) end
   local place = vim.lsp.util.make_position_params(0, client.offset_encoding)
-  client:request(method, vim.tbl_extend("force", place, params or {}), function(failed, answer)
+  require("letoscope.wait").request(client, method, vim.tbl_extend("force", place, params or {}), 0, "letoscope", function(failed, answer)
     if failed then return vim.notify("letoscope: " .. failed.message, vim.log.levels.ERROR) end
-    if answer ~= nil and answer ~= vim.NIL then done(answer, client) end
-  end, 0)
+    if answer ~= nil then done(answer, client) end
+  end)
 end
 
 local function command(name, arguments, done)
@@ -78,10 +83,10 @@ local function command(name, arguments, done)
   if not client then return vim.notify("letoscope is not started", vim.log.levels.WARN) end
   -- Neovim waits a little before it sends the changes of the files. A notification sends all of them.
   client:notify("$/setTrace", { value = "off" })
-  client:request("workspace/executeCommand", { command = name, arguments = arguments }, function(failed, answer)
+  require("letoscope.wait").request(client, "workspace/executeCommand", { command = name, arguments = arguments }, 0, "letoscope", function(failed, answer)
     if failed then return vim.notify("letoscope: " .. failed.message, vim.log.levels.ERROR) end
-    if done and answer ~= nil and answer ~= vim.NIL then done(answer) end
-  end, 0)
+    if done and answer ~= nil then done(answer) end
+  end)
 end
 
 for _, what in ipairs({ "definition", "declaration", "implementation" }) do
@@ -90,9 +95,15 @@ end
 
 function M.uses(options) require("letoscope.places").show("references", options) end
 
-function M.callers() vim.lsp.buf.incoming_calls() end
+function M.callers() require("letoscope.places").show("callers") end
 
 function M.rename() vim.lsp.buf.rename() end
+
+--- The names of the project that contain what is typed: all of them, with the macros and the variables.
+function M.search() require("letoscope.symbols").search() end
+
+--- The names of the file.
+function M.symbols() require("letoscope.symbols").file() end
 
 function M.macro() require("letoscope.macro").show() end
 
@@ -112,7 +123,7 @@ function M.header()
   if not client then return end
   client:request("textDocument/switchSourceHeader", vim.lsp.util.make_text_document_params(), function(_, uri)
     if uri and uri ~= vim.NIL then vim.cmd.edit(vim.fn.fnameescape(vim.uri_to_fname(uri))) end
-  end, 0)
+  end, vim.api.nvim_get_current_buf())
 end
 
 -- A text of the server, in a window. `gF` goes to a place.
@@ -228,13 +239,68 @@ local function complete_each_letter(client, buffer)
   vim.lsp.completion.enable(true, client.id, buffer, { autotrigger = true })
 end
 
-local function attach(client, buffer, options)
-  for name, key in pairs(options.keys or {}) do
-    if key and M[name] then
-      -- `nowait`: Neovim has its own keys that start with `gr`.
-      vim.keymap.set("n", key, function() M[name]() end, { buffer = buffer, nowait = true, desc = titles[name] })
+local function snacks()
+  local found = rawget(_G, "Snacks")
+  return found and found.did_setup ~= false and found or nil
+end
+
+-- The small windows of snacks.nvim and noice.nvim cut the long lines.
+local function folded(message)
+  local width = 60
+  if not snacks() or #message <= width then return message end
+  local lines, line = {}, ""
+  for word in message:gmatch("%S+") do
+    if line ~= "" and #line + #word >= width then
+      table.insert(lines, line)
+      line = word
+    else
+      line = line == "" and word or line .. " " .. word
     end
   end
+  table.insert(lines, line)
+  return table.concat(lines, "\n")
+end
+
+-- LazyVim gives its keys to snacks.nvim, that sets them again each time that a server starts in a file, a little later. For the same key, the
+-- last one that was given wins: so ours are given again too.
+local function set_keys(buffer, options)
+  local lazy = snacks()
+  for name, key in pairs(options.keys or {}) do
+    local is_there = M[name] and (lazy or name ~= "search" and name ~= "symbols")
+    if key and is_there then
+      local run = function() M[name]() end
+      -- `nowait`: Neovim has its own keys that start with `gr`.
+      vim.keymap.set("n", key, run, { buffer = buffer, nowait = true, desc = titles[name] })
+      if lazy and lazy.keymap then
+        lazy.keymap.set("n", key, run, { lsp = { name = "letoscope" }, nowait = true, desc = titles[name] })
+      end
+    end
+  end
+end
+
+-- The values of the enum are proposed after `case `: a space opens no list by itself.
+local function propose_cases(buffer, options)
+  vim.api.nvim_create_autocmd("InsertCharPre", {
+    group = vim.api.nvim_create_augroup("letoscope.case" .. buffer, {}),
+    buffer = buffer,
+    callback = function()
+      if vim.v.char ~= " " then return end
+      vim.schedule(function()
+        local before = vim.api.nvim_get_current_line():sub(1, vim.api.nvim_win_get_cursor(0)[2])
+        if not before:match("%f[%w_]case $") or vim.api.nvim_get_mode().mode:sub(1, 1) ~= "i" then return end
+        local blink = package.loaded["blink.cmp"]
+        if blink then
+          blink.show()
+        elseif options.completion then
+          vim.lsp.completion.get()
+        end
+      end)
+    end,
+  })
+end
+
+local function attach(client, buffer, options)
+  propose_cases(buffer, options)
   if options.hints and client:supports_method("textDocument/inlayHint") then
     vim.lsp.inlay_hint.enable(true, { bufnr = buffer })
   end
@@ -272,6 +338,12 @@ function M.setup(given)
       twins = options.twins,
     },
     handlers = {
+      -- The server says there that it isn't sure, or why there is no answer. A plugin can remove the one of Neovim: noice.nvim does it.
+      ["window/showMessage"] = function(_, said)
+        if require("letoscope.wait").is_known(said.message) then return end
+        local levels = { vim.log.levels.ERROR, vim.log.levels.WARN }
+        vim.notify(folded(said.message), levels[said.type] or vim.log.levels.INFO, { title = "letoscope" })
+      end,
       ["letoscope/build"] = function(_, build, context)
         builds[context.client_id] = build.name ~= vim.NIL and build.name or nil
         vim.cmd.redrawstatus({ bang = true })
@@ -310,13 +382,17 @@ function M.setup(given)
     M.rename()
   end
   local group = vim.api.nvim_create_augroup("letoscope", {})
+  require("letoscope.wait").setup(group)
   vim.api.nvim_create_autocmd("LspAttach", {
     group = group,
     callback = function(event)
       local client = vim.lsp.get_client_by_id(event.data.client_id)
       if not client then return end
+      -- After the keys that the configuration of the user sets for each server.
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(event.buf) and M.client(event.buf) then set_keys(event.buf, options) end
+      end)
       if client.name == "letoscope" then
-        -- After the keys that the configuration of the user sets for each server, such as those of LazyVim.
         vim.schedule(function()
           if vim.api.nvim_buf_is_valid(event.buf) then attach(client, event.buf, options) end
         end)

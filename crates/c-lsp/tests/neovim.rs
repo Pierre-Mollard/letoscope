@@ -186,3 +186,16 @@ fn extract() {
 fn moving() {
     run_with("moving.lua", "with-plugin.lua");
 }
+
+#[test]
+#[ignore = "needs Neovim"]
+fn lazyvim() {
+    run_with("lazyvim.lua", "with-plugin.lua");
+}
+
+/// Only with `SNACKS`.
+#[test]
+#[ignore = "needs Neovim"]
+fn places() {
+    run_with("places.lua", "with-plugin.lua");
+}

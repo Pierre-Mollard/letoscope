@@ -66,7 +66,8 @@ local ok, wrong = pcall(function()
   vim.fn.cursor(8, 25)
   vim.api.nvim_feedkeys("gd", "mx", false)
   check(vim.wait(5000, function() return vim.fs.basename(vim.fn.bufname()) == "queue.c" end, 5), "gd doesn't lead to push")
-  check(vim.fn.line(".") == 2 and #vim.fn.getqflist() == 0, "gd doesn't jump")
+  -- Since Neovim 0.13, a jump is also in the quickfix list.
+  check(vim.fn.line(".") == 2 and #vim.fn.getqflist() <= 1, "gd doesn't jump")
   vim.cmd.edit("main.c")
   -- Both say something of a function with two versions, and only clangd of the others.
   local function shown(line, column)

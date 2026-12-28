@@ -1,12 +1,27 @@
--- The lists of places, with what LSP can't say of each one: the condition, and the function around it.
+-- The lists of places, with what LSP can't say of each one: its condition, and the function around it.
 local M = {}
 
 local titles = {
   definition = "Definitions",
   declaration = "Declarations",
-  implementation = "Functions of this field",
+  implementation = "Functions",
   references = "Uses",
+  callers = "Calls",
 }
+local counted = {
+  definition = "definition",
+  declaration = "declaration",
+  implementation = "function",
+  references = "use",
+  callers = "call",
+}
+
+local ALWAYS = "always"
+
+-- "condition" or "file": the last choice is kept until Neovim stops.
+local grouping = "condition"
+
+local function count(number, word) return ("%d %s%s"):format(number, word, number == 1 and "" or "s") end
 
 local function byte_column(place, encoding)
   local start = place.range.start
@@ -16,79 +31,318 @@ local function byte_column(place, encoding)
   return vim.str_byteindex(line, encoding, start.character, false)
 end
 
---- What is shown before the code: `main(), when defined(FAST)`
-local function about(place)
-  local parts = {}
-  if place.kind == "use" and place.inside then parts[1] = "in " .. place.inside end
-  if place.kind == "declaration" then parts[1] = "declared" end
-  if place.when then table.insert(parts, "when " .. place.when) end
-  return table.concat(parts, ", ")
+--- `defined(CONFIG_X) && !defined(B)` is shorter without `defined`.
+local function short(condition) return (condition:gsub("defined%(([%w_]+)%)", "%1")) end
+
+---@class letoscope.Row
+---@field file string
+---@field path string from the folder of the project
+---@field line integer
+---@field column integer in bytes, from 0
+---@field when? string
+---@field inside string the function around it, or what it is
+---@field is_use boolean and not the declaration of what is asked
+---@field code string
+
+---@return letoscope.Row[]
+local function rows_of(places, client, what)
+  local root = client.root_dir and vim.fs.normalize(client.root_dir) .. "/"
+  return vim.tbl_map(function(place)
+    local file = vim.uri_to_fname(place.uri)
+    local inside = place.inside
+    if place.kind and place.kind ~= "use" then
+      -- Each function of a field has its name.
+      inside = what == "implementation" and place.name or place.kind
+    end
+    if place.doubt then inside = ("%s (%s)"):format(inside or "", place.doubt) end
+    return {
+      file = file,
+      path = root and vim.startswith(file, root) and file:sub(#root + 1) or file,
+      line = place.range.start.line + 1,
+      column = byte_column(place, client.offset_encoding),
+      when = place.when and short(place.when),
+      inside = inside or "",
+      is_use = place.kind == nil or place.kind == "use",
+      code = place.text,
+    }
+  end, places)
 end
 
-local function in_snacks(snacks, title, places, encoding)
+--- The folder that all of them have, when there are several.
+local function common_folder(rows)
+  if #rows < 2 then return "" end
+  local folder = rows[1].path:match("^(.*/)") or ""
+  for _, row in ipairs(rows) do
+    while not vim.startswith(row.path, folder) do
+      folder = folder:sub(1, -2):match("^(.*/)") or ""
+    end
+  end
+  return folder ~= "/" and folder or ""
+end
+
+--- The rows in groups: the ones with a condition first, the largest first, then those that are always there. By file, in the order of the
+--- answer. Without any condition, there is nothing to group.
+local function groups_of(rows, by)
+  local groups, known = {}, {}
+  for _, row in ipairs(rows) do
+    local name = by == "file" and row.path or row.when or ALWAYS
+    if not known[name] then
+      known[name] = { name = name, rows = {}, number = #groups + 1, is_last = by ~= "file" and not row.when }
+      table.insert(groups, known[name])
+    end
+    table.insert(known[name].rows, row)
+  end
+  if by == "file" then return groups end
+  if #groups == 1 and groups[1].is_last then return { { rows = rows } } end
+  table.sort(groups, function(a, b)
+    if a.is_last ~= b.is_last then return b.is_last end
+    if #a.rows ~= #b.rows then return #a.rows > #b.rows end
+    return a.number < b.number
+  end)
+  return groups
+end
+
+local function widest(rows, most, text)
+  local width = 0
+  for _, row in ipairs(rows) do width = math.max(width, vim.api.nvim_strwidth(text(row))) end
+  return math.min(width, most)
+end
+
+local function padded(text, width)
+  local own = vim.api.nvim_strwidth(text)
+  if own <= width then return text .. (" "):rep(width - own) end
+  return vim.fn.strcharpart(text, 0, width - 1) .. "…"
+end
+
+--- The lines of the list, for snacks.nvim.
+local function items_of(rows, by)
+  local folder = common_folder(rows)
+  local by_file = by == "file"
+  local function place(row) return by_file and tostring(row.line) or ("%s:%d"):format(row.path:sub(#folder + 1), row.line) end
+  local first = widest(rows, 48, place)
+  -- `definition` on each line says nothing.
+  local is_same = #rows > 1 and rows[1].inside:match("^%l+$") and vim.iter(rows):all(function(row) return not row.is_use and row.inside == rows[1].inside end)
+  local second = is_same and 0 or widest(rows, 40, function(row) return row.inside end)
+  local third = by_file and widest(rows, 40, function(row) return row.when or "" end) or 0
   local items = {}
-  for number, place in ipairs(places) do
-    local file, said = vim.uri_to_fname(place.uri), about(place)
-    items[number] = {
-      file = file,
-      pos = { place.range.start.line + 1, byte_column(place, encoding) },
-      line = place.text,
-      comment = said ~= "" and said or nil,
-      -- What the user types is looked for in all of it.
-      text = table.concat({ file, said, place.text }, " "),
+  for _, group in ipairs(groups_of(rows, by)) do
+    local header = group.name
+      and { header = group.name, count = #group.rows, text = "", file = group.rows[1].file, pos = { group.rows[1].line, group.rows[1].column } }
+    if header then table.insert(items, header) end
+    for _, row in ipairs(group.rows) do
+      local columns = { { padded(place(row), first), "SnacksPickerFile" } }
+      if second > 0 then table.insert(columns, { padded(row.inside, second), "Function" }) end
+      if third > 0 then table.insert(columns, { padded(row.when or "", third), "SnacksPickerComment" }) end
+      table.insert(items, {
+        file = row.file,
+        pos = { row.line, row.column },
+        line = row.code,
+        row = row,
+        parent = header or nil,
+        indent = header and "   " or " ",
+        columns = columns,
+        -- What the user types is looked for in all of it.
+        text = table.concat({ row.path, row.inside, row.when or ALWAYS, row.code }, " "),
+      })
+    end
+  end
+  return items, folder
+end
+
+local function format(item)
+  if item.header then
+    return {
+      { " " .. item.header, "Title" },
+      { col = 0, virt_text = { { tostring(item.count) .. " ", "Number" } }, virt_text_pos = "right_align", hl_mode = "combine" },
     }
   end
-  snacks.picker.pick({
+  local shown = { { item.indent } }
+  for _, column in ipairs(item.columns) do
+    table.insert(shown, column)
+    table.insert(shown, { "  " })
+  end
+  require("snacks").picker.highlight.format(item, item.line, shown, { lang = "c" })
+  return shown
+end
+
+local function in_quickfix(title, rows)
+  local items = vim.tbl_map(function(row)
+    local said = {}
+    if row.when then table.insert(said, row.when) end
+    if row.is_use and row.inside ~= "" then table.insert(said, "in " .. row.inside) end
+    return {
+      filename = row.file,
+      lnum = row.line,
+      col = row.column + 1,
+      text = #said > 0 and ("[%s] %s"):format(table.concat(said, ", "), row.code) or row.code,
+    }
+  end, rows)
+  vim.fn.setqflist({}, " ", { title = title, items = items })
+  vim.cmd("botright copen")
+end
+
+--- The list over the whole width, and the code below it. The list takes the lines that it needs, but the code always has some.
+local function layout_for(number)
+  local all = math.floor(vim.o.lines * 0.95)
+  local code = math.max(math.floor(all * 0.3), math.min(math.floor(all * 0.6), all - number - 5))
+  return {
+    layout = {
+      box = "vertical",
+      width = 0.98,
+      height = 0.95,
+      border = "rounded",
+      title = " {title} ",
+      title_pos = "left",
+      { win = "input", height = 1, border = "bottom" },
+      { win = "list", border = "none" },
+      { win = "preview", title = " {preview} ", height = code, border = "top" },
+    },
+  }
+end
+
+---@class letoscope.View
+---@field rows? letoscope.Row[] nothing while the server is searching
+---@field title string
+---@field stop? fun()
+
+---@param view letoscope.View
+local function open(snacks, view)
+  local last
+  local number = view.rows and #view.rows + #groups_of(view.rows, grouping) or 0
+  return snacks.picker.pick({
     source = "letoscope",
-    title = title,
-    items = items,
-    format = "file",
+    title = view.title,
+    finder = function() return view.rows and (items_of(view.rows, grouping)) or {} end,
+    format = format,
     preview = "file",
-    confirm = "jump",
+    layout = layout_for(number),
+    show_empty = true,
+    -- The groups stay in order, whatever is typed.
+    sort = { fields = { "idx" } },
+    matcher = { keep_parents = true, sort_empty = false },
     jump = { tagstack = true, reuse_win = true },
+    -- The line of a group is only a title.
+    on_change = function(picker, item)
+      local cursor = picker.list.cursor
+      if item and item.header then
+        local step = last and cursor < last and cursor > 1 and -1 or 1
+        vim.schedule(function()
+          if not picker.closed and picker:current() == item then picker.list:move(step) end
+        end)
+      else
+        last = cursor
+      end
+    end,
+    on_close = function()
+      if view.stop then view.stop() end
+    end,
+    actions = {
+      letoscope_group = function(picker)
+        grouping = grouping == "file" and "condition" or "file"
+        picker:find()
+      end,
+      letoscope_escape = function(picker)
+        -- As the other lists of snacks.nvim do it, but it stops the search at once.
+        if view.stop or vim.fn.mode() ~= "i" then return picker:close() end
+        vim.cmd.stopinsert()
+      end,
+      letoscope_quickfix = function(picker)
+        local rows = {}
+        for item in picker:iter() do
+          if item.row then table.insert(rows, item.row) end
+        end
+        picker:close()
+        in_quickfix(view.title, rows)
+      end,
+    },
+    win = {
+      input = {
+        keys = {
+          ["<c-g>"] = { "letoscope_group", mode = { "i", "n" }, desc = "Group by condition, or by file" },
+          ["<c-q>"] = { "letoscope_quickfix", mode = { "i", "n" }, desc = "Quickfix list" },
+          ["<Esc>"] = { "letoscope_escape", mode = { "i", "n" } },
+        },
+      },
+      list = { keys = { ["<c-g>"] = "letoscope_group", ["<c-q>"] = "letoscope_quickfix" } },
+    },
   })
 end
 
-local function in_quickfix(title, places, encoding)
-  local items = {}
-  for number, place in ipairs(places) do
-    local said = about(place)
-    items[number] = {
-      filename = vim.uri_to_fname(place.uri),
-      lnum = place.range.start.line + 1,
-      col = byte_column(place, encoding) + 1,
-      text = said ~= "" and ("[%s] %s"):format(said, place.text) or place.text,
-    }
+local function title_of(what, name, rows)
+  local parts = { ("%s of %s"):format(titles[what], name) }
+  if rows then
+    local own = what == "references" and vim.tbl_filter(function(row) return row.is_use end, rows) or rows
+    table.insert(parts, count(#own, counted[what]))
+    local depend = #vim.tbl_filter(function(row) return row.when ~= nil end, rows)
+    if depend > 0 then table.insert(parts, ("%d %s on the build"):format(depend, depend == 1 and "depends" or "depend")) end
+    local folder = common_folder(rows)
+    if folder ~= "" then table.insert(parts, "in " .. folder:sub(1, -2)) end
   end
-  vim.fn.setqflist({}, " ", { title = title, items = items })
-  vim.cmd("botright copen")
+  return table.concat(parts, " · ")
 end
 
 ---@param options? { without_declarations: boolean }
 function M.show(what, options)
   local letoscope = require("letoscope")
+  local client = letoscope.client(0)
+  if not client then return vim.notify("letoscope is not there for this file", vim.log.levels.WARN) end
   local name, from = vim.fn.expand("<cword>"), vim.fn.getpos(".")
   from[1] = vim.api.nvim_get_current_buf()
   local window = vim.api.nvim_get_current_win()
-  letoscope.ask("letoscope/places", { what = what }, function(places, client)
+  local has_snacks, snacks = pcall(require, "snacks")
+  has_snacks = has_snacks and snacks.picker ~= nil
+  ---@type letoscope.View
+  local view = { title = title_of(what, name) }
+  local picker
+
+  local sign = has_snacks
+      and {
+        show = function(text)
+          view.title = title_of(what, name) .. " · " .. text
+          if not picker then
+            picker = open(snacks, view)
+          else
+            picker.title = view.title
+            picker:update_titles()
+          end
+        end,
+        close = function() view.stop = nil end,
+      }
+    or nil
+
+  local function done(failed, places)
+    -- The user has closed the list.
+    if picker and picker.closed then return end
+    places = places or {}
     if options and options.without_declarations then
       places = vim.tbl_filter(function(place) return place.kind == nil or place.kind == "use" end, places)
     end
+    local is_jump = #places == 1 and what ~= "references" and what ~= "callers"
+    if picker and (failed or #places == 0 or is_jump) then picker:close() end
+    if failed then return vim.notify("letoscope: " .. failed.message, vim.log.levels.ERROR) end
     if #places == 0 then return end
-    if #places == 1 and what ~= "references" then
+    if is_jump then
       -- `CTRL-T` comes back.
       vim.fn.settagstack(window, { items = { { tagname = name, from = from } } }, "t")
       vim.lsp.util.show_document(places[1], client.offset_encoding, { focus = true, reuse_win = true })
       return
     end
-    local title = ("%s of %s"):format(titles[what], name)
-    local has_snacks, snacks = pcall(require, "snacks")
-    if has_snacks and snacks.picker then
-      in_snacks(snacks, title, places, client.offset_encoding)
+    view.rows = rows_of(places, client, what)
+    view.title = title_of(what, name, view.rows)
+    if not has_snacks then return in_quickfix(view.title, view.rows) end
+    if not picker then
+      picker = open(snacks, view)
     else
-      in_quickfix(title, places, client.offset_encoding)
+      picker.title = view.title
+      picker:set_layout(layout_for(#view.rows + #groups_of(view.rows, grouping)))
+      picker:find()
     end
-  end)
+  end
+
+  local place = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  local params = vim.tbl_extend("force", place, { what = what })
+  local title = title_of(what, name)
+  view.stop = require("letoscope.wait").request(client, "letoscope/places", params, 0, title, done, sign)
 end
 
 return M
