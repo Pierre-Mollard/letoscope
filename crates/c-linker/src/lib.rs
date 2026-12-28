@@ -1,24 +1,32 @@
 #![doc = include_str!("../README.md")]
 
 mod apart;
+pub mod arguments;
 mod condition;
+mod elsewhere;
 mod expression;
 mod fields;
 mod file;
 mod folders;
 mod given;
 mod includes;
+pub mod kept;
 mod lists;
 mod logic;
 mod names;
 mod order;
+pub mod pointers;
 mod programs;
 mod project;
 mod saved;
 mod selected;
+pub mod system;
+pub mod types;
 mod uses;
 mod view;
+pub mod words;
 
+pub use elsewhere::{OtherFile, OtherKind, OtherName, OtherPlace};
 pub use file::{Declared, File, FileContent, Kind, TextHash, Used};
 pub use given::GivenMacro;
 pub use includes::{IncludeUse, Usefulness};

@@ -116,7 +116,11 @@ impl Client {
     /// `letoscope` of this repository, without what an earlier one has left on the disk.
     pub fn ours(program: &Path, folder: &Path) -> Self {
         let mut command = Command::new(program);
-        Self::start(command.arg("lsp"), folder, &json!({ "index": "none" }))
+        Self::start(
+            command.args(["lsp", "--alone"]),
+            folder,
+            &json!({ "index": "none" }),
+        )
     }
 
     pub fn start(command: &mut Command, folder: &Path, options: &Value) -> Self {

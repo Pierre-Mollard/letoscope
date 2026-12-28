@@ -11,7 +11,7 @@ name = "letoscope"
 path = "src/main.rs"
 
 [dependencies]
-beyond-c = { path = "../beyond-c" }
+build-files = { path = "../build-files" }
 c-ide = { path = "../c-ide" }
 c-linker = { path = "../c-linker" }
 c-linker-program = { path = "../c-linker-program" }

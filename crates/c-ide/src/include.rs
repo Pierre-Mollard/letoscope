@@ -13,9 +13,11 @@ use c_parser::{
     TokenKind, is_header,
 };
 
+use crate::known::Known;
 use crate::names::{Included, IncludedPaths};
-use crate::system::{Framework, System, value};
-use crate::types::Known;
+use crate::system::Framework;
+use crate::system::System;
+use c_linker::system::value;
 
 /// A header is a part of another one when this one has so many times more users.
 const RARE: usize = 20;
@@ -333,7 +335,7 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
         let Some(first) = framework.needed_before(path) else {
             return;
         };
-        let seen = self.known.seen_of_system(system, self.file);
+        let seen = self.known.seen_of_system(&system.linked(), self.file);
         let is_there = system.project.find_file(first);
         let is_there = is_there.is_some_and(|first| seen.contains(&first));
         if let Some((path, [local, others])) = framework.written(first)

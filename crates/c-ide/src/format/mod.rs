@@ -3,12 +3,14 @@
 //! - `style` reads the `.clang-format` of the project.
 //! - `pieces` says what each piece of the code is.
 //! - `layout` says what is before each one.
+//! - `wrap` cuts the lines that are too long.
 //!
 //! The result is read again: it must have the same pieces in the same order, or nothing is changed.
 
 mod layout;
 mod pieces;
 mod style;
+mod wrap;
 
 use std::ops::Range;
 

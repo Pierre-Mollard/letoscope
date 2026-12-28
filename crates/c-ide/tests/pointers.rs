@@ -173,3 +173,10 @@ int f^(struct io *a, struct loop *b) {{ return a->read(1) + a->read(2) + b->run(
         assert_eq!(with_same_name(code, &file.path, offset).len(), 1);
     });
 }
+
+/// A `.c` file that another one includes sees what is included before it there.
+#[test]
+fn file_that_is_a_part() {
+    let files = "// file: ops.h\nstruct ops { void (*run)(void); };\n// file: rt.c\nstatic void run_rt(void) { }\nstruct ops rt = { .run = run_rt };\n// file: all.c\n#include \"ops.h\"\n#include \"rt.c\"\nvoid go(struct ops *a) { a->ru^n(); }\n";
+    assert_eq!(found(files), ["run_rt"]);
+}

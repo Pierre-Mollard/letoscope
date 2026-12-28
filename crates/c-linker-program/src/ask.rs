@@ -56,6 +56,7 @@ pub fn kind_name(kind: LinkKind) -> &'static str {
     match kind {
         LinkKind::Certain => "certain",
         LinkKind::DependsOnBuild => "depends on the build",
+        LinkKind::Possible => "possible",
         LinkKind::CantTell => "can't tell",
         LinkKind::Outside => "outside the project",
     }

@@ -42,7 +42,7 @@ reads what it found in all the files, and says that this `push` is the one of `q
 | Type, struct, union, enum | its definitions |
 | Value of an enum | the enum that contains it |
 | `#include` | the headers it can be |
-| Call through a field, `ops->read(a)` | the functions stored in a field with this name, as "can't tell" |
+| Call through a field, `ops->read(a)` | the functions stored in this field of this structure, as "possible", or in any field with this name, as "can't tell" |
 
 Not in the first version: the fields themselves (`a->size`). The type of `a` is needed first.
 
@@ -207,12 +207,48 @@ They come from the audit of 2026-12-25 (LETO-39). What is written now:
 - (+) **A weak function and a normal one** with the same name stay "can't tell" when the programs are not
   known, and the weak one is shown as `weak`.
 
+## Other languages
+
+The C code also shares names with assembly, linker scripts and device trees. The caller reads these files, and gives the names here as plain
+data: the linker knows nothing of these languages.
+
+- A function or a variable that only an assembly file or a linker script defines is not outside the project: the link leads there.
+- Two files of a program never define the same name. When it is defined in C and elsewhere, or in several of these files, the link depends
+  on the build. Those of another processor, or that Kbuild never compiles with this file, are left out.
+- A `static` function, a macro or a type never has a definition there.
+- A text can be shared too: `compatible = "vendor,chip"` in a device tree, and `.compatible = "vendor,chip"` or
+  `IRQCHIP_DECLARE(name, "vendor,chip", f)` in a driver.
+- The map and the editor get these links in both directions.
+
+## Calls through a pointer
+
+`file->f_op->read(a)` calls one of the functions that are stored in the field `read` of `struct file_operations`. These links have their
+own kind, "possible", with the name of the field: `file_operations.read`. So the map can draw them apart from the others, or not at all.
+
+- The key is the field of one structure, not its name alone: this needs the type of `file->f_op`, that is followed from file to file.
+- A function is stored there with `.read = f`, `a->read = f`, or in a list of values, `{ 1, f }`. It can also be given to a function
+  that stores its parameter, `register(a, f)`, through three functions at most, or copied from another field.
+- They are never certain: nothing says which of these functions is there when the call is made.
+- (+) They are optional: the types of the whole project have to be followed. Without them, such a call leads to the functions stored
+  in any field with this name, as "can't tell".
+
+Measured on 2026-12-28, with 4 threads. "By the name" is what there is without the types: any field with the same name.
+
+| | Calls through a field | With a known field | Functions for each one | By the name | Reading the project | More time |
+|---|---|---|---|---|---|---|
+| Linux | 52,222 | 95.6 % | 12.2 | 213 | 38 s | 53 s |
+| U-Boot | 4,789 | 96.2 % | 10.5 | 31.5 | 11 s | 7 s |
+| ESP-IDF | 3,799 | 83.7 % | 3.6 | 12.1 | 11 s | 8 s |
+| Redis | 563 | 93.3 % | 4.0 | 2.8 | 1 s | 0.5 s |
+| Git | 361 | 98.9 % | 5.8 | 5.7 | 6 s | 0.6 s |
+
 ## Kinds of links
 
 | Kind | Meaning |
 | --- | --- |
 | Certain | only one definition is possible |
 | Depends on the build | each definition is right in some build, and its condition is known |
+| Possible | a call through a pointer: these functions are stored in the field that it calls |
 | Can't tell | several are possible, and nothing says which one |
 | Outside the project | no definition in the project |
 
@@ -349,6 +385,5 @@ Projects: Redis first, then ESP-IDF, which has the most doubtful names, then Lin
 ## Later
 
 - The programs of Kbuild
-- Fields, and calls through pointers chosen by their type
-- Functions defined in assembly. Until then, they are "outside the project"
+- Fields
 - The headers and libraries of the system, or of a cross compiler

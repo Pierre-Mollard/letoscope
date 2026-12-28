@@ -2,31 +2,26 @@
 
 mod assembly;
 mod device_tree;
-mod kconfig;
 mod linker_script;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ops::Range;
-
-pub use kconfig::About;
 
 /// What a name is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
-    /// An option of Kconfig, without `CONFIG_`.
-    Option,
-    /// The text of a `compatible` property.
+    /// The text of a `compatible` property. The C code has it in a field with this name.
     Device,
-    /// A function, or some data, that the linker sees.
+    /// A function, or some data, that the linker of the program sees.
     Symbol,
 }
+
+/// The property of a device tree, and the field of the drivers.
+pub const COMPATIBLE: &str = "compatible";
 
 /// A kind of file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
-    Kconfig,
-    Makefile,
     DeviceTree,
     Assembly,
     LinkerScript,
@@ -42,40 +37,11 @@ pub struct Name {
     pub is_definition: bool,
 }
 
-/// A place where a name is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Place<'i> {
-    pub path: &'i str,
-    pub start: usize,
-    pub length: usize,
-}
-
-/// The names of the files of a project.
-#[derive(Debug, Default)]
-pub struct Index {
-    files: Vec<Box<str>>,
-    /// For each name, where it is defined, then where it is used: a file, an offset, and a length.
-    names: HashMap<(Kind, Box<str>), Found>,
-    about: HashMap<(u32, u32), About>,
-}
-
-#[derive(Debug, Default)]
-struct Found {
-    definitions: Vec<(u32, u32, u32)>,
-    uses: Vec<(u32, u32, u32)>,
-}
-
 impl Language {
     /// From the name of a file. `None` for C, and for what is not read.
     pub fn of(path: &str) -> Option<Self> {
         let name = path.rsplit('/').next().unwrap_or(path);
         let ends = |all: &[&str]| all.iter().any(|end| name.ends_with(end));
-        if name.starts_with("Kconfig")
-            || name == "Config.in"
-            || ends(&[".kconfig", "Kconfig.projbuild"])
-        {
-            return Some(Self::Kconfig);
-        }
         if ends(&[
             ".ld", ".lds", ".lds.S", ".lds.h", ".ld.in", ".ld.S", ".ld.h",
         ]) {
@@ -84,20 +50,12 @@ impl Language {
         if ends(&[".dts", ".dtsi", ".dtso"]) {
             return Some(Self::DeviceTree);
         }
-        if ends(&[".S", ".s"]) {
-            return Some(Self::Assembly);
-        }
-        let is_makefile = matches!(name, "Makefile" | "Kbuild" | "GNUmakefile")
-            || name.starts_with("Makefile.")
-            || ends(&[".mk"]);
-        is_makefile.then_some(Self::Makefile)
+        ends(&[".S", ".s"]).then_some(Self::Assembly)
     }
 
     /// The names of a file, in order.
     pub fn names(self, text: &str) -> Vec<Name> {
         let mut found = match self {
-            Self::Kconfig => kconfig::names(text),
-            Self::Makefile => kconfig::in_makefile(text),
             Self::DeviceTree => device_tree::names(text),
             Self::Assembly => assembly::names(text),
             Self::LinkerScript => linker_script::names(text),
@@ -105,92 +63,6 @@ impl Language {
         found.sort_by_key(|one| (one.word.start, !one.is_definition));
         found.dedup_by_key(|one| one.word.start);
         found
-    }
-
-    /// The name at an offset of a file.
-    pub fn name_at(self, text: &str, offset: usize) -> Option<Name> {
-        let mut names = self.names(text).into_iter();
-        names.find(|one| one.word.start <= offset && offset <= one.word.end)
-    }
-}
-
-impl Index {
-    /// Adds a file. Nothing is done for one that is not read.
-    pub fn add(&mut self, path: &str, text: &str) {
-        let Some(language) = Language::of(path) else {
-            return;
-        };
-        let names = language.names(text);
-        if names.is_empty() {
-            return;
-        }
-        let file = self.files.len() as u32;
-        self.files.push(path.into());
-        for one in names {
-            let place = (file, one.word.start as u32, one.word.len() as u32);
-            if one.is_definition && language == Language::Kconfig {
-                let about = kconfig::about(text, one.word.start);
-                self.about.insert((place.0, place.1), about);
-            }
-            let found = self.names.entry((one.kind, one.text)).or_default();
-            match one.is_definition {
-                true => found.definitions.push(place),
-                false => found.uses.push(place),
-            }
-        }
-    }
-
-    /// Adds the files of another one.
-    pub fn join(&mut self, other: Self) {
-        let first = self.files.len() as u32;
-        self.files.extend(other.files);
-        let moved = |(file, start, length): (u32, u32, u32)| (file + first, start, length);
-        for (name, found) in other.names {
-            let known = self.names.entry(name).or_default();
-            known
-                .definitions
-                .extend(found.definitions.into_iter().map(moved));
-            known.uses.extend(found.uses.into_iter().map(moved));
-        }
-        let about = other.about.into_iter();
-        self.about
-            .extend(about.map(|((file, start), about)| ((file + first, start), about)));
-    }
-
-    /// How many files have a name.
-    pub fn count(&self) -> usize {
-        self.files.len()
-    }
-
-    fn places(&self, list: &[(u32, u32, u32)]) -> Vec<Place<'_>> {
-        let places = list.iter().map(|&(file, start, length)| Place {
-            path: &self.files[file as usize],
-            start: start as usize,
-            length: length as usize,
-        });
-        let mut places: Vec<_> = places.collect();
-        places.sort_by_key(|one| (one.path, one.start));
-        places
-    }
-
-    fn find(&self, kind: Kind, name: &str) -> Option<&Found> {
-        self.names.get(&(kind, name.into()))
-    }
-
-    pub fn definitions(&self, kind: Kind, name: &str) -> Vec<Place<'_>> {
-        self.find(kind, name)
-            .map_or_else(Vec::new, |found| self.places(&found.definitions))
-    }
-
-    pub fn uses(&self, kind: Kind, name: &str) -> Vec<Place<'_>> {
-        self.find(kind, name)
-            .map_or_else(Vec::new, |found| self.places(&found.uses))
-    }
-
-    /// What Kconfig says of an option, from the place of one of its definitions.
-    pub fn about(&self, place: Place) -> Option<&About> {
-        let file = self.files.iter().position(|path| **path == *place.path)?;
-        self.about.get(&(file as u32, place.start as u32))
     }
 }
 
@@ -302,38 +174,13 @@ pub(crate) mod tests {
     #[test]
     fn files() {
         let of = Language::of;
-        assert_eq!(of("arch/x86/Kconfig.cpu"), Some(Language::Kconfig));
         assert_eq!(
             of("arch/x86/kernel/vmlinux.lds.S"),
             Some(Language::LinkerScript)
         );
         assert_eq!(of("arch/x86/lib/copy.S"), Some(Language::Assembly));
         assert_eq!(of("a.dtsi"), Some(Language::DeviceTree));
-        assert_eq!(of("fs/Makefile"), Some(Language::Makefile));
         assert_eq!(of("a.c"), None);
-    }
-
-    #[test]
-    fn index() {
-        let mut one = Index::default();
-        one.add("a.S", "ENTRY(copy)\n");
-        let mut other = Index::default();
-        other.add("b.S", "\tcall copy\n");
-        other.add("Kconfig", "config A\n\tbool \"B\"\n");
-        one.join(other);
-        assert_eq!(one.count(), 3);
-        assert_eq!(one.definitions(Kind::Symbol, "copy")[0].path, "a.S");
-        assert_eq!(
-            one.uses(Kind::Symbol, "copy")[0],
-            Place {
-                path: "b.S",
-                start: 6,
-                length: 4
-            }
-        );
-        let option = one.definitions(Kind::Option, "A")[0];
-        assert_eq!(one.about(option).unwrap().title.as_deref(), Some("B"));
-        assert!(one.definitions(Kind::Device, "copy").is_empty());
     }
 
     #[test]

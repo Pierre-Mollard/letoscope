@@ -12,9 +12,10 @@ use c_parser::{
 };
 
 use crate::Code;
+use crate::known::Known;
 use crate::signature::signatures;
 use crate::text::Text;
-use crate::types::{EnumPlace, FileTypes, Follower, Known, Spot};
+use c_linker::types::{EnumPlace, FileTypes, Follower, Spot};
 
 /// A type, as it is written.
 #[derive(Clone, Debug, PartialEq, Eq)]

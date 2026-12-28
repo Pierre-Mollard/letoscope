@@ -16,8 +16,9 @@ use c_parser::{
 use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::definition::Sure;
 use crate::include::{AddedInclude, Includer};
+use crate::known::Known;
 use crate::text::Text;
-use crate::types::{FileTypes, Follower, Known, Spot};
+use c_linker::types::{FileTypes, Follower, Spot};
 
 pub struct Names<'c, 'p, 't> {
     pub known: &'c Known<'p>,
@@ -503,7 +504,7 @@ impl<'p> Names<'_, 'p, '_> {
             return false;
         };
         // Each platform can have its own one.
-        let project = self.known.project(file);
+        let project = self.known.project_of(file);
         let around = project.places(file.file).filter(|&place| {
             let own = project.declared(place);
             let is_type = matches!(own.kind, Kind::Struct | Kind::Union | Kind::Typedef);

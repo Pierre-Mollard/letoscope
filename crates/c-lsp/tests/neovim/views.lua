@@ -23,6 +23,12 @@ local ok, wrong = pcall(function()
     return table.concat(vim.tbl_map(function(one) return one.inlay_hint.label end, vim.lsp.inlay_hint.get({ bufnr = 0 })), " ")
   end
   check(vim.wait(5000, function() return labels() == "first: second:" end, 5), "the hints are " .. labels())
+  -- How many times each function is used, then its uses.
+  local function counts()
+    local found = vim.tbl_map(function(one) return one.lens.command and one.lens.command.title or "?" end, vim.lsp.codelens.get({ bufnr = 0 }))
+    return table.concat(found, " ")
+  end
+  check(vim.wait(5000, function() vim.cmd("redraw!") return counts() == "0 uses" end, 20), "the counts are " .. counts())
   local function color()
     local found = vim.lsp.semantic_tokens.get_at_pos(0, 4, 15) or {}
     return found[1] and found[1].type
@@ -47,6 +53,11 @@ local ok, wrong = pcall(function()
   end
   check(vim.wait(5000, function() return window():find("((1) * 2)", 1, true) ~= nil end, 5), "the window says " .. window())
   check(window():find("= 2", 1, true), "the value is not there")
+  vim.cmd.edit("run.c")
+  check(vim.wait(5000, function() vim.cmd("redraw!") return counts():find("^2 uses") ~= nil end, 20), "the counts of run.c are " .. counts())
+  vim.api.nvim_win_set_cursor(0, { 6, 0 })
+  vim.lsp.codelens.run()
+  check(vim.wait(5000, function() return #vim.fn.getqflist() == 1 end, 5), "the uses are " .. vim.inspect(vim.fn.getqflist()))
 end)
 if not ok then io.stderr:write(tostring(wrong) .. "\n") end
 vim.cmd(ok and "qa!" or "cquit!")

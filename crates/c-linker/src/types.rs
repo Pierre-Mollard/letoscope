@@ -9,16 +9,15 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use c_linker::{FileId, Kind, Place, Project, View};
 use c_parser::{
     Argument, Base, Derived, Expression, Field, FieldOf, Placed, Source, Structure, Type, Types,
     UseKind, Written,
 };
 
-use crate::Code;
-use crate::cache::Cache;
-use crate::definition::{Sure, sure_of};
+use crate::kept::Kept;
 use crate::system::{InSystem, Places, System};
+use crate::words::word_around;
+use crate::{FileId, Kind, LinkKind, Place, Project, View};
 
 /// Beyond this, a type is given up: it can be defined by itself in code that is not finished.
 const MOST_DEEP: usize = 40;
@@ -51,16 +50,23 @@ struct Declaration {
     place: Place,
 }
 
-/// The files that were read, for all the threads.
-pub struct Known<'p> {
-    pub code: Code<'p>,
+/// Gives the text of a file, as its project knows it, from its path.
+pub type Read<'r> = &'r (dyn Fn(&str) -> Option<Arc<[u8]>> + Sync);
+
+/// The code whose types are followed, with what was already read, for all the threads.
+pub struct Typed<'p> {
+    pub project: &'p Project,
+    /// The headers of the system, when they are known.
+    pub system: Option<System<'p>>,
+    read: Read<'p>,
+    kept: Option<&'p Kept>,
     /// Only when the caller keeps nothing.
-    own: Cache,
+    own: Kept,
 }
 
 /// Follows the types, for one thread.
 pub struct Follower<'k, 'p> {
-    known: &'k Known<'p>,
+    known: &'k Typed<'p>,
     views: RefCell<HashMap<Spot, Rc<View<'p>>>>,
     /// The file that is looked at: it is not kept after it.
     own: Option<(Spot, Arc<FileTypes>)>,
@@ -90,7 +96,7 @@ struct MacroCall {
 struct Value {
     kind: Type,
     scope: Scope,
-    sure: Sure,
+    sure: LinkKind,
 }
 
 /// Where a field is declared.
@@ -189,68 +195,113 @@ impl FileTypes {
     }
 }
 
-impl<'p> Known<'p> {
-    pub fn new(code: Code<'p>) -> Self {
-        if let Some(cache) = code.cache {
-            cache.shorten();
+impl FileTypes {
+    /// The declarations of the field that is declared at an offset, on all the sides of the `#if`s. None when it isn't
+    /// one.
+    pub fn same_field(&self, at: usize, name: &str) -> Vec<usize> {
+        let is_same = |field: &&c_parser::Field| field.name.as_deref() == Some(name);
+        let structures = self.types.structures.iter();
+        let mut structures = structures.map(|one| {
+            let same = one.fields.iter().filter(is_same);
+            same.map(|field| field.at).collect::<Vec<_>>()
+        });
+        structures
+            .find(|fields| fields.contains(&at))
+            .unwrap_or_default()
+    }
+
+    /// `struct a`, or `foo_t` for `typedef struct { } foo_t;`: the structure that has a field.
+    pub fn structure_of(&self, at: usize) -> Option<String> {
+        let mut structures = self.types.structures.iter();
+        let found = structures.find(|one| one.fields.iter().any(|field| field.at == at))?;
+        if let Some(name) = &found.name {
+            return Some(format!("struct {name}"));
+        }
+        let is_it = |base: &Base| matches!(base, Base::Structure(own) if *own == found.at);
+        let mut declared = self.types.declared.iter();
+        let name = declared
+            .find(|one| is_it(&one.kind.base))
+            .map(|one| one.name.to_string());
+        name.or_else(|| {
+            // Inside another one, without a name.
+            let mut fields = self.types.structures.iter().flat_map(|one| &one.fields);
+            let outer = fields.find(|field| is_it(&field.kind.base))?;
+            self.structure_of(outer.at)
+        })
+    }
+}
+
+impl<'p> Typed<'p> {
+    /// What is `kept` serves for the next questions, as long as the project is the same.
+    pub fn new(
+        project: &'p Project,
+        system: Option<System<'p>>,
+        read: Read<'p>,
+        kept: Option<&'p Kept>,
+    ) -> Self {
+        if let Some(kept) = kept {
+            kept.shorten();
         }
         Self {
-            code,
-            own: Cache::default(),
+            project,
+            system,
+            read,
+            kept,
+            own: Kept::default(),
         }
     }
 
-    pub fn cache(&self) -> &Cache {
-        self.code.cache.unwrap_or(&self.own)
+    /// The same code, for another search.
+    pub fn again(&self) -> Self {
+        Self::new(self.project, self.system, self.read, self.kept)
+    }
+
+    pub(crate) fn kept(&self) -> &Kept {
+        self.kept.unwrap_or(&self.own)
     }
 
     pub fn all_in_system(&self, system: &System, name: &str, kind: UseKind) -> Places {
-        self.cache().all_in_system(system, name, kind)
+        self.kept().all_in_system(system, name, kind)
     }
 
+    /// The headers of the system that a file of the project sees.
     pub fn seen_of_system(&self, system: &System, file: FileId) -> Arc<HashSet<FileId>> {
-        self.cache().seen_of_system(system, self.code.project, file)
+        self.kept().seen_of_system(system, self.project, file)
     }
 
     /// The project that has a file.
-    pub fn project(&self, file: Spot) -> &'p Project {
-        let system = self.code.system.filter(|_| file.is_system);
-        system.map_or(self.code.project, |system| system.project)
-    }
-
-    /// When a field is there, if it isn't always. The conditions of the system are about the compiler, and say nothing.
-    pub fn condition_at(&self, place: &FieldPlace) -> Option<String> {
-        let own = Some(place.file).filter(|file| !file.is_system)?;
-        crate::definition::shown_condition(self.project(own).condition_at(own.file, place.at))
+    pub fn project_of(&self, file: Spot) -> &'p Project {
+        let system = self.system.filter(|_| file.is_system);
+        system.map_or(self.project, |system| system.project)
     }
 
     pub fn path(&self, file: Spot) -> &'p str {
-        self.project(file).file(file.file).path()
+        self.project_of(file).file(file.file).path()
     }
 
     /// The name of a field, from its place.
     pub fn word_at(&self, place: &FieldPlace) -> Option<String> {
         let text = self.text(place.file)?;
-        let word = crate::field::word_around(&text, place.at)?;
+        let word = word_around(&text, place.at)?;
         Some(String::from_utf8_lossy(&text[word]).into_owned())
     }
 
     /// The text of a file.
     pub fn text(&self, file: Spot) -> Option<Arc<[u8]>> {
-        (self.code.read)(self.path(file))
+        (self.read)(self.path(file))
     }
 
-    fn read(&self, file: Spot) -> Option<Arc<FileTypes>> {
+    fn read_types(&self, file: Spot) -> Option<Arc<FileTypes>> {
         let code = self.text(file)?;
         Some(Arc::new(FileTypes::read_outside(
-            self.project(file),
+            self.project_of(file),
             file.file,
             &code,
         )))
     }
 
     pub fn file(&self, file: Spot) -> Option<Arc<FileTypes>> {
-        self.cache().file(file, || self.read(file))
+        self.kept().file(file, || self.read_types(file))
     }
 }
 
@@ -265,7 +316,7 @@ fn uses_of(kinds: &[Kind]) -> &'static [UseKind] {
     }
 }
 
-fn in_system(found: &InSystem) -> impl Iterator<Item = (Declaration, Sure)> {
+fn in_system(found: &InSystem) -> impl Iterator<Item = (Declaration, LinkKind)> {
     let sure = found.sure();
     let places = found.places.iter().take(MOST_VALUES);
     places.map(move |&(place, _)| {
@@ -312,7 +363,7 @@ impl Scope {
 
 impl Value {
     /// The same with another type, that this one leads to.
-    fn to(&self, kind: Type, scope: Scope, sure: Sure) -> Self {
+    fn to(&self, kind: Type, scope: Scope, sure: LinkKind) -> Self {
         let mut derived = self.kind.derived.clone();
         derived.extend(&kind.derived);
         Self {
@@ -327,7 +378,7 @@ impl Value {
 }
 
 impl<'k, 'p> Follower<'k, 'p> {
-    pub fn new(known: &'k Known<'p>, own: Option<(Spot, Arc<FileTypes>)>) -> Self {
+    pub fn new(known: &'k Typed<'p>, own: Option<(Spot, Arc<FileTypes>)>) -> Self {
         Self {
             known,
             views: RefCell::default(),
@@ -354,13 +405,13 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     /// Where the field at a place can be declared: `of` is from the types of this file.
-    pub fn fields(&self, file: Spot, name: &str, of: &FieldOf) -> Vec<(FieldPlace, Sure)> {
+    pub fn fields(&self, file: Spot, name: &str, of: &FieldOf) -> Vec<(FieldPlace, LinkKind)> {
         self.steps.set(0);
         let Some(types) = self.types(file) else {
             return Vec::new();
         };
         let found = self.field(Some(name), of, &types.types.calls, &Scope::of(file), 0);
-        let mut places: Vec<(FieldPlace, Sure)> = Vec::new();
+        let mut places: Vec<(FieldPlace, LinkKind)> = Vec::new();
         for (file, field, sure) in found {
             let place = FieldPlace { file, at: field.at };
             match places.iter_mut().find(|(known, _)| *known == place) {
@@ -377,7 +428,7 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     /// The field of a value in a list: the second one for `f` in `{ 1, f }`.
-    pub fn field_of(&self, file: Spot, placed: &Placed) -> Vec<(FieldPlace, Sure)> {
+    pub fn field_of(&self, file: Spot, placed: &Placed) -> Vec<(FieldPlace, LinkKind)> {
         self.steps.set(0);
         let lists = self.values(&placed.of, &Scope::of(file), 0).into_iter();
         let lists = lists.flat_map(|one| self.structures(&one, 0));
@@ -390,7 +441,7 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     /// All the fields that can be written at a place: the ones of `a` after `a->`.
-    pub fn all_fields(&self, file: Spot, of: &FieldOf) -> Vec<(Spot, Field, Sure)> {
+    pub fn all_fields(&self, file: Spot, of: &FieldOf) -> Vec<(Spot, Field, LinkKind)> {
         self.steps.set(0);
         let types = self.types(file);
         let calls = types.as_ref().map(|types| &types.types.calls[..]);
@@ -419,7 +470,7 @@ impl<'k, 'p> Follower<'k, 'p> {
                     let links = self.links(name, file, &[Kind::Enum]).into_iter();
                     found.extend(links.map(|(one, _)| EnumPlace {
                         file: one.file,
-                        range: self.known.project(one.file).declared(one.place).range(),
+                        range: self.known.project_of(one.file).declared(one.place).range(),
                         is_typed: false,
                     }));
                 }
@@ -431,8 +482,13 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     /// Some fields are macros: `#define sk_family __sk_common.skc_family`, then `sk->sk_family`.
-    fn field_macros(&self, file: Spot, name: &str, value: &Expression) -> Vec<(FieldPlace, Sure)> {
-        let mut found: Vec<(Declaration, Sure)> = Vec::new();
+    fn field_macros(
+        &self,
+        file: Spot,
+        name: &str,
+        value: &Expression,
+    ) -> Vec<(FieldPlace, LinkKind)> {
+        let mut found: Vec<(Declaration, LinkKind)> = Vec::new();
         for inside in self.values(value, &Scope::of(file), 0) {
             for (one, values, sure) in self.macros_inside(&inside, name, file, 0) {
                 let is_new = !found
@@ -460,7 +516,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         name: &str,
         file: Spot,
         depth: usize,
-    ) -> Vec<(Declaration, Vec<Value>, Sure)> {
+    ) -> Vec<(Declaration, Vec<Value>, LinkKind)> {
         if depth > MOST_DEEP || self.is_too_long() {
             return Vec::new();
         }
@@ -520,7 +576,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         calls: &[Expression],
         scope: &Scope,
         depth: usize,
-    ) -> Vec<(Spot, Field, Sure)> {
+    ) -> Vec<(Spot, Field, LinkKind)> {
         if depth > MOST_DEEP {
             return Vec::new();
         }
@@ -569,7 +625,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         let known = if is_own {
             self.own_parameters.borrow().get(&own).copied()
         } else {
-            self.known.cache().can_be_field(shared)
+            self.known.kept().can_be_field(shared)
         };
         if let Some(known) = known {
             return known;
@@ -578,7 +634,7 @@ impl<'k, 'p> Follower<'k, 'p> {
             if is_own {
                 self.own_parameters.borrow_mut().insert(own, is_field);
             } else {
-                self.known.cache().set_can_be_field(shared, is_field);
+                self.known.kept().set_can_be_field(shared, is_field);
             }
         };
         // It can use itself.
@@ -618,7 +674,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         found
     }
 
-    fn macros_named(&self, name: &Written, file: Spot) -> Vec<(Declaration, Sure)> {
+    fn macros_named(&self, name: &Written, file: Spot) -> Vec<(Declaration, LinkKind)> {
         self.links(name, file, &[Kind::Macro])
     }
 
@@ -628,7 +684,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         function: &Expression,
         arguments: &[Argument],
         scope: &Scope,
-    ) -> Vec<(Arc<FileTypes>, usize, Scope, Sure)> {
+    ) -> Vec<(Arc<FileTypes>, usize, Scope, LinkKind)> {
         let Expression::Name(name) = function else {
             return Vec::new();
         };
@@ -656,24 +712,24 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     fn kind(&self, one: Declaration) -> Kind {
-        self.known.project(one.file).declared(one.place).kind
+        self.known.project_of(one.file).declared(one.place).kind
     }
 
     fn start(&self, one: Declaration) -> usize {
-        self.known.project(one.file).declared(one.place).start()
+        self.known.project_of(one.file).declared(one.place).start()
     }
 
     fn view(&self, file: Spot) -> Rc<View<'p>> {
         let mut views = self.views.borrow_mut();
         let view = views.entry(file);
-        let project = self.known.project(file);
+        let project = self.known.project_of(file);
         view.or_insert_with(|| Rc::new(View::new(project, file.file)))
             .clone()
     }
 
     /// What a name that isn't local can be, among these kinds of things.
-    fn links(&self, name: &Written, file: Spot, kinds: &[Kind]) -> Vec<(Declaration, Sure)> {
-        let project = self.known.project(file);
+    fn links(&self, name: &Written, file: Spot, kinds: &[Kind]) -> Vec<(Declaration, LinkKind)> {
+        let project = self.known.project_of(file);
         let is_right = |place: &Place| kinds.contains(&project.declared(*place).kind);
         let there = |place: Place| Declaration {
             file: Spot {
@@ -711,14 +767,14 @@ impl<'k, 'p> Follower<'k, 'p> {
                 if let Some(system) = system.next().filter(|_| !file.is_system) {
                     places.retain(|place| !system.hidden.contains(place));
                     let own = places.into_iter();
-                    let own = own.map(|place| (there(place), sure_of(links.kind)));
+                    let own = own.map(|place| (there(place), (links.kind)));
                     return own.chain(in_system(&system)).take(MOST_VALUES).collect();
                 }
                 if places.is_empty() {
                     places.extend(links.declared.iter().copied().filter(is_right));
                 }
-                let sure = match sure_of(links.kind) {
-                    Sure::Outside => Sure::Certain,
+                let sure = match links.kind {
+                    LinkKind::Outside => LinkKind::Certain,
                     sure => sure,
                 };
                 places.truncate(MOST_VALUES);
@@ -750,9 +806,9 @@ impl<'k, 'p> Follower<'k, 'p> {
             places = own;
         }
         let sure = if places.len() < 2 {
-            Sure::Certain
+            LinkKind::Certain
         } else {
-            Sure::CantTell
+            LinkKind::CantTell
         };
         places.truncate(MOST_VALUES);
         places
@@ -768,7 +824,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         file: Spot,
         kinds: &[Kind],
         only_seen: bool,
-    ) -> Vec<(Declaration, Sure)> {
+    ) -> Vec<(Declaration, LinkKind)> {
         if file.is_system {
             return Vec::new();
         }
@@ -783,9 +839,9 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     /// The types that a global name has where it is declared.
-    fn declared(&self, found: Vec<(Declaration, Sure)>) -> Vec<Value> {
+    fn declared(&self, found: Vec<(Declaration, LinkKind)>) -> Vec<Value> {
         let found = found.into_iter().flat_map(|(one, sure)| {
-            let name = self.known.project(one.file).name_of(one.place);
+            let name = self.known.project_of(one.file).name_of(one.place);
             let types = self.types(one.file);
             let mut kinds: Vec<Type> = match &types {
                 Some(types) => types.kinds(self.start(one), name).cloned().collect(),
@@ -819,9 +875,9 @@ impl<'k, 'p> Follower<'k, 'p> {
             .flat_map(|&at| types.kinds(at, &name.name));
         let kinds: Vec<_> = kinds.cloned().collect();
         let sure = if kinds.len() < 2 {
-            Sure::Certain
+            LinkKind::Certain
         } else {
-            Sure::DependsOnBuild
+            LinkKind::DependsOnBuild
         };
         let values = kinds.into_iter().map(|kind| Value {
             kind,
@@ -843,7 +899,7 @@ impl<'k, 'p> Follower<'k, 'p> {
             Expression::Typed(kind) => vec![Value {
                 kind: kind.clone(),
                 scope: scope.clone(),
-                sure: Sure::Certain,
+                sure: LinkKind::Certain,
             }],
             Expression::Field(inside, name) => {
                 let inside = self.values(inside, scope, next).into_iter();
@@ -908,7 +964,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         }
         let kinds = [Kind::Variable, Kind::Function, Kind::Macro];
         let links = self.links(name, scope.file, &kinds);
-        let is_macro = |(one, _): &(Declaration, Sure)| self.kind(*one) == Kind::Macro;
+        let is_macro = |(one, _): &(Declaration, LinkKind)| self.kind(*one) == Kind::Macro;
         let (macros, others): (Vec<_>, Vec<_>) = links.into_iter().partition(is_macro);
         let mut found = self.declared(others);
         if found.is_empty() && macros.is_empty() {
@@ -973,7 +1029,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         let value = last.map(|one| Value {
             kind: one.kind.clone(),
             scope: Scope::of(file),
-            sure: Sure::CantTell,
+            sure: LinkKind::CantTell,
         });
         value.into_iter().collect()
     }
@@ -1032,7 +1088,7 @@ impl<'k, 'p> Follower<'k, 'p> {
             Base::Name(name) => {
                 if let Some((argument, scope)) = value.scope.argument(&name.name) {
                     let kind = argument.kind.clone();
-                    kind.map(|kind| value.to(kind, scope.clone(), Sure::Certain))
+                    kind.map(|kind| value.to(kind, scope.clone(), LinkKind::Certain))
                         .into_iter()
                         .collect()
                 } else if name.declared.is_empty() {
@@ -1060,14 +1116,18 @@ impl<'k, 'p> Follower<'k, 'p> {
     }
 
     /// The structures that a type is: their file, its types, and the offset of each one.
-    fn structures(&self, value: &Value, depth: usize) -> Vec<(Spot, Arc<FileTypes>, usize, Sure)> {
+    fn structures(
+        &self,
+        value: &Value,
+        depth: usize,
+    ) -> Vec<(Spot, Arc<FileTypes>, usize, LinkKind)> {
         let mut found = Vec::new();
         for one in self.expanded(value.clone(), depth) {
             if !one.kind.derived.is_empty() {
                 continue;
             }
             let file = one.scope.file;
-            let places: Vec<(Spot, usize, Sure)> = match &one.kind.base {
+            let places: Vec<(Spot, usize, LinkKind)> = match &one.kind.base {
                 Base::Structure(at) => vec![(file, *at, one.sure)],
                 Base::Tag(name) => {
                     // `struct type`, when `type` is a parameter.
@@ -1094,9 +1154,9 @@ impl<'k, 'p> Follower<'k, 'p> {
         &self,
         name: &Written,
         file: Spot,
-        sure: Sure,
+        sure: LinkKind,
         depth: usize,
-    ) -> Vec<(Spot, usize, Sure)> {
+    ) -> Vec<(Spot, usize, LinkKind)> {
         if !name.declared.is_empty() {
             let places = name.declared.iter();
             return places.map(|&at| (file, at, sure)).collect();
@@ -1138,7 +1198,7 @@ impl<'k, 'p> Follower<'k, 'p> {
         value: &Value,
         name: Option<&str>,
         depth: usize,
-    ) -> Vec<(Spot, Field, Sure)> {
+    ) -> Vec<(Spot, Field, LinkKind)> {
         if depth > MOST_DEEP {
             return Vec::new();
         }

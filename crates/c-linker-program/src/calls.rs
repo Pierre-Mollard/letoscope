@@ -1,9 +1,10 @@
 //! Who calls a function, and what it calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 
+use c_linker::pointers::CalledField;
 use c_linker::{FileId, Kind, LinkKind, NameId, Place, Reference, Targets, View};
 use c_parser::{Condition, UseKind};
 
@@ -24,6 +25,8 @@ struct Call {
     /// How many functions it can be.
     possible: usize,
     is_through_field: bool,
+    /// For a call through a pointer, the field and the functions that it can have.
+    through: Option<CalledField>,
 }
 
 /// The calls around each function.
@@ -81,6 +84,8 @@ pub fn callers(asked: &Asked, about: &str) -> io::Result<String> {
             }
             targets = Targets::new(project, next);
         }
+        let own: HashSet<Place> = subject.places.iter().copied().collect();
+        add_possible(asked, out, &own)?;
         let total = first.iter().map(|call| call.offsets.len()).sum();
         let (name, total) = (project.name(subject.name), count(total, "place"));
         let _ = writeln!(out, "{name} is called at {total}, in:");
@@ -108,6 +113,7 @@ fn add_caller(calls: &mut Vec<Call>, one: &Reference) {
         kind: one.kind,
         possible: 1,
         is_through_field: false,
+        through: None,
     });
 }
 
@@ -138,6 +144,30 @@ fn add_addresses(asked: &Asked, out: &mut String, uses: &[Reference]) -> io::Res
             let _ = write!(out, ", for the field {}", project.name(field));
         }
         out.push('\n');
+    }
+    Ok(())
+}
+
+/// The calls through a pointer that can reach the function, for each field.
+fn add_possible(asked: &Asked, out: &mut String, own: &HashSet<Place>) -> io::Result<()> {
+    let project = asked.project();
+    let calls = project.pointers().map(|pointers| pointers.calls_to(own));
+    let mut fields: BTreeMap<&str, Vec<(FileId, u32)>> = BTreeMap::new();
+    for (file, number, field) in calls.into_iter().flatten() {
+        fields.entry(&field.name).or_default().push((file, number));
+    }
+    for (field, calls) in fields {
+        let places = count(calls.len(), "place");
+        let _ = writeln!(out, "It is possibly called through {field}, at {places}:");
+        for (file, number) in calls {
+            let used = &project.file(file).uses()[number as usize];
+            let line = asked.text(file)?.position(used.start()).0;
+            let _ = write!(out, "    {}:{line}", asked.path(file));
+            if let Some(place) = View::new(project, file).around_use(used) {
+                let _ = write!(out, "  in {}", project.name_of(place));
+            }
+            out.push('\n');
+        }
     }
     Ok(())
 }
@@ -194,6 +224,7 @@ fn calls_of(asked: &Asked, function: Place) -> (Vec<Call>, Vec<Place>) {
         // A `#define` in a function is not a part of it.
         is_call && declared.range().contains(&used.start()) && used.is_in_macro() == is_macro
     });
+    let pointers = project.pointers();
     let mut calls: Vec<Call> = Vec::new();
     let mut next = Vec::new();
     for used in uses {
@@ -210,7 +241,7 @@ fn calls_of(asked: &Asked, function: Place) -> (Vec<Call>, Vec<Place>) {
             same.offsets.push(used.start());
             continue;
         }
-        if links.kind != LinkKind::CantTell {
+        if !matches!(links.kind, LinkKind::Possible | LinkKind::CantTell) {
             next.extend(links.list.iter().map(|link| link.place));
         }
         calls.push(Call {
@@ -221,6 +252,9 @@ fn calls_of(asked: &Asked, function: Place) -> (Vec<Call>, Vec<Place>) {
             kind: links.kind,
             possible: links.list.len(),
             is_through_field,
+            through: pointers
+                .and_then(|all| all.called(project, function.file, used))
+                .cloned(),
         });
     }
     (calls, next)
@@ -239,7 +273,8 @@ impl<'a> Printer<'a> {
         for call in calls {
             let _ = write!(out, "{:width$}", "", width = 4 * depth);
             self.add_call(out, call)?;
-            let inner = call.place.filter(|_| call.kind != LinkKind::CantTell);
+            let is_followed = !matches!(call.kind, LinkKind::Possible | LinkKind::CantTell);
+            let inner = call.place.filter(|_| is_followed);
             let inner = inner.and_then(|place| Some((place, self.tree.get(&place)?)));
             match inner {
                 Some((place, calls)) if self.printed.insert(place) => {
@@ -257,6 +292,16 @@ impl<'a> Printer<'a> {
     fn add_call(&self, out: &mut String, call: &Call) -> io::Result<()> {
         let (asked, project) = (self.asked, self.asked.project());
         let kind = call.place.map(|place| project.declared(place));
+        if let Some(through) = &call.through {
+            /// How many functions are printed.
+            const SHOWN: usize = 5;
+            let names = through.functions.iter().take(SHOWN);
+            let names: Vec<_> = names.map(|&place| project.name_of(place)).collect();
+            let (more, names) = (through.functions.len() > SHOWN, names.join(", "));
+            let more = if more { ", ..." } else { "" };
+            let _ = write!(out, "possibly, through {}: {names}{more}", through.name);
+            return self.add_lines(out, call);
+        }
         if call.is_through_field {
             *out += "field ";
         } else if let Some(declared) = kind.filter(|one| one.kind != Kind::Function) {
@@ -278,6 +323,12 @@ impl<'a> Printer<'a> {
         if call.possible > 1 {
             let _ = write!(out, " ({} possible)", call.possible);
         }
+        self.add_lines(out, call)
+    }
+
+    /// Where the calls are, and when.
+    fn add_lines(&self, out: &mut String, call: &Call) -> io::Result<()> {
+        let (asked, project) = (self.asked, self.asked.project());
         let text = asked.text(call.file)?;
         let lines = call
             .offsets

@@ -6,21 +6,23 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use gen_lsp_types::{
-    Diagnostic, InlayHintRefreshRequest, MessageActionItem, MessageType, Notification,
-    ProgressNotification, ProgressParams, ProgressToken, PublishDiagnosticsNotification,
-    PublishDiagnosticsParams, Request, SemanticTokensRefreshRequest, ShowMessageNotification,
-    ShowMessageParams, ShowMessageRequest, ShowMessageRequestParams, Uri, WorkDoneProgressBegin,
-    WorkDoneProgressCreateParams, WorkDoneProgressCreateRequest, WorkDoneProgressEnd,
-    WorkDoneProgressReport,
+    CodeLensRefreshRequest, Diagnostic, InlayHintRefreshRequest, MessageActionItem, MessageType,
+    Notification, ProgressNotification, ProgressParams, ProgressToken,
+    PublishDiagnosticsNotification, PublishDiagnosticsParams, Request,
+    SemanticTokensRefreshRequest, ShowMessageNotification, ShowMessageParams, ShowMessageRequest,
+    ShowMessageRequestParams, Uri, WorkDoneProgressBegin, WorkDoneProgressCreateParams,
+    WorkDoneProgressCreateRequest, WorkDoneProgressEnd, WorkDoneProgressReport,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::own;
+
 const NO_CRASH: &str = "no thread stops here";
 
 /// What the editor can do.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Abilities {
     /// It is a program that writes code, such as Claude Code. It never sees the messages, and believes an empty answer: it
     /// would rather wait, or have an error that says why there is no answer.
@@ -35,6 +37,10 @@ pub struct Abilities {
     pub can_dim: bool,
     /// The same, for what is in grey between the words.
     pub can_hint: bool,
+    /// The same, for what is above the functions.
+    pub can_count: bool,
+    /// It has our plugin, that knows [`own`](crate::own).
+    pub has_plugin: bool,
 }
 
 /// Several answers for one question: the user picks one of them.
@@ -92,6 +98,14 @@ impl Client {
     fn notify<N: Notification>(&self, params: N::Params) {
         let method = N::METHOD.to_string();
         self.send(lsp_server::Notification::new(method, json(params)));
+    }
+
+    /// Says which build is selected. `None` for all of them.
+    pub fn tell_build(&self, name: Option<&str>) {
+        if self.abilities.has_plugin {
+            let params = serde_json::json!({ "name": name });
+            self.send(lsp_server::Notification::new(own::BUILD.into(), params));
+        }
     }
 
     /// Replaces all that is shown as wrong in a file.
@@ -174,6 +188,13 @@ impl Client {
     pub fn hint_again(&self) {
         if self.abilities.can_hint {
             self.request::<InlayHintRefreshRequest>(());
+        }
+    }
+
+    /// Asks the editor to show again how many times the functions are used.
+    pub fn count_again(&self) {
+        if self.abilities.can_count {
+            self.request::<CodeLensRefreshRequest>(());
         }
     }
 

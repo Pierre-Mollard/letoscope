@@ -27,7 +27,8 @@ nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
 name is. `gD` goes to the prototype, `gO` shows what is in the file, `gC` lists the functions that call this one, and `gS`
 searches a name in the project. `gH` goes from a `.c` file to its header, and back. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts. The bottom line shows how much of the project is read.
 
-**To keep it**, with Neovim 0.11 or later, in your configuration:
+**To keep it**, the shortest way is the [plugin](../editors/nvim/README.md): one line, and more than what LSP can show. Without it, with Neovim
+0.11 or later, in your configuration:
 
 ```lua
 -- Without it, Neovim takes the headers for C++, and the server is not started for them.
@@ -120,21 +121,93 @@ needed: letoscope reads the `.clang-format` of the project, and formats by itsel
 
 - **Only spaces and line ends change.** The result is read again, and nothing is changed if one word or one symbol is not the same.
 - All the `#if` sides are formatted.
-- It does the indentation, the spaces inside the lines, the empty lines, and the braces at the end of a line or on the next one.
-- It doesn't cut nor join the other lines, whatever their length is, and it leaves the macros, `asm`, and the order of the
-  `#include`s as they are. The first time, a message says which settings of `.clang-format` are not followed.
+- It does the indentation, the spaces inside the lines, the empty lines and the braces. With a `ColumnLimit`, each statement is put on one
+  line, and cut again if it is too long, with the same costs as clang-format.
 - When something isn't finished, such as a parenthesis that is never closed, nothing is changed, and a message says where.
 - `// clang-format off` and `on` work.
 
-**Without any `.clang-format`, the style is the one of LLVM**, with 2 spaces, as clangd does. This changes nearly all the lines of a
-project such as Redis. **LazyVim formats each file when it is saved**, so either turn it off there, with `vim.g.autoformat = false`,
-or tell letoscope to format nothing without a `.clang-format`:
+**Without any `.clang-format`, nothing is formatted**: most projects without this file follow no style exactly, and nearly all their lines
+would change. To choose one for them, `LLVM`, `Google`, `Mozilla`, `WebKit`, `Microsoft` or `GNU`:
 
 ```lua
-vim.lsp.config("letoscope", { init_options = { style = "none" } })
+vim.lsp.config("letoscope", { init_options = { style = "LLVM" } })
 ```
 
-It can also be the name of another style: `Google`, `Mozilla`, `WebKit`, `Microsoft`, `GNU`.
+How many lines of code are the same as with clang-format 18, comments and macros excepted:
+
+| | In the file | Formatted here |
+|---|---|---|
+| Linux, `kernel/` | 92.8 % | 98.7 % |
+| Linux, `drivers/net/` | 89.3 % | 98.6 % |
+| Linux, `fs/` | 87.8 % | 98.4 % |
+| Linux, `sound/` | 83.0 % | 98.0 % |
+| Redis, with the style of LLVM | 12.5 % | 97.8 % |
+
+Some of the others are on purpose:
+
+- the lines of a list of values stay where you put them. Only a value that is too long is cut;
+- a comment at the end of a line never cuts the code before it.
+
+These stay as they are, and a message says the settings that are not followed, the first time: the macros, `asm`, the order of the
+`#include`s, and the comments and the texts that are too long.
+
+## What a change touches
+
+The command `letoscope.changes` compares the files with the last commit of git, even those that are not saved, and says what uses each
+thing that changed:
+
+```text
+Since the last commit: 2 functions, used at 3 places, in 1 file.
+
+`src/queue.c`
+- `push`, line 3, changed: 3 uses in `src/main.c`; 1 only when `defined(FAST)`; possibly called through `ops.run` (1 call)
+- `pop` is gone: still used in `src/main.c:10`
+
+Nothing uses these any more:
+- `help`, `src/queue.c:2`
+```
+
+The functions, the macros, the types and the global variables are looked at. A change of the spaces, of the comments or of the order is not a
+change. In Neovim, this opens the answer in a window, where `gF` goes to a place:
+
+```lua
+vim.api.nvim_create_user_command("Changes", function()
+  local client = vim.lsp.get_clients({ name = "letoscope" })[1]
+  client:request("workspace/executeCommand", { command = "letoscope.changes" }, function(failed, text)
+    if failed then return vim.notify(failed.message) end
+    vim.cmd("new")
+    vim.bo.buftype, vim.bo.bufhidden, vim.bo.filetype = "nofile", "wipe", "markdown"
+    vim.api.nvim_buf_set_lines(0, 0, -1, true, vim.split(text, "\n"))
+  end)
+end, {})
+```
+
+## The other half of a function
+
+A code action (`gra` in Neovim, `<leader>ca` in LazyVim) on the first lines of a function writes the half that is missing:
+
+- its declaration in the header, for a function of a `.c` file that is not announced anywhere;
+- its empty definition in the `.c` file, for a declaration that nothing defines.
+
+It goes next to the function that is before it in this file, and in the same file as this one. The condition is kept: a function under
+`#ifdef FAST` is declared under the same one. Nothing is offered for a `static` function, when the functions just before and after this
+one have their halves in two files, or when a parameter has no name.
+
+The file that changes is opened, and not saved.
+
+## Renaming
+
+`<leader>cr` changes a name everywhere, on all the `#if` sides at once: in the C code, in the assembly, in the linker scripts, and in the
+comments. It works from an assembly file too.
+
+- **When some places are not sure, nothing changes before you pick.** The message says how many places are sure, how many are not, and where
+  the first ones are: change only the sure ones, change all of them, or close the list to change nothing.
+- In the comments, `old_name`, `old()`, `@old` and `x->old` are sure. A word that can be English, such as `count`, is not.
+- The comments of the files that don't use the name only change when no other thing of the project has the same name.
+- The texts between quotes never change.
+- **An option of Kconfig** can be renamed from any file: `CONFIG_X` in the C code, the Makefiles, the `defconfig`s and the documentation, and
+  `X` in Kconfig, all at once. A name that a Makefile builds, such as `CONFIG_$(PHASE_)X`, is not sure.
+- It is refused, with the reason, when the new name already exists, or when the code would not mean the same thing any more.
 
 ## The errors while typing
 
@@ -154,13 +227,28 @@ missing after this, when `defined(CONFIG_SMP)`".
 
 | It shows | Its code |
 |---|---|
-| an `#include` that nothing needs, on any `#if` side, or that is there twice. Only in the `.c` files | `useless-include` |
+| an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it | `useless-include` |
 | a `static` function that nothing uses, in any build | `unused` |
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
 
 A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, and corrects a path or a
 guard.
+
+In a header that a big part of the project includes, the useless `#include`s come after the rest: up to 3 s later in Linux. The server still
+answers in the meantime. When more than 500 files include it, nothing is said: not all of them are looked at.
+
+**A version that was forgotten.** A function often exists twice: under `#ifdef BOARD_A` and in the `#else`, or in the file of another board.
+When you change one since the last commit of git, and the other one still has the lines that you changed, a hint says it, with the code
+`forgotten-twin`:
+
+```text
+another version of `size` still has the code that changed here: x86/size.c:12
+```
+
+It goes away once the other one is changed in the same way, or with the commit. It speaks rarely: in the last 4,000 commits of curl, for
+13 of the 2,391 that change some C code. In 3 of these 13, somebody repaired the other version later, from 4 to 370 commits after. To turn
+it off: `init_options = { twins = false }`.
 
 **What it doesn't show.** The mistakes on types, such as a pointer given to an `int`: the compiler says them. And what can come
 from something that the project doesn't know, such as a library that isn't installed or a header that the build makes: a name
@@ -180,6 +268,10 @@ real mistakes, in code that nobody compiles.
   places can't say it, and a list of thousands of places takes all its memory;
 - only what doesn't compile is shown as wrong. It would "repair" a function that is not used.
 
+`letoscope mcp` gives it five tools that ask by name, and not by place: `find_name`, `call_tree`, `read_code`, `file_links` and
+`change_impact`. The plugin starts it too. For any other agent that knows MCP, the command is `letoscope mcp`, from the folder of the project.
+It uses the same server as the editors: on Linux, it starts in 0.04 s when one of them is open.
+
 ## From C to the other files
 
 A name often leaves the C code. `gd`, `gr` and `K` follow it, in both directions:
@@ -187,13 +279,14 @@ A name often leaves the C code. `gd`, `gr` and `K` follow it, in both directions
 | From | `gd` goes to | `gr` also lists |
 |---|---|---|
 | `CONFIG_SMP`, in C, a Makefile or Kconfig | its `config SMP` in Kconfig. `K` shows its help | the Makefiles, Kconfig and the C code |
-| `"vendor,chip"` in the `compatible` of a device tree | the drivers with `.compatible = "vendor,chip"` | the other device trees |
+| `"vendor,chip"` in the `compatible` of a device tree | the drivers with `.compatible = "vendor,chip"`, or `IRQCHIP_DECLARE(name, "vendor,chip", f)` | the other device trees |
 | the same text in a driver | the device trees that use it | the other drivers |
 | a function written in assembly | its `SYM_FUNC_START` or its label, in a `.S` | the calls in assembly |
 | a `call` or a `bl` in a `.S` | the function, in C or in assembly | the calls in C |
 | `_etext`, `__bss_start` | the line of the linker script | the other linker scripts |
 
-Only the names are read, not the languages: a text made by a macro isn't found. When a file is for one processor, in `arch/x86`, the
+The callers of a function (`gC`) have those of the assembly too. Only the names are read, not the languages: a text made by a macro isn't
+found. When a file is for one processor, in `arch/x86`, the
 definitions of the other ones are left out.
 
 This works in C without anything to do. To start from the other files, Neovim has to give them to the server:
@@ -203,6 +296,21 @@ vim.lsp.config("letoscope", { filetypes = { "c", "kconfig", "make", "dts", "asm"
 ```
 
 What is written in these files counts once it is saved.
+
+## Several editors on one project
+
+All the Neovim of a project, and the coding agents, use one server: on Linux, the second one starts in 0.04 s, and takes 4 MB instead of
+3 GB. There is nothing to configure. What the editor starts is a small relay, and the server is in the background.
+
+- **What one editor doesn't save is only for it.** The others see the file of the disk until then. The selected build, the style and the
+  encoding are also the ones of each editor.
+- The server stops by itself, 10 minutes after the last editor. For another time, `cmd = { "letoscope", "lsp", "--stay", "60" }`, in minutes.
+- `cmd = { "letoscope", "lsp", "--alone" }` gives its own server to an editor, as before. It is also what happens when the server can't be
+  shared, for example when no folder is given, or on Windows.
+- Another version of letoscope, or another `IDF_PATH`, has its own server: after an update, the editors that are open keep the old one.
+- The socket is in `$XDG_RUNTIME_DIR/letoscope`, or in `~/.cache/letoscope`, that nobody else can read. What the server writes is in the
+  `.log` file beside it.
+- The questions are answered one after the other: a long one, from a coding agent, can make an editor wait.
 
 ## The second start
 
@@ -219,7 +327,8 @@ changed since is read, and the answers are the same as after a complete reading.
 - What Kbuild says of Linux comes 3 s later. Until then, `gd` can show some definitions that are never in the same build. A
   renaming, a selected build and a coding agent wait for it.
 - The index is only for one version of `letoscope`: after an update, the next start is a first one.
-- Nothing removes the index of a project that is not there anymore. The whole folder can be deleted at any time.
+- The index of a project that is not there any more, or that nobody opened for 90 days, is removed when another one is written. The whole
+  folder can be deleted at any time.
 
 To put it somewhere else, or to have none:
 
@@ -249,8 +358,8 @@ What isn't sure is never greyed out: a macro of the compiler, or one that a gene
 this line needs CONFIG_SMP && !CONFIG_NUMA. it is not in .config, without CONFIG_SMP
 ```
 
-The choice is forgotten when Neovim stops. To always start with the same build, or to give a build that isn't found, add it to the
-configuration, from the folder of the project. It can also be values of the Makefiles, such as `BUILD_TLS=yes`:
+The next start looks at the same build again, and a message says it. The choice is beside the index, in `~/.cache/letoscope`, never in the
+project. To always start with one build, or to give one that isn't found, add it to the configuration:
 
 ```lua
 vim.lsp.config("letoscope", { init_options = { build = "build/sdkconfig" } })
@@ -326,6 +435,19 @@ These are asked by the editor by itself, and each one can be turned off there:
   `@lsp.type.enumMember.c`, `@lsp.type.type.c` and `@lsp.type.parameter.c`.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
   `:lua vim.lsp.inlay_hint.enable(false)` turns them off. LazyVim has `<leader>uh`, and shows them from the start.
+- **How many times each function is used**, above it: `12 uses`, on all the `#if` sides, without its declarations. It is
+  `used in about 7171 files` when there are more than 500, as counting would take too long. Neovim 0.12 only shows it when it is asked:
+
+  ```lua
+  vim.lsp.codelens.enable(true)
+  -- `grx` lists the uses of the function of this line.
+  vim.lsp.commands["letoscope.uses"] = function(command)
+    local place = command.arguments[1]
+    vim.api.nvim_win_set_cursor(0, { place.line + 1, place.character })
+    vim.lsp.buf.references({ includeDeclaration = false })
+  end
+  ```
+
 - **Folding:** the blocks, the sides of the `#if`s, the comments and the `#include`s, with
   `vim.wo.foldmethod = "expr"` and `vim.wo.foldexpr = "v:lua.vim.lsp.foldexpr()"`.
 - **Selection step by step:** the word, the argument, what is between the parentheses, the statement, the block, the side of an

@@ -7,7 +7,8 @@ use c_linker::{FileId, Kind, LinkKind, Reference, Targets, View};
 use c_parser::UseKind;
 
 use crate::at::At;
-use crate::definition::{self, Sure, shown_condition, sure_of};
+use crate::definition::{self, Sure, shown_condition};
+use crate::elsewhere;
 use crate::outline::SymbolKind;
 use crate::pointers::{self, PointerSearch};
 use crate::uses::{Search, Subject, uses};
@@ -174,7 +175,7 @@ pub fn callers<'p>(
 impl<'p> CallerSearch<'p> {
     /// The calls through the pointers that can have this function, from all its addresses.
     pub fn through_pointers(&self, addresses: &[Address]) -> PointerSearch<'p> {
-        let stored = pointers::fields_of(&self.0.known, addresses);
+        let stored = c_linker::pointers::fields_of(&self.0.known, addresses);
         PointerSearch::new(&self.0.known.code, stored)
     }
 
@@ -184,12 +185,20 @@ impl<'p> CallerSearch<'p> {
 
     /// The number of files where a call can be: [`Self::in_file`] has to look at each one.
     pub fn count(&self) -> usize {
-        self.0.files.len()
+        self.0.count()
     }
 
     /// The calls of one of these files, in order.
     pub fn in_file(&self, number: usize) -> FileCalls {
-        let (code, file) = (self.0.known.code, self.0.files[number]);
+        let code = self.0.known.code;
+        let Some(&file) = self.0.files.get(number) else {
+            let (path, uses) = &self.0.elsewhere[number - self.0.files.len()];
+            let calls = elsewhere::calls_in(code.project, path, uses);
+            return FileCalls {
+                calls,
+                addresses: Vec::new(),
+            };
+        };
         let Subject::Name {
             targets, others, ..
         } = &self.0.subject
@@ -222,7 +231,7 @@ impl<'p> CallerSearch<'p> {
         };
         let mut known = Vec::new();
         for (one, through) in uses.iter().filter(|(one, _)| one.is_call()) {
-            let sure = sure_of(one.kind);
+            let sure = one.kind;
             let key = (one.inside, *through);
             if let Some(at) = known.iter().position(|other| *other == key) {
                 let call: &mut Call = &mut found.calls[at];
@@ -322,7 +331,8 @@ pub fn calls(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Call
             });
         }
         let links = view.links(used);
-        let is_variable = links.is_some_and(|links| links.kind != LinkKind::Outside);
+        let is_variable =
+            links.is_some_and(|links| links.kind != LinkKind::Outside && !links.is_not_in_c());
         if numbers.is_empty() && is_variable {
             found.through_pointers += 1;
         } else if numbers.is_empty() {

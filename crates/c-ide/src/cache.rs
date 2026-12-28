@@ -1,14 +1,14 @@
 //! What was read to answer the last questions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use c_linker::kept::Kept as KeptTypes;
+use c_linker::system::value;
 use c_linker::{FileId, NameId, Place, Project};
-use c_parser::UseKind;
 
 use crate::names::{self, IncludedPaths, Index, Names, from_templates};
-use crate::system::{Places, System, value};
-use crate::types::{FileTypes, Spot};
+use crate::system::System;
 
 /// The names that some files have together.
 type Kept<Files> = Mutex<Vec<(Files, Arc<Names>)>>;
@@ -16,12 +16,7 @@ type Kept<Files> = Mutex<Vec<(Files, Arc<Names>)>>;
 /// What was read to answer the last questions. It can be kept for the next ones, as long as the project is the same.
 #[derive(Default)]
 pub struct Cache {
-    files: Mutex<HashMap<Spot, Option<Arc<FileTypes>>>>,
-    /// What each name is in the system, and what each file sees of it.
-    system: Mutex<HashMap<(Box<str>, UseKind), Places>>,
-    seen: Mutex<HashMap<FileId, Arc<HashSet<FileId>>>>,
-    /// Whether a macro uses a parameter as a field: its file, its offset, and the number of the parameter.
-    fields: Mutex<HashMap<(Spot, usize, usize), bool>>,
+    pub(crate) types: KeptTypes,
     /// The names that some headers give together, the last ones that were asked first.
     headers: Kept<Vec<FileId>>,
     system_headers: Kept<Arc<HashSet<FileId>>>,
@@ -30,9 +25,6 @@ pub struct Cache {
     /// Those of the project, and those of the system.
     included: [Mutex<Option<Arc<IncludedPaths>>>; 2],
 }
-
-/// With more files than this, a new question starts from nothing.
-const MOST_FILES: usize = 200;
 
 /// The files of a folder often include the same headers. In Linux, those of one file have more than 100,000 names.
 const MOST_HEADERS: usize = 8;
@@ -76,10 +68,7 @@ impl Cache {
     /// A file that no other one includes has changed.
     pub fn forget(&self, project: &Project, path: &str) {
         if let Some(file) = project.find_file(path) {
-            lock(&self.files).remove(&Spot::own(file));
-            lock(&self.seen).remove(&file);
-            // Few macros of a file matter for another one, and they are quickly found again.
-            lock(&self.fields).clear();
+            self.types.forget(file);
         }
     }
 
@@ -102,55 +91,6 @@ impl Cache {
             index,
             ..Self::default()
         };
-    }
-
-    pub(crate) fn shorten(&self) {
-        let mut files = lock(&self.files);
-        if files.len() > MOST_FILES {
-            files.clear();
-        }
-    }
-
-    pub(crate) fn file(
-        &self,
-        file: Spot,
-        read: impl FnOnce() -> Option<Arc<FileTypes>>,
-    ) -> Option<Arc<FileTypes>> {
-        if let Some(known) = lock(&self.files).get(&file) {
-            return known.clone();
-        }
-        let found = read();
-        lock(&self.files).entry(file).or_insert(found).clone()
-    }
-
-    pub(crate) fn can_be_field(&self, parameter: (Spot, usize, usize)) -> Option<bool> {
-        lock(&self.fields).get(&parameter).copied()
-    }
-
-    pub(crate) fn set_can_be_field(&self, parameter: (Spot, usize, usize), is_field: bool) {
-        lock(&self.fields).insert(parameter, is_field);
-    }
-
-    pub(crate) fn all_in_system(&self, system: &System, name: &str, kind: UseKind) -> Places {
-        let key = (Box::from(name), kind);
-        if let Some(found) = lock(&self.system).get(&key) {
-            return found.clone();
-        }
-        let found = system.find(name, kind);
-        lock(&self.system).entry(key).or_insert(found).clone()
-    }
-
-    pub(crate) fn seen_of_system(
-        &self,
-        system: &System,
-        project: &Project,
-        file: FileId,
-    ) -> Arc<HashSet<FileId>> {
-        if let Some(found) = lock(&self.seen).get(&file) {
-            return found.clone();
-        }
-        let found = Arc::new(system.seen_from(project, file));
-        lock(&self.seen).entry(file).or_insert(found).clone()
     }
 
     /// The names that the headers of a file give it, and those that the build gives to all the files.

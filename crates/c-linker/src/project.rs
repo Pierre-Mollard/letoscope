@@ -13,12 +13,14 @@ use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, See
 
 use crate::apart::Apart;
 use crate::condition::{ConditionId, Conditions};
+use crate::elsewhere::Elsewhere;
 use crate::file::{Declared, File, FileContent, Kind, Missing, TextHash, distinct};
 use crate::folders::{Choice, Compiled, Folders};
 use crate::given::{Given, GivenMacro};
 use crate::lists::Lists;
 use crate::logic::{BUILD, CHOICE, MARK, OPTION, any_text, shown_option, tests, words};
 use crate::names::{NameId, Names};
+use crate::pointers::PointerLinks;
 use crate::programs::{AroundHeader, Program, Programs};
 use crate::view::Link;
 
@@ -79,6 +81,8 @@ pub struct Project {
     are_outside: RwLock<HashMap<NameId, bool>>,
     /// The functions stored in the fields with each name: the same for all the files.
     stored_functions: RwLock<HashMap<NameId, Arc<[Link]>>>,
+    /// The calls through a pointer, when they were looked for.
+    pointers: Option<Box<PointerLinks>>,
     /// What some headers need from the files that include them.
     needs: RwLock<HashMap<FileId, Arc<Needs>>>,
     /// The files where one of the headers can be the wrong one, in order.
@@ -90,7 +94,7 @@ pub struct Project {
     /// See [`Self::replaced_headers`].
     replaced_headers: OnceLock<Vec<Replaced>>,
     /// What the files in other languages include.
-    others: Vec<Includes>,
+    pub(crate) others: Vec<Includes>,
     /// The names of the headers that have a template, when nothing includes them.
     unused_templates: HashSet<Box<str>>,
     /// See [`Self::old_files`].
@@ -103,6 +107,7 @@ pub struct Project {
     /// See [`Self::compiled`].
     compiled: PerFile<Option<Compiled>>,
     pub(crate) programs: Programs,
+    pub(crate) elsewhere: Elsewhere,
     /// See [`Self::programs_around`].
     around_headers: PerFile<AroundHeader>,
 }
@@ -287,6 +292,7 @@ impl Project {
             seen: PerFile::new(count),
             are_outside: RwLock::default(),
             stored_functions: RwLock::default(),
+            pointers: None,
             needs: RwLock::default(),
             doubtful: Vec::new(),
             missing: OnceLock::new(),
@@ -301,6 +307,7 @@ impl Project {
             build_folders: Folders::default(),
             compiled: PerFile::new(count),
             programs: Programs::default(),
+            elsewhere: Elsewhere::default(),
             around_headers: PerFile::new(count),
         };
         project.index();
@@ -566,6 +573,11 @@ impl Project {
         })
     }
 
+    /// The same as [`Self::are_apart`], from the paths alone: one of them is in another language.
+    pub(crate) fn are_paths_apart(&self, one: &str, other: &str) -> bool {
+        !one.ends_with(".h") && self.apart.are_apart(one, other)
+    }
+
     /// Whether two files are never compiled for the same build, or never read when they are headers.
     pub(crate) fn are_apart(&self, one: FileId, other: FileId) -> bool {
         if one == other {
@@ -817,6 +829,16 @@ impl Project {
 
     pub fn stored_in(&self, field: NameId) -> &[(FileId, u32)] {
         self.stored.get(field.index())
+    }
+
+    /// Adds the calls through a pointer to the links. The types of the whole project have to be followed for that, and it can
+    /// take longer than reading it: without them, such a call can be for any field with the same name.
+    pub fn set_pointers(&mut self, links: PointerLinks) {
+        self.pointers = Some(Box::new(links));
+    }
+
+    pub fn pointers(&self) -> Option<&PointerLinks> {
+        self.pointers.as_deref()
     }
 
     /// The functions stored in the fields with this name. `find` looks for them the first time.

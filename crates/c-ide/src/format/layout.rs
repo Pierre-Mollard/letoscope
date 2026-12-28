@@ -1,9 +1,13 @@
 //! Where each piece goes: the start of the lines, and the spaces between the others.
 //!
-//! What isn't understood stays as it is. The lines are not cut nor joined, except for the braces.
+//! What isn't understood stays as it is. With a limit, each statement is first put on one line, and `wrap` cuts those that are too
+//! long. The lines of a list of values stay as they are.
+
+use std::ops::Range;
 
 use super::pieces::{Kind, Piece, Pieces, Role, column_after, is_assignment, strength};
 use super::style::{BeforeParens, Pointers, Style, Tabs};
+use super::wrap::{Line, Wrapper};
 
 /// What is before a piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,8 @@ struct Statement {
     controls: Vec<Control>,
     header: Option<Control>,
     is_case: bool,
+    /// Its lines can be joined, then cut again.
+    joins: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +91,8 @@ struct Block {
     inside: usize,
     /// The statement that contains it.
     outer: Statement,
+    /// It stays on one line: `{ return 1; }`.
+    is_short: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +147,7 @@ impl Statement {
             controls: Vec::new(),
             header: None,
             is_case: false,
+            joins: false,
         }
     }
 
@@ -172,6 +181,14 @@ pub struct Layout<'p, 't> {
     is_first: bool,
     /// The end of an `asm(...)`: nothing changes before.
     raw_until: usize,
+    /// The lines that start in a list of values.
+    rows: Vec<bool>,
+    /// The end of the value that starts the current one, when its lines can be joined.
+    row: usize,
+    /// The braces of the functions with at most one statement.
+    small: Vec<(usize, usize)>,
+    /// For the pieces that start a statement: whether its lines can be cut, and whether it is a declaration.
+    begun: Vec<Option<(bool, bool)>>,
 }
 
 impl<'p, 't> Layout<'p, 't> {
@@ -182,6 +199,7 @@ impl<'p, 't> Layout<'p, 't> {
                 own: 0,
                 inside: 0,
                 outer: Statement::new(),
+                is_short: false,
             }],
             statement: Statement::new(),
             is_start: true,
@@ -197,6 +215,10 @@ impl<'p, 't> Layout<'p, 't> {
             line: 0,
             is_first: true,
             raw_until: 0,
+            rows: vec![false; pieces.list.len()],
+            row: 0,
+            small: Vec::new(),
+            begun: vec![None; pieces.list.len()],
         }
     }
 
@@ -230,10 +252,146 @@ impl<'p, 't> Layout<'p, 't> {
                 self.line = start;
             }
             self.column = column_after(self.pieces.get(at), start, self.style.tab);
+            self.rows[at] = self.is_row(at);
+            if self.is_first && self.rows[at] {
+                self.row = self.can_join_row(at);
+            }
             self.follow(at, start);
             found.push(gap);
         }
+        if self.style.columns > 0 {
+            self.wrap(&mut found);
+            for &(open, close) in &self.small {
+                self.join_function(&mut found, open, close);
+            }
+        }
         found
+    }
+
+    /// `int f(void) { return 1; }`, when it isn't too long.
+    fn join_function(&self, gaps: &mut [Gap], open: usize, close: usize) {
+        let is_line = |gap: &Gap| matches!(gap, Gap::Line(..));
+        // The brace can be on its own line.
+        let Some(start) = gaps[..open].iter().rposition(is_line) else {
+            return;
+        };
+        let Gap::Line(_, column, _) = gaps[start] else {
+            return;
+        };
+        let is_end = close + 1 == gaps.len() || is_line(&gaps[close + 1]);
+        let is_empty = close == open + 1;
+        let mut width = column;
+        for (at, gap) in (start..=close).zip(&gaps[start..]) {
+            let spaces = match *gap {
+                Gap::Line(1, ..) if at == open + 1 || at == close => usize::from(!is_empty),
+                Gap::Line(1, ..) if at == open => 1,
+                Gap::Line(..) if at == start => 0,
+                Gap::Spaces(count) => count,
+                _ => return,
+            };
+            width += spaces + column_after(self.text(at), 0, self.style.tab);
+        }
+        if !is_end || width > self.style.columns {
+            return;
+        }
+        gaps[open] = Gap::Spaces(1);
+        gaps[open + 1] = Gap::Spaces(usize::from(!is_empty));
+        gaps[close] = Gap::Spaces(usize::from(!is_empty));
+    }
+
+    /// Whether a function has at most one statement, that nothing prevents from being on one line.
+    fn is_small(&self, open: usize, close: usize) -> bool {
+        let inside = open + 1..close;
+        if inside.is_empty() {
+            return self.style.short.empty_functions && self.piece(close).breaks < 2;
+        }
+        let can_move = |at: usize| {
+            let piece = self.piece(at);
+            piece.breaks < 2
+                && !matches!(piece.kind, Kind::Comment | Kind::Directive)
+                && !matches!(self.text(at), b"{" | b"}")
+        };
+        let ends = inside.clone().filter(|&at| self.text(at) == b";").count();
+        self.style.short.functions
+            && self.piece(close).breaks < 2
+            && ends == 1
+            && self.text(close - 1) == b";"
+            && inside.clone().all(can_move)
+            && !matches!(
+                self.text(open + 1),
+                b"if" | b"for" | b"while" | b"switch" | b"do" | b"else" | b"case"
+            )
+    }
+
+    /// The spaces before a piece on the same line. `None` when it starts a line, or when something else is there.
+    fn spaces_before(&self, at: usize, gap: Gap) -> Option<usize> {
+        let piece = self.piece(at);
+        let last = self.piece(at.checked_sub(1)?);
+        let between = &self.pieces.text[last.range.end..piece.range.start];
+        match gap {
+            Gap::Spaces(count) => Some(count),
+            Gap::Keep if between.iter().all(|byte| *byte == b' ') => Some(between.len()),
+            _ => None,
+        }
+    }
+
+    /// Cuts the lines that are too long.
+    fn wrap(&self, gaps: &mut [Gap]) {
+        let mut start = 0;
+        while start < gaps.len() {
+            let mut end = start + 1;
+            while end < gaps.len() && self.spaces_before(end, gaps[end]).is_some() {
+                end += 1;
+            }
+            if let Gap::Line(_, column, indent) = gaps[start] {
+                for (at, column) in self.breaks_in(start..end, column, gaps) {
+                    gaps[at] = Gap::Line(1, column, indent.min(column));
+                }
+            }
+            start = end;
+        }
+    }
+
+    /// The pieces of a line that have to start another one, with their columns.
+    fn breaks_in(
+        &self,
+        mut range: Range<usize>,
+        column: usize,
+        gaps: &[Gap],
+    ) -> Vec<(usize, usize)> {
+        // The comment at the end doesn't count.
+        while range.len() > 1 && self.piece(range.end - 1).kind == Kind::Comment {
+            range.end -= 1;
+        }
+        let mut begun = self.begun[range.clone()].iter().flatten().peekable();
+        let is_declaration = begun
+            .peek()
+            .is_some_and(|(_, is_declaration)| *is_declaration);
+        let can_be_cut = begun.peek().is_some() && begun.all(|(joins, _)| *joins);
+        let can_move = |at: usize| match self.piece(at).kind {
+            Kind::Directive => false,
+            Kind::Comment => self.is_inside_line(at),
+            _ => true,
+        };
+        let is_whole = |at: usize| self.piece(at).pair.is_none_or(|pair| range.contains(&pair));
+        let is_row = self.rows[range.start]
+            && self.begun[range.clone()].iter().all(Option::is_none)
+            && range.clone().all(is_whole);
+        if !can_be_cut && !is_row || !range.clone().all(can_move) {
+            return Vec::new();
+        }
+        let spaces = range
+            .clone()
+            .map(|at| self.spaces_before(at, gaps[at]).unwrap_or(0));
+        let spaces: Vec<usize> = spaces.collect();
+        let line = Line {
+            column,
+            is_declaration,
+            is_row,
+        };
+        let wrapper = Wrapper::new(self.style, line, self.pieces, range, &spaces);
+        let found = wrapper.run().unwrap_or_default().into_iter();
+        found.collect()
     }
 
     fn end_of_last(&self, at: usize) -> usize {
@@ -278,6 +436,9 @@ impl<'p, 't> Layout<'p, 't> {
             return Gap::Keep;
         }
         let breaks = self.breaks(at, last);
+        if breaks > 0 && self.is_joined(at, last) {
+            return Gap::Spaces(self.spaces(at, last).unwrap_or(1));
+        }
         if breaks == 0 {
             return self.spaces(at, last).map_or(Gap::Keep, Gap::Spaces);
         }
@@ -294,7 +455,9 @@ impl<'p, 't> Layout<'p, 't> {
         let (column, indent) = match self.start(at) {
             Some(column) => (column, column),
             None => match self.continued(at, last) {
-                Some(column) if !self.is_too_long(at, column) => (column, statement.column),
+                Some(column) if self.is_row(at) || !self.is_too_long(at, column) => {
+                    (column, statement.column)
+                }
                 _ => (kept(piece.column), statement.column),
             },
         };
@@ -310,6 +473,233 @@ impl<'p, 't> Layout<'p, 't> {
         limit > 0 && column > old && end + column > limit + old
     }
 
+    /// Whether a piece that starts a line only continues a statement: the line ends of the file say nothing then.
+    fn is_joined(&self, at: usize, last: usize) -> bool {
+        let statement = &self.state.statement;
+        let (piece, before) = (self.piece(at), self.piece(last));
+        if !statement.joins && at >= self.row
+            || self.state.is_start
+            || self.style.columns == 0
+            || piece.kind == Kind::Directive
+            || before.kind == Kind::Directive
+            || before.kind == Kind::Comment
+            || at < self.raw_until
+        {
+            return false;
+        }
+        if let Some(open) = statement.opens.last() {
+            let in_list = statement.opens.iter().any(|open| open.is_list);
+            return !open.is_list && (!in_list || at < self.row);
+        }
+        let (left, right) = (self.text(last), self.text(at));
+        if right == b"}" || right == b"{" && !self.is_list(at) {
+            return false;
+        }
+        let goes_on = |at: usize, text: &[u8]| {
+            let piece = self.piece(at);
+            piece.role == Role::Binary
+                || piece.kind == Kind::Symbol && matches!(text, b"," | b"?" | b"." | b"->")
+        };
+        let is_after_type = || {
+            let is_word =
+                |at: usize| self.pieces.is_word(at) || self.piece(at).role == Role::Pointer;
+            let mut next = at;
+            while is_word(next) {
+                next += 1;
+            }
+            self.block().kind == BlockKind::Outside
+                && self.text(next) == b"("
+                && (statement.first..next).all(is_word)
+        };
+        goes_on(last, left)
+            || goes_on(at, right)
+            || matches!(right, b";" | b")" | b"(" | b"[" | b":")
+            || left == b"return"
+            || left == b":" && statement.questions == 0 && statement.has_value
+            || piece.column > statement.old
+            || is_after_type()
+    }
+
+    /// `f(a, NULL /* no name */, b)`: the comment goes with the code beside it.
+    fn is_inside_line(&self, comment: usize) -> bool {
+        let next = self.pieces.list.get(comment + 1);
+        let is_block =
+            self.text(comment).starts_with(b"/*") && !self.text(comment).contains(&b'\n');
+        is_block && next.is_some_and(|next| next.breaks == 0 && next.kind != Kind::Comment)
+    }
+
+    /// Whether a piece is directly in a list of values.
+    fn is_row(&self, at: usize) -> bool {
+        let open = self.state.statement.opens.last();
+        !self.state.is_start && open.is_some_and(|open| open.is_list) && self.text(at) != b"}"
+    }
+
+    /// The end of a value of a list, `CONTROL("a", b)`, when its lines can be joined. The start of the list if they can't.
+    fn can_join_row(&self, first: usize) -> usize {
+        let list = &self.pieces.list;
+        let mut at = first;
+        while let Some(piece) = list.get(at) {
+            let is_inside = at == first || piece.breaks < 2;
+            let can_move = match piece.kind {
+                Kind::Directive => false,
+                Kind::Comment => self.is_inside_line(at),
+                _ => is_inside && self.text(at) != b"{",
+            };
+            if !can_move {
+                return 0;
+            }
+            match self.text(at) {
+                b"," | b"}" => return at,
+                b"(" | b"[" => {
+                    let Some(close) = piece.pair else {
+                        return 0;
+                    };
+                    let inside = &list[at + 1..close];
+                    let can_move = |(number, one): (usize, &Piece)| {
+                        let number = at + 1 + number;
+                        one.breaks < 2
+                            && one.kind != Kind::Directive
+                            && (one.kind != Kind::Comment || self.is_inside_line(number))
+                            && self.text(number) != b"{"
+                    };
+                    if !inside.iter().enumerate().all(can_move) {
+                        return 0;
+                    }
+                    at = close;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        0
+    }
+
+    /// Whether the lines of the statement that starts here can be joined: nothing in it has a place of its own.
+    fn can_join(&self, first: usize) -> bool {
+        /// Nobody writes a longer one, except in a list of values.
+        const MOST: usize = 2000;
+        if self.style.columns == 0 {
+            return false;
+        }
+        let list = &self.pieces.list;
+        let old = self.piece(first).column;
+        let mut end = list.len().min(first + MOST);
+        let is_header = matches!(self.text(first), b"if" | b"for" | b"while" | b"switch");
+        if is_header && let Some(close) = list.get(first + 1).and_then(|open| open.pair) {
+            end = end.min(close + 1);
+        }
+        let mut at = first;
+        let mut depth = 0usize;
+        while at < end {
+            let piece = &list[at];
+            let text = self.text(at);
+            if piece.kind == Kind::Directive || at > first && piece.breaks > 1 {
+                return false;
+            }
+            if piece.kind == Kind::Comment {
+                if !self.is_inside_line(at) {
+                    return false;
+                }
+                at += 1;
+                continue;
+            }
+            if matches!(text, b"asm" | b"__asm__" | b"__asm" | b"asm_volatile_goto") {
+                return false;
+            }
+            // A macro without a semicolon, then something else.
+            if depth == 0
+                && at > first
+                && piece.breaks > 0
+                && piece.column <= old
+                && self.pieces.is_word(at)
+                && self.text(at - 1) == b")"
+            {
+                return true;
+            }
+            match text {
+                b"(" | b"[" => depth += 1,
+                b")" | b"]" => depth = depth.saturating_sub(1),
+                b";" if depth == 0 => return true,
+                b"}" => return depth == 0,
+                b"{" => {
+                    let before = at.checked_sub(1).map(|before| self.text(before));
+                    let is_value = before.is_some_and(|text| matches!(text, b"=" | b"," | b"{"))
+                        || at > 0 && self.piece(at - 1).role == Role::Cast;
+                    if !is_value {
+                        return depth == 0;
+                    }
+                    let Some(close) = piece.pair else {
+                        return false;
+                    };
+                    let is_long = list[at + 1..=close].iter().any(|one| one.breaks > 0);
+                    if is_long || self.text(close.saturating_sub(1)) == b"," {
+                        return depth == 0;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        is_header
+    }
+
+    /// Whether a statement that is after another one on the same line goes on the next one.
+    fn is_split(&self, at: usize, last: usize) -> bool {
+        let block = self.block();
+        let (left, right) = (self.text(last), self.text(at));
+        let statement = &self.state.statement;
+        if block.is_short || block.kind == BlockKind::Values && self.style.short.enums {
+            return false;
+        }
+        if right == b"}" && statement.opens.is_empty() {
+            return true;
+        }
+        // The braces have their own settings.
+        let is_after_brace = left == b"}" && matches!(right, b";" | b"," | b"else" | b"while");
+        if !self.state.is_start || right == b"{" || is_after_brace {
+            return false;
+        }
+        let short = &self.style.short;
+        match left {
+            b"{" => true,
+            b":" => !(short.cases && statement.is_case) && !matches!(right, b";"),
+            b")" => match statement.controls.last() {
+                Some(Control::If) => !short.conditions,
+                Some(_) => !short.loops,
+                None => false,
+            },
+            b"else" => right != b"if" && !short.conditions,
+            b"do" => !short.loops,
+            _ => true,
+        }
+    }
+
+    /// Whether a block that is on one line can stay there.
+    fn is_short(&self, open: usize, kind: BlockKind) -> bool {
+        let Some(close) = self.piece(open).pair else {
+            return true;
+        };
+        let is_long = self.pieces.list[open + 1..=close]
+            .iter()
+            .any(|one| one.breaks > 0);
+        if is_long {
+            return false;
+        }
+        let short = &self.style.short;
+        match kind {
+            // `({ a; b; })`
+            _ if !self.state.statement.opens.is_empty() => true,
+            BlockKind::Fields => close == open + 1,
+            BlockKind::Values => short.enums,
+            BlockKind::Outside | BlockKind::Switch => close == open + 1,
+            // They are joined at the end, if they are not too long.
+            BlockKind::Code if self.block().kind == BlockKind::Outside => {
+                self.style.columns == 0 && short.functions
+            }
+            BlockKind::Code => short.blocks || close == open + 1,
+        }
+    }
+
     /// How many line ends there must be.
     fn breaks(&self, at: usize, last: usize) -> usize {
         let piece = self.piece(at);
@@ -323,6 +713,12 @@ impl<'p, 't> Layout<'p, 't> {
                 true => breaks.max(1),
                 false => 0,
             };
+        }
+        if self.text(at) == b"if" && self.text(last) == b"else" && breaks == 1 {
+            breaks = 0;
+        }
+        if breaks == 0 && is_code(at) && is_code(last) && self.is_split(at, last) {
+            breaks = 1;
         }
         let mut most = self.style.most_empty_lines + 1;
         // Alone on its line.
@@ -350,11 +746,13 @@ impl<'p, 't> Layout<'p, 't> {
                 if self.is_list(at) || !statement.opens.is_empty() {
                     return None;
                 }
-                // `{ return 1; }` on one line stays there.
+                // `{ return 1; }` on one line stays there, when the style allows it.
                 let close = self.piece(at).pair?;
+                let is_in_code = statement.kind.is_none() && !self.state.is_start;
                 let is_long = self.pieces.list[at + 1..=close]
                     .iter()
-                    .any(|one| one.breaks > 0);
+                    .any(|one| one.breaks > 0)
+                    || is_in_code && !self.is_short(at, BlockKind::Code);
                 let wants_line = match statement.kind {
                     Some(BlockKind::Fields) => match self.text(statement.first) {
                         b"union" => braces.after_union,
@@ -589,6 +987,9 @@ impl<'p, 't> Layout<'p, 't> {
     fn begin(&mut self, at: usize, start: usize) {
         let text = self.text(at);
         let piece = self.piece(at);
+        let joins = self.can_join(at);
+        let is_declaration = matches!(self.block().kind, BlockKind::Outside | BlockKind::Fields);
+        self.begun[at] = Some((joins, is_declaration));
         let state = &mut self.state;
         let mut controls = std::mem::take(&mut state.statement.controls);
         if text == b"else" {
@@ -615,6 +1016,7 @@ impl<'p, 't> Layout<'p, 't> {
             shift,
             first: at,
             controls,
+            joins,
             ..Statement::new()
         };
         state.is_start = false;
@@ -828,12 +1230,23 @@ impl<'p, 't> Layout<'p, 't> {
             BlockKind::Switch if self.style.indents_case => own + 2 * self.style.indent,
             _ => own + self.style.indent,
         };
+        let is_short = self.block().is_short || self.is_short(at, kind);
+        let is_function = kind == BlockKind::Code
+            && self.block().kind == BlockKind::Outside
+            && self.state.statement.opens.is_empty();
+        if is_function
+            && let Some(close) = self.piece(at).pair
+            && self.is_small(at, close)
+        {
+            self.small.push((at, close));
+        }
         let outer = std::mem::replace(&mut self.state.statement, Statement::new());
         self.state.blocks.push(Block {
             kind,
             own,
             inside,
             outer,
+            is_short,
         });
         self.state.is_start = true;
         self.state.closed = Vec::new();
@@ -980,6 +1393,8 @@ impl<'p, 't> Layout<'p, 't> {
                 return Some(usize::from(is_code && style.space_in_empty_block));
             }
             (b"(", b")") | (b"[", b"]") => return Some(0),
+            // `a ?: b`
+            (b"?", b":") => return Some(0),
             (b"(" | b"[", _) | (_, b")" | b"]") => return (!style.keeps_inside).then_some(0),
             (b"{", _) | (_, b"}") => {
                 let is_tight = in_list && style.has_tight_lists;
@@ -1015,8 +1430,13 @@ impl<'p, 't> Layout<'p, 't> {
             } else {
                 last.saturating_sub(1)
             };
-            let is_name =
-                self.text(close) == b")" && self.piece(close).pair == close.checked_sub(2);
+            // `strlen(a) + 1` is a call.
+            let is_call = close >= 3
+                && self.pieces.is_word(close - 3)
+                && !matches!(self.text(close - 3), b"return" | b"case" | b"else" | b"do");
+            let is_name = self.text(close) == b")"
+                && self.piece(close).pair == close.checked_sub(2)
+                && !is_call;
             if is_name
                 && matches!(
                     if piece.role == Role::Binary {

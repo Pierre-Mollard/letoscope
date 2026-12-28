@@ -10,6 +10,7 @@ mod kbuild;
 mod kconfig;
 mod make;
 mod one_build;
+mod options;
 mod text;
 
 use std::rc::Rc;
@@ -26,6 +27,10 @@ use text::{Word, describe, unknown_of};
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
 pub use framework::{Framework, Visible};
 pub use one_build::{Command, OneBuild};
+pub use options::{OptionIndex, OptionName, OptionPlace, OptionText, has_options, options_in};
+
+/// The variables of the environment that say where a tool or a framework is. With other values, a project isn't the same.
+pub const VARIABLES: [&str; 2] = cmake::VARIABLES;
 
 /// What the build files of a project say.
 #[derive(Debug, Default)]

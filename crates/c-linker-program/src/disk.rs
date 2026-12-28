@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use c_linker::TextHash;
 use c_parser::is_template;
 
-use super::{Modes, files, in_parallel, is_c_file, is_other};
+use super::{Modes, files, has_other_names, in_parallel, is_c_file, is_other};
 
 /// Says whether a file of the disk has changed, without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +104,7 @@ impl BuildTexts {
 /// What is different on the disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Difference {
-    /// Nothing, or only the content of these `.c` files: [`update`](super::update) is enough for them.
+    /// Nothing, or only the content of these files, in C or in another language: [`update`](super::update) is enough for them.
     Code(Vec<String>),
     /// Something that the other files can depend on: a header, a build file, or a file that is new or not there anymore.
     More,
@@ -116,6 +116,53 @@ fn git(folder: &Path, arguments: &[&str]) -> Option<String> {
     let output = git.arg("-C").arg(folder).args(arguments).output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
     output.status.success().then_some(text)
+}
+
+/// The files that git doesn't track, without those that it leaves out.
+pub fn untracked_files(folder: &Path) -> Vec<String> {
+    let found = git(
+        folder,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    );
+    let found = found.unwrap_or_default();
+    let found = found.split('\0').filter(|path| !path.is_empty());
+    found.map(str::to_owned).collect()
+}
+
+/// The files that are not the same as in the last commit: those that changed, those that are gone, and those that git doesn't track
+/// yet. `None` when the folder isn't in git, or when there is no commit.
+pub fn changed_files(folder: &Path) -> Option<Vec<String>> {
+    let changed = git(
+        folder,
+        &[
+            "diff",
+            "--name-only",
+            "--relative",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    let changed = changed.split('\0').filter(|path| !path.is_empty());
+    let mut all: Vec<String> = changed.map(str::to_owned).collect();
+    all.extend(untracked_files(folder));
+    all.sort();
+    all.dedup();
+    Some(all)
+}
+
+/// The text of a file in the last commit. `None` when git doesn't have it.
+pub fn committed(folder: &Path, path: &str) -> Option<Vec<u8>> {
+    let mut git = Command::new("git");
+    let place = format!("HEAD:./{path}");
+    let output = git
+        .arg("-C")
+        .arg(folder)
+        .args(["cat-file", "blob", &place])
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 /// The file that git writes each time that it adds, removes or replaces files. `None` when the folder isn't in git.
@@ -148,13 +195,18 @@ pub fn difference(
     }
     let changed = stamps.iter().filter(|(path, stamp)| old[*path] != **stamp);
     // Nobody reads the others, such as a documentation.
-    let is_read = |path: &str| is_c_file(path) || is_template(path) || is_other(path);
+    let is_read = |path: &str| {
+        is_c_file(path) || is_template(path) || is_other(path) || has_other_names(path)
+    };
     let changed = changed.filter(|(path, _)| is_read(path) && !is_known(path));
     let mut changed: Vec<String> = changed.map(|(path, _)| path.clone()).collect();
     changed.sort();
     /// With more files, reading all of them together is faster.
     const MOST: usize = 50;
-    let is_code = |path: &String| path.ends_with(".c") && stamps[path].is_some();
+    let is_code = |path: &String| {
+        let has_no_reader = path.ends_with(".c") || has_other_names(path) && !is_c_file(path);
+        has_no_reader && stamps[path].is_some()
+    };
     let is_simple = changed.len() <= MOST && changed.iter().all(is_code);
     let found = match is_simple || changed.is_empty() {
         true => Difference::Code(changed),

@@ -38,6 +38,7 @@ dependencies = [
 name = "c-linker-program"
 version = "0.0.0"
 dependencies = [
+ "beyond-c",
  "build-files",
  "c-linker",
  "c-parser",
@@ -47,7 +48,7 @@ dependencies = [
 name = "c-lsp"
 version = "0.0.0"
 dependencies = [
- "beyond-c",
+ "build-files",
  "c-ide",
  "c-linker",
  "c-linker-program",

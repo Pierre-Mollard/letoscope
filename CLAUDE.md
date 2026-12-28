@@ -61,12 +61,14 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
 - `c-parser`: our own C parser, which knows nothing about letoscope
 - `c-linker`: finds which definition each name refers to across files, with `c-parser`. It knows
   nothing about letoscope either. The map and the LSP server both use it
+- `beyond-c`: reads the names of assembly, linker scripts and device trees. It knows nothing about C or letoscope
 - `build-files`: which files, folders, macros and programs the build files give, with one part for
   each tool. It knows nothing about C or letoscope, and nothing else knows a build tool
 - `c-linker-program`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its
   commands are to try the linker by hand
 - `c-ide`: answers the questions of an editor about C, with `c-linker`. It knows nothing about LSP
-- `c-lsp`: the LSP server, with the messages, the open files and the threads. It knows nothing about C.
+- `c-lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents
+  (MCP). It knows nothing about C.
   For now, the program `letoscope` is there
 - `lang-c`: C code to graph, with `c-linker`
 - `store`: saves and loads the index, in SQLite

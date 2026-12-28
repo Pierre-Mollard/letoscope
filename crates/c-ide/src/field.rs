@@ -3,12 +3,13 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_parser::{Base, FieldOf};
+use c_parser::FieldOf;
 
 use crate::Code;
 use crate::definition::{Definitions, Sure, of_field};
-use crate::local::{is_letter, word_at};
-use crate::types::{FieldPlace, FileTypes, Follower, Known, Spot};
+use crate::known::Known;
+use c_linker::types::{FieldPlace, FileTypes, Follower, Spot};
+use c_linker::words::word_around;
 
 /// When the type of `a` is unknown, the structures that have a field `b` are only shown when they are in fewer files than
 /// this.
@@ -25,21 +26,6 @@ pub struct FieldAt {
     pub is_guess: bool,
 }
 
-/// The word at an offset, or just before it.
-pub(crate) fn word_around(code: &[u8], offset: usize) -> Option<Range<usize>> {
-    let is_word = |at: &usize| code.get(*at).is_some_and(|&byte| is_letter(byte));
-    let at = [Some(offset), offset.checked_sub(1)]
-        .into_iter()
-        .flatten()
-        .find(is_word)?;
-    let before = code[..at]
-        .iter()
-        .rev()
-        .take_while(|&&byte| is_letter(byte))
-        .count();
-    Some(word_at(code, at - before))
-}
-
 /// Whether there is a `.` or a `->` before the word at an offset.
 pub fn is_after_access(code: &[u8], offset: usize) -> bool {
     let Some(word) = word_around(code, offset) else {
@@ -54,7 +40,7 @@ impl FieldAt {
     pub fn find(known: &Known, file: Spot, code: &[u8], offset: usize) -> Option<Self> {
         let word = word_around(code, offset)?;
         let name = String::from_utf8_lossy(&code[word.clone()]).into_owned();
-        let own = Arc::new(FileTypes::read(known.project(file), file.file, code));
+        let own = Arc::new(FileTypes::read(known.project_of(file), file.file, code));
         let follower = Follower::new(known, Some((file, own.clone())));
         let uses = own.types.fields.iter();
         let uses: Vec<_> = uses
@@ -132,40 +118,4 @@ fn with_name(known: &Known, name: &str) -> Vec<(FieldPlace, Sure)> {
         places.collect::<Vec<_>>()
     });
     places.collect()
-}
-
-impl FileTypes {
-    /// The declarations of the field that is declared at an offset, on all the sides of the `#if`s. None when it isn't
-    /// one.
-    pub fn same_field(&self, at: usize, name: &str) -> Vec<usize> {
-        let is_same = |field: &&c_parser::Field| field.name.as_deref() == Some(name);
-        let structures = self.types.structures.iter();
-        let mut structures = structures.map(|one| {
-            let same = one.fields.iter().filter(is_same);
-            same.map(|field| field.at).collect::<Vec<_>>()
-        });
-        structures
-            .find(|fields| fields.contains(&at))
-            .unwrap_or_default()
-    }
-
-    /// `struct a`, or `foo_t` for `typedef struct { } foo_t;`: the structure that has a field.
-    pub fn structure_of(&self, at: usize) -> Option<String> {
-        let mut structures = self.types.structures.iter();
-        let found = structures.find(|one| one.fields.iter().any(|field| field.at == at))?;
-        if let Some(name) = &found.name {
-            return Some(format!("struct {name}"));
-        }
-        let is_it = |base: &Base| matches!(base, Base::Structure(own) if *own == found.at);
-        let mut declared = self.types.declared.iter();
-        let name = declared
-            .find(|one| is_it(&one.kind.base))
-            .map(|one| one.name.to_string());
-        name.or_else(|| {
-            // Inside another one, without a name.
-            let mut fields = self.types.structures.iter().flat_map(|one| &one.fields);
-            let outer = fields.find(|field| is_it(&field.kind.base))?;
-            self.structure_of(outer.at)
-        })
-    }
 }

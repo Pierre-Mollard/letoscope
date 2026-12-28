@@ -66,6 +66,20 @@ for only what the name means there.
 In `ask`, the same questions are typed without the folder: `callers mutex_lock 2`. After a change
 in a file, `update src/main.c` reads it again, with only the files that depend on it.
 
+### Calls through a pointer
+
+`--pointers`, before `check` or a question, first follows the types of the whole project. For Linux, it takes a minute more. The calls
+through a field then say which functions they can reach, and `callers` lists the calls that can reach a function:
+
+```text
+$ c-linker --pointers calls redis connRead
+connRead, src/connection.h:218, calls 1 function
+    possibly, through ConnectionType.read: connSocketRead, connTLSRead, connUnixRead   line 219
+```
+
+In the library, `FilePointers` reads each file, `PointerLinks` joins them, and `Project::set_pointers` adds them to the links, as
+`LinkKind::Possible`. `StoredSearch` finds the functions of only one field, much faster: the LSP server uses it.
+
 ### One build
 
 `--build`, before the command, looks at one build. The definitions of the other builds are counted, not listed:
@@ -105,7 +119,7 @@ It answers `Some(true)`, `Some(false)`, or `None` when nobody can tell. The inde
 
 ## Known limits
 
-- The type of `a` in `a->read()` is not known: a call through a field gives all the functions that
+- Without `--pointers`, the type of `a` in `a->read()` is not known: a call through a field gives all the functions that
   are stored in a field with this name.
 - Without the programs of the project, two functions with the same name are often "can't tell". The programs come
   from Makefiles and CMake, not yet from Kbuild.
@@ -120,7 +134,8 @@ It answers `Some(true)`, `Some(false)`, or `None` when nobody can tell. The inde
   nothing.
 - `#pragma weak` is not read, and `#include NAME` is never followed.
 - Only 8 of the `.c` files that include a header are looked at, to know what it can see.
-- The languages other than C are not read, except their `#include` lines: a function written in assembly is "outside the project".
+- The languages other than C are not read here: `Project::set_other_files` takes the names of assembly, linker scripts and device trees, and
+  only the `#include` lines of the others count.
 - While some files wait to be read again after the change of a macro, a new name that it makes with `##` is not known.
 - After a change, a macro whose name is only made with `##`, and written nowhere, is not seen as
   changed by the files that use it.

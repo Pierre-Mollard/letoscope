@@ -16,12 +16,13 @@ use crate::Code;
 use crate::definition::{Sure, shown_condition};
 use crate::expected::{Expected as Wanted, Shape};
 use crate::include::{AddedInclude, Includer, is_for_here};
-use crate::local::word_at;
+use crate::known::Known;
 use crate::matching::Typed;
 use crate::names::{FIRST, Names, tested_in};
-use crate::system::is_always;
 use crate::text::Text;
-use crate::types::{EnumPlace, FileTypes, Follower, Known, Spot};
+use c_linker::system::is_always;
+use c_linker::types::{EnumPlace, FileTypes, Follower, Spot};
+use c_linker::words::word_at;
 
 /// With more names than this, the editor has to ask again after the next letter.
 const MOST: usize = 100;
@@ -321,7 +322,7 @@ impl Completer<'_, '_, '_> {
                     is_system: matches!(what, What::System(_)),
                     file: place.file,
                 };
-                let project = self.known.project(file);
+                let project = self.known.project_of(file);
                 let declared = project.declared(*place);
                 if !matches!(declared.kind, Kind::Function | Kind::Variable) {
                     // The values of the right enum are already there.
@@ -421,7 +422,7 @@ impl Completer<'_, '_, '_> {
                 .map(|(start, name)| proposal(name, start, None))
                 .collect();
         }
-        let project = self.known.project(place.file);
+        let project = self.known.project_of(place.file);
         let values = project.places(place.file.file);
         let values = values.map(|place| (place, project.declared(place)));
         let values = values.filter(|(_, declared)| {
@@ -611,7 +612,7 @@ impl Completer<'_, '_, '_> {
         let Some(system) = self.code.system else {
             return;
         };
-        let seen = self.known.seen_of_system(&system, self.file);
+        let seen = self.known.seen_of_system(&system.linked(), self.file);
         let names = self.known.cache().names_of_system(&system, seen);
         for (quality, name, one) in names.matching(&self.typed) {
             let worth = worth(one.kind);
@@ -820,7 +821,7 @@ impl Completer<'_, '_, '_> {
                 let system = self.code.system.expect("it has the place");
                 !self
                     .known
-                    .seen_of_system(&system, self.file)
+                    .seen_of_system(&system.linked(), self.file)
                     .contains(&place.file)
             }
             _ => !declared.is_from_build() && !project.sees(self.file, place.file),

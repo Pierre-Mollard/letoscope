@@ -113,6 +113,18 @@ impl Text {
         offset
     }
 
+    /// The line of an offset, without its end.
+    pub fn line_at(&self, offset: usize) -> &[u8] {
+        let is_end = |byte: &u8| *byte == b'\n';
+        let offset = offset.min(self.bytes.len());
+        let start = self.bytes[..offset]
+            .iter()
+            .rposition(is_end)
+            .map_or(0, |end| end + 1);
+        let end = self.bytes[offset..].iter().position(is_end);
+        &self.bytes[start..end.map_or(self.bytes.len(), |end| offset + end)]
+    }
+
     pub fn position(&self, offset: usize, encoding: Encoding) -> Position {
         let offset = offset.min(self.bytes.len());
         let line = self.lines.partition_point(|&start| start <= offset) - 1;

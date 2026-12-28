@@ -1,12 +1,14 @@
 #![doc = include_str!("../README.md")]
 
-mod arguments;
+mod about;
 mod at;
 mod branch;
 mod cache;
 mod calls;
+mod changed;
 mod complete;
 mod definition;
+mod elsewhere;
 mod error;
 mod expand;
 mod expected;
@@ -14,50 +16,62 @@ mod field;
 mod format;
 mod hover;
 mod include;
+mod known;
+mod lens;
 mod local;
 mod matching;
+mod named;
 mod names;
 mod outline;
+mod pair;
 mod partner;
 mod pointers;
+mod reach;
 mod rename;
 mod search;
 mod selected;
 mod signature;
 mod system;
 mod text;
-mod types;
 mod typing;
 mod uses;
 mod views;
 
+pub use about::{AboutPlace, PlaceKind, about_place};
 pub use branch::{FarBranch, far_branches};
+pub use c_linker::pointers::{StoredFunction, StoredFunctions, StoredSearch};
 pub use cache::Cache;
 pub use calls::{
     Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls,
 };
+pub use changed::{
+    Changed, FileVersions, How, Thing, Touched, Version, forgotten, names_left, touched,
+};
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
 pub use definition::{Definitions, Place, Sure, declaration, definition};
-pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics};
+pub use elsewhere::{declaration_of, definition_from, uses_from};
+pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics, useless_in_header};
+pub use expand::{MacroSteps, Step, macro_steps};
 pub use field::fields_of_file;
 pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
-pub use outline::{Symbol, SymbolKind, outline};
-pub use partner::partners;
-pub use pointers::{
-    PointerSearch, StoredFunction, StoredFunctions, StoredSearch, as_definitions, stored,
-    with_same_name,
+pub use lens::{Defined, functions};
+pub use named::{
+    FileLinks, Named, NamedField, SharedNames, fields_named, file_links, named, needed_by,
 };
+pub use outline::{Symbol, SymbolKind, outline};
+pub use pair::{MissingHalf, missing_half};
+pub use partner::partners;
+pub use pointers::{PointerSearch, as_definitions, stored, with_same_name};
+pub use reach::{FileReach, Left, ReachSearch, left_of, reach, unused};
 pub use rename::{Renamed, Renaming, renamable, rename, renamed_text};
 pub use search::{FoundName, Match, NameSearch, search};
 pub use selected::{Needs, left_out, needs};
 pub use signature::{Signature, signatures};
 pub use system::{Framework, System};
 pub use typing::{HalfWritten, Written, written};
-pub use uses::{
-    FileUses, Search, Use, can_be_shared, files_with_field, highlights, shared, uses, uses_of_name,
-};
+pub use uses::{FileUses, Search, Use, highlights, uses, uses_of_name};
 pub use views::{
     Fold, FoldKind, NameKind, ParameterName, around, folds, includes, kinds, parameter_names,
 };
@@ -66,8 +80,9 @@ use std::sync::Arc;
 
 use c_linker::{FileId, GivenBuild, Project};
 
-/// Gives the text of a file, as its project knows it, from its path.
-pub type Read<'r> = &'r (dyn Fn(&str) -> Option<Arc<[u8]>> + Sync);
+pub use c_linker::types::Read;
+use c_linker::types::Typed;
+pub use c_linker::words::{word_around, words};
 
 /// The code that the questions are about.
 #[derive(Clone, Copy)]
@@ -87,7 +102,7 @@ pub struct Code<'p> {
 pub fn needed(project: &Project, path: &str, text: &[u8], offset: usize) -> Vec<FileId> {
     let own = project.find_file(path);
     let own = own.filter(|own| project.old_files().any(|old| old == *own));
-    let word = field::word_around(text, offset);
+    let word = word_around(text, offset);
     let word = word.map(|word| String::from_utf8_lossy(&text[word]));
     let others = word.map_or_else(Vec::new, |word| project.old_files_with(&word));
     let others = others.into_iter().filter(|file| Some(*file) != own);
@@ -103,6 +118,13 @@ struct Around<'p> {
 }
 
 impl<'p> Code<'p> {
+    /// To follow the types.
+    pub(crate) fn typed(&self) -> Typed<'p> {
+        let system = self.system.map(|system| system.linked());
+        let kept = self.cache.map(|cache| &cache.types);
+        Typed::new(self.project, system, self.read, kept)
+    }
+
     /// Whether a file is one of those that are read, or a header of the system that the project needs.
     pub fn has_file(&self, path: &str) -> bool {
         self.around(path).is_some()

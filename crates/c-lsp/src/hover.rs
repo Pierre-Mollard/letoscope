@@ -120,9 +120,11 @@ fn doubt(found: &Hover) -> Option<String> {
         )),
         (Sure::DependsOnBuild, 1) => Some("Depends on the build".into()),
         (Sure::DependsOnBuild, _) => Some(format!("Depends on the build: {count} definitions")),
-        (Sure::CantTell, 0) => Some(format!("Can't tell where {name} is defined")),
-        (Sure::CantTell, 1) => Some("Can't tell if it is this one".into()),
-        (Sure::CantTell, _) => Some(format!("Can't tell which one of these {count} it is")),
+        (Sure::Possible | Sure::CantTell, 0) => Some(format!("Can't tell where {name} is defined")),
+        (Sure::Possible | Sure::CantTell, 1) => Some("Can't tell if it is this one".into()),
+        (Sure::Possible | Sure::CantTell, _) => {
+            Some(format!("Can't tell which one of these {count} it is"))
+        }
         (Sure::Outside, 0) => Some(format!("{name} is outside the project")),
         (Sure::Outside, _) => Some("Defined outside the project, only declared here".into()),
     }

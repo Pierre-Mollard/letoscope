@@ -1,6 +1,7 @@
 //! The index of a project: what was read, on the disk, to start quickly the next time.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, thread};
 
 use c_linker::{Project, SavedProject, TextHash};
@@ -44,6 +45,30 @@ impl IndexFile {
         &self.path
     }
 
+    fn path_of_choice(&self) -> PathBuf {
+        self.path.with_extension("build")
+    }
+
+    /// The build that the user has selected the last time, by its name.
+    pub fn selected_build(&self) -> Option<String> {
+        let text = fs::read_to_string(self.path_of_choice()).ok()?;
+        let name = text.trim_end_matches('\n');
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
+    /// Remembers the build that the user selects, or that they look at all of them.
+    pub fn select_build(&self, name: Option<&str>) -> io::Result<()> {
+        let path = self.path_of_choice();
+        let Some(name) = name else {
+            return match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        };
+        fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        fs::write(path, format!("{name}\n"))
+    }
+
     /// `None` when there is nothing, or something that can't be used: the project is then read as the first time.
     pub(crate) fn load(&self) -> Option<SavedProject> {
         let bytes = fs::read(&self.path).ok()?;
@@ -61,10 +86,8 @@ impl IndexFile {
         let is_right = |&(part, hash): &(&[u8], TextHash)| Ok(hash == TextHash::new(part));
         let are_right = in_parallel(&parts, is_right).ok()?;
         let parts: Vec<&[u8]> = parts.into_iter().map(|(part, _)| part).collect();
-        are_right
-            .into_iter()
-            .all(|one| one)
-            .then(|| SavedProject::read(&parts))?
+        are_right.into_iter().all(|one| one).then(|| self.touch())?;
+        SavedProject::read(&parts)
     }
 
     /// Writes it without making anybody wait for the disk. `then` is called at the end, once its memory is free.
@@ -102,6 +125,49 @@ impl IndexFile {
         if written.is_err() {
             let _ = fs::remove_file(&new);
         }
-        written
+        written?;
+        self.clean(folder);
+        Ok(())
     }
+
+    /// Removes the indexes that nobody uses: their project isn't there any more, or it was not opened for a long time. The next
+    /// start of this one is only slower.
+    fn clean(&self, folder: &Path) {
+        const LONGEST: Duration = Duration::from_secs(90 * 24 * 3600);
+        for one in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = one.path();
+            if path == self.path || path.extension().is_none_or(|end| end != "index") {
+                continue;
+            }
+            let written = one.metadata().and_then(|one| one.modified()).ok();
+            let age = written.and_then(|written| written.elapsed().ok());
+            let is_old = age.is_some_and(|age| age > LONGEST);
+            let is_left = project_of(&path).is_some_and(|project| !project.is_dir());
+            if is_old || is_left {
+                let _ = fs::remove_file(&path);
+            }
+            // The disk of the project can only be away: the choice of the user stays longer.
+            if is_left && is_old {
+                let _ = fs::remove_file(path.with_extension("build"));
+            }
+        }
+    }
+
+    /// The index is useful: it stays for a long time again.
+    fn touch(&self) {
+        let file = fs::File::options().append(true).open(&self.path);
+        let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+    }
+}
+
+/// The project of an index, from its start.
+fn project_of(index: &Path) -> Option<PathBuf> {
+    /// A path isn't longer.
+    const LONGEST: u64 = 1 << 14;
+    let mut start = Vec::new();
+    let file = fs::File::open(index).ok()?;
+    io::Read::read_to_end(&mut io::Read::take(file, LONGEST), &mut start).ok()?;
+    let mut rest = start.strip_prefix(START)?;
+    let owner = String::load(&mut rest)?;
+    Some(PathBuf::from(owner.lines().next()?))
 }

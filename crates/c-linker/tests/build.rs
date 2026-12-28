@@ -67,6 +67,7 @@ fn link(project: &Project, files: &[(&str, &str)], path: &str, name: &str) -> St
     let kind = match links.kind {
         LinkKind::Certain => "certain",
         LinkKind::DependsOnBuild => "depends",
+        LinkKind::Possible => "possible",
         LinkKind::CantTell => "can't tell",
         LinkKind::Outside => "outside",
     };

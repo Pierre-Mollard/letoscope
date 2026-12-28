@@ -53,6 +53,16 @@ pub struct Used {
     start: u32,
 }
 
+/// A text that is given to a field, `.compatible = "a"`, or to a macro outside of the functions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GivenText {
+    pub field: Option<NameId>,
+    /// Without its quotes.
+    pub text: NameId,
+    /// The offset of its first letter.
+    pub start: u32,
+}
+
 /// An `#include` line.
 #[derive(Clone, Debug)]
 pub(crate) struct Included {
@@ -121,6 +131,8 @@ pub struct File {
     pub(crate) used_names: Vec<NameId>,
     /// The functions and values stored in a field: the field, and the number of the use.
     pub(crate) stored: Vec<(NameId, u32)>,
+    /// In the order of the file.
+    pub(crate) texts: Vec<GivenText>,
     /// The fields that it uses, once each.
     pub(crate) fields: Vec<NameId>,
     /// The fields of its structures, once each.
@@ -160,6 +172,11 @@ impl Declared {
     /// False when it only announces something defined elsewhere.
     pub fn is_defined(&self) -> bool {
         self.has(DEFINED)
+    }
+
+    /// A function or a variable: what the linker of a program sees, when it isn't static.
+    pub fn is_symbol(&self) -> bool {
+        matches!(self.kind, Kind::Function | Kind::Variable)
     }
 
     pub fn is_static(&self) -> bool {
@@ -278,6 +295,11 @@ impl File {
         &self.uses
     }
 
+    /// The values that are stored in fields: the name of the field, and the number of the use.
+    pub(crate) fn stored(&self) -> impl Iterator<Item = (NameId, u32)> {
+        self.stored.iter().copied()
+    }
+
     /// The field where a use is stored, from its number.
     pub fn field_of(&self, used: u32) -> Option<NameId> {
         let at = self.stored.binary_search_by_key(&used, |&(_, used)| used);
@@ -387,6 +409,16 @@ impl FileContent {
         let used_fields = distinct(used_fields.map(|field| reader.name(field, None)));
         let own_fields = fields::declared(source, &found).into_iter();
         let own_fields = distinct(own_fields.map(|field| reader.name(field, None)));
+        let texts = fields::texts(source, &found).into_iter().map(|one| {
+            let word = one.text.start() + 1..one.text.end() - 1;
+            let text = String::from_utf8_lossy(&source.bytes()[word]);
+            GivenText {
+                field: one.field.map(|field| reader.name(field, None)),
+                text: reader.names.add(&text),
+                start: offset(one.text.start() + 1),
+            }
+        });
+        let texts = texts.collect();
         let undefined = reader.undefined();
         let other_words = reader.other_words();
         let zones = reader.zones();
@@ -419,6 +451,7 @@ impl FileContent {
                 uses,
                 used_names,
                 stored,
+                texts,
                 fields: used_fields,
                 own_fields,
                 other_words,
@@ -446,6 +479,7 @@ impl File {
         self.uses.shrink_to_fit();
         self.used_names.shrink_to_fit();
         self.stored.shrink_to_fit();
+        self.texts.shrink_to_fit();
         self.fields.shrink_to_fit();
         self.own_fields.shrink_to_fit();
         self.other_words.shrink_to_fit();
@@ -849,6 +883,10 @@ impl FileContent {
         file.own_fields.iter_mut().for_each(name);
         file.other_words.iter_mut().for_each(name);
         file.stored.iter_mut().for_each(|(field, _)| name(field));
+        for one in &mut file.texts {
+            one.field.iter_mut().for_each(name);
+            name(&mut one.text);
+        }
         file.undefined.iter_mut().for_each(|(one, _)| name(one));
         file.zones.iter_mut().for_each(|(_, one)| condition(one));
         file.included
@@ -886,6 +924,7 @@ saved_struct!(Used {
     length,
     start
 });
+saved_struct!(GivenText { field, text, start });
 saved_struct!(File {
     text,
     includes,
@@ -898,6 +937,7 @@ saved_struct!(File {
     uses,
     used_names,
     stored,
+    texts,
     fields,
     own_fields,
     other_words,

@@ -9,8 +9,9 @@ use c_parser::{Base, Condition, Structure};
 
 use crate::Code;
 use crate::definition::shown_condition;
-use crate::local::word_at;
-use crate::types::{FileTypes, Known, Spot};
+use crate::known::Known;
+use c_linker::types::{FileTypes, Spot};
+use c_linker::words::word_at;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SymbolKind {

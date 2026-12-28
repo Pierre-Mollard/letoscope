@@ -9,13 +9,20 @@ use std::rc::Rc;
 use c_linker::{Kind, View};
 use c_parser::{Source, TokenKind, UseKind};
 
-use crate::definition::Sure;
+use c_linker::words::word_around;
+
+use crate::Code;
+use crate::definition::{Sure, definition};
 use crate::format::{Style, apply, format};
-use crate::types::{Known, Spot};
+use crate::known::Known;
+use c_linker::types::Spot;
 
 /// A longer result is not shown.
 const MOST: usize = 3000;
 const DEEPEST: usize = 60;
+
+/// The arguments of a call are not longer.
+const LONGEST: usize = 20_000;
 
 /// A macro, from its `#define`.
 struct Definition {
@@ -49,6 +56,15 @@ pub(crate) struct Expander<'k, 'p> {
 }
 
 struct TooLong;
+
+/// How the arguments of a macro go into its body.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    /// Their own macros are replaced before, as the preprocessor does it. This is how deep it can still go.
+    Replaced(usize),
+    /// As they are written: the next step replaces their macros. What comes from the body has this name hidden.
+    AsWritten(&'a Piece),
+}
 
 fn pieces(text: &[u8]) -> Vec<Piece> {
     let source = Source::new(text);
@@ -255,13 +271,13 @@ impl<'k, 'p> Expander<'k, 'p> {
         Self {
             known,
             file,
-            view: View::new(known.project(file), file.file),
+            view: View::new(known.project_of(file), file.file),
         }
     }
 
     /// The only definition of a macro. `None` when it isn't one, or when nothing says which one it is.
     fn definition(&self, name: &str) -> Option<Definition> {
-        let project = self.known.project(self.file);
+        let project = self.known.project_of(self.file);
         let own = project.find_name(name).map(|name| {
             let links = self.view.links_to(name, UseKind::Macro);
             match self.known.code.in_build(|selected| selected.links(&links)) {
@@ -298,7 +314,7 @@ impl<'k, 'p> Expander<'k, 'p> {
             is_system,
             file: place.file,
         };
-        let declared = self.known.project(file).declared(place);
+        let declared = self.known.project_of(file).declared(place);
         let text = self.known.text(file)?;
         Some(Definition::read(
             text.get(declared.start()..declared.range().end)?,
@@ -346,7 +362,7 @@ impl<'k, 'p> Expander<'k, 'p> {
                 given = all;
                 input.truncate(input.len() - length);
             }
-            let mut body = self.substitute(&definition, &given, depth, count)?;
+            let mut body = self.substitute(&definition, &given, Given::Replaced(depth), count)?;
             if let Some(first) = body.first_mut() {
                 first.has_space = piece.has_space;
             }
@@ -361,9 +377,13 @@ impl<'k, 'p> Expander<'k, 'p> {
         &self,
         definition: &Definition,
         given: &[Vec<Piece>],
-        depth: usize,
+        way: Given,
         count: &mut usize,
     ) -> Result<Vec<Piece>, TooLong> {
+        let own = |piece: Piece| match way {
+            Given::Replaced(_) => piece,
+            Given::AsWritten(call) => hide(piece, &call.text, call.hidden.as_ref()),
+        };
         let body = &definition.body;
         let argument = |piece: &Piece| {
             let names = definition.parameters.iter().flatten();
@@ -384,7 +404,7 @@ impl<'k, 'p> Expander<'k, 'p> {
                 at += 1;
                 let mut right = match argument(right) {
                     Some(number) => given[number].clone(),
-                    None => vec![right.clone()],
+                    None => vec![own(right.clone())],
                 };
                 // `, ## __VA_ARGS__` removes the comma when there is nothing after it.
                 if out.last().is_some_and(|last| last.text == ",") {
@@ -405,18 +425,20 @@ impl<'k, 'p> Expander<'k, 'p> {
                 && let Some(number) = body.get(at).and_then(&argument)
             {
                 at += 1;
-                out.push(Piece {
+                out.push(own(Piece {
                     has_space: piece.has_space,
                     ..quoted(&given[number])
-                });
+                }));
                 continue;
             }
             let Some(number) = argument(piece) else {
-                out.push(piece.clone());
+                out.push(own(piece.clone()));
                 continue;
             };
             let mut value = given[number].clone();
-            if !is_paste(at) {
+            if !is_paste(at)
+                && let Given::Replaced(depth) = way
+            {
                 value = self.replace(value, depth - 1, count)?;
             }
             if let Some(first) = value.first_mut() {
@@ -430,8 +452,6 @@ impl<'k, 'p> Expander<'k, 'p> {
     /// What one definition of a macro gives, for the call at an offset of a text. `None` when it doesn't take these
     /// arguments, or when it is too long.
     pub fn of_call(&self, definition: &[u8], text: &[u8], word: Range<usize>) -> Option<String> {
-        /// The arguments of a call are not longer.
-        const LONGEST: usize = 20_000;
         let name = String::from_utf8_lossy(text.get(word.clone())?).into_owned();
         let definition = Definition::read(definition);
         let mut given = Vec::new();
@@ -442,12 +462,165 @@ impl<'k, 'p> Expander<'k, 'p> {
         }
         let mut count = 0;
         let body = self
-            .substitute(&definition, &given, DEEPEST, &mut count)
+            .substitute(&definition, &given, Given::Replaced(DEEPEST), &mut count)
             .ok()?;
         let body = body.into_iter().map(|piece| hide(piece, &name, None));
         let found = self.replace(body.collect(), DEEPEST, &mut count).ok()?;
         Some(shown(&found))
     }
+
+    /// The same, step by step: each one replaces once all the macros that are there. The first one is only the macro of the call.
+    pub fn steps(&self, definition: &[u8], text: &[u8], word: Range<usize>) -> Vec<Step> {
+        const MOST_STEPS: usize = 30;
+        let Some(end) = self.of_call(definition, text, word.clone()) else {
+            return Vec::new();
+        };
+        let mut steps = self.first_step(definition, text, word).unwrap_or_default();
+        while steps.len() < MOST_STEPS
+            && let Some((_, pieces)) = steps.last()
+        {
+            let mut names = Vec::new();
+            let Ok(next) = self.replace_once(pieces, &mut names) else {
+                break;
+            };
+            if names.is_empty() {
+                break;
+            }
+            steps.push((names, next));
+        }
+        let steps = steps.into_iter().map(|(replaced, pieces)| Step {
+            replaced,
+            text: shown(&pieces),
+        });
+        let mut steps: Vec<Step> = steps.collect();
+        // An argument that becomes several ones is not seen here: the end is always what the preprocessor gives.
+        if steps.last().is_none_or(|last| last.text != end) {
+            steps.push(Step {
+                replaced: Vec::new(),
+                text: end,
+            });
+        }
+        steps
+    }
+
+    fn first_step(
+        &self,
+        definition: &[u8],
+        text: &[u8],
+        word: Range<usize>,
+    ) -> Option<Vec<(Vec<String>, Vec<Piece>)>> {
+        let call = pieces(text.get(word.clone())?).pop()?;
+        let definition = Definition::read(definition);
+        let mut given = Vec::new();
+        if definition.parameters.is_some() {
+            let end = text.len().min(word.end + LONGEST);
+            given = definition.fit(arguments(&pieces(&text[word.end..end]))?.0)?;
+        }
+        let body = self
+            .substitute(&definition, &given, Given::AsWritten(&call), &mut 0)
+            .ok()?;
+        Some(vec![(vec![call.text.clone()], body)])
+    }
+
+    /// Replaces once the macros of a text, but not those that come from them. `names` gets the ones that are replaced.
+    fn replace_once(
+        &self,
+        input: &[Piece],
+        names: &mut Vec<String>,
+    ) -> Result<Vec<Piece>, TooLong> {
+        let mut out: Vec<Piece> = Vec::new();
+        let mut at = 0;
+        while let Some(piece) = input.get(at) {
+            at += 1;
+            let is_field = out
+                .last()
+                .is_some_and(|last| matches!(&*last.text, "." | "->"));
+            let can_be = piece.kind == TokenKind::Word
+                && !is_field
+                && !c_parser::is_keyword(&piece.text)
+                && !is_hidden(piece);
+            let definition = can_be.then(|| self.definition(&piece.text)).flatten();
+            let call = definition.and_then(|definition| {
+                if definition.parameters.is_none() {
+                    return Some((definition, Vec::new(), 0));
+                }
+                let (all, length) = arguments(&input[at..])?;
+                let given = definition.fit(all)?;
+                Some((definition, given, length))
+            });
+            let Some((definition, given, length)) = call else {
+                out.push(piece.clone());
+                continue;
+            };
+            at += length;
+            if !names.contains(&piece.text) {
+                names.push(piece.text.clone());
+            }
+            let mut body = self.substitute(&definition, &given, Given::AsWritten(piece), &mut 0)?;
+            if let Some(first) = body.first_mut() {
+                first.has_space = piece.has_space;
+            }
+            out.append(&mut body);
+            if out.len() > MOST {
+                return Err(TooLong);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One step of the replacement of a macro.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The macros that it replaces. None for the last one, when it is all that is left.
+    pub replaced: Vec<String>,
+    pub text: String,
+}
+
+/// What a macro becomes step by step, for one of its definitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroSteps {
+    pub path: String,
+    /// Where its `#define` is.
+    pub start: usize,
+    pub when: Option<String>,
+    pub steps: Vec<Step>,
+}
+
+/// The macro that is called at an offset of a file of the project, with each of its definitions. `None` when it isn't one.
+pub fn macro_steps(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    offset: usize,
+) -> Option<(String, Vec<MacroSteps>)> {
+    let project = code.project;
+    let file = project.find_file(path)?;
+    let found = definition(code, path, text, offset)?;
+    let word = word_around(text, offset)?;
+    let known = Known::new(*code);
+    let expander = Expander::new(&known, Spot::own(file));
+    let system = code.system.map(|system| system.project);
+    let of_place = |place: &crate::Place| {
+        let projects = [Some(project), system].into_iter().flatten();
+        let mut all = projects.flat_map(|project| {
+            let file = project.find_file(&place.path).into_iter();
+            file.flat_map(|file| project.places(file))
+                .map(|one| project.declared(one))
+        });
+        let one = all.find(|one| one.kind == Kind::Macro && one.word() == place.word)?;
+        let definition = (code.read)(&place.path)?;
+        let definition = definition.get(one.start()..one.range().end)?;
+        let steps = expander.steps(definition, text, word.clone());
+        (!steps.is_empty()).then(|| MacroSteps {
+            path: place.path.clone(),
+            start: one.start(),
+            when: place.when.clone(),
+            steps,
+        })
+    };
+    let all: Vec<_> = found.places.iter().filter_map(of_place).collect();
+    (!all.is_empty()).then_some((found.name, all))
 }
 
 /// What a macro becomes, and its value when it is a constant. `None` when it says nothing more than its definition.

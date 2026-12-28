@@ -12,21 +12,28 @@ mod framework;
 mod index;
 #[path = "modes.rs"]
 mod modes;
-
+#[path = "other.rs"]
+mod other;
+#[path = "pointers.rs"]
+mod pointers;
 mod selected;
 #[path = "system.rs"]
 mod system;
 #[path = "together.rs"]
 mod together;
 
+pub use beyond_c::text_of;
+pub use build_files::VARIABLES;
 pub use disk::{
-    BuildFiles, BuildTexts, Difference, Stamp, Stamps, difference, index_of, is_built_otherwise,
-    is_ignored,
+    BuildFiles, BuildTexts, Difference, Stamp, Stamps, changed_files, committed, difference,
+    index_of, is_built_otherwise, is_ignored, untracked_files,
 };
 use folders::FolderConditions;
 pub use framework::{Installed, Written};
 pub use index::IndexFile;
 pub use modes::Modes;
+pub use other::{has_other_names, other_file};
+pub use pointers::follow_pointers;
 pub use selected::{SelectedBuild, Ways, builds};
 pub use system::{System, SystemFolders};
 pub use together::Built;
@@ -45,7 +52,8 @@ use build_files::{
     ProductKind, Unknown,
 };
 use c_linker::{
-    FileContent, FileId, GivenMacro, Kept, Part, Program, Project, SavedProject, TextHash,
+    FileContent, FileId, GivenMacro, Kept, OtherFile, Part, Program, Project, SavedProject,
+    TextHash,
 };
 use c_parser::{
     BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source, is_template,
@@ -208,6 +216,7 @@ pub struct Prepared {
     texts: HashMap<String, TextHash>,
     macros: Macros,
     others: Vec<Includes>,
+    other_files: Vec<OtherFile>,
     unused_templates: Vec<String>,
     given: GivenMacros,
     programs: Vec<Program>,
@@ -277,6 +286,11 @@ impl Prepared {
         if let Some(built) = &built {
             add_kbuild(&mut searched, &built.searches(), &paths);
         }
+        let with_names: Vec<&String> = paths.iter().filter(|path| has_other_names(path)).collect();
+        // One that can't be read has no names.
+        let other_files = in_parallel(&with_names, |path| {
+            Ok(read(path).ok().and_then(|bytes| other_file(path, &bytes)))
+        })?;
         let mut included = IncludedFiles::default();
         let mut others = Vec::new();
         let mut compiled = Vec::new();
@@ -335,6 +349,7 @@ impl Prepared {
             texts,
             macros,
             others,
+            other_files: other_files.into_iter().flatten().collect(),
             unused_templates: included.unused_templates(&headers),
             given,
             programs,
@@ -410,6 +425,7 @@ impl Prepared {
         project.set_folder_conditions(conditions, &counts);
         project.set_programs(&self.programs, |path| !self.unknown.contains(path));
         project.add_others(self.others);
+        project.set_other_files(self.other_files);
         project.add_unused_templates(self.unused_templates);
         Ok(Found {
             project,
@@ -669,6 +685,15 @@ fn search_path<'b>(
 /// The files that contain a macro that has changed are then in [`Project::old_files`], for [`read_old`].
 pub fn update(project: &mut Project, reader: &Reader, path: &str) -> io::Result<Option<usize>> {
     let read = |path: &str| reader.read(path);
+    if has_other_names(path) {
+        let bytes = read(path)?;
+        if let Some(file) = other_file(path, &bytes) {
+            project.replace_other_file(file, is_other(path).then(|| Includes::find(path, &bytes)));
+        }
+        if !is_c_file(path) {
+            return Ok(Some(0));
+        }
+    }
     let code = match read(path) {
         Err(_) if project.find_file(path).is_some() => return Ok(None),
         code => code?,

@@ -326,7 +326,7 @@ impl Project {
     }
 
     /// Forgets what was found when it was needed.
-    pub(super) fn forget(&mut self) {
+    pub(crate) fn forget(&mut self) {
         self.have_changes = OnceLock::new();
         self.includers = PerFile::new(self.files.len());
         self.always_includers = PerFile::new(self.files.len());

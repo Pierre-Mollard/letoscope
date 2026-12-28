@@ -93,7 +93,7 @@ out:
 #[test]
 fn next_lines() {
     check(
-        LINUX,
+        &format!("{LINUX}ColumnLimit: 0\n"),
         "\
 static int f(int a,
   int b)
@@ -175,7 +175,9 @@ int *f(int a, foo *b, char *const *c)
 →int (*e)(int a) = 0; /* a */
 →return (a);
 }
-struct a { unsigned b : 1; };
+struct a {
+→unsigned b : 1;
+};
 ",
     );
 }
@@ -256,4 +258,140 @@ fn some_lines() {
         String::from_utf8(new).unwrap(),
         "int f(void)\n{\n  a();\n\tb();\n  c();\n}\n"
     );
+}
+
+const LONG_LINES: &str = "\
+static int __maybe_unused a_rather_long_function(struct device *dev, const struct of_device_id *match, int flags)
+{
+→if (first_condition(dev) && second_condition(match, flags) && (flags & (FIRST_FLAG | SECOND_FLAG))) return -EINVAL;
+→dev_err(dev, \"a message that is quite long: %d\\n\", match->data->something->value, flags);
+→value = readl(dev->base + REGISTER_OFFSET) & ~(FIRST_MASK | SECOND_MASK) | FIRST_VALUE;
+→result = some_function_name(first_argument, other_function(second_argument, third), fourth);
+→x = is_set ? the_first_value_of_the_choice(dev) : the_second_value_of_the_choice(match, 2);
+→for (i = 0; i < ARRAY_SIZE(a_rather_long_table_name) && a_rather_long_table_name[i].name; i++) count++;
+→switch (flags) {
+→case 1: return 2;
+→default: a = 1; break;
+→}
+→call(a,
+→     b);
+}
+";
+
+/// The expected texts are the ones of `clang-format` 18.
+#[test]
+fn long_lines() {
+    let costs = "PenaltyBreakAssignment: 10\nPenaltyBreakBeforeFirstCallParameter: 30\nPenaltyExcessCharacter: 100\n";
+    let style = format!(
+        "{LINUX}{costs}BreakBeforeTernaryOperators: false\nAllowShortFunctionsOnASingleLine: None\n"
+    );
+    check(
+        &style,
+        LONG_LINES,
+        "\
+static int __maybe_unused a_rather_long_function(
+→struct device *dev, const struct of_device_id *match, int flags)
+{
+→if (first_condition(dev) && second_condition(match, flags) &&
+→    (flags & (FIRST_FLAG | SECOND_FLAG)))
+→→return -EINVAL;
+→dev_err(dev, \"a message that is quite long: %d\\n\",
+→→match->data->something->value, flags);
+→value = readl(dev->base + REGISTER_OFFSET) &
+→→→~(FIRST_MASK | SECOND_MASK) |
+→→FIRST_VALUE;
+→result = some_function_name(
+→→first_argument, other_function(second_argument, third), fourth);
+→x = is_set ? the_first_value_of_the_choice(dev) :
+→→     the_second_value_of_the_choice(match, 2);
+→for (i = 0; i < ARRAY_SIZE(a_rather_long_table_name) &&
+→→    a_rather_long_table_name[i].name;
+→     i++)
+→→count++;
+→switch (flags) {
+→case 1:
+→→return 2;
+→default:
+→→a = 1;
+→→break;
+→}
+→call(a, b);
+}
+",
+    );
+    check(
+        "BasedOnStyle: LLVM\n",
+        LONG_LINES,
+        "\
+static int __maybe_unused a_rather_long_function(
+    struct device *dev, const struct of_device_id *match, int flags) {
+  if (first_condition(dev) && second_condition(match, flags) &&
+      (flags & (FIRST_FLAG | SECOND_FLAG)))
+    return -EINVAL;
+  dev_err(dev, \"a message that is quite long: %d\\n\",
+          match->data->something->value, flags);
+  value = readl(dev->base + REGISTER_OFFSET) & ~(FIRST_MASK | SECOND_MASK) |
+          FIRST_VALUE;
+  result = some_function_name(first_argument,
+                              other_function(second_argument, third), fourth);
+  x = is_set ? the_first_value_of_the_choice(dev)
+             : the_second_value_of_the_choice(match, 2);
+  for (i = 0; i < ARRAY_SIZE(a_rather_long_table_name) &&
+              a_rather_long_table_name[i].name;
+       i++)
+    count++;
+  switch (flags) {
+  case 1:
+    return 2;
+  default:
+    a = 1;
+    break;
+  }
+  call(a, b);
+}
+",
+    );
+}
+
+/// The lines of a list, the comments and the empty lines stay where the user put them.
+#[test]
+fn what_is_not_joined() {
+    let code = "\
+struct foo x = {
+→.a = 1,
+→.b = 2,
+};
+int f(int a, /* first */
+      int b);
+MODULE_A(\"a\")
+MODULE_B(\"b\")
+#define LONG(a) do { a; } while (0)
+int g(void)
+{
+→asm(\"a\"
+→    \"b\");
+→return a ? b :
+
+→       c;
+}
+";
+    check(
+        &format!("{LINUX}ColumnLimit: 20\nAllowShortFunctionsOnASingleLine: None\n"),
+        code,
+        code,
+    );
+}
+
+#[test]
+fn short_functions() {
+    let code = "int f(void)\n{\n  return 1;\n}\nvoid g(void) {\n}\nint h(void) {\n  a();\n  return 1;\n}\n";
+    check(
+        "BasedOnStyle: LLVM\n",
+        code,
+        "int f(void) { return 1; }\nvoid g(void) {}\nint h(void) {\n  a();\n  return 1;\n}\n",
+    );
+    let none = "BasedOnStyle: LLVM\nAllowShortFunctionsOnASingleLine: None\n";
+    let expected =
+        "int f(void) {\n  return 1;\n}\nvoid g(void) {\n}\nint h(void) {\n  a();\n  return 1;\n}\n";
+    check(none, code, expected);
 }

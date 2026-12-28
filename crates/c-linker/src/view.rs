@@ -22,6 +22,7 @@ use std::sync::Arc;
 use c_parser::{Always, Condition, HeaderId, Includes, Seen, UseKind};
 
 use crate::condition::ConditionId;
+use crate::elsewhere::OtherPlace;
 use crate::file::{Declared, File, Kind, Missing, Used};
 use crate::folders::Choice;
 use crate::logic::{
@@ -40,6 +41,9 @@ pub enum LinkKind {
     Certain,
     /// There is one definition for each build, and their conditions are known.
     DependsOnBuild,
+    /// A call through a pointer: these functions are stored in the field that it calls. Only once the project has
+    /// [`PointerLinks`](crate::pointers::PointerLinks).
+    Possible,
     /// Several definitions are possible, or the code doesn't say where to look.
     CantTell,
     /// Nothing in the project defines it.
@@ -60,10 +64,19 @@ pub struct Links {
     pub kind: LinkKind,
     /// The closest files first.
     pub list: Vec<Link>,
+    /// The definitions in other languages, such as assembly.
+    pub elsewhere: Vec<OtherPlace>,
     /// Where the file sees it announced, without its definition.
     pub declared: Vec<Place>,
     /// In some builds, it is a macro that the build gives: `-DUSE_JEMALLOC`.
     pub is_given: bool,
+}
+
+impl Links {
+    /// Whether the C code doesn't define it: it comes from another language, or from outside.
+    pub fn is_not_in_c(&self) -> bool {
+        self.list.is_empty() && (self.kind == LinkKind::Outside || !self.elsewhere.is_empty())
+    }
 }
 
 /// The project, as one file sees it.
@@ -232,6 +245,9 @@ impl<'p> View<'p> {
     pub fn links(&self, used: &Used) -> Option<Rc<Links>> {
         if used.is_local() {
             return None;
+        }
+        if let Some(found) = self.possible(used) {
+            return Some(Rc::new(found));
         }
         let includes = &self.file.includes.list;
         let question = Question {
@@ -778,11 +794,53 @@ impl<'p> View<'p> {
             };
             let links = search.run(&accepted, offset);
             if !links.list.is_empty() {
-                return links;
+                return self.with_elsewhere(links, name, kind);
             }
             last = last.or(Some(links));
         }
-        last.expect("there is at least one way")
+        let links = last.expect("there is at least one way");
+        self.with_elsewhere(links, name, kind)
+    }
+
+    /// Adds the definitions of the other languages. Two files of a program never define the same name: with several
+    /// definitions, the build chooses.
+    fn with_elsewhere(&self, mut links: Links, name: NameId, kind: UseKind) -> Links {
+        let can_be_symbol = matches!(
+            kind,
+            UseKind::Call | UseKind::Value | UseKind::PointerCall | UseKind::ValueOrType
+        );
+        if !can_be_symbol {
+            return links;
+        }
+        let project = self.project;
+        let text = project.name(name);
+        if project.elsewhere(text).is_empty() {
+            return links;
+        }
+        let is_symbol = |place: Place| {
+            let one = project.declared(place);
+            one.is_symbol() && !one.is_static()
+        };
+        let own = links.list.iter().map(|link| link.place);
+        let mut is_own = own.clone().filter(|&place| is_symbol(place));
+        if is_own.any(|place| place.file == self.id && !project.declared(place).is_weak()) {
+            return links;
+        }
+        // A macro in some builds, and a function in the others.
+        let mut all = own.clone();
+        let is_macro = all.all(|place| project.declared(place).kind == Kind::Macro);
+        let declared = links.declared.iter().any(|&place| is_symbol(place));
+        if !links.list.is_empty() && !own.clone().any(is_symbol) && !(is_macro && declared) {
+            return links;
+        }
+        links.elsewhere = project.symbols_for(text, self.file.path(), !links.list.is_empty());
+        links.kind = match (links.kind, links.elsewhere.len()) {
+            (kind, 0) => kind,
+            (LinkKind::Outside, 1) => LinkKind::Certain,
+            (LinkKind::Outside | LinkKind::Certain, _) => LinkKind::DependsOnBuild,
+            (kind, _) => kind,
+        };
+        links
     }
 
     /// The definitions that are linked with this file. `None` when the programs don't say it.
@@ -875,6 +933,26 @@ impl<'p> View<'p> {
         })
     }
 
+    /// The functions that a call through a field can reach, when the types were followed.
+    fn possible(&self, used: &Used) -> Option<Links> {
+        let pointers = self.project.pointers()?;
+        let called = (used.kind == UseKind::FieldCall)
+            .then(|| pointers.called(self.project, self.id, used))??;
+        let links = called.functions.iter().map(|&place| Link {
+            place,
+            condition: self.project.condition(place).into_owned(),
+        });
+        let mut list: Vec<Link> = links.collect();
+        self.sort(&mut list);
+        Some(Links {
+            kind: LinkKind::Possible,
+            list,
+            elsewhere: Vec::new(),
+            declared: Vec::new(),
+            is_given: false,
+        })
+    }
+
     /// The functions stored in a field with this name, anywhere in the project.
     fn stored_in(&self, field: NameId) -> Links {
         let project = self.project;
@@ -884,6 +962,7 @@ impl<'p> View<'p> {
         Links {
             kind: LinkKind::CantTell,
             list,
+            elsewhere: Vec::new(),
             declared: Vec::new(),
             is_given: false,
         }
@@ -1829,6 +1908,7 @@ impl<'p> Search<'_, 'p> {
         Links {
             kind,
             list,
+            elsewhere: Vec::new(),
             declared,
             is_given,
         }

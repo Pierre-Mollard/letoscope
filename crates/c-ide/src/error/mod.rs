@@ -10,12 +10,12 @@ use std::ops::Range;
 use c_linker::{FileId, Kind, Place, Project, View};
 use c_parser::{
     Condition, Directives, Mistake, MistakeKind, Mistakes, Problem, ProblemKind, Source, TokenKind,
-    UseKind,
+    UseKind, is_header,
 };
 
 use crate::Code;
 use crate::definition::shown_condition;
-use crate::types::Known;
+use crate::known::Known;
 use names::Names;
 use sure::Sure;
 
@@ -51,6 +51,8 @@ pub enum DiagnosticKind {
     NeverTrue,
     /// A `static` function.
     Unused,
+    /// It changed, and another version of it still has the old code.
+    ForgottenTwin,
 }
 
 impl DiagnosticKind {
@@ -62,7 +64,11 @@ impl DiagnosticKind {
             | Self::UnknownName
             | Self::UnknownField
             | Self::Arguments => true,
-            Self::BrokenGuard | Self::UselessInclude | Self::NeverTrue | Self::Unused => false,
+            Self::BrokenGuard
+            | Self::UselessInclude
+            | Self::NeverTrue
+            | Self::Unused
+            | Self::ForgottenTwin => false,
         }
     }
 }
@@ -148,9 +154,10 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             directives: &directives,
         };
         let repeated = sure.repeated_includes();
-        let is_repeated = |one: &Diagnostic| repeated.iter().any(|other| other.range == one.range);
-        let mut includes = sure.includes();
-        includes.retain(|one| !is_repeated(one));
+        // They can take a long time in a header: `useless_in_header`.
+        let includes = (!is_header(path)).then(|| sure.includes(&|| false));
+        let mut includes = includes.flatten().unwrap_or_default();
+        includes.retain(|one| !is_same_place(one, &repeated));
         let useless = [
             includes,
             repeated,
@@ -166,6 +173,43 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
     list.extend(others.filter(|one| end.is_none_or(|end| one.range.start < end)));
     list.sort_by_key(|one| (one.range.start, one.range.end));
     list
+}
+
+/// Whether one of the others is at the same place.
+fn is_same_place(one: &Diagnostic, others: &[Diagnostic]) -> bool {
+    others.iter().any(|other| other.range == one.range)
+}
+
+/// The `#include`s of a header that no file of the project needs. `others` is what [`diagnostics`] found. All the files that
+/// include it are looked at: it can take seconds in Linux, so it stops with `None` once `is_cancelled`.
+pub fn useless_in_header(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    others: &[Diagnostic],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<Diagnostic>> {
+    let file = code.project.find_file(path).filter(|_| is_header(path));
+    let Some(file) = file.filter(|&file| code.project.has_text(file, text)) else {
+        return Some(Vec::new());
+    };
+    let source = Source::of_file(path, text);
+    let directives = Directives::read(&source, &source.tokens());
+    let sure = Sure {
+        project: code.project,
+        system: code.system,
+        file,
+        text,
+        directives: &directives,
+    };
+    let mut found = sure.includes(is_cancelled)?;
+    // What comes after a mistake isn't read as it will be.
+    let mistakes = others
+        .iter()
+        .filter(|one| one.kind == DiagnosticKind::Syntax);
+    let end = mistakes.map(|one| one.range.start).min();
+    found.retain(|one| end.is_none_or(|end| one.range.start < end) && !is_same_place(one, others));
+    Some(found)
 }
 
 /// The brace that is probably wrong, when there are too many of one kind. The two of a pair are on lines with the same

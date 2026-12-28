@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use c_linker::words::{is_letter, word_at};
 use c_linker::{FileId, Project};
 use c_parser::{Locals, Source};
 
@@ -15,17 +16,6 @@ pub struct Local {
     pub declared: Vec<Range<usize>>,
     /// All the places of the same thing, and whether it is declared there.
     pub places: Vec<(Range<usize>, bool)>,
-}
-
-pub fn is_letter(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
-}
-
-/// The word that starts at an offset.
-pub fn word_at(code: &[u8], start: usize) -> Range<usize> {
-    let rest = code.get(start..).unwrap_or_default();
-    let length = rest.iter().take_while(|&&byte| is_letter(byte)).count();
-    start..start + length
 }
 
 impl Local {

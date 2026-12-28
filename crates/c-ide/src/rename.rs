@@ -11,8 +11,9 @@ use c_linker::{FileId, Kind, Place, Project};
 use c_parser::{CFile, DirectiveKind, Directives, Source, Token, TokenKind};
 
 use crate::Code;
-use crate::field::word_around;
 use crate::uses::{Search, uses};
+use c_linker::words::word_around;
+use c_linker::words::words;
 
 /// A renaming that is ready to look at each file.
 pub struct Renaming<'p> {
@@ -37,10 +38,12 @@ enum What {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Renamed {
     pub path: String,
-    /// The places of the old name, in order.
+    /// The places of the old name, in order, with those in the comments that are clearly for it: `old()`, `@old`.
     pub places: Vec<Range<usize>>,
-    /// Those that can be another thing with the same name. They are not in the other list.
+    /// Those that can be another thing with the same name, or only a word of a comment. They are not in the other list.
     pub unsure: Vec<Range<usize>>,
+    /// How many of them are in comments.
+    pub in_comments: usize,
 }
 
 /// The word that can be renamed at an offset, or why it can't be.
@@ -168,6 +171,11 @@ impl Renaming<'_> {
             let one = project.declared(**place);
             matches!(one.kind, Kind::Function | Kind::Variable) && !one.is_static()
         };
+        // In assembly, or in a linker script.
+        if let Some(place) = project.elsewhere(&self.new).first() {
+            let (path, _) = project.other_name(*place);
+            return Err(format!("`{}` already exists: {path}", self.new));
+        }
         match declared.iter().find(is_shared) {
             Some(place) => {
                 let start = project.declared(*place).start();
@@ -181,11 +189,14 @@ impl Renaming<'_> {
         }
     }
 
-    /// The places of one file.
-    pub fn in_file(&self, number: usize) -> Result<Renamed, String> {
+    /// The places of one file. With `all`, those that are not sure change too.
+    pub fn in_file(&self, number: usize, all: bool) -> Result<Renamed, String> {
         let (path, found) = self.search.in_file(number);
-        let left = self.search.left_in(number, &found.list);
         let project = self.code.project;
+        if project.find_file(path).is_none() {
+            return self.in_other_language(path, found.list.into_iter().map(|one| one.word));
+        }
+        let left = self.search.left_in(number, &found.list);
         let list: Vec<_> = found
             .list
             .into_iter()
@@ -209,6 +220,7 @@ impl Renaming<'_> {
             list.map(|one| one.word.clone()).collect::<Vec<_>>()
         };
         let (mut places, mut unsure) = (words(true), words(false));
+        let mut in_comments = 0;
         unsure.extend(left);
         if !matches!(self.what, What::Local(..)) {
             let mut hidden = self.in_macros(&text);
@@ -222,14 +234,120 @@ impl Renaming<'_> {
                 unsure.extend(hidden);
             }
         }
-        unsure.sort_by_key(|place| place.start);
-        unsure.dedup();
+        if !places.is_empty() {
+            let (own, others) = self.in_comments(&text);
+            places.extend(own);
+            in_comments = others.len();
+            unsure.extend(others);
+        }
+        if all {
+            places.append(&mut unsure);
+        }
+        for list in [&mut places, &mut unsure] {
+            list.sort_by_key(|place| place.start);
+            list.dedup();
+        }
         self.check_file(file, &text, &places)?;
         Ok(Renamed {
             path: path.to_owned(),
             places,
             unsure,
+            in_comments,
         })
+    }
+
+    /// The places of an assembly file or of a linker script.
+    fn in_other_language(
+        &self,
+        path: &str,
+        places: impl Iterator<Item = Range<usize>>,
+    ) -> Result<Renamed, String> {
+        let text = (self.code.read)(path).ok_or_else(|| format!("{path} can't be read"))?;
+        let (old, new) = (self.search.name.as_bytes(), self.new.as_bytes());
+        let places: Vec<_> = places.collect();
+        if places
+            .iter()
+            .any(|place| text.get(place.clone()) != Some(old))
+        {
+            return Err(format!("{path} has changed: save it first"));
+        }
+        if let Some(place) = words(&text, new).next() {
+            let line = text[..place.start]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1;
+            return Err(format!("`{}` is already used: {path}:{line}", self.new));
+        }
+        // A file only has one thing with this name, whatever is written around it: `SYM_CODE_END(copy)`.
+        Ok(Renamed {
+            path: path.to_owned(),
+            places: words(&text, old).collect(),
+            ..Renamed::default()
+        })
+    }
+
+    /// Whether the comments of the other files can only be for this thing: then [`Self::mentions`] has to look at them.
+    pub fn is_mentioned(&self) -> bool {
+        let project = self.code.project;
+        let is_shared = match self.what {
+            What::Macro => true,
+            What::Other => !self.search.is_static(project),
+            What::Local(..) | What::Field => false,
+        };
+        is_shared && self.search.is_alone(project)
+    }
+
+    /// The paths that [`Self::in_file`] looks at.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        (0..self.count()).map(|number| self.search.path(number))
+    }
+
+    /// The places in the comments of a file that doesn't use the name. A word that can be English is left.
+    pub fn mentions(&self, text: &[u8]) -> Vec<Range<usize>> {
+        // Most files don't have it, and it is faster than reading the tokens.
+        if words(text, self.search.name.as_bytes()).next().is_none() {
+            return Vec::new();
+        }
+        self.in_comments(text).0
+    }
+
+    /// The old name in the comments: where it is clearly for this thing, then the other places. For a local name, only in its
+    /// function and in the comment before it.
+    fn in_comments(&self, text: &[u8]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let source = Source::new(text);
+        let tokens = source.tokens();
+        let is_comment =
+            |token: &&Token| matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment);
+        let range = match self.what {
+            What::Local(_, start, end) => {
+                let before = tokens.iter().take_while(|token| token.end() <= start);
+                let mut before = before.collect::<Vec<_>>().into_iter().rev();
+                let last = before
+                    .find(|token| !matches!(token.kind, TokenKind::Space | TokenKind::Newline));
+                last.filter(is_comment)
+                    .map_or(start, |comment| comment.start())..end
+            }
+            _ => 0..text.len(),
+        };
+        let old = self.search.name.as_bytes();
+        let comments = tokens.iter().filter(is_comment);
+        let comments = comments.filter(|token| range.contains(&token.start()));
+        let places = comments.flat_map(|token| {
+            let start = token.start();
+            let found = words(&text[start..token.end()], old);
+            found.map(move |place| start + place.start..start + place.end)
+        });
+        // `the_old_name` is not a word of English.
+        let is_code = old.iter().skip(1).any(|byte| !byte.is_ascii_lowercase());
+        let is_marked = |place: &Range<usize>| {
+            let before = text[..place.start].last().copied().unwrap_or(b' ');
+            let is_field = text[..place.start].ends_with(b"->");
+            matches!(before, b'@' | b'`' | b'&' | b'.')
+                || is_field
+                || text[place.end..].starts_with(b"(")
+        };
+        places.partition(|place| is_code || is_marked(place))
     }
 
     /// The words in the definitions of macros that can be the old name. Nothing says what `a` is in `a->size`, or that

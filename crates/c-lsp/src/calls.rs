@@ -68,7 +68,7 @@ impl<F: Fn(&str) -> Option<Arc<Text>>> Places<'_, F> {
             Sure::Certain | Sure::Outside => None,
             Sure::DependsOnBuild if call.other.when.is_some() => None,
             Sure::DependsOnBuild => Some("depends on the build".to_owned()),
-            Sure::CantTell => Some("can't tell".to_owned()),
+            Sure::Possible | Sure::CantTell => Some("can't tell".to_owned()),
         };
         let places = call.places.iter();
         let places = places.map(|place| text.range(place, self.encoding));

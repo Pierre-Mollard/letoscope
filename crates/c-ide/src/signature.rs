@@ -9,8 +9,9 @@ use c_parser::{Base, Condition, Cursor, CursorKind, FieldOf, OpenCall, Source, T
 
 use crate::Code;
 use crate::definition::shown_condition;
+use crate::known::Known;
 use crate::text::Text;
-use crate::types::{FileTypes, Follower, Known, Spot};
+use c_linker::types::{FileTypes, Follower, Spot};
 
 /// With more definitions than this, only the first ones are shown.
 const MOST_SHOWN: usize = 8;
@@ -176,7 +177,7 @@ impl Caller<'_, '_, '_> {
             return None;
         };
         let (spot, place) = self.typedef(&name.name, file)?;
-        let project = self.known.project(spot);
+        let project = self.known.project_of(spot);
         let declared = project.declared(place);
         let bytes = self.known.text(spot)?;
         let text = Text::new(self.known.path(spot), &bytes);
@@ -191,7 +192,7 @@ impl Caller<'_, '_, '_> {
     }
 
     fn typedef(&self, name: &str, file: Spot) -> Option<(Spot, Place)> {
-        let project = self.known.project(file);
+        let project = self.known.project_of(file);
         let id = project.find_name(name);
         let links = id.map(|id| View::new(project, file.file).links_to(id, UseKind::Type));
         let mut own = links
@@ -217,7 +218,7 @@ impl Caller<'_, '_, '_> {
 
     /// A function, a macro or a variable that is declared outside the functions.
     fn of_name(&self, name: &str, file: Spot, depth: usize) -> Vec<Signature> {
-        let project = self.known.project(file);
+        let project = self.known.project_of(file);
         let id = project.find_name(name);
         let links = id.map(|id| View::new(project, file.file).links_to(id, UseKind::Call));
         let system = match &links {
@@ -258,7 +259,7 @@ impl Caller<'_, '_, '_> {
         let announced: Vec<Place> = announced.copied().collect();
         let mut seen = HashSet::new();
         let found = own.chain(system).filter(|(spot, place, _)| {
-            let start = self.known.project(*spot).declared(*place).start();
+            let start = self.known.project_of(*spot).declared(*place).start();
             seen.insert((*spot, start))
         });
         let found = found.flat_map(|(spot, place, when)| {
@@ -275,7 +276,7 @@ impl Caller<'_, '_, '_> {
         announced: &[Place],
         depth: usize,
     ) -> Vec<Signature> {
-        let project = self.known.project(file);
+        let project = self.known.project_of(file);
         let declared = project.declared(place);
         let name = project.name_of(place);
         let comment_of = |place: Place| {

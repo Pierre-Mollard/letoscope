@@ -8,6 +8,7 @@ fn describe(project: &Project, links: &Links) -> String {
     let kind = match links.kind {
         LinkKind::Certain => "certain",
         LinkKind::DependsOnBuild => "depends",
+        LinkKind::Possible => "possible",
         LinkKind::CantTell => "can't tell",
         LinkKind::Outside => "outside",
     };

@@ -8,8 +8,9 @@ use c_linker::{Kind, Place, View};
 use c_parser::{DirectiveKind, Directives, Locals, Source, Token, TokenKind, UseKind};
 
 use crate::Code;
-use crate::arguments::{arguments, parameter_name};
-use crate::types::{Known, Spot};
+use crate::known::Known;
+use c_linker::arguments::{arguments, parameter_name};
+use c_linker::types::Spot;
 
 /// The name of a parameter, before its argument.
 #[derive(Clone, Debug, PartialEq, Eq)]

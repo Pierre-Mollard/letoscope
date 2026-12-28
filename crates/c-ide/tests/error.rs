@@ -2,7 +2,7 @@
 
 mod common;
 
-use c_ide::{Diagnostic, diagnostics};
+use c_ide::{Diagnostic, diagnostics, useless_in_header};
 
 use common::{World, read};
 
@@ -18,7 +18,12 @@ fn wrong(text: &str) -> Vec<String> {
 fn ask(text: &str) -> Vec<(String, Diagnostic)> {
     let files = read(text);
     let last = files.last().unwrap();
-    let found = World::new(&files).ask(|code| diagnostics(code, &last.path, last.code.as_bytes()));
+    let found = World::new(&files).ask(|code| {
+        let (path, text) = (&*last.path, last.code.as_bytes());
+        let mut found = diagnostics(code, path, text);
+        found.extend(useless_in_header(code, path, text, &found, &|| false).unwrap());
+        found
+    });
     found
         .into_iter()
         .map(|one| (last.code[one.range.clone()].to_owned(), one))
@@ -249,6 +254,46 @@ fn useless() {
         wrong(&format!("#ifdef A\n{sides}#endif\n")),
         ["#ifndef A: this is never compiled: it is inside `defined(A)`"]
     );
+}
+
+/// The files that include the header count on it too.
+#[test]
+fn useless_in_a_header() {
+    let wrong = |user: &str, more: &str| {
+        let user = format!("// file: user.c\n#include \"c.h\"\n{user}\n");
+        let own = format!(
+            "// file: c.h\n#ifndef C_H\n#define C_H\n#include \"a.h\"\n#include \"b.h\"\n{more}void c(void);\n#endif\n"
+        );
+        let headers = HEADERS.replace("// file: main.c\n", "");
+        wrong(&format!("{headers}{user}{own}"))
+    };
+    let (a, b) = (
+        "#include \"a.h\": nothing needs `a.h` here",
+        "#include \"b.h\": nothing needs `b.h` here",
+    );
+    assert_eq!(wrong("void f(void) { c(); }", ""), [a, b]);
+    assert_eq!(wrong("void f(void) { a(); }", ""), [b]);
+    // Another build.
+    assert_eq!(
+        wrong("void f(void) {\n#ifdef X\n    b();\n#endif\n}", ""),
+        [a]
+    );
+    // The user has it by itself.
+    assert_eq!(wrong("#include \"a.h\"\nvoid f(void) { a(); }", ""), [a, b]);
+    // After a mistake, nothing is sure.
+    let found = wrong("", "int x = ;\n");
+    assert_eq!(found.len(), 3, "{found:?}");
+}
+
+/// What a header brings from outside the project can be used by the files that include it.
+#[test]
+fn useful_for_the_system() {
+    let wrong = |user: &str| {
+        wrong(&format!(
+            "// file: z.h\n#ifndef Z_H\n#define Z_H\n#include <zlib.h>\nvoid z(void);\n#endif\n// file: user.c\n#include \"c.h\"\n{user}\n// file: c.h\n#ifndef C_H\n#define C_H\n#include \"z.h\"\nvoid c(void);\n#endif\n"
+        ))
+    };
+    assert_eq!(wrong("void f(void) { inflate(); }"), [""; 0]);
 }
 
 #[test]

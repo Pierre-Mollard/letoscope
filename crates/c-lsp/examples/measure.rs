@@ -52,7 +52,7 @@ fn start(program: &Path, folder: &Path, index: &Path) -> (Client, Duration) {
     let start = Instant::now();
     let mut command = Command::new(program);
     let options = json!({ "index": index });
-    let mut server = Client::start(command.arg("lsp"), folder, &options);
+    let mut server = Client::start(command.args(["lsp", "--alone"]), folder, &options);
     server.wait_for_the_project();
     (server, start.elapsed())
 }

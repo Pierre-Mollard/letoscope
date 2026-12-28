@@ -80,7 +80,7 @@ fn play(path: &str, folder: Option<&str>) -> Result<bool, String> {
     let program = program.join("letoscope");
     let mut command = Command::new(&program);
     let command = command
-        .arg("lsp")
+        .args(["lsp", "--alone"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     let process = command.stderr(Stdio::null()).spawn();

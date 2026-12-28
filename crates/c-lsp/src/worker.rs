@@ -1,7 +1,10 @@
 //! The project, and the thread that owns it. It takes the changes and the questions one after the other, so each answer
 //! is about the text that the editor had when it asked.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+mod tools;
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -13,36 +16,39 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use beyond_c::{Index, Kind, Language};
+use build_files::{OptionIndex, OptionPlace, has_options, options_in};
 use c_ide::{
     Cache, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted, ParameterName,
-    Shown, Style, Sure, Written,
+    Renamed, Renaming, Shown, Style, Sure, Written,
 };
-use c_linker::{FileId, GivenBuild, Project};
+use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_linker_load::{
     BuildFiles, Built, Difference, IndexFile, Installed, Late, Modes, Old, Prepared, Reader,
-    SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, difference,
-    in_parallel, index_of, is_built_otherwise, is_ignored, read_old, read_project, read_with_index,
-    update,
+    SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, changed_files,
+    committed, difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file,
+    read_old, read_project, read_with_index, update,
 };
 use gen_lsp_types::{
-    self as lsp, CallHierarchyIncomingCall, CallHierarchyOutgoingCall, CodeAction, CompletionItem,
-    CompletionList, Definition, DefinitionResponse, DocumentLink, Documentation, Location,
-    MarkupContent, MarkupKind, MessageType, Position, SemanticTokens, SignatureHelp, TextEdit, Uri,
-    WorkspaceEdit,
+    self as lsp, CallHierarchyIncomingCall, CallHierarchyOutgoingCall, CodeAction, CodeActionKind,
+    CodeLens, CompletionItem, CompletionList, Definition, DefinitionResponse, DocumentLink,
+    Documentation, Location, MarkupContent, MarkupKind, MessageType, Position, SemanticTokens,
+    SignatureHelp, TextEdit, Uri, WorkspaceEdit,
 };
-use lsp_server::{ErrorCode, RequestId};
+use lsp_server::{Connection, ErrorCode, RequestId};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::beyond;
 use crate::calls;
-use crate::client::{Choice, Client};
+use crate::changes;
+use crate::client::{Abilities, Choice, Client};
 use crate::completion;
 use crate::diagnostics;
 use crate::hints;
 use crate::hover::{self, MOST_SHOWN, quoted, shortened};
+use crate::lens;
 use crate::memory::give_memory_back;
+use crate::options::{self, OptionChange};
+use crate::own;
 use crate::selected;
 use crate::signature;
 use crate::symbols;
@@ -59,6 +65,9 @@ const INDEXED_PART: usize = 50;
 
 /// A change is taken into account after this time without any other message, or when a question comes.
 const PAUSE: Duration = Duration::from_millis(300);
+
+/// What takes longer is done after the rest, and stops when a message comes.
+const SHORT: Duration = Duration::from_millis(50);
 
 /// The files that use a changed macro are read again after this time without any message: there can be thousands of them,
 /// and the user could still be changing it. Once a file is saved, they only wait for [`PAUSE`].
@@ -81,9 +90,6 @@ const MOST_BUILDS: usize = 50;
 /// How many of the places where a function is stored are looked at.
 const MOST_ADDRESSES: usize = 500;
 
-/// As `clangd` does.
-const USUAL_STYLE: &str = "LLVM";
-
 /// How often the file of the selected build is looked at.
 const BUILD_TICK: Duration = Duration::from_secs(2);
 
@@ -101,11 +107,24 @@ const NO_CRASH: &str = "no thread stops here";
 /// The one of the first thread, on Linux.
 const STACK: usize = 8 << 20;
 
-/// The part that the other threads see.
-pub struct Worker {
-    tasks: Sender<Task>,
+/// A project that several editors can use, each one with its own texts: what one of them doesn't save is not there for the
+/// others.
+#[derive(Clone)]
+pub struct Shared {
+    tasks: Sender<Message>,
     reading: Arc<Reading>,
+    /// The number of the last editor.
+    last: Arc<AtomicUsize>,
 }
+
+/// Answers the questions of one editor, in another thread.
+pub struct Worker {
+    number: usize,
+    shared: Shared,
+}
+
+/// A task, and the number of the editor that it is for.
+type Message = (usize, Task);
 
 /// Whether the project is being read, and how much of it is.
 #[derive(Default)]
@@ -121,6 +140,12 @@ enum Task {
     Answer(Question),
     /// The details of a name that is proposed.
     Detail(RequestId, Box<CompletionItem>),
+    /// What changed since the last commit, and what uses it.
+    Changes(RequestId),
+    /// A tool of a coding agent.
+    Tool(RequestId, own::ToolCall),
+    /// How many times a function is used.
+    Count(RequestId, Box<CodeLens>),
     /// The names of the project with these letters.
     Search(RequestId, String),
     /// The build to look at. Without a name, the user picks one.
@@ -130,12 +155,13 @@ enum Task {
     Renewal(Box<Renewal>),
     /// What Kbuild says is known.
     Settled,
-    Stop,
+    Join(Box<Editor>),
+    Leave,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.send(Task::Stop);
+        self.send(Task::Leave);
     }
 }
 
@@ -148,6 +174,8 @@ pub struct Question {
     pub offset: usize,
     /// When it was asked.
     pub since: Instant,
+    /// Each place of the answer comes with what is there.
+    pub is_described: bool,
 }
 
 pub enum Asked {
@@ -172,14 +200,16 @@ pub enum Asked {
     Renamable,
     /// With the new name.
     Rename(String),
-    /// What can repair the lines up to there.
-    Fixes(Position),
+    /// What can repair the lines up to there, and what can be written.
+    Fixes(Position, Wanted),
     /// The names to color, and the parts that the selected build leaves out.
     Dimmed,
     /// What is shown in grey between the words of these lines.
     Hints(lsp::Range),
     /// The files of the `#include`s.
     Links,
+    /// The functions that the file defines, to show how many times they are used.
+    Functions,
     /// What the line needs to be compiled.
     Needs,
     /// The spaces to change in these lines, or in all of them.
@@ -194,6 +224,35 @@ pub enum Asked {
     Callers(String),
     /// What it calls.
     Calls(String),
+    /// What the macro becomes, step by step.
+    Macro,
+}
+
+/// The kinds of actions that the editor asks for. It can apply the only one that it gets when a file is saved.
+#[derive(Clone, Copy, Debug)]
+pub struct Wanted {
+    has_fixes: bool,
+    has_others: bool,
+}
+
+impl Wanted {
+    /// Without any kind, all of them.
+    pub fn new(only: Option<&[CodeActionKind]>) -> Self {
+        // `refactor` also asks for `refactor.rewrite`.
+        let has = |own: CodeActionKind| {
+            let own = String::from(own);
+            only.is_none_or(|only| {
+                only.iter().any(|one| {
+                    let rest = own.strip_prefix(&*String::from(one.clone()));
+                    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+            })
+        };
+        Self {
+            has_fixes: has(CodeActionKind::QuickFix),
+            has_others: has(CodeActionKind::RefactorRewrite),
+        }
+    }
 }
 
 impl Asked {
@@ -204,11 +263,12 @@ impl Asked {
             Self::Completion { .. }
                 | Self::Signature
                 | Self::Highlights
-                | Self::Fixes(_)
+                | Self::Fixes(..)
                 | Self::Outline
                 | Self::Dimmed
                 | Self::Hints(_)
                 | Self::Links
+                | Self::Functions
         )
     }
 }
@@ -225,6 +285,8 @@ struct Opened {
     is_accepted: bool,
     /// What to read instead of the text, and the lines that are not in it: they hide the rest until they are finished.
     half: Option<(Arc<Text>, Range<usize>)>,
+    /// For a header, the `#include`s that nothing needs, and the text where they are.
+    useless: Option<(Arc<Text>, Vec<c_ide::Diagnostic>)>,
 }
 
 impl Opened {
@@ -235,6 +297,7 @@ impl Opened {
             is_accepted: false,
             text,
             half: None,
+            useless: None,
         }
     }
 
@@ -363,6 +426,8 @@ pub struct First {
     pub index: Option<String>,
     /// Another server answers for the same files: only what it can't say is shown.
     pub is_beside: bool,
+    /// Nothing is said of the other versions of the functions that change.
+    pub is_without_twins: bool,
 }
 
 /// The build that is selected.
@@ -373,11 +438,92 @@ struct OneBuild {
     checked: Instant,
 }
 
-struct Owner {
+/// An editor that uses the project, with all that is only its own. The number 0 is for nobody.
+struct Editor {
+    number: usize,
     client: Arc<Client>,
+    encoding: Encoding,
+    /// The project was read once.
+    has_started: bool,
+    /// The user knows that the files stay as they are.
+    has_said_no_style: bool,
+    /// The build that the user looks at. Without it, all of them are there.
+    selected: Option<OneBuild>,
+    first: First,
+    /// The settings of the style that are not followed are said once.
+    has_said_style: bool,
+    /// The files that are open in the editor.
+    open: HashMap<String, Opened>,
+    /// The open files whose errors have to be looked for again.
+    unchecked: BTreeSet<String>,
+    /// The functions whose uses are counted when no other question waits.
+    uncounted: VecDeque<(RequestId, CodeLens)>,
+    /// Something has changed since the editor asked for them.
+    has_old_counts: bool,
+    /// The headers whose `#include`s take too long to be looked at with the rest.
+    unchecked_headers: BTreeSet<String>,
+    /// Nothing has changed since a file was saved.
+    is_saved: bool,
+    /// The questions that wait until the project is read again.
+    later: Mutex<Vec<Task>>,
+    /// The project was read again since the build was selected.
+    has_old_build: bool,
+}
+
+impl Editor {
+    fn new(number: usize, client: Arc<Client>, encoding: Encoding, first: First) -> Self {
+        Self {
+            number,
+            client,
+            encoding,
+            first,
+            has_started: false,
+            has_said_no_style: false,
+            selected: None,
+            has_said_style: false,
+            open: HashMap::new(),
+            unchecked: BTreeSet::new(),
+            uncounted: VecDeque::new(),
+            has_old_counts: false,
+            unchecked_headers: BTreeSet::new(),
+            is_saved: false,
+            later: Mutex::default(),
+            has_old_build: false,
+        }
+    }
+
+    /// When every editor has left, the project waits for the next one. What is sent is lost.
+    fn nobody() -> Self {
+        let (connection, _) = Connection::memory();
+        let client = Client::new(connection, Abilities::default());
+        Self::new(0, Arc::new(client), Encoding::Utf8, First::default())
+    }
+
+    /// Something has to be done for it when no question waits.
+    fn has_work(&self) -> bool {
+        self.has_old_counts
+            || !self.unchecked.is_empty()
+            || !self.unchecked_headers.is_empty()
+            || !self.uncounted.is_empty()
+    }
+
+    /// What it shows can be wrong now.
+    fn show_again(&mut self) {
+        self.unchecked.extend(self.open.keys().cloned());
+        self.client.dim_again();
+        self.client.hint_again();
+        self.client.count_again();
+    }
+}
+
+struct Owner {
+    /// The one that asks now: the project has its texts.
+    editor: Editor,
+    others: Vec<Editor>,
+    /// It waits for the next editor when the last one leaves.
+    stays: bool,
     reading: Arc<Reading>,
     folder: PathBuf,
-    encoding: Encoding,
     /// `None` when it can't be read.
     project: Option<Project>,
     /// `None` when it isn't known.
@@ -385,87 +531,95 @@ struct Owner {
     /// What the build files say of each file.
     ways: Arc<Ways>,
     built: Option<Built>,
+    /// The texts of the last commit, for the files that were asked.
+    committed: Mutex<HashMap<String, Option<Arc<[u8]>>>>,
+    /// What is on the disk for this project, out of its folder.
+    index: Option<IndexFile>,
     /// Waits for it, when the project was read faster.
     late: Option<JoinHandle<Settled>>,
-    /// The names of the files that are not C, once something needs them.
-    beyond: OnceLock<Index>,
-    /// The build that the user looks at. Without it, all of them are there.
-    selected: Option<OneBuild>,
-    first: First,
-    /// The settings of the style that are not followed are said once.
-    has_said_style: bool,
+    /// The options of Kconfig, once something needs them.
+    options: OnceLock<OptionIndex>,
     /// What the last questions have read.
     cache: Cache,
     /// When all of it was read.
     ready: Instant,
-    /// The files that are open in the editor.
-    open: HashMap<String, Opened>,
     /// The files that are open, or that were: what the project knows of them.
     known: HashMap<String, Arc<Text>>,
     /// Those that can be different from what the project knows.
     changed: BTreeSet<String>,
-    /// The open files whose errors have to be looked for again.
-    unchecked: BTreeSet<String>,
     /// The same, for those that an answer has read since then.
     stale: Mutex<BTreeSet<String>>,
-    /// When the last message of the editor came, and whether nothing has changed since a file was saved.
+    /// When the last message of an editor came.
     last: Instant,
-    is_saved: bool,
     disk: Disk,
     /// To send tasks to itself, from another thread.
-    tasks: Sender<Task>,
-    /// The questions that wait until the project is read again.
-    later: Mutex<Vec<Task>>,
+    tasks: Sender<Message>,
 }
 
-impl Worker {
+impl Shared {
     /// Starts to read a project.
-    pub fn start(client: Arc<Client>, folder: PathBuf, encoding: Encoding, first: First) -> Self {
+    pub fn start(folder: PathBuf, first: First, stays: bool) -> Self {
         let (tasks, receiver) = mpsc::channel();
         let reading = Arc::new(Reading::default());
         reading.is_on.store(true, Ordering::Relaxed);
+        let mut editor = Editor::nobody();
+        editor.first.index = first.index;
         let owner = Owner {
-            client,
+            editor,
+            others: Vec::new(),
+            stays,
             reading: reading.clone(),
             folder,
-            encoding,
             project: None,
             system: None,
             ways: Arc::default(),
             built: None,
+            committed: Mutex::default(),
+            index: None,
             late: None,
-            beyond: OnceLock::new(),
-            selected: None,
-            first,
-            has_said_style: false,
+            options: OnceLock::new(),
             cache: Cache::default(),
             ready: Instant::now(),
-            open: HashMap::new(),
             known: HashMap::new(),
             changed: BTreeSet::new(),
-            unchecked: BTreeSet::new(),
             stale: Mutex::default(),
             last: Instant::now(),
-            is_saved: false,
             disk: Disk::default(),
             tasks: tasks.clone(),
-            later: Mutex::default(),
         };
         let thread = thread::Builder::new().stack_size(STACK);
         let started = thread.spawn(move || owner.run(&receiver));
         started.expect("the computer has room for a thread");
-        Self { tasks, reading }
+        Self {
+            tasks,
+            reading,
+            last: Arc::default(),
+        }
     }
 
+    /// One more editor for this project.
+    pub fn join(&self, client: Arc<Client>, encoding: Encoding, first: First) -> Worker {
+        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        let worker = Worker {
+            number,
+            shared: self.clone(),
+        };
+        let editor = Editor::new(number, client, encoding, first);
+        worker.send(Task::Join(Box::new(editor)));
+        worker
+    }
+}
+
+impl Worker {
     /// How much of the project is read, out of 100. `None` when it is all there.
     pub fn percentage(&self) -> Option<usize> {
-        let is_on = self.reading.is_on.load(Ordering::Relaxed);
-        is_on.then(|| self.reading.percentage.load(Ordering::Relaxed))
+        let is_on = self.shared.reading.is_on.load(Ordering::Relaxed);
+        is_on.then(|| self.shared.reading.percentage.load(Ordering::Relaxed))
     }
 
     fn send(&self, task: Task) {
         // It only stops with the server.
-        let _ = self.tasks.send(task);
+        let _ = self.shared.tasks.send((self.number, task));
     }
 
     /// A file is open in the editor, with this text now.
@@ -497,33 +651,71 @@ impl Worker {
     pub fn detail(&self, id: RequestId, item: CompletionItem) {
         self.send(Task::Detail(id, Box::new(item)));
     }
+
+    pub fn use_tool(&self, id: RequestId, call: own::ToolCall) {
+        self.send(Task::Tool(id, call));
+    }
+
+    pub fn changes(&self, id: RequestId) {
+        self.send(Task::Changes(id));
+    }
+
+    pub fn count(&self, id: RequestId, lens: CodeLens) {
+        self.send(Task::Count(id, Box::new(lens)));
+    }
 }
 
 impl Owner {
-    fn run(mut self, tasks: &Receiver<Task>) {
+    fn run(mut self, tasks: &Receiver<Message>) {
         self.disk.index = index_of(&self.folder);
+        // The first editor sees how much is read.
+        let mut first = tasks.recv().ok();
+        if let Some((_, Task::Join(_))) = &first
+            && let Some((_, Task::Join(editor))) = first.take()
+        {
+            self.editor = *editor;
+        }
         self.read();
+        // What came while something long was done.
+        let waiting = RefCell::new(first);
+        let is_waiting = || {
+            let mut waiting = waiting.borrow_mut();
+            if waiting.is_none() {
+                *waiting = tasks.try_recv().ok();
+            }
+            waiting.is_some()
+        };
         loop {
-            let task = tasks.recv_timeout(self.pause());
-            if !matches!(task, Ok(Task::Renewal(_) | Task::Settled) | Err(_)) {
+            let message = waiting.take();
+            let message = message.map_or_else(|| tasks.recv_timeout(self.pause()), Ok);
+            let is_own = matches!(message, Ok((_, Task::Renewal(_) | Task::Settled)));
+            let task = message.map(|(number, task)| {
+                if !is_own && !matches!(task, Task::Join(_) | Task::Leave) {
+                    self.turn_to(number);
+                }
+                (number, task)
+            });
+            if !is_own && task.is_ok() {
                 self.last = Instant::now();
             }
+            let (number, task) = match task {
+                Ok((number, task)) => (number, Ok(task)),
+                Err(error) => (0, Err(error)),
+            };
             match task {
                 Ok(Task::Open(path, uri, text)) => {
-                    self.is_saved = false;
+                    self.editor.is_saved = false;
                     self.open(path, uri, text);
                 }
                 Ok(Task::Close(path)) => {
-                    if let Some(opened) = self.open.remove(&path) {
-                        self.client.show_diagnostics(opened.uri, Vec::new());
+                    if let Some(opened) = self.editor.open.remove(&path) {
+                        self.editor.client.show_diagnostics(opened.uri, Vec::new());
                     }
                     // What was not saved is lost.
                     self.changed.insert(path);
                 }
-                Ok(Task::Answer(question))
-                    if let Some(language) = beyond::language_of(&question.path) =>
-                {
-                    self.answer_beyond(question, language);
+                Ok(Task::Answer(question)) if options::is_elsewhere(&question.path) => {
+                    self.answer_elsewhere(question);
                 }
                 Ok(Task::Answer(question)) => match question.asked {
                     Asked::Completion { is_after_character } => {
@@ -533,20 +725,35 @@ impl Owner {
                     Asked::Dimmed => self.dim(question),
                     Asked::Hints(range) => self.hint(question, range),
                     Asked::Links => self.link(question),
+                    Asked::Functions => self.list_functions(question),
                     Asked::Format(range) => self.format(question, range),
                     _ => self.answer(question),
                 },
                 Ok(Task::Detail(id, item)) => self.detail(id, *item),
+                Ok(Task::Count(id, lens)) => self.editor.uncounted.push_back((id, *lens)),
+                Err(RecvTimeoutError::Timeout) if !self.editor.uncounted.is_empty() => {
+                    self.count_next()
+                }
                 Ok(Task::Search(id, typed)) => self.search(id, &typed),
                 Ok(Task::Select(id, name)) => self.select(id, name),
-                Ok(Task::Save(path)) if beyond::language_of(&path).is_some() => {
-                    self.beyond = OnceLock::new();
+                Ok(Task::Changes(id)) => self.list_changes(id),
+                Ok(Task::Tool(id, call)) => self.use_tool(id, call),
+                Ok(Task::Save(path)) if options::is_elsewhere(&path) => {
+                    self.options = OnceLock::new();
+                    if !has_options(&path) {
+                        self.changed.insert(path);
+                    }
                 }
                 Ok(Task::Save(path)) => {
-                    self.is_saved = true;
+                    self.editor.is_saved = true;
                     self.accept(&path);
                     self.disk.ignored.remove(&path);
                     self.add(path);
+                    // It is there for the others now.
+                    for editor in &mut self.others {
+                        editor.unchecked.extend(editor.open.keys().cloned());
+                        editor.has_old_counts = true;
+                    }
                 }
                 Ok(Task::Renewal(renewal)) => self.renew(*renewal),
                 Ok(Task::Settled) => {
@@ -556,12 +763,24 @@ impl Owner {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) if self.changed.is_empty() => {
-                    if !self.check_one() {
+                    // The functions are not the same, or they are used elsewhere.
+                    if self.editor.unchecked.is_empty()
+                        && std::mem::take(&mut self.editor.has_old_counts)
+                    {
+                        self.editor.client.count_again();
+                    } else if !self.check_one(&is_waiting) && !self.turn_to_another() {
                         self.read_old();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => self.follow(),
-                Ok(Task::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Task::Join(editor)) => self.join(*editor),
+                Ok(Task::Leave) => {
+                    self.leave(number);
+                    if !self.stays && self.editor.number == 0 {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
             }
             self.has_stale();
             self.follow_build();
@@ -571,9 +790,104 @@ impl Owner {
             if !self.is_renewed() {
                 continue;
             }
-            for task in std::mem::take(self.later.get_mut().expect(NO_CRASH)) {
-                let _ = self.tasks.send(task);
+            for editor in self.others.iter_mut().chain([&mut self.editor]) {
+                for task in std::mem::take(editor.later.get_mut().expect(NO_CRASH)) {
+                    let _ = self.tasks.send((editor.number, task));
+                }
             }
+        }
+    }
+
+    /// One more editor.
+    fn join(&mut self, mut editor: Editor) {
+        if let Some(project) = &self.project {
+            // It waits for this.
+            let progress = editor.client.start("reading the project");
+            let count = project.files().count();
+            progress.end(Some(format!(
+                "{count} files, already read for another editor"
+            )));
+        }
+        editor.has_old_build = true;
+        let number = editor.number;
+        self.others.push(editor);
+        self.turn_to(number);
+    }
+
+    fn leave(&mut self, number: usize) {
+        if self.editor.number != number {
+            return self.others.retain(|editor| editor.number != number);
+        }
+        let next = self.others.pop().unwrap_or_else(Editor::nobody);
+        self.replace_editor(next);
+    }
+
+    /// The next questions are the ones of this editor.
+    fn turn_to(&mut self, number: usize) {
+        let at = self
+            .others
+            .iter()
+            .position(|editor| editor.number == number);
+        if let Some(at) = at {
+            let next = self.others.swap_remove(at);
+            let last = self.replace_editor(next);
+            if last.number != 0 {
+                self.others.push(last);
+            }
+        }
+    }
+
+    /// Does what waits for an editor that doesn't ask anything. `false` when there is none.
+    fn turn_to_another(&mut self) -> bool {
+        let mut others = self.others.iter();
+        let number = others
+            .find(|editor| editor.has_work())
+            .map(|editor| editor.number);
+        if let Some(number) = number.filter(|_| self.late.is_none()) {
+            self.turn_to(number);
+        }
+        number.is_some() && self.late.is_none()
+    }
+
+    /// Gives to the project the texts of another editor. Nothing is read again when nobody has a file that isn't saved.
+    fn replace_editor(&mut self, next: Editor) -> Editor {
+        let last = std::mem::replace(&mut self.editor, next);
+        let own = &self.editor.open;
+        for path in own.keys() {
+            if self.known.get(path) != Some(own[path].read()) {
+                self.changed.insert(path.clone());
+            }
+        }
+        let left = last.open.keys().filter(|path| !own.contains_key(*path));
+        for path in left {
+            let is_on_disk = |known: &Arc<Text>| {
+                let disk = fs::read(self.folder.join(path));
+                disk.is_ok_and(|disk| disk == known.bytes())
+            };
+            if !self.known.get(path).is_some_and(is_on_disk) {
+                self.changed.insert(path.clone());
+            }
+        }
+        // It is not a change of what this editor shows.
+        self.apply_changes();
+        if std::mem::take(&mut self.editor.has_old_build) {
+            self.select_again();
+        }
+        last
+    }
+
+    /// Nobody has the build that they selected in the new project, except the one that asks.
+    fn forget_builds(&mut self) {
+        for editor in &mut self.others {
+            editor.has_old_build = true;
+        }
+    }
+
+    /// The project isn't the same: each editor has to show it again.
+    fn show_again(&mut self) {
+        self.editor.show_again();
+        for editor in &mut self.others {
+            editor.show_again();
         }
     }
 
@@ -584,26 +898,35 @@ impl Owner {
 
     /// How long to wait for a message before doing something else.
     fn pause(&self) -> Duration {
-        if !self.changed.is_empty() || !self.unchecked.is_empty() && self.last.elapsed() < PAUSE {
+        if !self.editor.uncounted.is_empty() {
+            return Duration::ZERO;
+        }
+        let is_checked = self.editor.unchecked.is_empty()
+            && self.editor.unchecked_headers.is_empty()
+            && !self.others.iter().any(Editor::has_work);
+        if !self.changed.is_empty() || !is_checked && self.last.elapsed() < PAUSE {
             return PAUSE;
         }
-        if !self.unchecked.is_empty() && self.project.is_some() && self.late.is_none() {
+        if !is_checked && self.project.is_some() && self.late.is_none() {
             return Duration::ZERO;
         }
         self.pause_of_old().map_or(TICK, |left| left.min(TICK))
     }
 
     /// Looks for what is wrong in one of the open files, after a change. `false` when there is nothing to do.
-    fn check_one(&mut self) -> bool {
+    fn check_one(&mut self, is_waiting: &dyn Fn() -> bool) -> bool {
         // Without Kbuild, something right could look wrong.
         let Some(project) = self.project.as_ref().filter(|_| self.late.is_none()) else {
             return false;
         };
-        let Some(path) = self.unchecked.pop_first() else {
+        let next = self.editor.unchecked.pop_first().map(|path| (path, false));
+        let next = next.or_else(|| Some((self.editor.unchecked_headers.pop_first()?, true)));
+        let Some((path, is_long)) = next else {
             return false;
         };
         // It can be a header of the system, or a file that is closed since.
         let Some(opened) = self
+            .editor
             .open
             .get(&path)
             .filter(|_| project.find_file(&path).is_some())
@@ -613,26 +936,94 @@ impl Owner {
         let place = diagnostics::Place {
             uri: &opened.uri,
             text: &opened.text,
-            encoding: self.encoding,
+            encoding: self.editor.encoding,
         };
-        let has_others = self.client.abilities.has_other_places;
-        let found = self.wrong_in(project, &path, &opened.text);
+        let has_others = self.editor.client.abilities.has_other_places;
+        let mut found = self.wrong_in(project, &path, &opened.text);
+        let useless = match self.is_agent() {
+            true => Some(Vec::new()),
+            false => {
+                let start = Instant::now();
+                let is_late = || !is_long && start.elapsed() > SHORT;
+                self.useless_in(project, &path, &opened.text, &found, &|| {
+                    is_late() || is_waiting()
+                })
+            }
+        };
+        if useless.is_none() {
+            self.editor.unchecked_headers.insert(path.clone());
+            // The rest is already shown.
+            if is_long {
+                return true;
+            }
+        }
+        found.extend(useless.iter().flatten().cloned());
+        found.extend(self.forgotten_in(project, &path, &opened.text));
         let found = found.iter();
-        let found = found.filter(|one| match (self.first.is_beside, self.is_agent()) {
+        let found = found.filter(|one| match (self.editor.first.is_beside, self.is_agent()) {
             (true, _) => is_only_ours(one.kind),
             // It would change good code.
             (_, true) => one.kind.is_error(),
             _ => true,
         });
         let found = found.map(|one| place.diagnostic(one, has_others));
-        self.client
+        self.editor
+            .client
             .show_diagnostics(opened.uri.clone(), found.collect());
+        let text = opened.text.clone();
+        if let Some(opened) = self.editor.open.get_mut(&path) {
+            opened.useless = useless.map(|useless| (text, useless));
+        }
         true
+    }
+
+    /// The functions that changed since the last commit, and not in their other version.
+    fn forgotten_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_ide::Diagnostic> {
+        if self.editor.first.is_without_twins || self.is_agent() {
+            return Vec::new();
+        }
+        let Some(old) = self.committed(path) else {
+            return Vec::new();
+        };
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(project, &read);
+        let found = without_crash(|| Ok(c_ide::forgotten(&code, path, &old, text.bytes())));
+        found.unwrap_or_else(|error| {
+            eprintln!("letoscope: the other versions of {path}: {error}");
+            Vec::new()
+        })
+    }
+
+    /// The text of a file in the last commit. `None` when git doesn't have it.
+    fn committed(&self, path: &str) -> Option<Arc<[u8]>> {
+        let mut known = self.committed.lock().expect(NO_CRASH);
+        let find = || committed(&self.folder, path).map(Into::into);
+        known.entry(path.to_owned()).or_insert_with(find).clone()
+    }
+
+    /// The `#include`s of a header that nothing needs. `None` once `is_cancelled`.
+    fn useless_in(
+        &self,
+        project: &Project,
+        path: &str,
+        text: &Text,
+        found: &[c_ide::Diagnostic],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<c_ide::Diagnostic>> {
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(project, &read);
+        let find = || c_ide::useless_in_header(&code, path, text.bytes(), found, is_cancelled);
+        without_crash(|| Ok(find())).unwrap_or_else(|error| {
+            eprintln!("letoscope: the includes of {path}: {error}");
+            Some(Vec::new())
+        })
     }
 
     /// A change in one file can make another one wrong.
     fn check_all(&mut self) {
-        self.unchecked.extend(self.open.keys().cloned());
+        for editor in self.others.iter_mut().chain([&mut self.editor]) {
+            editor.unchecked.extend(editor.open.keys().cloned());
+        }
     }
 
     fn wrong_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_ide::Diagnostic> {
@@ -647,32 +1038,59 @@ impl Owner {
 
     /// What can repair the errors around the cursor.
     fn fixes(&self, project: &Project, question: &Question, end: Position) -> Vec<CodeAction> {
-        let Some(opened) = self.open.get(&question.path) else {
+        let Some(opened) = self.editor.open.get(&question.path) else {
             return Vec::new();
         };
         let text = &question.text;
         let place = diagnostics::Place {
             uri: &opened.uri,
             text,
-            encoding: self.encoding,
+            encoding: self.editor.encoding,
         };
         // All the line of the cursor.
-        let start = text.position(question.offset, self.encoding).line;
+        let start = text.position(question.offset, self.editor.encoding).line;
         let is_there = |one: &c_ide::Diagnostic| {
-            let first = text.position(one.range.start, self.encoding).line;
+            let first = text.position(one.range.start, self.editor.encoding).line;
             (start..=end.line).contains(&first)
         };
         let found = self.wrong_in(project, &question.path, text).into_iter();
+        // They are already on the screen.
+        let useless = opened
+            .useless
+            .iter()
+            .filter(|(shown, _)| Arc::ptr_eq(shown, text));
+        let useless = useless.flat_map(|(_, list)| list.iter().cloned());
         found
+            .chain(useless)
             .filter(is_there)
             .filter_map(|one| place.action(&one))
             .collect()
     }
 
+    /// Writes the declaration of the function of this line, or its empty definition.
+    fn write_half(&self, code: &Code, question: &Question) -> Option<CodeAction> {
+        let half =
+            c_ide::missing_half(code, &question.path, question.text.bytes(), question.offset)?;
+        let place = half.at..half.at;
+        let (edit, _) = self
+            .edit(vec![(half.path, vec![(place, half.text)])])
+            .ok()?;
+        Some(CodeAction {
+            title: half.title,
+            kind: Some(CodeActionKind::RefactorRewrite),
+            edit: Some(edit),
+            ..CodeAction::default()
+        })
+    }
+
     /// The time left before reading the files that contain a macro that has changed. `None` when there are none.
     fn pause_of_old(&self) -> Option<Duration> {
         let project = self.project.as_ref().filter(|_| !self.disk.is_behind)?;
-        let pause = if self.is_saved { PAUSE } else { LONG_PAUSE };
+        let pause = if self.editor.is_saved {
+            PAUSE
+        } else {
+            LONG_PAUSE
+        };
         let left = pause.saturating_sub(self.last.elapsed());
         (project.old_files().len() > 0).then_some(left)
     }
@@ -683,7 +1101,11 @@ impl Owner {
         let Some(project) = self.project.as_ref().filter(|_| is_time) else {
             return;
         };
-        let open = self.open.keys().filter_map(|path| project.find_file(path));
+        let open = self
+            .editor
+            .open
+            .keys()
+            .filter_map(|path| project.find_file(path));
         let open: HashSet<FileId> = open.collect();
         let mut files: Vec<_> = project.old_files().collect();
         files.sort_by_key(|file| !open.contains(file));
@@ -696,7 +1118,7 @@ impl Owner {
         let Some(project) = self.project.as_mut().filter(|_| !files.is_empty()) else {
             return;
         };
-        let open = &self.open;
+        let open = &self.editor.open;
         let reader = Reader {
             open: &|path| Some(open.get(path)?.read().bytes().to_vec()),
             ..Reader::new(&self.folder)
@@ -724,7 +1146,8 @@ impl Owner {
         self.reading.is_on.store(true, Ordering::Relaxed);
         self.changed = BTreeSet::new();
         let start = Instant::now();
-        let progress = self.client.start("reading the project");
+        let client = self.editor.client.clone();
+        let progress = client.start("reading the project");
         self.disk.start();
         self.disk.is_looking = false;
         (self.disk.is_behind, self.disk.is_build_new) = (false, false);
@@ -738,17 +1161,18 @@ impl Owner {
                 progress.report(percentage);
             },
         };
-        let index = match self.first.index.as_deref() {
+        let index = match self.editor.first.index.as_deref() {
             Some("none") => None,
             Some(folder) => IndexFile::in_folder(Path::new(folder), &self.folder),
             None => IndexFile::of(&self.folder),
         };
+        self.index = index.clone();
         let found = without_crash(|| match &index {
             Some(index) => read_with_index(&reader, Modes::default(), index),
             None => read_project(&reader, Modes::default()),
         });
         self.late = None;
-        match found {
+        let done = match found {
             Ok(found) => {
                 let project = found.project;
                 let system = read_system(&project, found.system);
@@ -769,34 +1193,36 @@ impl Owner {
                 let with = framework.map_or_else(String::new, |one| {
                     format!(", with {} in {}", one.name, one.root.display())
                 });
-                progress.end(Some(format!("{count} files in {time:.1} s{with}")));
+                let done = format!("{count} files in {time:.1} s{with}");
                 if let Some(missing) = missing {
                     let message = format!(
                         "{} is not found, so its names are unknown: {} can say where it is",
                         missing.name, missing.variable
                     );
-                    self.client.say(MessageType::Warning, message);
+                    self.editor.client.say(MessageType::Warning, message);
                 }
                 (self.project, self.system) = (Some(project), system);
-                self.beyond = OnceLock::new();
+                self.options = OnceLock::new();
                 (self.ways, self.built) = (found.ways, found.built);
                 self.late = None;
                 self.late = found.late.map(|late| self.wait_for(late));
                 self.select_again();
+                Some(done)
             }
             Err(error) => {
-                progress.end(None);
                 let message = format!("the project can't be read: {error}");
-                self.client.say(MessageType::Error, message);
+                self.editor.client.say(MessageType::Error, message);
+                None
             }
-        }
+        };
         self.known = open;
         self.ready = Instant::now();
-        self.check_all();
         self.reading.is_on.store(false, Ordering::Relaxed);
+        // The editor can ask as soon as it knows it.
+        progress.end(done);
         // What was asked in the meantime had no answer.
-        self.client.dim_again();
-        self.client.hint_again();
+        self.forget_builds();
+        self.show_again();
     }
 
     fn wait_for(&self, late: Late) -> JoinHandle<Settled> {
@@ -804,7 +1230,7 @@ impl Owner {
         thread::spawn(move || {
             let settled = late.wait();
             // Nobody listens when the server stops.
-            let _ = tasks.send(Task::Settled);
+            let _ = tasks.send((0, Task::Settled));
             settled
         })
     }
@@ -823,13 +1249,12 @@ impl Owner {
         self.cache.prepare(project);
         give_memory_back();
         self.select_again();
-        self.check_all();
-        self.client.dim_again();
-        self.client.hint_again();
+        self.forget_builds();
+        self.show_again();
     }
 
     fn open(&mut self, path: String, uri: Uri, text: Arc<Text>) {
-        self.unchecked.insert(path.clone());
+        self.editor.unchecked.insert(path.clone());
         // Most files are the same as on the disk when they are opened.
         let project = self.project.as_ref();
         if project.is_some_and(|project| has_text(project, &path, &text)) {
@@ -837,10 +1262,12 @@ impl Owner {
         } else {
             self.changed.insert(path.clone());
         }
-        match self.open.get_mut(&path) {
+        match self.editor.open.get_mut(&path) {
             Some(opened) => opened.change(text),
             None => {
-                self.open.insert(path.clone(), Opened::new(uri, text));
+                self.editor
+                    .open
+                    .insert(path.clone(), Opened::new(uri, text));
             }
         }
         self.add(path);
@@ -848,7 +1275,7 @@ impl Owner {
 
     /// Reads the whole text of a file, even if it isn't finished.
     fn accept(&mut self, path: &str) {
-        let Some(opened) = self.open.get_mut(path) else {
+        let Some(opened) = self.editor.open.get_mut(path) else {
             return;
         };
         opened.is_accepted = true;
@@ -859,7 +1286,7 @@ impl Owner {
 
     /// The texts of the editor, as the project has to read them.
     fn texts(&self) -> HashMap<String, Arc<Text>> {
-        let open = self.open.iter();
+        let open = self.editor.open.iter();
         let texts = open.map(|(path, opened)| (path.clone(), opened.read().clone()));
         texts.collect()
     }
@@ -893,11 +1320,14 @@ impl Owner {
         }
         self.disk.start();
         self.disk.is_looking = true;
+        // It can be a commit.
+        self.committed = Mutex::default();
+        self.check_all();
         let number = self.disk.number;
         let (folder, open) = (self.folder.clone(), self.texts());
         let (added, stamps) = (self.disk.added.clone(), self.disk.stamps.clone());
         let (mut build, known) = (self.disk.build.clone(), self.known.clone());
-        let (client, tasks) = (self.client.clone(), self.tasks.clone());
+        let (client, tasks) = (self.editor.client.clone(), self.tasks.clone());
         let needs_all = self.disk.is_behind || self.disk.is_build_new;
         let work = move || {
             // Its text is already in the project.
@@ -931,7 +1361,7 @@ impl Owner {
             let found = found.unwrap_or_else(|_| Err("a mistake in letoscope".into()));
             // Nobody listens when the server stops.
             let renewal = Renewal { number, found };
-            let _ = tasks.send(Task::Renewal(Box::new(renewal)));
+            let _ = tasks.send((0, Task::Renewal(Box::new(renewal))));
         });
         thread.expect("the computer has room for a thread");
     }
@@ -945,10 +1375,10 @@ impl Owner {
         match renewal.found {
             Ok(Found::Code(paths, stamps)) => {
                 self.disk.stamps = stamps;
-                self.beyond = OnceLock::new();
+                self.options = OnceLock::new();
                 let others = paths
                     .into_iter()
-                    .filter(|path| !self.open.contains_key(path));
+                    .filter(|path| !self.editor.open.contains_key(path));
                 self.changed.extend(others);
             }
             Ok(Found::More(prepared, open)) => self.replace(*prepared, open),
@@ -990,16 +1420,19 @@ impl Owner {
         self.cache.prepare(&found.project);
         give_memory_back();
         self.project = Some(found.project);
-        self.beyond = OnceLock::new();
+        self.options = OnceLock::new();
         (self.ways, self.built) = (found.ways, found.built);
         self.select_again();
+        self.forget_builds();
         (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
         (self.disk.is_behind, self.disk.is_build_new) = (false, false);
         // What was typed in the meantime.
         let is_newer = |(path, opened): &(&String, &Opened)| open.get(*path) != Some(opened.read());
-        let newer = self.open.iter().filter(is_newer);
+        let newer = self.editor.open.iter().filter(is_newer);
         self.changed.extend(newer.map(|(path, _)| path.clone()));
-        let closed = open.keys().filter(|path| !self.open.contains_key(*path));
+        let closed = open
+            .keys()
+            .filter(|path| !self.editor.open.contains_key(*path));
         self.changed.extend(closed.cloned());
         self.known = open;
         self.check_all();
@@ -1017,8 +1450,14 @@ impl Owner {
     /// Takes the changes of the files into account, or starts to read what they need.
     fn follow(&mut self) {
         if !self.changed.is_empty() {
-            self.check_all();
+            let open = self.editor.open.keys().cloned();
+            self.editor.unchecked.extend(open);
+            self.editor.has_old_counts = true;
         }
+        self.apply_changes();
+    }
+
+    fn apply_changes(&mut self) {
         match self.update() {
             Update::Done => {}
             Update::IsBehind => {
@@ -1035,11 +1474,11 @@ impl Owner {
             return Update::Done;
         };
         for path in &changed {
-            if let Some(opened) = self.open.get_mut(path) {
+            if let Some(opened) = self.editor.open.get_mut(path) {
                 opened.check(path, project);
             }
         }
-        let open = &self.open;
+        let open = &self.editor.open;
         let reader = Reader {
             open: &|path| Some(open.get(path)?.read().bytes().to_vec()),
             ..Reader::new(&self.folder)
@@ -1094,24 +1533,24 @@ impl Owner {
     }
 
     fn answer(&mut self, mut question: Question) {
-        if !self.client.is_waiting(&question.id) {
+        if !self.editor.client.is_waiting(&question.id) {
             return;
         }
         let needs_build = matches!(question.asked, Asked::Rename(_) | Asked::Needs);
-        if needs_build || self.client.abilities.is_agent || self.selected.is_some() {
+        if needs_build || self.editor.client.abilities.is_agent || self.editor.selected.is_some() {
             self.settle();
         }
         /// Another program can change files all the time.
         const MOST: usize = 3;
         self.follow();
         // What is not finished has to be read when the question is about it.
-        let opened = self.open.get(&question.path);
+        let opened = self.editor.open.get(&question.path);
         let half = opened.and_then(|opened| opened.half.as_ref());
         match half {
             Some((_, lines)) if lines.contains(&question.offset) => {
                 // This one comes by itself, when the cursor stops for a moment while the line is being written.
                 if matches!(question.asked, Asked::Highlights) {
-                    return self.client.answer(question.id, None::<()>);
+                    return self.editor.client.answer(question.id, None::<()>);
                 }
                 self.accept(&question.path);
             }
@@ -1119,7 +1558,11 @@ impl Owner {
             None => {}
         }
         if matches!(question.asked, Asked::Rename(_)) {
-            let half = self.open.iter().filter(|(_, opened)| opened.half.is_some());
+            let half = self
+                .editor
+                .open
+                .iter()
+                .filter(|(_, opened)| opened.half.is_some());
             let half: Vec<String> = half.map(|(path, _)| path.clone()).collect();
             half.iter().for_each(|path| self.accept(path));
         }
@@ -1142,13 +1585,16 @@ impl Owner {
             if !self.changed.is_empty() {
                 continue;
             }
-            let reply = self.reply(&question);
+            let mut reply = self.reply(&question);
+            if question.is_described {
+                reply = reply.map(|reply| self.described(reply));
+            }
             if question.asked.is_quiet() && !self.is_agent() {
                 let reply = reply.unwrap_or_else(|error| {
                     eprintln!("letoscope: {}: {error}", question.path);
                     Reply::new(None::<()>)
                 });
-                return self.client.answer(question.id, reply.result);
+                return self.editor.client.answer(question.id, reply.result);
             }
             if reply.as_ref().is_ok_and(Reply::is_nothing) && self.read_rest() {
                 continue;
@@ -1164,12 +1610,12 @@ impl Owner {
 
     /// It can wait: see [`crate::client::Abilities`].
     fn is_agent(&self) -> bool {
-        self.client.abilities.is_agent
+        self.editor.client.abilities.is_agent
     }
 
     /// Keeps a question until the project is read again.
     fn wait_with(&mut self, task: Task) {
-        self.later.get_mut().expect(NO_CRASH).push(task);
+        self.editor.later.get_mut().expect(NO_CRASH).push(task);
     }
 
     /// The most files that a question can read again.
@@ -1229,40 +1675,45 @@ impl Owner {
 
     fn send(&self, id: RequestId, reply: io::Result<Reply>) {
         // Nothing is said when the editor cancelled it.
-        if !self.client.is_waiting(&id) {
+        if !self.editor.client.is_waiting(&id) {
             return;
         }
         match reply {
             Ok(Reply {
                 refusal: Some(reason),
                 ..
-            }) => self.client.fail(id, ErrorCode::RequestFailed, reason),
+            }) => self
+                .editor
+                .client
+                .fail(id, ErrorCode::RequestFailed, reason),
             Ok(Reply {
                 message: Some((kind, message)),
                 choice: None,
                 result: Value::Null,
                 ..
-            }) => self.client.refuse(id, kind, message),
+            }) => self.editor.client.refuse(id, kind, message),
             // The message is after the answer, or the editor hides it with its own one.
             Ok(reply) => {
                 match reply.choice {
-                    Some(choice) => self.client.offer(id, choice),
+                    Some(choice) => self.editor.client.offer(id, choice),
                     None => {
                         let places = reply.result.as_array().map_or(0, Vec::len);
-                        self.client.answer(id, reply.result);
+                        self.editor.client.answer(id, reply.result);
                         if places > MANY_PLACES {
                             give_memory_back();
                         }
                     }
                 }
                 if let Some((kind, message)) = reply.message {
-                    self.client.say(kind, message);
+                    self.editor.client.say(kind, message);
                 }
             }
             Err(error) => {
-                self.client.fail(id, ErrorCode::InternalError, &error);
+                self.editor
+                    .client
+                    .fail(id, ErrorCode::InternalError, &error);
                 let message = format!("no answer, because of a mistake in letoscope: {error}");
-                self.client.say(MessageType::Error, message);
+                self.editor.client.say(MessageType::Error, message);
             }
         }
     }
@@ -1304,29 +1755,50 @@ impl Owner {
                 let text = &question.text;
                 let found = c_ide::highlights(&code, path, text.bytes(), question.offset);
                 let found = found.iter().map(|word| lsp::DocumentHighlight {
-                    range: text.range(word, self.encoding),
+                    range: text.range(word, self.editor.encoding),
                     kind: None,
                 });
                 Ok(Reply::new(found.collect::<Vec<_>>()))
+            }
+            Asked::Renamable
+                if options::option_at(question.text.bytes(), question.offset).is_some() =>
+            {
+                let word = c_ide::word_around(question.text.bytes(), question.offset);
+                Ok(Reply::new(word.map(|word| {
+                    question.text.range(&word, self.editor.encoding)
+                })))
             }
             Asked::Renamable => {
                 let text = &question.text;
                 let found = c_ide::renamable(&code, path, text.bytes(), question.offset);
                 Ok(match found {
-                    Ok(word) => Reply::new(text.range(&word, self.encoding)),
+                    Ok(word) => Reply::new(text.range(&word, self.editor.encoding)),
                     Err(reason) => Reply::refused(reason),
                 })
             }
             Asked::Rename(ref name) => self.rename(&code, question, name),
-            Asked::Fixes(end) => Ok(Reply::new(self.fixes(project, question, end))),
-            Asked::Needs => Ok(self.explain(&code, question)),
-            Asked::Dimmed | Asked::Hints(_) | Asked::Links | Asked::Format(_) => {
-                Ok(Reply::new(None::<()>))
+            Asked::Fixes(end, wanted) => {
+                let mut found = match wanted.has_fixes {
+                    true => self.fixes(project, question, end),
+                    false => Vec::new(),
+                };
+                found.extend(
+                    self.write_half(&code, question)
+                        .filter(|_| wanted.has_others),
+                );
+                Ok(Reply::new(found))
             }
+            Asked::Needs => Ok(self.explain(&code, question)),
+            Asked::Dimmed
+            | Asked::Hints(_)
+            | Asked::Links
+            | Asked::Functions
+            | Asked::Format(_) => Ok(Reply::new(None::<()>)),
             Asked::Outline => Ok(self.outline(&code, question)),
             Asked::Declaration => Ok(self.declare(&code, question)),
             Asked::Implementation => self.find_stored(&code, question),
             Asked::Partner => Ok(self.partner(&code, question)),
+            Asked::Macro => Ok(self.unfold(&code, question)),
             Asked::Callables => {
                 let found = callables(&code, question);
                 Ok(Reply::new(found.map(|found| self.places().choice(found))))
@@ -1341,7 +1813,7 @@ impl Owner {
             project,
             system: self.system.as_ref().map(Headers::system),
             read,
-            build: self.selected.as_ref().map(|one| &one.given),
+            build: self.editor.selected.as_ref().map(|one| &one.given),
             cache: Some(&self.cache),
         }
     }
@@ -1351,6 +1823,7 @@ impl Owner {
         self.settle();
         if self.is_agent() && self.project.is_none() {
             return self
+                .editor
                 .client
                 .refuse(id, MessageType::Info, "the project can't be read");
         }
@@ -1359,14 +1832,15 @@ impl Owner {
         };
         match self.set_build(&name) {
             Ok(()) => {
-                self.client.answer(id, None::<()>);
-                let message = match &self.selected {
+                self.editor.client.answer(id, None::<()>);
+                self.remember_build();
+                let message = match &self.editor.selected {
                     Some(one) => format!("looking at the build of {}", one.build.title()),
                     None => "looking at all the builds".into(),
                 };
-                self.client.say(MessageType::Info, message);
+                self.editor.client.say(MessageType::Info, message);
             }
-            Err(error) => self.client.refuse(id, MessageType::Error, error),
+            Err(error) => self.editor.client.refuse(id, MessageType::Error, error),
         }
     }
 
@@ -1375,9 +1849,9 @@ impl Owner {
         let mut found: Vec<_> = found
             .filter_map(|name| SelectedBuild::read(&self.folder, &name).ok())
             .collect();
-        if found.is_empty() && self.selected.is_none() {
+        if found.is_empty() && self.editor.selected.is_none() {
             let message = "no build is found in this project: there is no .config, sdkconfig or compile_commands.json";
-            return self.client.refuse(id, MessageType::Info, message);
+            return self.editor.client.refuse(id, MessageType::Info, message);
         }
         found.truncate(MOST_BUILDS);
         let options = found
@@ -1385,11 +1859,11 @@ impl Owner {
             .map(|one| (one.title(), one.name.clone().into()));
         let mut options: Vec<(String, Value)> = options.collect();
         options.push(("all the builds".into(), "".into()));
-        let message = match &self.selected {
+        let message = match &self.editor.selected {
             Some(one) => format!("Which build? Now: {}", one.build.name),
             None => "Which build? Now: all of them".into(),
         };
-        self.client.offer(
+        self.editor.client.offer(
             id,
             Choice {
                 message,
@@ -1400,7 +1874,7 @@ impl Owner {
     }
 
     fn set_build(&mut self, name: &str) -> io::Result<()> {
-        self.selected = match (name, &self.project) {
+        self.editor.selected = match (name, &self.project) {
             ("", _) | (_, None) => None,
             (_, Some(project)) => {
                 let build = SelectedBuild::read(&self.folder, name)?;
@@ -1412,7 +1886,9 @@ impl Owner {
                 })
             }
         };
-        self.client.dim_again();
+        self.editor.client.dim_again();
+        let build = self.editor.selected.as_ref().map(|one| one.build.title());
+        self.editor.client.tell_build(build.as_deref());
         Ok(())
     }
 
@@ -1421,19 +1897,46 @@ impl Owner {
         if self.late.is_some() {
             return;
         }
-        let before = self.selected.take().map(|one| one.build.name);
-        let Some(name) = before.or_else(|| self.first.build.take()) else {
+        let before = self.editor.selected.take().map(|one| one.build.name);
+        let is_first = !std::mem::replace(&mut self.editor.has_started, true);
+        let given = before.or_else(|| self.editor.first.build.take());
+        // An agent doesn't see the messages: it would not know that the other builds are left out.
+        let index = self.index.as_ref();
+        let index = index.filter(|_| is_first && given.is_none() && !self.is_agent());
+        let last = index.and_then(IndexFile::selected_build);
+        let is_last = last.is_some();
+        let Some(name) = given.or(last) else {
             return;
         };
-        if let Err(error) = self.set_build(&name) {
-            let message = format!("looking at all the builds: {error}");
-            self.client.say(MessageType::Warning, message);
+        match self.set_build(&name) {
+            Ok(()) if is_last => {
+                let message = format!("looking at the build of {name}, as the last time");
+                self.editor.client.say(MessageType::Info, message);
+            }
+            Ok(()) => {}
+            Err(error) => {
+                if is_last {
+                    self.remember_build();
+                }
+                let message = format!("looking at all the builds: {error}");
+                self.editor.client.say(MessageType::Warning, message);
+            }
+        }
+    }
+
+    /// The next start looks at the same build.
+    fn remember_build(&self) {
+        let name = self.editor.selected.as_ref().map(|one| &*one.build.name);
+        let done = self.index.as_ref().map(|index| index.select_build(name));
+        if let Some(Err(error)) = done {
+            eprintln!("letoscope: the selected build is not remembered: {error}");
         }
     }
 
     /// Reads the file of the build again when it has changed: `make menuconfig`.
     fn follow_build(&mut self) {
         let Some(one) = self
+            .editor
             .selected
             .as_mut()
             .filter(|one| one.checked.elapsed() > BUILD_TICK)
@@ -1454,7 +1957,7 @@ impl Owner {
         let (parts, names) = self.with_code(&question, |code| {
             let names = c_ide::kinds(code, path, known.bytes());
             // The other server has its colors.
-            let names = if self.first.is_beside {
+            let names = if self.editor.first.is_beside {
                 Vec::new()
             } else {
                 names
@@ -1467,9 +1970,9 @@ impl Owner {
         let names: Vec<_> = names.collect();
         let tokens = SemanticTokens {
             result_id: None,
-            data: selected::colors(&parts, &names, &question.text, self.encoding),
+            data: selected::colors(&parts, &names, &question.text, self.editor.encoding),
         };
-        self.client.answer(question.id, tokens);
+        self.editor.client.answer(question.id, tokens);
     }
 
     /// The text of the editor is formatted, even when it isn't in the project yet.
@@ -1477,15 +1980,22 @@ impl Owner {
         let id = question.id.clone();
         let (style, unknown) = match self.style_of(&question.path) {
             Ok(found) => found,
-            Err(error) => return self.client.refuse(id, MessageType::Info, error),
+            // Many editors ask it each time that a file is saved.
+            Err(_) if self.editor.has_said_no_style => {
+                return self.editor.client.answer(id, None::<()>);
+            }
+            Err(error) => {
+                self.editor.has_said_no_style = true;
+                return self.editor.client.refuse(id, MessageType::Info, error);
+            }
         };
         let text = &question.text;
         let bytes = text.bytes();
         let part = range.map_or(0..bytes.len(), |range| {
             // Whole lines.
             let (start, end) = (
-                text.offset(range.start, self.encoding),
-                text.offset(range.end, self.encoding),
+                text.offset(range.start, self.editor.encoding),
+                text.offset(range.end, self.editor.encoding),
             );
             let is_end = |byte: &u8| *byte == b'\n';
             let first = bytes[..start]
@@ -1516,26 +2026,26 @@ impl Owner {
         let changes = match found {
             Ok(Ok(changes)) => changes,
             Ok(Err(NotFormatted::Unfinished(at, message))) => {
-                let line = text.position(at, self.encoding).line + 1;
+                let line = text.position(at, self.editor.encoding).line + 1;
                 let message = format!("not formatted, line {line}: {message}");
-                return self.client.refuse(id, MessageType::Info, message);
+                return self.editor.client.refuse(id, MessageType::Info, message);
             }
             Ok(Err(NotFormatted::Wrong(error))) => {
-                return self.client.refuse(id, MessageType::Error, error);
+                return self.editor.client.refuse(id, MessageType::Error, error);
             }
-            Err(error) => return self.client.refuse(id, MessageType::Error, error),
+            Err(error) => return self.editor.client.refuse(id, MessageType::Error, error),
         };
         let edits = changes.into_iter().map(|(range, new_text)| TextEdit {
-            range: text.range(&range, self.encoding),
+            range: text.range(&range, self.editor.encoding),
             new_text,
         });
-        self.client.answer(id, edits.collect::<Vec<_>>());
-        if !unknown.is_empty() && !std::mem::replace(&mut self.has_said_style, true) {
+        self.editor.client.answer(id, edits.collect::<Vec<_>>());
+        if !unknown.is_empty() && !std::mem::replace(&mut self.editor.has_said_style, true) {
             let message = format!(
-                "the lines are not cut nor joined, so these settings of .clang-format are not followed: {}",
+                "these settings of .clang-format are not followed: {}",
                 unknown.join(", ")
             );
-            self.client.say(MessageType::Info, message);
+            self.editor.client.say(MessageType::Info, message);
         }
     }
 
@@ -1549,8 +2059,9 @@ impl Owner {
                 }
             }
         }
-        let name = self.first.style.as_deref().unwrap_or(USUAL_STYLE);
-        let style = Style::of_name(name).ok_or("not formatted: there is no .clang-format")?;
+        // Nothing says how the project is written: `clang-format` would change nearly all the lines.
+        let named = self.editor.first.style.as_deref().and_then(Style::of_name);
+        let style = named.ok_or("not formatted: there is no .clang-format")?;
         Ok((style, Vec::new()))
     }
 
@@ -1584,8 +2095,8 @@ impl Owner {
     fn hint(&self, question: Question, range: lsp::Range) {
         let text = &question.text;
         let (start, end) = (
-            text.offset(range.start, self.encoding),
-            text.offset(range.end, self.encoding),
+            text.offset(range.start, self.editor.encoding),
+            text.offset(range.end, self.editor.encoding),
         );
         let known = self.known_text(&question);
         let moved = Moved::new(known.bytes(), text.bytes());
@@ -1598,9 +2109,9 @@ impl Owner {
             Some(ParameterName { start, ..one })
         });
         let names: Vec<_> = names.collect();
-        let mut hints = hints::of_branches(&question.path, text, start..end, self.encoding);
-        hints.extend(hints::of_parameters(&names, text, self.encoding));
-        self.client.answer(question.id, hints);
+        let mut hints = hints::of_branches(&question.path, text, start..end, self.editor.encoding);
+        hints.extend(hints::of_parameters(&names, text, self.editor.encoding));
+        self.editor.client.answer(question.id, hints);
     }
 
     fn link(&self, question: Question) {
@@ -1609,11 +2120,84 @@ impl Owner {
             c_ide::includes(code, &question.path, text.bytes())
         });
         let links = found.into_iter().map(|(word, path)| DocumentLink {
-            range: text.range(&word, self.encoding),
+            range: text.range(&word, self.editor.encoding),
             target: Some(self.uri_of(&path)),
             ..DocumentLink::default()
         });
-        self.client.answer(question.id, links.collect::<Vec<_>>());
+        self.editor
+            .client
+            .answer(question.id, links.collect::<Vec<_>>());
+    }
+
+    fn list_functions(&self, question: Question) {
+        let known = self.known_text(&question);
+        let moved = Moved::new(known.bytes(), question.text.bytes());
+        let found = self.with_code(&question, |code| {
+            c_ide::functions(code, &question.path, known.bytes())
+        });
+        let found = found.into_iter().filter_map(|one| {
+            let word = moved.range(one.word.clone())?;
+            let data = lens::Data {
+                path: question.path.clone(),
+                name: one.name,
+                start: word.start,
+            };
+            Some(lens::unknown(
+                question.text.range(&word, self.editor.encoding),
+                &data,
+            ))
+        });
+        self.editor
+            .client
+            .answer(question.id, found.collect::<Vec<_>>());
+    }
+
+    /// Counts the uses of one of the functions that are on the screen.
+    fn count_next(&mut self) {
+        let Some((id, lens)) = self.editor.uncounted.pop_front() else {
+            return;
+        };
+        if !self.editor.client.is_waiting(&id) {
+            return;
+        }
+        let used = without_crash(|| Ok(self.count_uses(&id, &lens)));
+        match used {
+            Ok(Some(used)) => self.editor.client.answer(id, lens::known(lens, used)),
+            // The editor asks for the functions again.
+            _ => {
+                self.editor
+                    .client
+                    .fail(id, ErrorCode::ContentModified, "this function has changed")
+            }
+        }
+    }
+
+    fn count_uses(&self, id: &RequestId, lens: &CodeLens) -> Option<lens::Used> {
+        /// Counting in more files than this is too long, for something that nobody asked: 1.5 s for `memcpy` in Linux.
+        const MOST_FILES: usize = 500;
+        let data: lens::Data = serde_json::from_value(lens.data.clone()?).ok()?;
+        let project = self.project.as_ref()?;
+        let text = self.text(&data.path)?;
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(project, &read);
+        let own = c_ide::functions(&code, &data.path, text.bytes()).into_iter();
+        let own = own.filter(|one| one.name == data.name);
+        let start = own
+            .map(|one| one.word.start)
+            .min_by_key(|start| start.abs_diff(data.start))?;
+        let search = c_ide::uses(&code, &data.path, text.bytes(), start)?;
+        if search.count() > MOST_FILES {
+            return Some(lens::Used::InFiles(search.count()));
+        }
+        let files: Vec<usize> = (0..search.count()).collect();
+        let found = in_parallel(&files, |&number| {
+            if !self.editor.client.is_waiting(id) {
+                return Err(io::Error::other("cancelled by the editor"));
+            }
+            let list = search.in_file(number).1.list;
+            Ok(list.iter().filter(|one| !one.is_declaration).count())
+        });
+        Some(lens::Used::Times(found.ok()?.into_iter().sum()))
     }
 
     fn explain(&self, code: &Code, question: &Question) -> Reply {
@@ -1622,7 +2206,7 @@ impl Owner {
             let message = "this file is not in the project";
             return Reply::nothing(MessageType::Info, message);
         };
-        let build = self.selected.as_ref().map(|one| &*one.build.name);
+        let build = self.editor.selected.as_ref().map(|one| &*one.build.name);
         let built = self
             .built
             .as_ref()
@@ -1634,7 +2218,7 @@ impl Owner {
     /// The changes of the other files wait for a pause: this is asked at each letter, and the text of this file comes
     /// with the question. Nothing is said when there is no answer.
     fn complete(&self, question: Question, is_after_character: bool) {
-        if !self.client.is_waiting(&question.id) {
+        if !self.editor.client.is_waiting(&question.id) {
             return;
         }
         let list = without_crash(|| Ok(self.propose(&question, is_after_character)));
@@ -1642,7 +2226,7 @@ impl Owner {
             eprintln!("letoscope: completion: {error}");
             None
         });
-        self.client.answer(question.id, list);
+        self.editor.client.answer(question.id, list);
     }
 
     fn propose(&self, question: &Question, is_after_character: bool) -> Option<CompletionList> {
@@ -1651,14 +2235,14 @@ impl Owner {
         let text = &question.text;
         let found = c_ide::complete(&code, &question.path, text.bytes(), question.offset);
         let found = found.filter(|found| completion::is_useful(found, is_after_character))?;
-        let range = text.range(&found.word, self.encoding);
-        let position = |offset| text.position(offset, self.encoding);
+        let range = text.range(&found.word, self.editor.encoding);
+        let position = |offset| text.position(offset, self.editor.encoding);
         Some(completion::to_list(found, range, &position))
     }
 
     /// The parameters of the call around the cursor, as quickly as [`Self::complete`].
     fn help(&self, question: Question) {
-        if !self.client.is_waiting(&question.id) {
+        if !self.editor.client.is_waiting(&question.id) {
             return;
         }
         let help = without_crash(|| Ok(self.signatures(&question)));
@@ -1666,7 +2250,7 @@ impl Owner {
             eprintln!("letoscope: parameters: {error}");
             None
         });
-        self.client.answer(question.id, help);
+        self.editor.client.answer(question.id, help);
     }
 
     fn signatures(&self, question: &Question) -> Option<SignatureHelp> {
@@ -1674,7 +2258,10 @@ impl Owner {
         let code = self.code(self.project.as_ref()?, &read);
         let text = question.text.bytes();
         let found = c_ide::signatures(&code, &question.path, text, question.offset)?;
-        Some(signature::to_help(found, self.client.abilities.has_offsets))
+        Some(signature::to_help(
+            found,
+            self.editor.client.abilities.has_offsets,
+        ))
     }
 
     /// Adds what `K` shows.
@@ -1685,7 +2272,7 @@ impl Owner {
         if let (Some(project), Some(data)) = (&self.project, data) {
             let read = |path: &str| Some(self.text(path)?.shared());
             let code = self.code(project, &read);
-            let typed = self.open.get(&data.path).filter(|_| data.is_typed);
+            let typed = self.editor.open.get(&data.path).filter(|_| data.is_typed);
             let text = typed
                 .map(|opened| opened.text.clone())
                 .or_else(|| self.text(&data.path));
@@ -1706,49 +2293,36 @@ impl Owner {
                 })
             });
         }
-        self.client.answer(id, item);
+        self.editor.client.answer(id, item);
     }
 
     fn line(&self, shown: &Shown) -> Option<usize> {
-        let position = self.text(&shown.path)?.position(shown.start, self.encoding);
+        let position = self
+            .text(&shown.path)?
+            .position(shown.start, self.editor.encoding);
         Some(position.line as usize + 1)
     }
 
     fn give_up(&self, question: Question, message: &str) {
         if question.asked.is_quiet() && !self.is_agent() {
-            return self.client.answer(question.id, None::<()>);
+            return self.editor.client.answer(question.id, None::<()>);
         }
-        self.client.refuse(question.id, MessageType::Info, message);
+        self.editor
+            .client
+            .refuse(question.id, MessageType::Info, message);
     }
 
     fn define(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
-        let found = c_ide::definition(code, &question.path, text, question.offset);
-        let shared = beyond::shared_at(text, question.offset);
-        let shared =
-            shared.filter(|(kind, name)| self.is_shared(code, *kind, name, found.as_ref()));
-        let places = shared.map(|(kind, name)| {
-            let places = self.beyond_places(kind, &name, true);
-            (
-                kind,
-                beyond::same_processor(places, &question.path, |(path, _)| path),
-            )
-        });
-        let Some((kind, places)) = places.filter(|(_, places)| !places.is_empty()) else {
-            return self.lead_to(found.as_ref());
-        };
-        let mut list = self.locations(&places);
-        // An option is defined in Kconfig: the C code can only give a value by default. A function can be written in C for some
-        // processors, and in assembly for the others.
-        let own = found.filter(|found| kind == Kind::Symbol && found.sure != Sure::Outside);
-        if let Some(own) = own {
-            if own.sure == Sure::Certain && self.selected.is_some() {
-                return self.lead_to(Some(&own));
+        // An option is defined in Kconfig: the C code can only give a value by default.
+        if let Some(name) = options::option_at(text, question.offset) {
+            let places = self.option_places(&name, true);
+            if !places.is_empty() {
+                return Reply::new(self.locations(&places));
             }
-            let own = own.places.into_iter().map(|one| (one.path, one.word));
-            list.splice(0..0, self.locations(&own.collect::<Vec<_>>()));
         }
-        Reply::new(list)
+        let found = c_ide::definition(code, &question.path, text, question.offset);
+        self.lead_to(found.as_ref())
     }
 
     fn declare(&self, code: &Code, question: &Question) -> Reply {
@@ -1773,76 +2347,293 @@ impl Owner {
 
     fn rename(&self, code: &Code, question: &Question, name: &str) -> io::Result<Reply> {
         let text = question.text.bytes();
-        let renaming = c_ide::rename(code, &question.path, text, question.offset, name);
-        let renaming = match renaming {
+        if let Some(option) = options::option_at(text, question.offset) {
+            return self.rename_option(code, &option, name);
+        }
+        self.rename_at(
+            code,
+            (&question.path, text, question.offset),
+            name,
+            question,
+        )
+    }
+
+    /// Gives another name to what is at a place of the C code.
+    fn rename_at(
+        &self,
+        code: &Code,
+        (path, text, offset): (&str, &[u8], usize),
+        name: &str,
+        question: &Question,
+    ) -> io::Result<Reply> {
+        let renaming = match c_ide::rename(code, path, text, offset, name) {
             Ok(renaming) => renaming,
             Err(reason) => return Ok(Reply::refused(reason)),
         };
         let files: Vec<usize> = (0..renaming.count()).collect();
-        let found = in_parallel(&files, |&number| {
-            if !self.client.is_waiting(&question.id) {
-                return Err(io::Error::other("cancelled by the editor"));
-            }
-            Ok(renaming.in_file(number))
-        })?;
-        let found: Result<Vec<_>, String> = found.into_iter().collect();
-        let found = match found {
+        // With those that are not sure, or without them.
+        let find = |all: bool| {
+            let found = in_parallel(&files, |&number| {
+                if !self.editor.client.is_waiting(&question.id) {
+                    return Err(io::Error::other("cancelled by the editor"));
+                }
+                Ok(renaming.in_file(number, all))
+            })?;
+            let found: Result<Vec<_>, String> = found.into_iter().collect();
+            Ok::<_, io::Error>(found)
+        };
+        let found = match find(false)? {
             Ok(found) => found,
             Err(reason) => return Ok(Reply::refused(reason)),
         };
-        let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
-        let mut left = Vec::new();
-        let mut count = 0;
-        for file in found.iter().filter(|file| !file.path.is_empty()) {
-            let Some(text) = self.text(&file.path) else {
-                return Ok(Reply::refused(format!("{} can't be read", file.path)));
-            };
-            let edits = file.places.iter().map(|word| TextEdit {
-                range: text.range(word, self.encoding),
-                new_text: name.to_owned(),
+        let changes_of = |found: &[Renamed], is_sure: bool| {
+            let changes = found.iter().map(|file| {
+                let places = if is_sure { &file.places } else { &file.unsure };
+                let places = places.iter().map(|word| (word.clone(), name.to_owned()));
+                (file.path.clone(), places.collect())
             });
-            count += file.places.len();
-            let edits: Vec<_> = edits.collect();
-            if !edits.is_empty() {
-                changes.insert(self.uri_of(&file.path), edits);
-            }
-            left.extend(file.unsure.iter().map(|word| {
-                let line = text.position(word.start, self.encoding).line + 1;
-                format!("{}:{line}", file.path)
-            }));
+            changes.collect::<Vec<FileChange>>()
+        };
+        let mentions = match renaming.is_mentioned() {
+            true => self.mentions(&renaming, name)?,
+            false => Vec::new(),
+        };
+        let (sure, unsure) = (changes_of(&found, true), changes_of(&found, false));
+        let sure = [sure, mentions.clone()].concat();
+        if unsure.iter().all(|(_, places)| places.is_empty()) {
+            return Ok(self.offer_change(name, sure, unsure, 0, None));
         }
-        let files = changes.len();
-        let mut message =
-            (files > 1).then(|| format!("{count} places in {files} files: they are not saved yet"));
-        if !left.is_empty() {
-            const SHOWN: usize = 5;
-            let more = if left.len() > SHOWN { "..." } else { "" };
-            let some = left[..left.len().min(SHOWN)].join(", ");
+        // The code must still mean the same thing with them.
+        let all = find(true)?.ok();
+        let all = all.map(|all| [changes_of(&all, true), mentions].concat());
+        let in_comments = found.iter().map(|file| file.in_comments).sum();
+        Ok(self.offer_change(name, sure, unsure, in_comments, all))
+    }
+
+    /// The comments of the files that don't use the name.
+    fn mentions(&self, renaming: &Renaming, name: &str) -> io::Result<Vec<FileChange>> {
+        let own: HashSet<&str> = renaming.paths().collect();
+        let paths = self.disk.stamps.keys().filter(|path| {
+            let is_code = path.ends_with(".c") || path.ends_with(".h");
+            is_code && !own.contains(&***path)
+        });
+        let mut paths: Vec<&String> = paths.collect();
+        paths.sort();
+        let found = in_parallel(&paths, |path| {
+            let text = self.text(path);
+            let places = text.map_or_else(Vec::new, |text| renaming.mentions(text.bytes()));
+            let places = places.into_iter().map(|word| (word, name.to_owned()));
+            Ok(((*path).clone(), places.collect()))
+        })?;
+        Ok(found)
+    }
+
+    /// Changes everything at once when it is sure. Otherwise, the user picks, before anything changes.
+    fn offer_change(
+        &self,
+        new: &str,
+        sure: Vec<FileChange>,
+        unsure: Vec<FileChange>,
+        in_comments: usize,
+        all: Option<Vec<FileChange>>,
+    ) -> Reply {
+        const SHOWN: usize = 5;
+        let count =
+            |files: &[FileChange]| files.iter().map(|(_, places)| places.len()).sum::<usize>();
+        let (sure_count, unsure_count) = (count(&sure), count(&unsure));
+        let (edit, message) = match self.edit(sure) {
+            Ok(done) => done,
+            Err(reason) => return Reply::refused(reason),
+        };
+        let place = |path: &str, word: &Range<usize>| {
+            let line = self
+                .text(path)?
+                .position(word.start, self.editor.encoding)
+                .line
+                + 1;
+            Some(format!("{path}:{line}"))
+        };
+        let shown = unsure
+            .iter()
+            .flat_map(|(path, places)| places.iter().map(move |(word, _)| (path, word)));
+        let shown: Vec<String> = shown
+            .take(SHOWN)
+            .filter_map(|(path, word)| place(path, word))
+            .collect();
+        let shown = shown.join(", ");
+        let more = if unsure_count > SHOWN { ", ..." } else { "" };
+        let is = if unsure_count == 1 { "is" } else { "are" };
+        let comments = match in_comments {
+            0 => String::new(),
+            count => format!(" ({count} in comments)"),
+        };
+        if unsure_count == 0 {
+            return Reply::new(edit).with(message);
+        }
+        // An agent can't pick.
+        if self.is_agent() {
             let left = format!(
-                "{} places are left, as they can be another thing: {some}{more}",
-                left.len()
+                "{unsure_count} places{comments} {is} left, as they can be another thing: {shown}{more}"
             );
-            message =
-                Some(message.map_or_else(|| left.clone(), |message| format!("{message}. {left}")));
+            let message =
+                message.map_or_else(|| left.clone(), |message| format!("{message}. {left}"));
+            return Reply::new(edit).with(Some(message));
         }
+        let mut options = Vec::new();
+        if sure_count > 0 {
+            options.push((format!("Change the {sure_count} sure ones"), to_value(edit)));
+        }
+        if let Some(Ok((edit, _))) = all.map(|all| self.edit(all)) {
+            let all = sure_count + unsure_count;
+            options.push((format!("Change all of the {all}"), to_value(edit)));
+        }
+        Reply::pick(Choice {
+            message: format!(
+                "{new}: {sure_count} places are sure, and {unsure_count}{comments} {is} not, as they can be another thing: {shown}{more}"
+            ),
+            options,
+            is_build: false,
+        })
+    }
+
+    /// Gives another name to an option of Kconfig: there, and everywhere in the project where `CONFIG_X` is written.
+    fn rename_option(&self, code: &Code, old: &str, new: &str) -> io::Result<Reply> {
+        let index = self.options();
+        let old = match options::without_module(old) {
+            Some(short) if index.definitions(old).is_empty() => short,
+            _ => old,
+        };
+        let new = options::without_prefix(new);
+        if index.definitions(old).is_empty() {
+            return Ok(Reply::refused(format!(
+                "`{old}` is not described in Kconfig"
+            )));
+        }
+        if !options::is_name(new) {
+            return Ok(Reply::refused(format!(
+                "`{new}` can't be the name of an option"
+            )));
+        }
+        let [new_name, new_module] = options::names_in_c(new);
+        let is_known = |name: &String| {
+            code.project
+                .find_name(name)
+                .is_some_and(|name| !code.project.used_in(name).is_empty())
+        };
+        let is_used = is_known(&new_name) || is_known(&new_module);
+        if is_used || !index.definitions(new).is_empty() || !index.uses(new).is_empty() {
+            return Ok(Reply::refused(format!("`{new}` already exists")));
+        }
+        let mut paths: Vec<&String> = self.disk.stamps.keys().collect();
+        paths.sort();
+        let found = in_parallel(&paths, |path| {
+            let text = self.text(path);
+            let change = text.map(|text| OptionChange::new(path, text.bytes(), old, new));
+            Ok(((*path).clone(), change.unwrap_or_default()))
+        })?;
+        let (mut sure, mut unsure, mut all) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, change) in found {
+            let mut both = [&change.sure[..], &change.unsure].concat();
+            both.sort_by_key(|(word, _)| word.start);
+            all.push((path.clone(), both));
+            sure.push((path.clone(), change.sure));
+            unsure.push((path, change.unsure));
+        }
+        Ok(self.offer_change(new, sure, unsure, 0, Some(all)))
+    }
+
+    /// What the editor has to change, with a message when several files are touched.
+    fn edit(
+        &self,
+        mut changes: Vec<FileChange>,
+    ) -> Result<(WorkspaceEdit, Option<String>), String> {
+        changes.retain(|(_, places)| !places.is_empty());
+        let count: usize = changes.iter().map(|(_, places)| places.len()).sum();
+        let files = changes.len();
+        let mut found: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+        for (path, places) in changes {
+            let text = self
+                .text(&path)
+                .ok_or_else(|| format!("{path} can't be read"))?;
+            let edits = places.into_iter().map(|(word, new_text)| TextEdit {
+                range: text.range(&word, self.editor.encoding),
+                new_text,
+            });
+            found.insert(self.uri_of(&path), edits.collect());
+        }
+        let message =
+            (files > 1).then(|| format!("{count} places in {files} files: they are not saved yet"));
         let edit = WorkspaceEdit {
-            changes: Some(changes),
+            changes: Some(found),
             ..WorkspaceEdit::default()
         };
-        Ok(Reply::new(edit).with(message))
+        Ok((edit, message))
     }
 
     /// As the editor names it when it is open.
     fn uri_of(&self, path: &str) -> Uri {
-        let open = self.open.get(path).map(|opened| opened.uri.clone());
+        let open = self.editor.open.get(path).map(|opened| opened.uri.clone());
         open.unwrap_or_else(|| uri::from_path(&self.folder.join(path)))
     }
 
     fn outline(&self, code: &Code, question: &Question) -> Reply {
-        let to_lsp = |symbol| symbols::in_file(symbol, &question.text, self.encoding);
+        let to_lsp = |symbol| symbols::in_file(symbol, &question.text, self.editor.encoding);
         let found = c_ide::outline(code, &question.path);
         let found: Option<Vec<_>> = found.map(|found| found.into_iter().map(to_lsp).collect());
         Reply::new(found)
+    }
+
+    /// Says what is at each place of an answer.
+    fn described(&self, reply: Reply) -> Reply {
+        let Some(project) = &self.project else {
+            return reply;
+        };
+        let locations: Vec<Location> = match serde_json::from_value(reply.result.clone()) {
+            Ok(locations) => locations,
+            Err(_) => return reply,
+        };
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(project, &read);
+        let found = in_parallel(&locations, |one| {
+            let path = uri::to_path(&one.uri);
+            let path = path.map(|path| {
+                let own = path.strip_prefix(&self.folder).unwrap_or(&path);
+                own.to_string_lossy().into_owned()
+            });
+            let found = path.and_then(|path| {
+                let text = self.text(&path)?;
+                let start = text.offset(one.range.start, self.editor.encoding);
+                let about = c_ide::about_place(&code, &path, start);
+                Some(own::Place::new(one.clone(), text.line_at(start), about))
+            });
+            Ok(found.unwrap_or_else(|| own::Place::new(one.clone(), &[], None)))
+        });
+        Reply {
+            result: found.map_or(Value::Null, to_value),
+            ..reply
+        }
+    }
+
+    /// What a macro becomes, step by step.
+    fn unfold(&self, code: &Code, question: &Question) -> Reply {
+        let text = question.text.bytes();
+        let Some((name, all)) = c_ide::macro_steps(code, &question.path, text, question.offset)
+        else {
+            return Reply::nothing(
+                MessageType::Info,
+                "there is no macro here, or it becomes nothing",
+            );
+        };
+        let definitions = all.into_iter().map(|one| {
+            let line = self.text(&one.path).map_or(0, |text| {
+                text.position(one.start, self.editor.encoding).line + 1
+            });
+            own::Definition::new(format!("{}:{line}", one.path), one)
+        });
+        Reply::new(own::Macro {
+            name,
+            definitions: definitions.collect(),
+        })
     }
 
     fn partner(&self, code: &Code, question: &Question) -> Reply {
@@ -1878,7 +2669,7 @@ impl Owner {
 
     /// The names of the project with some letters, the best ones first.
     fn search(&mut self, id: RequestId, typed: &str) {
-        if !self.client.is_waiting(&id) {
+        if !self.editor.client.is_waiting(&id) {
             return;
         }
         self.follow();
@@ -1899,7 +2690,7 @@ impl Owner {
         let parts: Vec<usize> = (0..search.parts()).collect();
         let found = in_parallel(&parts, |&part| {
             // At each letter, the editor cancels the last question.
-            if !self.client.is_waiting(id) {
+            if !self.editor.client.is_waiting(id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
             Ok(search.in_part(part, MOST_FOUND))
@@ -1914,18 +2705,154 @@ impl Owner {
         Ok(Reply::new(found))
     }
 
+    /// What changed since the last commit, and what uses it.
+    fn list_changes(&mut self, id: RequestId) {
+        self.settle();
+        self.follow();
+        if self.is_agent() && !self.is_renewed() {
+            return self.wait_with(Task::Changes(id));
+        }
+        let reply = without_crash(|| self.changes(&id));
+        self.send(id, reply);
+    }
+
+    fn changes(&self, id: &RequestId) -> io::Result<Reply> {
+        let Some(project) = &self.project else {
+            return Ok(Reply::refused("the project could not be read".into()));
+        };
+        let Some(mut paths) = changed_files(&self.folder) else {
+            return Ok(Reply::refused(
+                "there is no commit of git to compare with".into(),
+            ));
+        };
+        // What is not saved yet.
+        paths.extend(self.editor.open.keys().cloned());
+        paths.sort();
+        paths.dedup();
+        let macros = project.macros();
+        let files = in_parallel(&paths, |path| {
+            let old = self.committed(path);
+            let new = self
+                .text(path)
+                .filter(|_| project.find_file(path).is_some());
+            let is_c =
+                project.find_file(path).is_some() || path.ends_with(".c") || path.ends_with(".h");
+            let old = old.filter(|_| is_c);
+            if old.as_deref() == new.as_ref().map(|new| new.bytes()) {
+                return Ok(None);
+            }
+            let read = |text: &[u8]| c_ide::Version::read(path, text, macros);
+            Ok(Some(c_ide::FileVersions {
+                path: path.clone(),
+                old: old.map(|old| read(&old)).unwrap_or_default(),
+                new: new.map(|new| read(new.bytes())).unwrap_or_default(),
+            }))
+        })?;
+        let files: Vec<_> = files.into_iter().flatten().collect();
+        let read = |path: &str| Some(self.text(path)?.shared());
+        let code = self.code(project, &read);
+        let mut all = Vec::new();
+        for touched in c_ide::touched(&files) {
+            if !self.editor.client.is_waiting(id) {
+                return Err(io::Error::other("cancelled by the editor"));
+            }
+            let start = touched.thing.word.start;
+            let line = self.text(&touched.path).map_or(0, |text| {
+                text.position(start, self.editor.encoding).line as usize + 1
+            });
+            let reach = match touched.how {
+                c_ide::How::Gone => Some(self.reach_of_gone(&code, &touched.thing.name)),
+                _ => self.reach(&code, &touched.path, start),
+            };
+            all.push(changes::One {
+                touched,
+                line,
+                reach: reach.unwrap_or_default(),
+            });
+        }
+        let left = c_ide::names_left(&files).into_iter().filter_map(|name| {
+            let is_new = all.iter().any(|one| one.touched.thing.name == name);
+            let (path, start) = c_ide::unused(&code, name).filter(|_| !is_new)?;
+            let line = self.text(&path)?.position(start, self.editor.encoding).line + 1;
+            Some((name.to_owned(), format!("{path}:{line}")))
+        });
+        let left: Vec<_> = left.collect();
+        Ok(Reply::new(changes::to_markdown(&all, &left)))
+    }
+
+    /// Where something is used, from the place of its name.
+    fn reach(&self, code: &Code, path: &str, start: usize) -> Option<changes::Reach> {
+        /// With more files than this, counting takes too long.
+        const MOST_FILES: usize = 1000;
+        let text = self.text(path)?;
+        let search = c_ide::reach(code, path, text.bytes(), start)?;
+        let mut reach = changes::Reach::default();
+        if search.count() > MOST_FILES {
+            reach.is_far = Some(search.count());
+            return Some(reach);
+        }
+        let files: Vec<usize> = (0..search.count()).collect();
+        let found = in_parallel(&files, |&number| Ok(search.in_file(number))).ok()?;
+        for one in found.into_iter().filter(|one| one.uses > 0) {
+            reach.files.insert(one.path, one.uses);
+            for when in one.conditions {
+                *reach.conditions.entry(when).or_default() += 1;
+            }
+        }
+        if let Some(callers) = c_ide::callers(code, path, text.bytes(), start) {
+            let files: Vec<usize> = (0..callers.count()).collect();
+            let found = in_parallel(&files, |&number| Ok(callers.in_file(number).addresses));
+            let mut addresses = found.ok()?.concat();
+            addresses.truncate(MOST_ADDRESSES);
+            let through = callers.through_pointers(&addresses);
+            let is_far = through.count() > MOST_FILES;
+            for field in through.fields() {
+                reach
+                    .fields
+                    .insert(field.to_string(), (!is_far).then_some(0));
+            }
+            let files: Vec<usize> = (0..if is_far { 0 } else { through.count() }).collect();
+            let calls = in_parallel(&files, |&number| Ok(through.in_file(number)));
+            for call in calls.ok()?.into_iter().flatten() {
+                let field = call
+                    .through
+                    .as_deref()
+                    .and_then(|field| reach.fields.get_mut(field));
+                if let Some(Some(count)) = field {
+                    *count += call.places.len();
+                }
+            }
+        }
+        Some(reach)
+    }
+
+    /// The places that still use something that is gone.
+    fn reach_of_gone(&self, code: &Code, name: &str) -> changes::Reach {
+        let left = c_ide::left_of(code, name);
+        let places = left.places.iter().filter_map(|(path, start)| {
+            let line = self.text(path)?.position(*start, self.editor.encoding).line + 1;
+            Some(format!("{path}:{line}"))
+        });
+        let mut places: Vec<String> = places.collect();
+        places.dedup();
+        changes::Reach {
+            places,
+            has_other: left.has_other,
+            ..changes::Reach::default()
+        }
+    }
+
     fn describe(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
-        let shared = beyond::shared_at(text, question.offset);
-        if let Some((Kind::Option, name)) = &shared
-            && let Some(value) = self.about_option(name)
+        if let Some(name) = options::option_at(text, question.offset)
+            && let Some(value) = self.about_option(&name)
         {
             return Reply::new(hover_of(value));
         }
         let found = c_ide::hover(code, &question.path, text, question.offset);
         let hover = found.and_then(|found| {
             let line = |shown: &Shown| self.line(shown);
-            let value = match self.first.is_beside {
+            let value = match self.editor.first.is_beside {
                 true => hover::of_builds(&found, line)?,
                 false => hover::to_markdown(&found, line),
             };
@@ -1935,7 +2862,7 @@ impl Owner {
                 None => value,
             };
             Some(lsp::Hover {
-                range: Some(question.text.range(&found.word, self.encoding)),
+                range: Some(question.text.range(&found.word, self.editor.encoding)),
                 ..hover_of(value)
             })
         });
@@ -1950,22 +2877,12 @@ impl Owner {
     ) -> io::Result<Reply> {
         let text = question.text.bytes();
         let Some(search) = c_ide::uses(code, &question.path, text, question.offset) else {
-            // The text of a device.
-            let device =
-                beyond::shared_at(text, question.offset).filter(|(kind, _)| *kind == Kind::Device);
-            let places = device.map(|(_, name)| {
-                let mut places = self.locations(&self.beyond_places(Kind::Device, &name, false));
-                places.extend(self.drivers(code, &name));
-                places
-            });
-            return Ok(Reply::new(places));
+            return Ok(Reply::new(None::<Vec<Location>>));
         };
         let (mut places, mut count) = self.all_uses(&search, question, with_declarations)?;
-        if let Some((kind, name)) = beyond::shared_at(text, question.offset)
-            && self.is_shared(code, kind, &name, None)
-        {
-            let others = self.beyond_places(kind, &name, false);
-            if kind == Kind::Option && !others.is_empty() {
+        if let Some(name) = options::option_at(text, question.offset) {
+            let others = self.option_places(&name, false);
+            if !others.is_empty() {
                 // It is the same one everywhere.
                 count.unsure = 0;
             }
@@ -1983,7 +2900,7 @@ impl Owner {
     ) -> io::Result<(Vec<Location>, Count)> {
         let files: Vec<usize> = (0..search.count()).collect();
         let found = in_parallel(&files, |&number| {
-            if !self.client.is_waiting(&question.id) {
+            if !self.editor.client.is_waiting(&question.id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
             let (path, mut found) = search.in_file(number);
@@ -2090,192 +3007,198 @@ impl Owner {
         Some(lines.join("\n\n"))
     }
 
-    /// The names of the files that are not C.
-    fn beyond(&self) -> &Index {
+    /// The options of Kconfig, once something needs them.
+    fn options(&self) -> &OptionIndex {
         /// How many files each thread reads at once.
         const GROUP: usize = 64;
-        self.beyond.get_or_init(|| {
-            let files = self
-                .disk
-                .stamps
-                .keys()
-                .filter(|path| Language::of(path).is_some());
+        self.options.get_or_init(|| {
+            let files = self.disk.stamps.keys().filter(|path| has_options(path));
             let mut files: Vec<&String> = files.collect();
             files.sort();
             let groups: Vec<&[&String]> = files.chunks(GROUP).collect();
             let read = in_parallel(&groups, |group| {
-                let mut index = Index::default();
+                let mut index = OptionIndex::default();
                 for path in *group {
                     // One that is gone has nothing.
                     let bytes = std::fs::read(self.folder.join(path)).unwrap_or_default();
-                    index.add(path, &beyond_c::text_of(&bytes));
+                    index.add(path, &c_linker_load::text_of(&bytes));
                 }
                 Ok(index)
             });
-            let mut all = Index::default();
-            read.unwrap_or_default()
-                .into_iter()
-                .for_each(|one| all.join(one));
+            let mut all = OptionIndex::default();
+            for one in read.unwrap_or_default() {
+                all.join(one);
+            }
             all
         })
     }
 
-    /// Whether the files that are not C can say something of a name of the C code.
-    fn is_shared(&self, code: &Code, kind: Kind, name: &str, found: Option<&Definitions>) -> bool {
-        // A local name, or a field, is not the one of the linker.
-        let is_known = found.is_none_or(|found| found.name == name);
-        kind != Kind::Symbol || is_known && c_ide::can_be_shared(code, name)
-    }
-
-    /// The definitions of a name outside the C code, or everything about it. For a device, the trees that have it.
-    fn beyond_places(
-        &self,
-        kind: Kind,
-        name: &str,
-        only_definitions: bool,
-    ) -> Vec<(String, Range<usize>)> {
-        let index = self.beyond();
+    /// The definitions of an option in Kconfig, and maybe its uses there and in the Makefiles.
+    fn option_places(&self, name: &str, only_definitions: bool) -> Vec<(String, Range<usize>)> {
+        let index = self.options();
         let find = |name: &str| {
-            let mut found = index.definitions(kind, name);
-            if !only_definitions || kind == Kind::Device {
-                found.extend(index.uses(kind, name));
+            let mut found = index.definitions(name);
+            if !only_definitions {
+                found.extend(index.uses(name));
             }
             found
         };
         let mut found = find(name);
-        if found.is_empty() && kind == Kind::Option {
-            found = beyond::without_module(name).map(find).unwrap_or_default();
+        if found.is_empty() {
+            found = options::without_module(name).map(find).unwrap_or_default();
         }
         // The other processors are not in the selected build.
-        let outside = self.selected.iter().flat_map(|one| &one.given.outside);
+        let outside = self
+            .editor
+            .selected
+            .iter()
+            .flat_map(|one| &one.given.outside);
         let outside: Vec<_> = outside.collect();
-        let found = found.into_iter().filter(|one| {
+        let is_there = |one: &OptionPlace| {
             !outside
                 .iter()
                 .any(|folder| one.path.starts_with(&***folder))
-        });
-        found
-            .map(|one| (one.path.to_owned(), one.start..one.start + one.length))
-            .collect()
+        };
+        let found = found.into_iter().filter(is_there);
+        let places = found.map(|one| (one.path.to_owned(), one.start..one.start + one.length));
+        places.collect()
     }
 
     fn locations(&self, places: &[(String, Range<usize>)]) -> Vec<Location> {
         let mut texts: HashMap<&str, Option<Arc<Text>>> = HashMap::new();
         let found = places.iter().filter_map(|(path, word)| {
-            let text = texts
-                .entry(path)
-                .or_insert_with(|| self.text(path))
-                .clone()?;
+            let text = texts.entry(path).or_insert_with(|| self.text(path));
+            let text = text.clone()?;
             (word.end <= text.bytes().len()).then(|| self.location(path, &text, word))
         });
         found.collect()
     }
 
-    /// The drivers for a device: `.compatible = "vendor,chip"`.
-    fn drivers(&self, code: &Code, device: &str) -> Vec<Location> {
-        let files = c_ide::files_with_field(code, beyond::COMPATIBLE);
-        let device = format!("\"{device}\"");
-        let found = in_parallel(&files, |path| {
-            let Some(text) = self.text(path) else {
-                return Ok(Vec::new());
-            };
-            let words = text.bytes().windows(device.len()).enumerate();
-            let words = words.filter(|(_, part)| *part == device.as_bytes());
-            let found =
-                words.map(|(at, _)| self.location(path, &text, &(at + 1..at + device.len() - 1)));
-            Ok(found.collect::<Vec<_>>())
-        });
-        found.unwrap_or_default().concat()
-    }
-
     fn about_option(&self, name: &str) -> Option<String> {
-        let index = self.beyond();
-        let mut found = index.definitions(Kind::Option, name);
+        let index = self.options();
+        let mut found = index.definitions(name);
         let mut name = name;
         if found.is_empty() {
-            name = beyond::without_module(name)?;
-            found = index.definitions(Kind::Option, name);
+            name = options::without_module(name)?;
+            found = index.definitions(name);
         }
         let about = found.into_iter().filter_map(|place| {
-            let line = self
-                .text(place.path)?
-                .position(place.start, self.encoding)
-                .line
-                + 1;
+            let text = self.text(place.path)?;
+            let line = text.position(place.start, self.editor.encoding).line + 1;
             Some((index.about(place)?, format!("{}:{line}", place.path)))
         });
         let about: Vec<_> = about.collect();
-        (!about.is_empty()).then(|| beyond::to_markdown(name, &about))
+        (!about.is_empty()).then(|| options::to_markdown(name, &about))
     }
 
     /// A question in a file that isn't C.
-    fn answer_beyond(&self, question: Question, language: Language) {
+    fn answer_elsewhere(&self, question: Question) {
         let id = question.id.clone();
-        let text = beyond_c::text_of(question.text.bytes()).into_owned();
-        let Some(name) = language.name_at(&text, question.offset) else {
-            return self.client.answer(id, None::<()>);
-        };
-        let (kind, name) = (name.kind, name.text);
+        let (path, bytes) = (&question.path, question.text.bytes());
+        let is_there =
+            |word: &Range<usize>| word.start <= question.offset && question.offset <= word.end;
+        let asked = &question.asked;
         let is_definition = matches!(
-            question.asked,
+            asked,
             Asked::Definition | Asked::Declaration | Asked::Implementation
         );
-        let answer = self.with_code(&question, |code| match question.asked {
-            Asked::Hover if kind == Kind::Option => self
-                .about_option(&name)
-                .map(|value| Reply::new(hover_of(value))),
-            _ if is_definition => {
-                let mut found = match kind {
-                    Kind::Device => self.drivers(code, &name),
-                    _ => {
-                        let places = self.beyond_places(kind, &name, true);
-                        let places =
-                            beyond::same_processor(places, &question.path, |(path, _)| path);
-                        self.locations(&places)
+        let is_uses = matches!(asked, Asked::Uses { .. });
+        let mut found = options_in(path, &c_linker_load::text_of(bytes)).into_iter();
+        let (name, reply) = if let Some(option) = found.find(|one| is_there(&one.word)) {
+            let name = &option.name;
+            let reply = match asked {
+                Asked::Hover => self
+                    .about_option(name)
+                    .map(|value| Reply::new(hover_of(value))),
+                _ if is_definition => {
+                    Some(Reply::new(self.locations(&self.option_places(name, true))))
+                }
+                _ if is_uses => self.with_code(&question, |code| {
+                    let mut found = self.locations(&self.option_places(name, false));
+                    for name in options::names_in_c(name) {
+                        let search = c_ide::uses_of_name(code, &name);
+                        found.extend(
+                            search
+                                .map(|search| self.places_of(&search))
+                                .unwrap_or_default(),
+                        );
                     }
-                };
-                if kind == Kind::Symbol {
-                    let own = c_ide::as_definitions(code, &name, c_ide::shared(code, &name));
-                    let own = own.places.into_iter().map(|one| (one.path, one.word));
-                    found.extend(self.locations(&own.collect::<Vec<_>>()));
+                    Some(Reply::new(found))
+                }),
+                Asked::Renamable => Some(Reply::new(
+                    question.text.range(&option.word, self.editor.encoding),
+                )),
+                Asked::Rename(new) => self.with_code(&question, |code| {
+                    Some(
+                        self.rename_option(code, name, new)
+                            .unwrap_or_else(|error| Reply::refused(error.to_string())),
+                    )
+                }),
+                _ => None,
+            };
+            (option.name, reply)
+        } else {
+            let names = other_file(path, bytes)
+                .map(|file| file.names)
+                .unwrap_or_default();
+            let Some(name) = names.into_iter().find(|one| is_there(&one.word())) else {
+                return self.editor.client.answer(id, None::<()>);
+            };
+            let reply = self.with_code(&question, |code| {
+                if is_definition {
+                    let found = c_ide::definition_from(code, path, &name).places.into_iter();
+                    let places = found.map(|one| (one.path, one.word)).collect::<Vec<_>>();
+                    return Some(Reply::new(self.locations(&places)));
                 }
-                Some(Reply::new(found))
-            }
-            Asked::Uses { .. } => {
-                let mut found = self.locations(&self.beyond_places(kind, &name, false));
-                if kind == Kind::Device {
-                    found.extend(self.drivers(code, &name));
+                match asked {
+                    Asked::Renamable => Some(Reply::new(
+                        question.text.range(&name.word(), self.editor.encoding),
+                    )),
+                    Asked::Rename(new) => Some(self.rename_from(code, &question, &name, new)),
+                    _ => {
+                        is_uses.then(|| Reply::new(self.places_of(&c_ide::uses_from(code, &name))))
+                    }
                 }
-                for name in beyond::names_in_c(kind, &name) {
-                    let Some(search) = c_ide::uses_of_name(code, &name) else {
-                        continue;
-                    };
-                    let files: Vec<usize> = (0..search.count()).collect();
-                    let own = in_parallel(&files, |&number| {
-                        let (path, own) = search.in_file(number);
-                        let places = own.list.into_iter().map(|one| (path.to_owned(), one.word));
-                        Ok(self.locations(&places.collect::<Vec<_>>()))
-                    });
-                    found.extend(own.unwrap_or_default().concat());
-                }
-                Some(Reply::new(found))
-            }
-            _ => None,
-        });
-        match answer {
+            });
+            (name.name, reply)
+        };
+        match reply {
             Some(reply) if reply.is_nothing() && !question.asked.is_quiet() => {
                 let message = format!("{name}: nothing else has it in this project");
-                self.client.refuse(id, MessageType::Info, message);
+                self.editor.client.refuse(id, MessageType::Info, message);
             }
-            Some(reply) => self.client.answer(id, reply.result),
-            None => self.client.answer(id, None::<()>),
+            Some(reply) => self.send(id, Ok(reply)),
+            None => self.editor.client.answer(id, None::<()>),
         }
+    }
+
+    /// Gives another name to a function from the assembly.
+    fn rename_from(&self, code: &Code, question: &Question, name: &OtherName, new: &str) -> Reply {
+        let Some((path, offset)) = c_ide::declaration_of(code, name) else {
+            return Reply::refused(format!("`{}` is not declared in the C code", name.name));
+        };
+        let Some(text) = self.text(&path) else {
+            return Reply::refused(format!("{path} can't be read"));
+        };
+        let done = self.rename_at(code, (&path, text.bytes(), offset), new, question);
+        done.unwrap_or_else(|error| Reply::refused(error.to_string()))
+    }
+
+    /// All the places of a search, that nobody can cancel.
+    fn places_of(&self, search: &c_ide::Search) -> Vec<Location> {
+        let files: Vec<usize> = (0..search.count()).collect();
+        let found = in_parallel(&files, |&number| {
+            let (path, own) = search.in_file(number);
+            let places = own.list.into_iter().map(|one| (path.to_owned(), one.word));
+            Ok(self.locations(&places.collect::<Vec<_>>()))
+        });
+        found.unwrap_or_default().concat()
     }
 
     fn places(&self) -> calls::Places<'_, impl Fn(&str) -> Option<Arc<Text>>> {
         calls::Places {
             folder: &self.folder,
-            encoding: self.encoding,
+            encoding: self.editor.encoding,
             text: |path: &str| self.text(path),
         }
     }
@@ -2291,7 +3214,7 @@ impl Owner {
         };
         let files: Vec<usize> = (0..search.count()).collect();
         let found = in_parallel(&files, |&number| {
-            if !self.client.is_waiting(&question.id) {
+            if !self.editor.client.is_waiting(&question.id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
             let found = search.in_file(number);
@@ -2327,7 +3250,7 @@ impl Owner {
         let search = search.through_pointers(&addresses);
         let files: Vec<usize> = (0..search.count()).collect();
         let found = in_parallel(&files, |&number| {
-            if !self.client.is_waiting(&question.id) {
+            if !self.editor.client.is_waiting(&question.id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
             let found = search.in_file(number);
@@ -2363,7 +3286,7 @@ impl Owner {
         loop {
             let files: Vec<usize> = (0..search.count()).collect();
             let found = in_parallel(&files, |&number| {
-                if !self.client.is_waiting(&question.id) {
+                if !self.editor.client.is_waiting(&question.id) {
                     return Err(io::Error::other("cancelled by the editor"));
                 }
                 Ok(search.in_file(number))
@@ -2421,7 +3344,7 @@ impl Owner {
     /// The text of a file, as the project knows it.
     fn text(&self, path: &str) -> Option<Arc<Text>> {
         let known = self.known.get(path);
-        if self.open.contains_key(path) && known.is_some() {
+        if self.editor.open.contains_key(path) && known.is_some() {
             return known.cloned();
         }
         let bytes = fs::read(self.folder.join(path)).ok();
@@ -2443,7 +3366,7 @@ impl Owner {
     fn location(&self, path: &str, text: &Text, word: &Range<usize>) -> Location {
         Location {
             uri: uri::from_path(&self.folder.join(path)),
-            range: text.range(word, self.encoding),
+            range: text.range(word, self.editor.encoding),
         }
     }
 }
@@ -2461,6 +3384,13 @@ fn is_still(name: &str, code: &Code, question: &Question) -> bool {
     found.is_some_and(|found| found.iter().any(|one| one.name == name))
 }
 
+fn to_value(one: impl Serialize) -> Value {
+    serde_json::to_value(one).expect("messages are plain data")
+}
+
+/// The path of a file, and what replaces each part of it.
+type FileChange = (String, Vec<(Range<usize>, String)>);
+
 /// What to send to the editor.
 struct Reply {
     result: Value,
@@ -2475,7 +3405,7 @@ struct Reply {
 impl Reply {
     fn new(result: impl Serialize) -> Self {
         Self {
-            result: serde_json::to_value(result).expect("messages are plain data"),
+            result: to_value(result),
             message: None,
             choice: None,
             refusal: None,
@@ -2570,7 +3500,7 @@ impl Moved {
 fn is_only_ours(kind: DiagnosticKind) -> bool {
     matches!(
         kind,
-        DiagnosticKind::BrokenGuard | DiagnosticKind::NeverTrue
+        DiagnosticKind::BrokenGuard | DiagnosticKind::NeverTrue | DiagnosticKind::ForgottenTwin
     )
 }
 
@@ -2703,7 +3633,8 @@ fn doubt(found: &Definitions) -> Option<String> {
         return Some(format!("{name}: not in the selected build"));
     }
     match (found.sure, &found.places[..]) {
-        (Sure::Certain, _) | (Sure::DependsOnBuild | Sure::CantTell, [_, _, ..]) => None,
+        (Sure::Certain, _)
+        | (Sure::DependsOnBuild | Sure::Possible | Sure::CantTell, [_, _, ..]) => None,
         (Sure::DependsOnBuild, [place]) if let Some(when) = &place.when => {
             Some(format!("{name}: only when {}", shortened(when, MOST_SHOWN)))
         }
@@ -2711,8 +3642,12 @@ fn doubt(found: &Definitions) -> Option<String> {
         (Sure::DependsOnBuild, []) => Some(format!(
             "{name}: depends on the build, and is not defined in the code"
         )),
-        (Sure::CantTell, [_]) => Some(format!("{name}: can't tell if it is the right one")),
-        (Sure::CantTell, []) => Some(format!("{name}: can't tell where it is defined")),
+        (Sure::Possible | Sure::CantTell, [_]) => {
+            Some(format!("{name}: can't tell if it is the right one"))
+        }
+        (Sure::Possible | Sure::CantTell, []) => {
+            Some(format!("{name}: can't tell where it is defined"))
+        }
         (Sure::Outside, []) => Some(format!("{name}: outside the project")),
         (Sure::Outside, _) => Some(format!(
             "{name}: defined outside the project, only declared here"

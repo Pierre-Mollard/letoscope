@@ -45,7 +45,8 @@ assert_eq!(found.places[0].word, 5..9);
 | `hover` | what a name is: its signature or its content, its comment, where it is and when. For a macro, also what it becomes there. It needs the text of the other files: the caller gives a function that reads them |
 | `complete` | what can be written at the cursor, the best name first: the fields after `a->`, the tags after `struct`, the paths of an `#include`, or any name. A name whose header isn't included comes with the line to add |
 | `signatures` | the parameters of the function whose arguments are being written, and which one is at the cursor. It also follows a pointer, a field, a macro, or the type of a function |
-| `uses_of_name`, `shared` | the same from a name alone, for a file that isn't C: where it is used, and the functions and variables that the linker sees |
+| `definition_from`, `uses_from` | the same from a file in another language, such as assembly |
+| `uses_of_name` | where a name of an option is used, `CONFIG_X` |
 | `uses` | a `Search` of the places where this name is used. It is cut into files: `Search::in_file` can be called by several threads, and be stopped before the end |
 | `diagnostics` | what is wrong in a file, with the message, when it is wrong, and sometimes how to repair it |
 | `left_out`, `needs` | with a selected build: the parts of a file that it doesn't compile, and what a line needs to be compiled |
@@ -56,7 +57,14 @@ assert_eq!(found.places[0].word, 5..9);
 | `highlights` | the places of the same name in the same file, for the one under the cursor |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
 | `partners` | the header that goes with a `.c` file, or the `.c` file that goes with a header. Several when nothing chooses between them |
-| `renamable`, `rename` | whether a name can be changed, and the places to change, file by file. It says why when it can't, and gives apart the places that it isn't sure about |
+| `Version`, `forgotten` | what changed between two texts of a file, and the functions whose other version still has the old code |
+| `touched`, `names_left`, `reach`, `left_of` | what a change does to several files, and what uses it |
+| `missing_half` | the declaration of a function, or its empty definition, and where to write it |
+| `macro_steps` | what a macro becomes, step by step, for each of its definitions |
+| `about_place` | what is at a place, for a list: its condition, and the function around it |
+| `named`, `needed_by`, `file_links` | questions by name, for somebody who has no cursor |
+| `functions` | the functions that a file defines, to show something above each one |
+| `renamable`, `rename` | whether a name can be changed, and the places to change, file by file. It says why when it can't, and gives apart the places that it isn't sure about. The comments and the other languages are there too |
 | `search` | the names of the project that match some letters: `mli` finds `mutex_lock_io`. It is a `NameSearch`, cut into parts for several threads |
 
 After the change of a macro, `needed` gives the files that have to be read again before a question.
@@ -72,7 +80,7 @@ full of `#if`, for every compiler: the sides that are not for GCC on this comput
 one answer and not five. The ones that the file sees come first.
 
 The project doesn't have the names inside the functions, nor the types: they are read when a question needs
-them. For `a->b`, this follows the type of `a` from file to file, until its structure. The caller gives the
+them. For `a->b`, `c_linker::types` follows the type of `a` from file to file, until its structure. The caller gives the
 text of the files.
 
 What they read can be kept in a `Cache` for the next questions, as long as the project is the same: a big header is then

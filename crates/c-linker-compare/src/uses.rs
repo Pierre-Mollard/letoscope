@@ -310,6 +310,7 @@ impl Comparison<'_> {
         let kind = match links.kind {
             LinkKind::Certain => "certain",
             LinkKind::DependsOnBuild => "depends on the build",
+            LinkKind::Possible => "possible",
             LinkKind::CantTell => "can't tell",
             LinkKind::Outside => "outside the project",
         };

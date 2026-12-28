@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use c_linker::{FileId, Kind, Project, Usefulness, View};
+use c_linker::{File, FileId, Kind, Project, Usefulness, View};
 use c_parser::{
     BrokenGuardReason, Condition, DirectiveKind, Directives, IncludedPath, Source, TokenKind,
     is_header,
@@ -54,14 +54,10 @@ impl Sure<'_, '_> {
         }
     }
 
-    /// The `#include` lines that nothing needs.
-    pub fn includes(&self) -> Vec<Diagnostic> {
-        // For a header, all the files that include it have to be looked at: it is too long here.
-        if is_header(self.project.file(self.file).path()) {
-            return Vec::new();
-        }
+    /// The `#include` lines that nothing needs. `None` once `is_cancelled`.
+    pub fn includes(&self, is_cancelled: &dyn Fn() -> bool) -> Option<Vec<Diagnostic>> {
         let view = View::new(self.project, self.file);
-        let uses = view.include_uses().into_iter();
+        let uses = view.include_uses_until(is_cancelled)?.into_iter();
         let useless = uses.filter(|one| one.usefulness == Usefulness::Useless);
         let path = |start: usize| {
             let mut all = view.file().includes().iter();
@@ -98,7 +94,7 @@ impl Sure<'_, '_> {
                 )
             })
         });
-        found.collect()
+        Some(found.collect())
     }
 
     /// Whether the file uses something from outside the project that only comes through this line: `zlib.h` in `our-zlib.h`.
@@ -151,6 +147,15 @@ impl Sure<'_, '_> {
             .flatten()
             .collect();
         let known: HashSet<FileId> = known.into_iter().collect();
+        // A header also gives it to the files that include it.
+        let is_shared = is_header(project.file(self.file).path());
+        let others = view
+            .includers()
+            .take(if is_shared { usize::MAX } else { 0 });
+        let users: Vec<&File> = others
+            .map(|user| project.file(user))
+            .chain([view.file()])
+            .collect();
         only.into_iter().any(|path| {
             // Nobody knows what is in this header.
             let Some(given) = files(path) else {
@@ -160,7 +165,7 @@ impl Sure<'_, '_> {
                 .into_iter()
                 .filter(|file| !known.contains(file))
                 .collect();
-            view.file().uses().iter().any(|used| {
+            users.iter().flat_map(|user| user.uses()).any(|used| {
                 let name = system.project.find_name(project.name(used.name()));
                 let places = name.map_or(&[][..], |name| system.project.declared_as(name));
                 places.iter().any(|place| given.contains(&place.file))

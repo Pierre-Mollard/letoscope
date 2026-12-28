@@ -185,11 +185,30 @@ impl<'p> Selected<'p> {
         all_of([self.has(link.place), self.of_build(&link.condition)])
     }
 
+    /// Whether a file, in any language, is for something else than this build, such as another processor.
+    pub fn is_outside(&self, path: &str) -> bool {
+        let mut folders = self.given.outside.iter();
+        folders.any(|folder| path.starts_with(&**folder))
+    }
+
     /// What a name refers to in this build: the definitions that it leaves out are not there any more.
     pub fn links(&self, links: &Links) -> Links {
         let mut list = links.list.clone();
         list.retain(|link| self.has_link(link) != Some(false));
-        let is_sure = matches!(&list[..], [link] if self.has_link(link) == Some(true));
+        let mut elsewhere = links.elsewhere.clone();
+        elsewhere.retain(|&place| {
+            let (path, _) = self.project.other_name(place);
+            !self
+                .given
+                .outside
+                .iter()
+                .any(|folder| path.starts_with(&**folder))
+        });
+        let is_sure = match (&list[..], elsewhere.len()) {
+            ([link], 0) => self.has_link(link) == Some(true),
+            ([], 1) => true,
+            _ => false,
+        };
         let kind = match links.kind {
             LinkKind::DependsOnBuild | LinkKind::CantTell if is_sure => LinkKind::Certain,
             kind => kind,
@@ -199,6 +218,7 @@ impl<'p> Selected<'p> {
         Links {
             kind,
             list,
+            elsewhere,
             declared,
             is_given: links.is_given,
         }

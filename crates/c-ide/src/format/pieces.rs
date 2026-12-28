@@ -416,3 +416,8 @@ impl<'t> Pieces<'t> {
         has_value && (is_surely || self.is_type_between(open, close))
     }
 }
+
+/// `int`, `unsigned`: what can't be the name of something.
+pub fn is_basic_type(word: &[u8]) -> bool {
+    TYPES.contains(&word)
+}

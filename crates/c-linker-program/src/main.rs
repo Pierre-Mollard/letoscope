@@ -43,6 +43,9 @@ Usage:
 Values also describe one: --build \"BUILD_TLS=yes MALLOC=libc\". For `ask`, `build <file>` selects one,
 and `build` alone comes back to all of them.
 
+`--pointers`, before `check` or a question, first follows the types of the whole project, to know which
+functions each call through a field can reach. For Linux, it takes a minute more.
+
 A place is a file from the folder, and a line: src/main.c:12, or src/main.c:12:4 for only one name.
 <what> is a place, or a name for everything that has this name.";
 
@@ -53,7 +56,11 @@ const QUESTIONS: [&str; 7] = [
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
-    let (build, arguments) = match &arguments[..] {
+    let (with_pointers, arguments) = match &arguments[..] {
+        ["--pointers", rest @ ..] => (true, rest),
+        rest => (false, rest),
+    };
+    let (build, arguments) = match arguments {
         ["--build", build, rest @ ..] => (Some(*build), rest),
         rest => (None, rest),
     };
@@ -64,12 +71,13 @@ fn main() -> ExitCode {
                 .for_each(|path| println!("{path}"));
             Ok(())
         }
-        ["check", folder] => check(Path::new(folder)),
-        ["ask", folder] => ask(Path::new(folder), build),
+        ["check", folder] => check(Path::new(folder), with_pointers),
+        ["ask", folder] if !with_pointers => ask(Path::new(folder), build),
         [question, folder, ref about @ ..]
             if QUESTIONS.contains(&question) && !about.is_empty() =>
         {
-            answer(Path::new(folder), build, question, &about.join(" "))
+            let folder = Path::new(folder);
+            answer(folder, (build, with_pointers), question, &about.join(" "))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -87,13 +95,29 @@ fn main() -> ExitCode {
     }
 }
 
-fn check(folder: &Path) -> io::Result<()> {
-    let project = load::project(folder)?;
+fn check(folder: &Path, with_pointers: bool) -> io::Result<()> {
+    let project = read_with(folder, with_pointers)?.project;
     io::stdout().write_all(check::check(&project)?.as_bytes())
 }
 
-fn answer(folder: &Path, build: Option<&str>, question: &str, about: &str) -> io::Result<()> {
-    let found = load::read_project(&load::Reader::new(folder), load::Modes::default())?;
+/// The project, with the calls through a pointer when they are wanted.
+fn read_with(folder: &Path, with_pointers: bool) -> io::Result<load::Found> {
+    let reader = load::Reader::new(folder);
+    let mut found = load::read_project(&reader, load::Modes::default())?;
+    if with_pointers {
+        let system = load::System::read(&found.project, found.system.clone())?;
+        load::follow_pointers(&mut found.project, &reader, &system)?;
+    }
+    Ok(found)
+}
+
+fn answer(
+    folder: &Path,
+    (build, with_pointers): (Option<&str>, bool),
+    question: &str,
+    about: &str,
+) -> io::Result<()> {
+    let found = read_with(folder, with_pointers)?;
     let build = build
         .map(|name| OneBuild::read(folder, &found, name, None))
         .transpose()?;

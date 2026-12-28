@@ -12,7 +12,8 @@ vim.g.c_syntax_for_h = 1
 vim.o.hidden = true
 
 vim.lsp.config("letoscope", {
-  cmd = { program, "lsp" },
+  -- `--stay 0`: only for the tests, the server stops with the last editor.
+  cmd = { program, "lsp", "--stay", "0" },
   filetypes = { "c" },
   root_dir = function(buffer, on_dir)
     -- A submodule only has a file `.git`: it is read with the project around it.
@@ -53,6 +54,14 @@ end)
 
 -- In grey, the condition of an `#else` or an `#endif` that is far from its `#if`.
 vim.lsp.inlay_hint.enable()
+
+-- How many times each function is used, above it. `grx` on this line lists the uses.
+vim.lsp.codelens.enable(true)
+vim.lsp.commands["letoscope.uses"] = function(command)
+  local place = command.arguments[1]
+  vim.api.nvim_win_set_cursor(0, { place.line + 1, place.character })
+  vim.lsp.buf.references({ includeDeclaration = false })
+end
 
 -- The other places of the name under the cursor light up, when it stops for a moment.
 vim.o.updatetime = 300

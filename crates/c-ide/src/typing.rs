@@ -9,7 +9,7 @@ use std::ops::Range;
 use c_linker::Project;
 use c_parser::{CFile, DeclarationKind, Macros, Source, Token, TokenKind, UseKind};
 
-use crate::local::word_at;
+use c_linker::words::word_at;
 
 /// How to read a text while the user changes it.
 #[derive(Clone, Debug, PartialEq, Eq)]

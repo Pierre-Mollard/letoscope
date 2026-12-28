@@ -168,6 +168,12 @@ fn is_only_named(declared: &Declared) -> bool {
 impl<'p> View<'p> {
     /// What each `#include` of the file is good for, in the order of the file.
     pub fn include_uses(&self) -> Vec<IncludeUse> {
+        self.include_uses_until(&|| false).unwrap_or_default()
+    }
+
+    /// The same, or `None` once `is_cancelled`: all the files that include a header are looked at, and it can take
+    /// seconds.
+    pub fn include_uses_until(&self, is_cancelled: &dyn Fn() -> bool) -> Option<Vec<IncludeUse>> {
         let lines = self.lines();
         let mut given = Given::default();
         self.add_names(&mut given);
@@ -181,13 +187,13 @@ impl<'p> View<'p> {
             .map(|line| self.own_use(line, &given))
             .collect();
         let is_asked: Vec<_> = answers.iter().map(Option::is_none).collect();
-        let others = self.needed_by_others(&lines, &is_asked);
+        let others = self.needed_by_others(&lines, &is_asked, is_cancelled)?;
         for (number, answer) in answers.iter_mut().enumerate() {
             answer.get_or_insert_with(|| self.other_use(&lines, number, &given, &others));
         }
         let mut answers: Vec<_> = answers.into_iter().flatten().collect();
         self.add_pairs(&lines, &given, &mut answers);
-        answers
+        Some(answers)
     }
 
     /// What a line is good for, when the file uses the header itself.
@@ -410,7 +416,12 @@ impl<'p> View<'p> {
 
     /// What the files that include this one only get through each line of this file. `is_asked` says
     /// which lines matter.
-    fn needed_by_others(&self, lines: &[Line<'p>], is_asked: &[bool]) -> Others {
+    fn needed_by_others(
+        &self,
+        lines: &[Line<'p>],
+        is_asked: &[bool],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Option<Others> {
         let project = self.project();
         let mut others = Others {
             own: vec![None; lines.len()],
@@ -418,7 +429,7 @@ impl<'p> View<'p> {
             is_complete: true,
         };
         let Some(own) = project.header_of(self.id()) else {
-            return others;
+            return Some(others);
         };
         others.is_complete = !project.is_seen_by_others(self.id());
         let mut lines_of: HashMap<FileId, Vec<usize>> = HashMap::new();
@@ -433,6 +444,9 @@ impl<'p> View<'p> {
             let mut answers = others.own.iter().zip(is_asked);
             if answers.all(|(found, is_asked)| found.is_some() || !is_asked) {
                 break;
+            }
+            if is_cancelled() {
+                return None;
             }
             if count == MAX_USERS {
                 others.is_complete = false;
@@ -468,11 +482,11 @@ impl<'p> View<'p> {
                 }
             }
         }
-        others
+        Some(others)
     }
 
     /// The files that include this one, directly or not, the closest first.
-    fn includers(&self) -> impl Iterator<Item = FileId> {
+    pub fn includers(&self) -> impl Iterator<Item = FileId> {
         let project = self.project();
         let mut known = HashSet::from([self.id()]);
         let mut left = VecDeque::from([self.id()]);

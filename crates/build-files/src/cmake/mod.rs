@@ -15,6 +15,9 @@ mod useful;
 mod value;
 mod variable;
 
+/// See [`VARIABLES`](crate::VARIABLES).
+pub(crate) const VARIABLES: [&str; 2] = [esp_idf::FRAMEWORK.variable, esp_idf::COMPILER.variable];
+
 use std::rc::Rc;
 
 use blocks::{Block, blocks};

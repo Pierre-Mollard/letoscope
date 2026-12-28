@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "letoscope": {
+      "command": "letoscope",
+      "args": ["mcp"]
+    }
+  }
+}

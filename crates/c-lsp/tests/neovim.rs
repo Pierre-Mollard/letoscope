@@ -50,6 +50,10 @@ const CLOCK: &str = "#include \"../clock.h\"\nvoid start(void) { }\n";
 
 /// Runs a script in Neovim, in a small project.
 fn run(script: &str) {
+    run_with(script, "init.lua");
+}
+
+fn run_with(script: &str, init: &str) {
     let folder = std::env::temp_dir().join(format!("c-lsp-{script}-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     for (path, text) in FILES {
@@ -66,10 +70,12 @@ fn run(script: &str) {
     let program = std::env::var("NVIM").unwrap_or_else(|_| "nvim".into());
     let output = Command::new(program)
         .args(["--headless", "-u"])
-        .arg(tests.join("init.lua"))
+        .arg(tests.join(init))
         .arg("-c")
         .arg(format!("luafile {}", tests.join(script).display()))
         .env("LETOSCOPE", env!("CARGO_BIN_EXE_letoscope"))
+        .env("XDG_CACHE_HOME", folder.join(".cache"))
+        .env("XDG_RUNTIME_DIR", folder.join(".run"))
         .current_dir(&folder)
         .output();
     let _ = fs::remove_dir_all(&folder);
@@ -131,4 +137,11 @@ fn views() {
 #[ignore = "needs Neovim and clangd"]
 fn beside_clangd() {
     run("beside.lua");
+}
+
+/// `SNACKS` gives the folder of snacks.nvim, to try the list of LazyVim too.
+#[test]
+#[ignore = "needs Neovim"]
+fn plugin() {
+    run_with("plugin.lua", "with-plugin.lua");
 }

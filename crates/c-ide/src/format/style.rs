@@ -84,6 +84,36 @@ pub struct Style {
     pub loops: BTreeSet<String>,
     /// `if_error(a) {`
     pub conditions: BTreeSet<String>,
+    pub breaks_before_ternary: bool,
+    /// Several arguments on each line, and several parameters.
+    pub packs_arguments: bool,
+    pub packs_parameters: bool,
+    /// All of them can go together on the line after the parenthesis.
+    pub allows_all_arguments: bool,
+    pub allows_all_parameters: bool,
+    pub indents_function_names: bool,
+    /// What can stay on one line.
+    pub short: Short,
+    /// What a break costs in each place.
+    pub cost_of_assignment: usize,
+    pub cost_of_first_parameter: usize,
+    pub cost_of_first_shift: usize,
+    pub cost_of_return_type: usize,
+    /// For each character after the limit.
+    pub cost_of_excess: usize,
+}
+
+/// What can stay on one line, when it was there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Short {
+    pub functions: bool,
+    /// Only `{}`.
+    pub empty_functions: bool,
+    pub conditions: bool,
+    pub loops: bool,
+    pub cases: bool,
+    pub blocks: bool,
+    pub enums: bool,
 }
 
 /// One line of the file: a name and its value, and what is under it.
@@ -95,32 +125,19 @@ struct Entry<'t> {
     list: Vec<&'t str>,
 }
 
-/// The settings that change where the lines are cut. They matter, but the lines are not cut nor joined here, so the user has to
-/// know it.
-const NOT_FOLLOWED: [&str; 24] = [
-    "ColumnLimit",
+/// The settings that matter and that are not followed: the user has to know it.
+const NOT_FOLLOWED: [&str; 12] = [
     "SortIncludes",
     "ReflowComments",
-    "AllowShortBlocksOnASingleLine",
-    "AllowShortCaseLabelsOnASingleLine",
-    "AllowShortEnumsOnASingleLine",
-    "AllowShortFunctionsOnASingleLine",
-    "AllowShortIfStatementsOnASingleLine",
-    "AllowShortLoopsOnASingleLine",
     "AlwaysBreakAfterReturnType",
     "AlwaysBreakAfterDefinitionReturnType",
     "BreakAfterReturnType",
     "AlwaysBreakBeforeMultilineStrings",
-    "BinPackArguments",
-    "BinPackParameters",
     "BreakBeforeBinaryOperators",
-    "BreakBeforeTernaryOperators",
     "BreakStringLiterals",
     "AlignEscapedNewlines",
-    "IndentWrappedFunctionNames",
     "InsertBraces",
     "RemoveBracesLLVM",
-    "InsertNewlineAtEOF",
     "LineEnding",
 ];
 
@@ -158,6 +175,26 @@ impl Default for Style {
             aligns_lines: false,
             loops: BTreeSet::from(["foreach", "Q_FOREACH", "BOOST_FOREACH"].map(str::to_owned)),
             conditions: BTreeSet::from(["KJ_IF_MAYBE".to_owned()]),
+            breaks_before_ternary: true,
+            packs_arguments: true,
+            packs_parameters: true,
+            allows_all_arguments: true,
+            allows_all_parameters: true,
+            indents_function_names: false,
+            short: Short {
+                functions: true,
+                empty_functions: true,
+                conditions: false,
+                loops: false,
+                cases: false,
+                blocks: false,
+                enums: true,
+            },
+            cost_of_assignment: 2,
+            cost_of_first_parameter: 19,
+            cost_of_first_shift: 120,
+            cost_of_return_type: 60,
+            cost_of_excess: 1_000_000,
         }
     }
 }
@@ -176,6 +213,11 @@ impl Style {
                 indents_case: true,
                 before_comments: 2,
                 keeps_first_empty_lines: false,
+                short: Short {
+                    conditions: true,
+                    loops: true,
+                    ..base.short
+                },
                 ..base
             },
             "mozilla" => Self {
@@ -247,10 +289,6 @@ impl Style {
                 unknown.push(one.name.to_owned());
             }
         }
-        // Without a limit, the lines are not cut: as here.
-        if style.columns > 0 {
-            unknown.push("ColumnLimit".to_owned());
-        }
         (style, unknown)
     }
 
@@ -270,6 +308,39 @@ impl Style {
                 }
             }
             "ContinuationIndentWidth" => self.continuation = number(self.continuation),
+            "BreakBeforeTernaryOperators" => self.breaks_before_ternary = is_yes,
+            "BinPackArguments" => self.packs_arguments = is_yes,
+            "BinPackParameters" => {
+                self.packs_parameters =
+                    !matches!(one.value, "false" | "OnePerLine" | "AlwaysOnePerLine")
+            }
+            "AllowAllArgumentsOnNextLine" => self.allows_all_arguments = is_yes,
+            "AllowAllParametersOfDeclarationOnNextLine" => self.allows_all_parameters = is_yes,
+            "IndentWrappedFunctionNames" => self.indents_function_names = is_yes,
+            "AllowShortFunctionsOnASingleLine" => {
+                self.short.functions = matches!(one.value, "All" | "true");
+                self.short.empty_functions = !matches!(one.value, "None" | "false");
+            }
+            "AllowShortIfStatementsOnASingleLine" => {
+                self.short.conditions = !matches!(one.value, "Never" | "false")
+            }
+            "AllowShortLoopsOnASingleLine" => self.short.loops = is_yes,
+            "AllowShortCaseLabelsOnASingleLine" => self.short.cases = is_yes,
+            "AllowShortBlocksOnASingleLine" => {
+                self.short.blocks = matches!(one.value, "Always" | "true")
+            }
+            "AllowShortEnumsOnASingleLine" => self.short.enums = is_yes,
+            "PenaltyBreakAssignment" => self.cost_of_assignment = number(self.cost_of_assignment),
+            "PenaltyBreakBeforeFirstCallParameter" => {
+                self.cost_of_first_parameter = number(self.cost_of_first_parameter);
+            }
+            "PenaltyBreakFirstLessLess" => {
+                self.cost_of_first_shift = number(self.cost_of_first_shift)
+            }
+            "PenaltyReturnTypeOnItsOwnLine" => {
+                self.cost_of_return_type = number(self.cost_of_return_type)
+            }
+            "PenaltyExcessCharacter" => self.cost_of_excess = number(self.cost_of_excess),
             "IndentCaseLabels" => self.indents_case = is_yes,
             "IndentGotoLabels" => self.indents_labels = is_yes,
             "IndentPPDirectives" => {
@@ -503,7 +574,7 @@ mod tests {
         );
         assert!(style.loops.contains("list_for_each") && style.loops.contains("hash_for"));
         assert_eq!(style.before_parens, BeforeParens::ControlExceptMacros);
-        assert_eq!(unknown, ["ColumnLimit"]);
+        assert_eq!(unknown, [""; 0]);
     }
 
     #[test]
@@ -516,6 +587,6 @@ mod tests {
         );
         assert!(style.conditions.contains("IF_B"));
         let (_, unknown) = Style::read("BasedOnStyle: mine\n");
-        assert_eq!(unknown, ["BasedOnStyle: mine", "ColumnLimit"]);
+        assert_eq!(unknown, ["BasedOnStyle: mine"]);
     }
 }

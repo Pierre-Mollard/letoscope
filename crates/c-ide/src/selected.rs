@@ -43,7 +43,10 @@ impl Code<'_> {
     ) -> Option<Vec<Option<bool>>> {
         self.in_build(|selected| {
             let is_there = |(path, offset): (&str, usize)| {
-                let file = self.project.find_file(path)?;
+                let Some(file) = self.project.find_file(path) else {
+                    // The assembly of another processor.
+                    return selected.is_outside(path).then_some(false);
+                };
                 // When nothing says whether a file is compiled, its own `#if`s are all that is known.
                 let is_there = selected.has_code(file, offset);
                 is_there.or_else(|| selected.is_true_at(file, offset))

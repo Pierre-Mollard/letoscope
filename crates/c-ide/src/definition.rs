@@ -3,29 +3,21 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use c_linker::{FileId, Kind, Link, LinkKind, Project, View};
+use c_linker::{FileId, Kind, Link, LinkKind, OtherPlace, Project, View};
 use c_parser::Condition;
 
 use crate::Code;
 use crate::at::At;
+use crate::elsewhere;
 use crate::field::{FieldAt, is_after_access};
+use crate::known::Known;
 use crate::local::Local;
-use crate::system::InSystem;
-use crate::types::{Known, Spot};
 use crate::uses::{announced, defined};
+use c_linker::system::InSystem;
+use c_linker::types::Spot;
 
 /// How sure an answer is, from the best one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Sure {
-    /// Only one definition is possible.
-    Certain,
-    /// Another one is there in another build, or none.
-    DependsOnBuild,
-    /// Nothing says which one is the right one.
-    CantTell,
-    /// The project doesn't define it.
-    Outside,
-}
+pub use c_linker::LinkKind as Sure;
 
 /// What a name leads to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +54,9 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
     let (code, file) = (around.code, around.file);
     let view = View::new(code.project, file);
     let known = Known::new(code);
+    if let Some(found) = elsewhere::of_text(code.project, &view, offset) {
+        return Some(found);
+    }
     match what_is_at(&view, text, offset, &known)? {
         Found::Name(at) => {
             let mut found = of_name(code.project, &view, &at)?;
@@ -233,11 +228,18 @@ fn of_local(project: &Project, file: FileId, local: Local) -> Definitions {
 }
 
 fn of_name(project: &Project, view: &View, at: &At) -> Option<Definitions> {
+    let mut others = Vec::new();
     let used = at.uses.iter().filter_map(|used| view.links(used));
-    let used = used.map(|links| (sure_of(links.kind), of_links(project, &links)));
+    let used = used.map(|links| {
+        others.extend(&links.elsewhere);
+        (links.kind, of_links(project, &links))
+    });
+    let mut all: Vec<(Sure, Links)> = used.collect();
     let declared = at.declared.iter();
-    let declared = declared.map(|&place| from_declaration(project, view, place));
-    let mut all: Vec<(Sure, Links)> = used.chain(declared).collect();
+    let declared = declared.map(|&place| from_declaration(project, view, place, &mut others));
+    all.extend(declared);
+    others.sort();
+    others.dedup();
     // What is found in the project is enough. It is only as sure as the weakest answer.
     let is_inside = |sure: Sure| sure < Sure::Outside;
     let inside = all.iter().map(|(sure, _)| *sure);
@@ -255,6 +257,8 @@ fn of_name(project: &Project, view: &View, at: &At) -> Option<Definitions> {
             when: shown_condition(&when),
         })
     });
+    let others = others.into_iter();
+    let places = places.chain(others.map(|place| elsewhere::place_of(project, place)));
     Some(Definitions {
         name: at.name(project).to_owned(),
         sure,
@@ -264,7 +268,12 @@ fn of_name(project: &Project, view: &View, at: &At) -> Option<Definitions> {
 }
 
 /// From a declaration, its definition. From a definition, where it is announced, or itself.
-fn from_declaration(project: &Project, view: &View, own: c_linker::Place) -> (Sure, Links) {
+fn from_declaration(
+    project: &Project,
+    view: &View,
+    own: c_linker::Place,
+    others: &mut Vec<OtherPlace>,
+) -> (Sure, Links) {
     let declared = project.declared(own);
     let links = view.links_of(declared);
     let (sure, mut found) = if declared.is_defined() {
@@ -272,22 +281,14 @@ fn from_declaration(project: &Project, view: &View, own: c_linker::Place) -> (Su
         let announced = announced.map(|&place| (place, Condition::Always));
         (Sure::Certain, announced.collect())
     } else {
-        (sure_of(links.kind), of_links(project, &links))
+        others.extend(&links.elsewhere);
+        (links.kind, of_links(project, &links))
     };
     found.retain(|(place, _)| *place != own);
-    if found.is_empty() {
+    if found.is_empty() && (declared.is_defined() || links.elsewhere.is_empty()) {
         found.push((own, Condition::Always));
     }
     (sure, found)
-}
-
-pub fn sure_of(kind: LinkKind) -> Sure {
-    match kind {
-        LinkKind::Certain => Sure::Certain,
-        LinkKind::DependsOnBuild => Sure::DependsOnBuild,
-        LinkKind::CantTell => Sure::CantTell,
-        LinkKind::Outside => Sure::Outside,
-    }
 }
 
 /// The definitions, then the declarations when they say something more.
@@ -298,7 +299,10 @@ pub fn of_links(project: &Project, links: &c_linker::Links) -> Links {
         .collect();
     // A name can be a macro in some builds, and a function that is only declared in the others.
     let is_macro = |link: &Link| project.declared(link.place).kind == Kind::Macro;
-    if links.kind != LinkKind::Certain && links.list.iter().all(is_macro) {
+    if links.kind != LinkKind::Certain
+        && links.elsewhere.is_empty()
+        && links.list.iter().all(is_macro)
+    {
         let declared = links.declared.iter();
         found.extend(declared.map(|&place| (place, project.condition(place).into_owned())));
     }
@@ -322,7 +326,7 @@ pub fn of_include(code: &Code, view: &View, text: &[u8], offset: usize) -> Optio
         when: shown_condition(when),
     });
     let mut places: Vec<Place> = places.collect();
-    let mut sure = sure_of(kind);
+    let mut sure = kind;
     let system = code.system.filter(|_| places.is_empty());
     if let Some(path) = system.and_then(|system| system.header(&include.path)) {
         sure = Sure::Certain;

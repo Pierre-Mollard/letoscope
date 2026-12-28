@@ -14,6 +14,9 @@ pub const SELECT: &str = "letoscope.selectBuild";
 /// To know what a line needs to be compiled. Its argument is a place, as for a definition.
 pub const NEEDS: &str = "letoscope.needs";
 
+/// What changed since the last commit, and what uses it. The answer is a text in Markdown.
+pub const CHANGES: &str = "letoscope.changes";
+
 /// The kinds of code that the editor can show in another way: the parts that are left out look like comments, as with clangd.
 pub const KINDS: [&str; 5] = ["comment", "macro", "enumMember", "type", "parameter"];
 

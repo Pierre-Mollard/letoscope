@@ -78,6 +78,8 @@ it at their start.
   `message(FATAL_ERROR)`. The rest says nothing about them.
 - **`not_read`**: the file, the line and the reason.
 
+`OptionIndex` is apart, for an editor: where Kconfig describes each option, with its help, and where Kconfig and the Makefiles use it.
+
 A condition is about something that is not known before the build:
 
 | Unknown | Example |

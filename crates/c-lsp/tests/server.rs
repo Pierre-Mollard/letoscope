@@ -100,7 +100,8 @@ impl Editor {
     }
 
     fn start(&mut self, folders: Value, encodings: &[&str]) -> Value {
-        self.start_with(folders, encodings, Value::Null)
+        // Nothing is left in the folder of the user.
+        self.start_with(folders, encodings, json!({ "index": "none" }))
     }
 
     fn start_with(&mut self, folders: Value, encodings: &[&str], options: Value) -> Value {
@@ -583,6 +584,7 @@ fn errors_while_typing() {
     let files = [
         ("queue.h", "void push(int a);\n"),
         ("b.c", "#include \"queue.h\"\nvoid b(void) { push(1); }\n"),
+        ("empty.h", "#define EMPTY 1\n"),
         (
             "a.c",
             "#include \"queue.h\"\nvoid a(int é) {\n    push(é);\n}\n",
@@ -598,7 +600,7 @@ fn errors_while_typing() {
             editor.ask("workspace/symbol", json!({ "query": "push" }));
         }
     };
-    editor.open("a.c", files[2].1);
+    editor.open("a.c", files[3].1);
     wait(&mut editor, "a.c", &[]);
     editor.change("a.c", 2, (11, 12), "");
     wait(&mut editor, "a.c", &["2: a `;` is missing after this"]);
@@ -635,6 +637,20 @@ fn errors_while_typing() {
         (&edit["newText"], &edit["range"]["start"]),
         (&json!("queue.h"), &place(10))
     );
+    // Nobody needs it, in a header.
+    editor.change("queue.h", 0, (0, 0), "#include \"empty.h\"\n");
+    let useless = "0: nothing needs `empty.h` here";
+    wait(&mut editor, "queue.h", &[useless]);
+    let params = json!({
+        "textDocument": { "uri": editor.uri("queue.h") },
+        "range": { "start": place(0), "end": place(0) },
+        "context": { "diagnostics": [] },
+    });
+    let found = editor.ask("textDocument/codeAction", params);
+    assert_eq!(
+        found.response_result.unwrap()[0]["title"],
+        "remove `empty.h`"
+    );
     // Nothing is left when the file is closed.
     editor.tell(
         "textDocument/didClose",
@@ -642,6 +658,210 @@ fn errors_while_typing() {
     );
     wait(&mut editor, "a.c", &[]);
     assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+/// The other side of an `#if` still has the code that was changed since the last commit.
+#[test]
+fn forgotten_version() {
+    let code = "#ifdef FAST\nint size(int a) { return compute(a); }\n#else\nint size(int a) { return compute(a); }\n#endif\n";
+    let editor = Editor::new(&[("a.c", code)]);
+    let git = |arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(&editor.folder)
+            .args(["-c", "user.name=a", "-c", "user.email=a"]);
+        assert!(git.args(arguments).output().unwrap().status.success());
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "a"]);
+    let mut editor = editor.ready_with(&["utf-8"]);
+    editor.open("a.c", code);
+    let wait = |editor: &mut Editor, expected: &[&str]| {
+        let start = Instant::now();
+        while editor
+            .wrong
+            .get("a.c")
+            .is_none_or(|found| found != expected)
+        {
+            assert!(start.elapsed() < MOST, "{:?}", editor.wrong);
+            thread::sleep(Duration::from_millis(400));
+            editor.ask("workspace/symbol", json!({ "query": "size" }));
+        }
+    };
+    wait(&mut editor, &[]);
+    editor.change("a.c", 1, (33, 34), "a + 1");
+    let said = "1: another version of `size` still has the code that changed here: a.c:4";
+    wait(&mut editor, &[said]);
+    editor.change("a.c", 3, (33, 34), "a + 1");
+    wait(&mut editor, &[]);
+}
+
+/// What is not the same as in the last commit, with its uses.
+#[test]
+fn changes_since_the_last_commit() {
+    let files = [
+        (
+            "queue.h",
+            "void push(int a);\nvoid pop(void);\n#define SIZE 1\n",
+        ),
+        (
+            "queue.c",
+            "#include \"queue.h\"\nstatic void help(void) { }\nvoid push(int a) { help(); }\nvoid pop(void) { }\n",
+        ),
+        (
+            "main.c",
+            "#include \"queue.h\"\nstruct ops { void (*run)(int a); };\nstruct ops ops = { push };\nvoid call(struct ops *a) { a->run(1); }\nint main(void) {\n    push(1);\n#ifdef FAST\n    push(SIZE);\n#endif\n    pop();\n}\n",
+        ),
+    ];
+    let editor = Editor::new(&files);
+    let git = |arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(&editor.folder)
+            .args(["-c", "user.name=a", "-c", "user.email=a"]);
+        git.args(arguments).output().unwrap().status.success()
+    };
+    git(&["init", "--quiet"]);
+    let mut editor = editor.ready_with(&["utf-8"]);
+    let params = json!({ "command": "letoscope.changes" });
+    let refused = editor
+        .ask("workspace/executeCommand", params.clone())
+        .response_result;
+    assert_eq!(
+        refused.unwrap_err().message,
+        "there is no commit of git to compare with"
+    );
+    let git = |arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(&editor.folder)
+            .args(["-c", "user.name=a", "-c", "user.email=a"]);
+        assert!(git.args(arguments).output().unwrap().status.success());
+    };
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "a"]);
+    let ask = |editor: &mut Editor| {
+        let answer = editor
+            .ask("workspace/executeCommand", params.clone())
+            .response_result;
+        answer.unwrap().as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        ask(&mut editor),
+        "Nothing has changed in the C code since the last commit."
+    );
+    // Not saved.
+    editor.open("queue.c", files[1].1);
+    editor.change("queue.c", 2, (19, 26), " a++; ");
+    editor.open("queue.h", files[0].1);
+    editor.change("queue.h", 1, (0, 15), "");
+    editor.change("queue.c", 3, (0, 18), "");
+    let expected = "\
+Since the last commit: 2 functions, used at 3 places, in 1 file.
+
+`queue.c`
+- `push`, line 3, changed: 3 uses in `main.c`; 1 only when `defined(FAST)`; possibly called through `ops.run` (1 call)
+- `pop` is gone: still used in `main.c:10`
+
+Nothing uses these any more:
+- `help`, `queue.c:2`
+";
+    let found = ask(&mut editor);
+    assert_eq!(found, expected, "{found}");
+}
+
+/// It is written in the other file. An editor that asks for something else when it saves gets nothing.
+#[test]
+fn declaration_of_a_new_function() {
+    let files = [
+        ("queue.h", "void push(int a);\n"),
+        (
+            "queue.c",
+            "#include \"queue.h\"\nvoid push(int a) { }\nint size(void) { return 1; }\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("queue.c", files[1].1);
+    let ask = |editor: &mut Editor, only: Option<&str>| {
+        let place = json!({ "line": 2, "character": 5 });
+        let mut params = json!({
+            "textDocument": { "uri": editor.uri("queue.c") },
+            "range": { "start": place, "end": place },
+            "context": { "diagnostics": [] },
+        });
+        if let Some(only) = only {
+            params["context"]["only"] = json!([only]);
+        }
+        let found = editor
+            .ask("textDocument/codeAction", params)
+            .response_result;
+        found.unwrap().as_array().cloned().unwrap()
+    };
+    let found = ask(&mut editor, None);
+    assert_eq!(found[0]["title"], "declare `size` in `queue.h`");
+    let edit = &found[0]["edit"]["changes"][editor.uri("queue.h")][0];
+    assert_eq!(
+        (&edit["newText"], &edit["range"]["start"]["line"]),
+        (&json!("int size(void);\n"), &json!(1))
+    );
+    assert_eq!(ask(&mut editor, Some("refactor")).len(), 1);
+    for other in [
+        "quickfix",
+        "source.organizeImports",
+        "source.fixAll",
+        "refactor.extract",
+    ] {
+        assert_eq!(ask(&mut editor, Some(other)).len(), 0, "{other}");
+    }
+}
+
+/// What only our plugin asks: the places with their conditions, and a macro step by step.
+#[test]
+fn for_the_plugin() {
+    let code = "#define ONE 1\n#define TWICE(a) ((a) * 2)\n#ifdef FAST\nvoid run(void) { }\n#else\nvoid run(void);\n#endif\nint main(void) {\n    run();\n    return TWICE(ONE);\n}\n";
+    let mut editor = Editor::ready(&[("a.c", code)], &["utf-8"]);
+    editor.open("a.c", code);
+    let mut at = editor.at("a.c", 8, 5);
+    at["what"] = json!("references");
+    let found = editor.ask("letoscope/places", at).response_result.unwrap();
+    let found = found.as_array().unwrap().iter().map(|one| {
+        let text = |name: &str| one[name].as_str().unwrap_or("-").to_owned();
+        let line = &one["range"]["start"]["line"];
+        format!(
+            "{line} {} {} {}: {}",
+            text("kind"),
+            text("when"),
+            text("inside"),
+            text("text")
+        )
+    });
+    let found: Vec<_> = found.collect();
+    let expected = [
+        "3 definition defined(FAST) -: void run(void) { }",
+        "5 declaration !defined(FAST) -: void run(void);",
+        "8 use - main: run();",
+    ];
+    assert_eq!(found, expected);
+    let at = editor.at("a.c", 9, 13);
+    let found = editor.ask("letoscope/macro", at).response_result.unwrap();
+    let expected = json!({ "name": "TWICE", "definitions": [{ "place": "a.c:2", "steps": [
+        { "replaced": ["TWICE"], "text": "((ONE) * 2)" },
+        { "replaced": ["ONE"], "text": "((1) * 2)" },
+    ] }] });
+    assert_eq!(found, expected);
+    let at = editor.at("a.c", 8, 5);
+    assert!(
+        editor
+            .ask("letoscope/macro", at)
+            .response_result
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(
+        editor.message(),
+        "there is no macro here, or it becomes nothing"
+    );
 }
 
 /// It never sees the messages: it waits for the project, and an answer that is missing says why.
@@ -901,12 +1121,12 @@ fn formatting() {
     let files = [
         ("a.c", code),
         ("b/b.c", code),
-        ("c.c", "int f(void)\n{\n    g(;\n"),
+        ("b/c.c", "int f(void)\n{\n    g(;\n"),
     ];
     let editor = Editor::new(&files);
     editor.write(
         "b/.clang-format",
-        "IndentWidth: 8\nUseTab: Always\nBreakBeforeBraces: Linux\nBinPackArguments: true\n",
+        "IndentWidth: 8\nUseTab: Always\nBreakBeforeBraces: Linux\nSortIncludes: true\nAllowShortFunctionsOnASingleLine: None\n",
     );
     let mut editor = editor.ready_with(&["utf-16"]);
     for (path, text) in files {
@@ -932,16 +1152,10 @@ fn formatting() {
         });
         edits.collect::<Vec<_>>()
     };
-    // Without any style: the one of LLVM.
-    assert_eq!(
-        ask(&mut editor, "a.c", None),
-        [
-            "0:12-1:0 \" \"",
-            "2:4-2:5 \"\"",
-            "2:6-2:7 \"\"",
-            "3:4-3:5 \"\""
-        ]
-    );
+    // Nothing says how the project is written. It is only said once.
+    assert_eq!(ask(&mut editor, "a.c", None), [""; 0]);
+    assert_eq!(editor.message(), "not formatted: there is no .clang-format");
+    assert_eq!(ask(&mut editor, "a.c", None), [""; 0]);
     let edits = [
         "1:1-2:2 \"\\n\\t\"",
         "2:4-2:5 \"\"",
@@ -950,13 +1164,9 @@ fn formatting() {
         "3:4-3:5 \"\"",
     ];
     assert_eq!(ask(&mut editor, "b/b.c", None), edits);
-    assert!(
-        editor
-            .message()
-            .ends_with("not followed: BinPackArguments, ColumnLimit")
-    );
+    assert!(editor.message().ends_with("not followed: SortIncludes"));
     assert_eq!(ask(&mut editor, "b/b.c", Some((3, 3))), edits[3..]);
-    assert_eq!(ask(&mut editor, "c.c", None), [""; 0]);
+    assert_eq!(ask(&mut editor, "b/c.c", None), [""; 0]);
     let said = editor.message();
     assert!(said.starts_with("not formatted, line 2: "), "{said}");
 }
@@ -1133,8 +1343,8 @@ fn second_start() {
             thread::sleep(Duration::from_millis(10));
         }
         // A few files are not worth writing everything again.
-        let now = fs::metadata(index().unwrap()).unwrap().modified().unwrap();
-        assert_eq!(*written.get_or_insert(now), now);
+        let now = fs::read(index().unwrap()).unwrap();
+        assert!(*written.get_or_insert_with(|| now.clone()) == now);
         editor.restart();
     }
     fs::remove_dir_all(&place).unwrap();
@@ -1179,7 +1389,7 @@ void start(void) { copy(0); (void)_end; }
     assert_eq!(found, ["main.c 0:7", "Kconfig 0:7", "Makefile 0:13"]);
     assert_eq!(
         uses(&mut editor, "main.c", 5, 40),
-        ["a.dts 0:29", "main.c 5:37"]
+        ["main.c 5:37", "a.dts 0:29"]
     );
     let hover = |editor: &mut Editor, path: &str, line, column| {
         let at = editor.at(path, line, column);
@@ -1194,6 +1404,21 @@ void start(void) { copy(0); (void)_end; }
     };
     let shown = "```kconfig\nconfig FAST\n\tbool \"Faster é\"\n\tdepends on NET\n```\n\n```text\nIt is fast.\n```\n\n`Kconfig:1`";
     assert_eq!(hover(&mut editor, "main.c", 0, 10), shown);
+    // The signature comes from the header, and the line from the assembly.
+    let copy = hover(&mut editor, "main.c", 6, 20);
+    let both = "```c\nvoid copy(int *a)\n```\n\n`main.c:2`\n\n---\n\n```c\nSYM_FUNC_START(copy)\n```\n\n`copy.S:1`";
+    assert_eq!(copy, both);
+    // `copy`, in assembly, calls `start`.
+    let at = editor.at("main.c", 6, 6);
+    let items = editor.ask("textDocument/prepareCallHierarchy", at);
+    let params = json!({ "item": items.response_result.unwrap()[0] });
+    let calls = editor.ask("callHierarchy/incomingCalls", params);
+    let calls = calls.response_result.unwrap();
+    assert_eq!(calls[0]["from"]["name"], "copy");
+    assert_eq!(calls[0]["fromRanges"][0]["start"]["line"], 1);
+    let said = "start: can't tell for 1 of 1 call";
+    assert_eq!(editor.message(), said);
+    editor.said.clear();
     // From the other files.
     assert_eq!(hover(&mut editor, "Makefile", 0, 14), shown);
     assert_eq!(editor.definition("Kconfig", 2, 13), ["Kconfig 5:7"]);
@@ -1202,7 +1427,7 @@ void start(void) { copy(0); (void)_end; }
     assert_eq!(editor.definition("copy.S", 1, 7), ["main.c 6:5"]);
     assert_eq!(
         uses(&mut editor, "copy.S", 0, 16),
-        ["copy.S 0:15", "main.c 1:5", "main.c 6:19"]
+        ["main.c 1:5", "main.c 6:19", "copy.S 0:15"]
     );
     assert_eq!(editor.definition("a.dts", 0, 30), ["main.c 5:37"]);
     assert!(editor.said.is_empty(), "{:?}", editor.said);
@@ -1405,6 +1630,185 @@ fn selected_build() {
     );
     assert_eq!(dimmed(&mut editor), [0; 0]);
     assert!(select(&mut editor, Some("nothing")).contains("nothing"));
+}
+
+/// What a renaming changes: `a.c 1:4 new` for each place.
+fn renamed(editor: &mut Editor, (path, line, column): (&str, u32, u32), new: &str) -> Vec<String> {
+    let mut at = editor.at(path, line, column);
+    at["newName"] = json!(new);
+    let edit = editor
+        .ask("textDocument/rename", at)
+        .response_result
+        .unwrap();
+    let files = edit["changes"].as_object().cloned().unwrap_or_default();
+    let changes = files.iter().flat_map(|(uri, edits)| {
+        let path = editor.path_of(uri);
+        let edits = edits.as_array().unwrap().iter();
+        let edits = edits.map(move |one| {
+            let start = &one["range"]["start"];
+            format!(
+                "{path} {}:{} {}",
+                start["line"],
+                start["character"],
+                one["newText"].as_str().unwrap()
+            )
+        });
+        edits.collect::<Vec<_>>()
+    });
+    let mut changes: Vec<String> = changes.collect();
+    changes.sort();
+    changes
+}
+
+/// The places that are not sure are shown before anything changes, and the other languages change too.
+#[test]
+fn renaming_everywhere() {
+    let main = "void copy(void);\n/* copy: a copy */\nint main(void) { copy(); }\n#ifdef CONFIG_FAST\n#endif /* CONFIG_FAST */\n";
+    let kconfig = "config FAST\n\tbool\nconfig SLOW\n\tbool\n\tdepends on !FAST\n\thelp\n\t  See CONFIG_FAST.\n";
+    let files = [
+        ("main.c", main),
+        ("copy.S", "ENTRY(copy)\n#ifdef CONFIG_FAST_MODULE\n"),
+        ("Kconfig", kconfig),
+        ("Makefile", "obj-$(CONFIG_FAST) += copy.o\n"),
+        ("a_defconfig", "CONFIG_FAST=y\nCONFIG_FASTER=y\n"),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    for (path, text) in files {
+        editor.open(path, text);
+    }
+    let sure = ["copy.S 0:6 move", "main.c 0:5 move", "main.c 2:17 move"];
+    editor.picks = Some(0);
+    assert_eq!(renamed(&mut editor, ("main.c", 0, 6), "move"), sure);
+    assert_eq!(
+        editor.offered,
+        ["Change the 3 sure ones", "Change all of the 5"]
+    );
+    editor.picks = Some(1);
+    let found = renamed(&mut editor, ("copy.S", 0, 7), "move");
+    assert_eq!(
+        found[1..],
+        [
+            "main.c 0:5 move",
+            "main.c 1:11 move",
+            "main.c 1:3 move",
+            "main.c 2:17 move"
+        ]
+    );
+    // Nothing is picked.
+    editor.picks = None;
+    assert!(renamed(&mut editor, ("main.c", 0, 6), "move").is_empty());
+    // An option, from each language.
+    let expected = [
+        "Kconfig 0:7 QUICK",
+        "Kconfig 4:13 QUICK",
+        "Kconfig 6:7 CONFIG_QUICK",
+        "Makefile 0:6 CONFIG_QUICK",
+        "a_defconfig 0:0 CONFIG_QUICK",
+        "copy.S 1:7 CONFIG_QUICK_MODULE",
+        "main.c 3:7 CONFIG_QUICK",
+        "main.c 4:10 CONFIG_QUICK",
+    ];
+    assert_eq!(
+        renamed(&mut editor, ("main.c", 3, 9), "CONFIG_QUICK"),
+        expected
+    );
+    assert_eq!(
+        editor.message(),
+        "8 places in 5 files: they are not saved yet"
+    );
+    assert_eq!(renamed(&mut editor, ("Kconfig", 0, 8), "QUICK"), expected);
+    assert_eq!(renamed(&mut editor, ("Makefile", 0, 14), "QUICK"), expected);
+    let mut at = editor.at("Kconfig", 0, 8);
+    at["newName"] = json!("SLOW");
+    let refused = editor
+        .ask("textDocument/rename", at)
+        .response_result
+        .unwrap_err();
+    assert_eq!(refused.message, "`SLOW` already exists");
+}
+
+/// How many times each function of a file is used, asked for one function after the other.
+#[test]
+fn uses_of_the_functions() {
+    let queue = "#ifdef FAST\nvoid push(int é) { }\n#else\nvoid push(int a) { a++; }\n#endif\nstatic void own(void) { push(1); }\n";
+    let main =
+        "void push(int a);\nvoid (*stored)(int) = push;\nint main(void) { push(1); push(2); }\n";
+    let mut editor = Editor::ready(&[("queue.c", queue), ("main.c", main)], &["utf-16"]);
+    editor.open("queue.c", queue);
+    let ask = |editor: &mut Editor| {
+        let params = json!({ "textDocument": { "uri": editor.uri("queue.c") } });
+        let found = editor.ask("textDocument/codeLens", params).response_result;
+        let found = found.unwrap().as_array().cloned().unwrap();
+        let lines = found.into_iter().map(|one| {
+            assert!(one.get("command").is_none());
+            let known = editor.ask("codeLens/resolve", one).response_result.unwrap();
+            let title = known["command"]["title"].as_str().unwrap();
+            format!("{}: {title}", known["range"]["start"]["line"])
+        });
+        lines.collect::<Vec<_>>()
+    };
+    assert_eq!(ask(&mut editor), ["1: 4 uses", "3: 4 uses", "5: 0 uses"]);
+    // The function has moved since.
+    editor.change("queue.c", 0, (0, 0), "\nstatic void f(void) { own(); }\n");
+    assert_eq!(ask(&mut editor), ["3: 4 uses", "5: 4 uses", "7: 0 uses"]);
+    // Once the user stops, the project knows the new one.
+    editor.definition("queue.c", 1, 23);
+    assert_eq!(
+        ask(&mut editor),
+        ["1: 0 uses", "3: 4 uses", "5: 4 uses", "7: 1 use"]
+    );
+}
+
+/// The next start looks at the same build.
+#[test]
+fn remembered_build() {
+    let run = "#ifdef CONFIG_FAST\nvoid run(void) { }\n#else\nvoid run(void) { }\n#endif\n";
+    let main = "void run(void);\nint main(void) { run(); }\n";
+    let files = [
+        ("run.c", run),
+        ("main.c", main),
+        (".config", "CONFIG_FAST=y\n"),
+    ];
+    let mut editor = Editor::new(&files);
+    let place = editor.folder.with_extension("index");
+    let folders = json!([{ "uri": editor.uri(""), "name": "a" }]);
+    let start = |editor: &mut Editor, options: Value| {
+        editor.start_with(folders.clone(), &["utf-8"], options);
+        editor.wait_for_the_project();
+        editor.open("main.c", main);
+    };
+    let select = |editor: &mut Editor, name: &str| {
+        let params = json!({ "command": "letoscope.selectBuild", "arguments": [name] });
+        editor.ask("workspace/executeCommand", params);
+        editor.message()
+    };
+    let options = json!({ "index": place });
+    let both = ["run.c 1:5", "run.c 3:5"];
+    start(&mut editor, options.clone());
+    assert_eq!(editor.definition("main.c", 1, 17), both);
+    assert!(select(&mut editor, ".config").starts_with("looking at the build of .config"));
+    editor.restart();
+    start(&mut editor, options.clone());
+    assert_eq!(
+        editor.message(),
+        "looking at the build of .config, as the last time"
+    );
+    assert_eq!(editor.definition("main.c", 1, 17), ["run.c 1:5"]);
+    // An agent would not know it.
+    editor.restart();
+    start(&mut editor, json!({ "index": place, "agent": true }));
+    assert_eq!(editor.definition("main.c", 1, 17), both);
+    assert!(editor.said.is_empty());
+    // The build is gone: it is said once.
+    editor.restart();
+    fs::remove_file(editor.folder.join(".config")).unwrap();
+    start(&mut editor, options.clone());
+    assert!(editor.message().starts_with("looking at all the builds: "));
+    editor.restart();
+    start(&mut editor, options);
+    assert_eq!(editor.definition("main.c", 1, 17), both);
+    assert!(editor.said.is_empty(), "{:?}", editor.said);
+    fs::remove_dir_all(&place).unwrap();
 }
 
 /// The values of an enum, before any letter.

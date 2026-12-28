@@ -1,21 +1,30 @@
 #![doc = include_str!("../README.md")]
 
-mod beyond;
 mod calls;
+mod changes;
 mod client;
 mod completion;
 mod diagnostics;
 mod hints;
 mod hover;
+mod lens;
+mod mcp;
 mod memory;
+mod options;
+mod own;
 mod record;
 mod selected;
 mod server;
+#[cfg(unix)]
+mod share;
 mod signature;
 mod symbols;
 mod text;
 mod uri;
 mod worker;
 
+pub use mcp::mcp;
 pub use record::record;
 pub use server::serve;
+#[cfg(unix)]
+pub use share::{relay, share};

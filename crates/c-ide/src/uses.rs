@@ -9,8 +9,10 @@ use c_parser::{FieldOf, UseKind};
 
 use crate::at::At;
 use crate::definition::{Found, Sure, what_is_at};
-use crate::types::{FieldPlace, FileTypes, Follower, Known, Spot};
+use crate::elsewhere;
+use crate::known::Known;
 use crate::{Around, Code};
+use c_linker::types::{FieldPlace, FileTypes, Follower, Spot};
 
 /// The search of the uses of a name, in all the project. It is cut into files, so that several threads can share it, and
 /// so that it can stop before the end.
@@ -20,6 +22,8 @@ pub struct Search<'p> {
     pub(crate) known: Known<'p>,
     pub(crate) subject: Subject,
     pub(crate) files: Vec<FileId>,
+    /// The places in other languages, for each file. They come after the C files.
+    pub(crate) elsewhere: Vec<(String, Vec<Use>)>,
 }
 
 pub(crate) enum Subject {
@@ -36,6 +40,8 @@ pub(crate) enum Subject {
     Local(Vec<Use>),
     /// Where a field is declared.
     Field(Vec<FieldPlace>),
+    /// The text of a device: all its places.
+    Text(Vec<(FileId, Range<usize>)>),
 }
 
 /// The places of a file where the name is.
@@ -63,7 +69,10 @@ pub struct Use {
 impl Search<'_> {
     /// How many of the places of a file are not in the selected build. 0 when all the builds are there.
     pub fn left_out(&self, number: usize, places: &[Use]) -> usize {
-        let path = self.known.code.project.file(self.files[number]).path();
+        let Some(&file) = self.files.get(number) else {
+            return 0;
+        };
+        let path = self.known.code.project.file(file).path();
         let places = places.iter().map(|one| (path, one.word.start));
         let are_there = self.known.code.are_there(places).unwrap_or_default();
         are_there.iter().filter(|one| **one == Some(false)).count()
@@ -95,6 +104,9 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
     let (project, file) = (code.project, around.file);
     let view = View::new(project, file);
     let known = Known::new(*code);
+    if let Some(found) = elsewhere::uses_of_text(code, &view, offset) {
+        return Some(found);
+    }
     let at = match what_is_at(&view, text, offset, &known)? {
         Found::Name(at) if at.is_field() => return None,
         Found::Name(at) => at,
@@ -112,6 +124,7 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
                 known,
                 subject: Subject::Local(places.collect()),
                 files: vec![view.id()],
+                elsewhere: Vec::new(),
             });
         }
         Found::Field(field) => {
@@ -138,6 +151,7 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
                 name: field.name,
                 known,
                 subject: Subject::Field(places),
+                elsewhere: Vec::new(),
             });
         }
     };
@@ -157,7 +171,7 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
     });
     for (name, own, links) in links.chain(own) {
         let mut places = defined(project, own, &links);
-        let is_outside = places.is_empty() && links.kind == LinkKind::Outside;
+        let is_outside = places.is_empty() && links.is_not_in_c();
         let mut announced = announced(project, name, &places, &links);
         announced.extend(own);
         targets.push(if is_outside {
@@ -192,6 +206,12 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
     }
     files.sort();
     files.dedup();
+    let is_symbol = |place: &Place| {
+        let one = project.declared(*place);
+        one.is_symbol() && !one.is_static()
+    };
+    let is_shared = declared.is_empty() || declared.iter().any(is_symbol);
+    let elsewhere = is_shared.then(|| elsewhere::symbols(project, at.name(project)));
     Some(Search {
         name: at.name(project).to_owned(),
         known,
@@ -202,6 +222,7 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
             field,
         },
         files,
+        elsewhere: elsewhere.unwrap_or_default(),
     })
 }
 
@@ -215,13 +236,12 @@ pub fn defined(project: &Project, own: Option<Place>, links: &Links) -> Vec<Plac
 /// All the places that announce something with this name, without defining it: a file only sees some of them. `places` are
 /// its definitions.
 pub fn announced(project: &Project, name: NameId, places: &[Place], links: &Links) -> Vec<Place> {
-    let is_outside = places.is_empty() && links.kind == LinkKind::Outside;
+    let is_outside = places.is_empty() && links.is_not_in_c();
     let is_same = |place: Place| {
         let view = View::new(project, place.file);
         let links = view.links_of(project.declared(place));
         let mut list = links.list.iter();
-        is_outside && links.kind == LinkKind::Outside
-            || list.any(|link| places.contains(&link.place))
+        is_outside && links.is_not_in_c() || list.any(|link| places.contains(&link.place))
     };
     let all = project.declared_as(name).iter().copied();
     let all = all.filter(|&place| !project.declared(place).is_defined() && is_same(place));
@@ -262,45 +282,8 @@ pub fn uses_of_name<'p>(code: &Code<'p>, name: &str) -> Option<Search<'p>> {
             field: None,
         },
         files,
+        elsewhere: Vec::new(),
     })
-}
-
-/// The functions and the variables with this name that the other files of a program can use, where they are defined.
-pub fn shared(code: &Code, name: &str) -> Vec<Place> {
-    let project = code.project;
-    let id = project.find_name(name);
-    let places = id
-        .map_or(&[][..], |id| project.declared_as(id))
-        .iter()
-        .copied();
-    let is_shared = |place: &Place| {
-        let one = project.declared(*place);
-        matches!(one.kind, Kind::Function | Kind::Variable) && !one.is_static() && one.is_defined()
-    };
-    places.filter(is_shared).collect()
-}
-
-/// Whether a name can be one that is defined outside the C code: nothing in it is only for its own file.
-pub fn can_be_shared(code: &Code, name: &str) -> bool {
-    let project = code.project;
-    let id = project.find_name(name);
-    let places = id.map_or(&[][..], |id| project.declared_as(id)).iter();
-    let mut declared = places.map(|&place| project.declared(place)).peekable();
-    declared.peek().is_none()
-        || declared
-            .any(|one| matches!(one.kind, Kind::Function | Kind::Variable) && !one.is_static())
-}
-
-/// The files where a field is written, from their folder in the project.
-pub fn files_with_field(code: &Code, name: &str) -> Vec<String> {
-    let project = code.project;
-    let files = project
-        .find_name(name)
-        .map(|name| project.files_with_field(name));
-    let files = files.unwrap_or_default().into_iter();
-    files
-        .map(|file| project.file(file).path().to_owned())
-        .collect()
 }
 
 /// What the project uses of the system, from the header of the system.
@@ -344,6 +327,7 @@ fn from_system<'p>(
         known: Known::new(*code),
         subject,
         files,
+        elsewhere: Vec::new(),
     })
 }
 
@@ -353,6 +337,7 @@ impl<'p> Search<'p> {
         match &self.subject {
             Subject::Name { declared, .. } => !declared.is_empty(),
             Subject::Local(places) => places.iter().any(|one| one.is_declaration),
+            Subject::Text(_) => true,
             Subject::Field(places) => !places.iter().any(|place| place.file.is_system),
         }
     }
@@ -499,18 +484,53 @@ impl<'p> Search<'p> {
             _ => true,
         }
     }
+
+    /// Whether no other thing of the project has this name.
+    pub(crate) fn is_alone(&self, project: &Project) -> bool {
+        let Subject::Name { declared, .. } = &self.subject else {
+            return false;
+        };
+        let all = project.find_name(&self.name);
+        let all = all.map_or(&[][..], |name| project.declared_as(name));
+        all.iter().all(|place| declared.contains(place))
+    }
+
     /// The number of files where the name can be: [`Self::in_file`] has to look at each one.
     pub fn count(&self) -> usize {
-        self.files.len()
+        self.files.len() + self.elsewhere.len()
+    }
+
+    /// The path of one of these files.
+    pub(crate) fn path(&self, number: usize) -> &str {
+        match self.files.get(number) {
+            Some(&file) => self.known.code.project.file(file).path(),
+            None => &self.elsewhere[number - self.files.len()].0,
+        }
     }
 
     /// The path of one of these files, and the places where the name is.
-    pub fn in_file(&self, number: usize) -> (&'p str, FileUses) {
-        let (project, file) = (self.known.code.project, self.files[number]);
+    pub fn in_file(&self, number: usize) -> (&str, FileUses) {
+        let Some(&file) = self.files.get(number) else {
+            let (path, list) = &self.elsewhere[number - self.files.len()];
+            let list = list.clone();
+            return (path, FileUses { list, unknown: 0 });
+        };
+        let project = self.known.code.project;
         let path = project.file(file).path();
         match &self.subject {
             Subject::Local(places) => {
                 let list = places.clone();
+                (path, FileUses { list, unknown: 0 })
+            }
+            Subject::Text(places) => {
+                let own = places.iter().filter(|(one, _)| *one == file);
+                let list = own.map(|(_, word)| Use {
+                    word: word.clone(),
+                    is_declaration: false,
+                    is_sure: true,
+                    through: None,
+                });
+                let list = list.collect();
                 (path, FileUses { list, unknown: 0 })
             }
             Subject::Field(places) => (
@@ -570,7 +590,7 @@ impl<'p> Search<'p> {
 
     fn of_field(&self, file: Spot, places: &[FieldPlace]) -> Option<FileUses> {
         let code = self.known.text(file)?;
-        let types = self.known.project(file);
+        let types = self.known.project_of(file);
         let types = Arc::new(FileTypes::read_with(types, file.file, &code, &self.name));
         let follower = Follower::new(&self.known, Some((file, types.clone())));
         let word = |at: usize| at..at + self.name.len();

@@ -19,9 +19,10 @@ const GROUPS: [&str; 7] = [
     "tests in #if",
     "includes",
 ];
-const KINDS: [LinkKind; 4] = [
+const KINDS: [LinkKind; 5] = [
     LinkKind::Certain,
     LinkKind::DependsOnBuild,
+    LinkKind::Possible,
     LinkKind::CantTell,
     LinkKind::Outside,
 ];
@@ -66,7 +67,7 @@ pub fn check(project: &Project) -> io::Result<String> {
                 continue;
             }
             let kind = match used.kind {
-                UseKind::FieldCall => LinkKind::CantTell,
+                UseKind::FieldCall if project.pointers().is_none() => LinkKind::CantTell,
                 _ => view
                     .links(used)
                     .map_or(LinkKind::Outside, |links| links.kind),

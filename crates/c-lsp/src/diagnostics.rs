@@ -76,6 +76,7 @@ fn is_useless(kind: DiagnosticKind) -> bool {
 fn severity_of(found: &c_ide::Diagnostic) -> DiagnosticSeverity {
     match found.kind {
         kind if is_useless(kind) => DiagnosticSeverity::Hint,
+        DiagnosticKind::ForgottenTwin => DiagnosticSeverity::Hint,
         DiagnosticKind::BrokenGuard => DiagnosticSeverity::Warning,
         _ if found.is_always => DiagnosticSeverity::Error,
         _ => DiagnosticSeverity::Warning,
@@ -94,5 +95,6 @@ fn name_of(kind: DiagnosticKind) -> &'static str {
         DiagnosticKind::UselessInclude => "useless-include",
         DiagnosticKind::NeverTrue => "never-true",
         DiagnosticKind::Unused => "unused",
+        DiagnosticKind::ForgottenTwin => "forgotten-twin",
     }
 }

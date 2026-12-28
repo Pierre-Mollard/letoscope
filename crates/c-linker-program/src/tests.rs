@@ -313,3 +313,35 @@ fn the_index_on_the_disk() {
     let found = read_with_index(&reader, modes, &index_of_other).unwrap();
     assert_eq!(found.count, 3);
 }
+
+/// An index stays as long as somebody uses it, and its project is there.
+#[test]
+fn old_indexes() {
+    let files = [("a.c", "int a;\n")];
+    let [folder, left, old, place] =
+        ["used", "left", "old", "cache-of-the-user"].map(|name| Folder::new(name, &files));
+    let save = |project: &Folder| {
+        let index = IndexFile::in_folder(&place.0, &project.0).unwrap();
+        let found = read_project(&Reader::new(&project.0), Modes::default()).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        index
+            .clone()
+            .save(&found.project, move || sender.send(()).unwrap());
+        receiver.recv().unwrap();
+        index
+    };
+    let (of_left, of_old) = (save(&left), save(&old));
+    of_left.select_build(Some(".config")).unwrap();
+    assert!(of_left.path().is_file() && of_old.path().is_file());
+    fs::remove_dir_all(&left.0).unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 24 * 3600);
+    let file = fs::File::options()
+        .append(true)
+        .open(of_old.path())
+        .unwrap();
+    file.set_modified(long_ago).unwrap();
+    let own = save(&folder);
+    assert!(own.path().is_file() && !of_left.path().is_file() && !of_old.path().is_file());
+    // The disk of the project can be away.
+    assert_eq!(of_left.selected_build().as_deref(), Some(".config"));
+}

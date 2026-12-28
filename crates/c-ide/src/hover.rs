@@ -2,20 +2,19 @@
 
 use std::ops::Range;
 
-use c_linker::{Kind, Place, Project, View};
+use c_linker::{Kind, OtherPlace, Place, Project, View};
 use c_parser::Condition;
 
 use crate::Code;
 use crate::at::At;
-use crate::definition::{
-    Found, Links, Sure, of_include, of_links, shown_condition, sure_of, what_is_at,
-};
+use crate::definition::{Found, Links, Sure, of_include, of_links, shown_condition, what_is_at};
 use crate::expand::becomes;
 use crate::field::FieldAt;
+use crate::known::Known;
 use crate::local::Local;
-use crate::system::InSystem;
 use crate::text::Text;
-use crate::types::{Known, Spot};
+use c_linker::system::InSystem;
+use c_linker::types::Spot;
 
 /// With more definitions than this, only the first ones are shown.
 const MOST_SHOWN: usize = 4;
@@ -218,6 +217,8 @@ fn of_name(
     let mut found: Links = Vec::new();
     // Where it is announced: the comment is often there.
     let mut announced: Vec<Place> = Vec::new();
+    // In other languages.
+    let mut elsewhere: Vec<OtherPlace> = Vec::new();
     let mut sure = None;
     let mut add = |own: Sure, links: Links| {
         let is_better = own < Sure::Outside;
@@ -246,19 +247,27 @@ fn of_name(
             );
             continue;
         }
+        elsewhere.extend(&links.elsewhere);
         let mut definitions = of_links(project, &links);
         if definitions.is_empty() {
             definitions.push((own, Condition::Always));
         }
         announced.push(own);
-        add(sure_of(links.kind), definitions);
+        add(links.kind, definitions);
     }
     for used in &at.uses {
         let Some(links) = view.links(used) else {
             continue;
         };
         announced.extend(&links.declared);
-        add(sure_of(links.kind), of_links(project, &links));
+        elsewhere.extend(&links.elsewhere);
+        let mut definitions = of_links(project, &links);
+        // The signature and the comment are not in the assembly.
+        if definitions.is_empty() && !links.elsewhere.is_empty() {
+            let declared = links.declared.iter().take(1);
+            definitions.extend(declared.map(|&place| (place, Condition::Always)));
+        }
+        add(links.kind, definitions);
     }
     let sure = sure?;
     let start = |place: Place| (place.file, project.declared(place).start());
@@ -319,8 +328,32 @@ fn of_name(
             becomes: becomes.map(|one| one.text),
         })
     };
-    let count = found.len();
-    let shown = found.iter().take(MOST_SHOWN).filter_map(show).collect();
+    elsewhere.sort();
+    elsewhere.dedup();
+    let show_other = |&place: &OtherPlace| {
+        let (path, one) = project.other_name(place);
+        let bytes = read(path)?;
+        let is_end = |byte: &u8| *byte == b'\n';
+        let start = bytes.get(..one.word().start)?.iter().rposition(is_end);
+        let line = bytes
+            .get(start.map_or(0, |end| end + 1)..)?
+            .split(is_end)
+            .next()?;
+        Some(Shown {
+            path: path.to_owned(),
+            start: one.word().start,
+            code: String::from_utf8_lossy(line).trim().to_owned(),
+            comment: None,
+            when: None,
+            inside: None,
+            value: None,
+            becomes: None,
+        })
+    };
+    let count = found.len() + elsewhere.len();
+    let shown = found.iter().filter_map(show);
+    let shown = shown.chain(elsewhere.iter().filter_map(show_other));
+    let shown = shown.take(MOST_SHOWN).collect();
     Some(Hover {
         word: at.word(project),
         name: at.name(project).to_owned(),

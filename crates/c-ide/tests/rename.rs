@@ -14,7 +14,7 @@ fn renamed(text: &str, new: &str) -> Result<String, String> {
     world.ask(|code| {
         let renaming = rename(code, &file.path, file.code.as_bytes(), offset, new)?;
         let found: Result<Vec<_>, String> = (0..renaming.count())
-            .map(|number| renaming.in_file(number))
+            .map(|number| renaming.in_file(number, false))
             .collect();
         let found = found?;
         let texts = files.iter().map(|file| {
@@ -144,4 +144,49 @@ fn refused() {
     assert_eq!(refuse(text, "go"), "`puts` is not declared in this project");
     let text = "// file: a.c\n#ifdef CONFIG_^SMP\n#endif\n";
     assert_eq!(refuse(text, "go"), "`CONFIG_SMP` comes from Kconfig");
+}
+
+/// The comments change where they are clearly for this thing.
+#[test]
+fn comments() {
+    let text = "\
+// file: a.c
+/* old_size(): the old_size. */
+static int old^_size(void) { return 1; } // `old_size`
+int f(void) { return old_size(); /* my_old_size */ }
+// file: b.c
+/* old_size of another file */
+int g;
+";
+    let expected = text
+        .replace("old^_size", "size_of")
+        .replace("old_size():", "size_of():")
+        .replace("the old_size.", "the size_of.");
+    let expected = expected
+        .replace("`old_size`", "`size_of`")
+        .replace("return old_size()", "return size_of()");
+    let expected: String = read(&expected)
+        .iter()
+        .map(|file| file.code.clone())
+        .collect();
+    assert_eq!(renamed(text, "size_of"), Ok(expected));
+    // A word that can be English. A local name is only in the comments of its function.
+    let text = "\
+// file: a.c
+/* The count. */
+int other;
+/* Gives a count of things. @count: how many, or count(). */
+int f(int cou^nt) { return count; }
+";
+    let found = renamed(text, "size").unwrap();
+    assert!(
+        found.contains("/* The count. */")
+            && found.contains("Gives a count of things. @size: how many, or size()."),
+        "{found}"
+    );
+    assert!(
+        found.contains("int f(int size) { return size; }"),
+        "{found}"
+    );
+    assert!(found.ends_with("?39"), "{found}");
 }

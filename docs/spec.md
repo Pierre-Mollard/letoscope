@@ -76,7 +76,7 @@ Decided:
 - On the map, the files and the links outside of the selected build are greyed out, not hidden.
 - The linker gives the answers. The map and the editor only display them.
 
-Proposed:
+Proposed, and already done in the editor, to be reviewed by Pierre:
 
 - A build is only used when the user selects it, never by itself. letoscope can list those that it finds.
 - A selected build is a way to look at the project: nothing is read again in the code, and the points of the map don't move.
@@ -103,7 +103,7 @@ project that builds. Ours covers all the paths, and makes broken builds and perf
 to handle.
 
 Known difficulties: macros that define functions (`SYSCALL_DEFINE3` in Linux), calls through
-function pointers (shown as "can't tell" links), and the types that data flow will need.
+function pointers (shown as "possible" links, from the types), and the types that data flow will need.
 
 It is isolated cleanly, so that it could become its own project. Its features are listed in
 [c-parser.md](c-parser.md). It is the first thing to build.
@@ -289,8 +289,8 @@ Proposed, and already done, to be reviewed by Pierre:
 - The uses and the callers of `zmalloc` include those of `s_malloc` after `#define s_malloc zmalloc`. A message says how
   many there are, and through which names.
 - (+) The callers of a function, and what it calls, are given one level at a time. A call in a macro belongs to the macro.
-  The calls through a pointer are not in the list: a message says how many there are, or at how many places the function is
-  given or stored.
+  The calls through a pointer that can reach the function are in the list, as "possible". When nothing says which calls these are, a
+  message says at how many places the function is given or stored.
 - (+) The declaration of a name is the one that the file sees, or else all of them. Without any, it is the definition.
 - (+) The search of a name takes some of its letters, as the completion. It leads to the definitions, or to the declarations
   when there is none, up to 200 places. The functions and the types come before the macros.
@@ -339,46 +339,76 @@ Proposed, and already done, to be reviewed by Pierre:
 - The most common errors are shown while typing: code that isn't C, a wrong number of arguments, a field or a name that doesn't
   exist, an `#include` that leads nowhere. (+) They come after a pause of 0.3 s. An error on some `#if` sides only is a warning,
   and says when. (+) A name is unknown only when no other file uses it, and when all that the file includes is known.
-- A name can be changed everywhere, on all the `#if` sides. (+) The places that are not sure are left as they are, and a message
-  lists them. (+) It is refused when the new name is already used where it goes, or when a file would not declare and use the
-  same things after the change. (+) The comments are not changed.
 - On a call through a field, the functions that can be called are listed: those that are stored in this field of this structure.
   The callers of a function include the calls through a pointer that can be for it, marked "possible". (+) It is never said to be
   sure, even with only one function. (+) Without the structure, the functions of all the fields with this name are shown, with a
   message.
+- A plugin for Neovim, in `editors/nvim`, shows what LSP can't: the conditions of the places in the lists, in the picker of LazyVim, the
+  selected build in the status line, and what a macro becomes step by step, in a window. It also has all the keys and the settings in one
+  line. (+) At each step, all the macros that are there are replaced once. Nothing of the server needs this plugin.
+- All the editors of a project use one server, in the background: what an editor starts only passes the messages. What one of them doesn't
+  save is only for it, and so are its build and its style. The server stops by itself, (+) 10 minutes after the last editor. (+) Another
+  version of letoscope has its own server. (+) The indexes of `~/.cache/letoscope` that nobody opened for 90 days are removed, and those
+  whose project isn't there any more.
+- A name is changed everywhere at once: on all the `#if` sides, in the assembly, in the linker scripts and in the comments. An option of
+  Kconfig changes there, in the Makefiles and in the C code together. When some places are not sure, the user picks before anything
+  changes: only the sure ones, all of them, or nothing. (+) It is refused when the new name is already used where it goes, or when a file
+  would not declare and use the same things after the change. (+) In a comment, a word that can be English is not sure. (+) The texts between
+  quotes don't change. (+) A coding agent can't pick: the sure ones change, and a message says what is left.
 - The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. Only
-  spaces and line ends change, and this is checked each time. (+) The lines are not cut nor joined, except for the braces. (+) The
-  settings that are not followed are said once. (+) Without any `.clang-format`, the style is the one of LLVM, as `clangd` does.
+  spaces and line ends change, and this is checked each time. The lines are joined, and cut when they are too long, as `clang-format` does
+  it. (+) Except in a list of values, whose lines stay. (+) The settings that are not followed are said once. Without any `.clang-format`,
+  nothing is formatted.
   (+) A file with a syntax error is left as it is.
 - The hover of a macro shows what it becomes where it is used, for each of its definitions, and its value when it is a constant.
   (+) A macro inside it that has several definitions stays as it is.
 - (+) As with `clangd`: the names of the parameters in the calls, the folding, the selection step by step, the links of the
   `#include`s, and the colors that need the other files. How many times a function is used isn't shown above it.
-- The server works alone, or beside clangd: it then only gives what clangd can't, and the configuration of the editor says it. (+) Alone is
+- The server works alone, or beside clangd: it then only gives what clangd can't, and the configuration of the editor says it. Alone is
   the default.
 - What was read is kept on the disk, to start quickly the next time: Linux in less than 5 s, and with less than 2 GB. The answers are the
   same as after a complete reading. (+) It is a file of our own, without any database: the server always needs all of it. (+) It is in
   the cache folder of the user, not in the project.
 - The names that leave the C code are followed in both directions: the options of Kconfig, the `compatible` texts of the device
-  trees, the functions in assembly, and the names of the linker scripts. (+) Only the names are read, not these languages. (+) They
-  are in their own crate, `beyond-c`, that the map can use too.
+  trees, the functions in assembly, and the names of the linker scripts. (+) Only the names are read, not these languages. The linker
+  links them with the C code, so the map has these links too.
 - The user can look at one build: the lines that it doesn't compile are greyed out, and only its definitions are shown. (+) The
-  build is picked in a list, with a command, and the choice is kept until the editor stops. (+) The uses of the other builds stay
+  build is picked in a list, with a command, and the next start has the same one. It is
+  remembered in the cache folder of the user, never in the project, and a message says it. (+) A coding agent always starts with all the
+  builds. The uses of the other builds stay
   in the list, with a message. (+) Another command says what a line needs to be compiled.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
-  side of an `#if` that no build can have. A guard that protects nothing is a warning. (+) A useless `#include` is only shown in
-  a `.c` file: for a header, all the files that include it would have to be looked at.
+  side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
+  `#include` is only useless when no file of the project counts on it. (+) When more than 500 files include the header, nothing is said.
+  (+) They are looked at after the rest, and this stops when a message comes from the editor.
+- A code action writes the declaration of a function in the header, or its empty definition in the `.c` file, when it is nowhere. The
+  condition is kept. (+) It goes beside the function that is before it, and nothing is offered when the functions around it have their
+  halves in two files. (+) An editor that asks for one kind of action, for example when it saves, only gets this kind.
+- A command says what the changes since the last commit of git touch: for each function, macro, type or variable that changed, how many places
+  use it, in which files, and under which conditions. The calls through a pointer are apart, as "possible". What is gone and still used is
+  there, and what nothing uses any more. (+) What only moves is left out. (+) The answer is a text, that an editor shows in a window.
+- When a function was changed since the last commit of git, and another version of it still has the code that was changed, a hint says
+  where. The other version is on another side of an `#if`, or in another file. (+) Saying it each time that the other version isn't
+  changed would be 20 times more often, nearly always for nothing. (+) Nothing is said for a function that more than 4 files define: it
+  is the start of several programs. It can be turned off.
 - A coding agent can use the server: `editors/claude-code` is a plugin for Claude Code. (+) It says that it is an agent when it
   starts the server. Its questions then wait until the project is read, and a missing answer is an error with its reason, as
   an agent doesn't see the messages.
+- `letoscope mcp` gives a coding agent five tools that ask by name: find a name, the tree of the callers or of the called functions, read a
+  function with what it needs, what links a file to the others, and what a change touches. They use the server of the editors. (+) Each
+  place comes with its line of code and its condition. (+) A list is cut after 40 functions for each level, and says how many there are,
+  by folder. (+) The dates of the files are looked at before each answer. (+) MCP is written by hand, without any new dependency.
 - After an `#else` or an `#endif` that is far from its `#if`, a condition is shown in grey. (+) After an `#else`, it is the one
   of the code below it. After an `#endif`, it is the one of the `#if`, as most people write it in Linux and ESP-IDF. Far is
   20 lines. Nothing is shown when the line has a comment, nor for the guard of a header.
+- The number of uses of each function is shown above it, on by default. (+) Its declarations are not counted. (+) Above 500 files, it is the
+  number of files. (+) They are counted when no other question waits.
 - When the cursor stays on a name, its other places in the file light up. (+) It is the same thing on all the `#if` sides,
   and another word for it, such as `s_malloc`, is left out.
 - (+) A key goes from a `.c` file to its header, and back: to the file with the same name, or else to the one that shares the
   most names with it. When several are at the same level, the user picks one. The message is the one of clangd.
-- (+) For now, the program `letoscope` is in `c-lsp`. It will move once it has a second command.
+- (+) For now, the program `letoscope` is in `c-lsp`, with its two commands: `letoscope lsp` and `letoscope mcp`. It will move once the map
+  has a command.
 
 Proposed, for the next steps:
 

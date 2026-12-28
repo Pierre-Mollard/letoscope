@@ -164,7 +164,7 @@ impl View<'_> {
             let list = links.list.iter().map(|link| link.place);
             let mut all = list.chain(links.declared.iter().copied());
             let to = all.find(|place| places.contains(place));
-            let is_outside = places.is_empty() && links.kind == LinkKind::Outside;
+            let is_outside = places.is_empty() && links.is_not_in_c();
             let is_everywhere = targets.everywhere == Some(used.name());
             if to.is_some() || is_outside || is_everywhere {
                 found.push(Reference {
@@ -199,12 +199,13 @@ impl View<'_> {
     pub fn files_used(&self) -> Vec<FileUse> {
         let mut files: HashMap<FileId, Given> = HashMap::new();
         for used in self.file().uses() {
-            if used.kind == UseKind::FieldCall {
-                continue;
-            }
             let Some(links) = self.links(used) else {
                 continue;
             };
+            // By its name alone, a field can be nearly anything.
+            if used.kind == UseKind::FieldCall && links.kind != LinkKind::Possible {
+                continue;
+            }
             let list = links.list.iter().map(|link| (link.place.file, true));
             let declared = links.declared.iter().map(|place| (place.file, false));
             for (file, is_defined) in list.chain(declared) {
