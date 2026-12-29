@@ -3,20 +3,8 @@
 version = 4
 
 [[package]]
-name = "beyond-c"
-version = "0.0.0"
-
-[[package]]
 name = "build-files"
 version = "0.0.0"
-
-[[package]]
-name = "c-ide"
-version = "0.0.0"
-dependencies = [
- "c-linker",
- "c-parser",
-]
 
 [[package]]
 name = "c-linker"
@@ -30,32 +18,8 @@ name = "c-linker-compare"
 version = "0.0.0"
 dependencies = [
  "c-linker",
- "c-linker-program",
  "c-parser",
-]
-
-[[package]]
-name = "c-linker-program"
-version = "0.0.0"
-dependencies = [
- "beyond-c",
- "build-files",
- "c-linker",
- "c-parser",
-]
-
-[[package]]
-name = "c-lsp"
-version = "0.0.0"
-dependencies = [
- "build-files",
- "c-ide",
- "c-linker",
- "c-linker-program",
- "gen-lsp-types",
- "lsp-server",
- "serde",
- "serde_json",
+ "c-project",
 ]
 
 [[package]]
@@ -67,6 +31,26 @@ name = "c-parser-compare"
 version = "0.0.0"
 dependencies = [
  "c-parser",
+]
+
+[[package]]
+name = "c-project"
+version = "0.0.0"
+dependencies = [
+ "build-files",
+ "c-linker",
+ "c-parser",
+ "hardware-files",
+]
+
+[[package]]
+name = "c-queries"
+version = "0.0.0"
+dependencies = [
+ "build-files",
+ "c-linker",
+ "c-parser",
+ "hardware-files",
 ]
 
 [[package]]
@@ -95,16 +79,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "hardware-files"
+version = "0.0.0"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "letoscope"
+version = "0.0.0"
+dependencies = [
+ "lsp",
+ "lsp-server",
+ "serde_json",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lsp"
+version = "0.0.0"
+dependencies = [
+ "build-files",
+ "c-linker",
+ "c-project",
+ "c-queries",
+ "gen-lsp-types",
+ "lsp-server",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "lsp-server"

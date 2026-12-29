@@ -1,0 +1,12 @@
+[package]
+name = "c-linker-compare"
+description = "Compares the links of c-linker with clang and with a real linker, on a project that builds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+c-linker = { path = "../../crates/c-linker" }
+c-project = { path = "../../crates/c-project" }
+c-parser = { path = "../../crates/c-parser" }

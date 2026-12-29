@@ -398,7 +398,7 @@ parameters as `CFile::read_with`.
 | `calls` | the calls that can have the name of a field in their arguments, such as `container_of(a, struct foo, list)` |
 
 A `Type` is a base, such as `struct foo` or `foo_t`, and what is around it: pointers, arrays, functions. The names
-of the other files are only given, with their offset: `c-linker` knows what they are, and `c-ide` follows them.
+of the other files are only given, with their offset: `c-linker` knows what they are, and `c-queries` follows them.
 What is not understood is `Unknown` or `Other`, never an error.
 
 `Types::read_some(&source, path, &macros, is_needed)` leaves out the code of the functions and the lists of values that

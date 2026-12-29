@@ -256,10 +256,11 @@ Decided:
 - It uses the linker, as the map does. For now, it is a part of letoscope. Whether it becomes its
   own project is decided later.
 - **At the end, the user doesn't need clangd.** clangd is only used in tests, to compare the answers.
-- Two crates: `c-ide` answers the questions of an editor (a file and a place in, plain data out) and
-  knows nothing about LSP. `c-lsp` is the server: messages, open files, threads.
-- There is one program, `letoscope`, with commands: `letoscope lsp` starts the server.
-- It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `c-lsp`.
+- Two crates: `c-queries` answers questions about C (a file and a place in, plain data out) and
+  knows nothing about LSP. `lsp` is the server: messages, open files, threads.
+- There is one program, `letoscope`, in its own crate, with commands: `letoscope lsp` starts the server, and `letoscope mcp` the
+  tools of the coding agents. The map will be there too.
+- It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `lsp`.
 - Accepting a name whose header isn't included also adds the `#include`, but only when the header is clear. In doubt,
   only the name is inserted, and the list says that the header is missing.
 - A certain definition is opened at once. Several possible ones are given as a list, the best first.
@@ -297,7 +298,7 @@ Proposed, and already done, to be reviewed by Pierre:
 - (+) The local variables, the parameters and the labels are followed too. They are read when a question
   needs them, only for its file, so that they cost nothing to the reading of the project.
 - (+) A field is followed too: `b` in `a->b`, through the types, the `typedef`s and the macros of the project. The types
-  are read when a question needs them. This part is in `c-ide`. When a type isn't known, all the fields with this
+  are read when a question needs them. This part is in `c-queries`. When a type isn't known, all the fields with this
   name are proposed, and the list of the uses says how many were left out.
 - (+) The names of the system, such as `printf`, `uint32_t` or the fields of `struct stat`, lead to the headers of the
   compiler and of the C library. They are read apart, after the project, and never change its links. They are used
@@ -446,8 +447,6 @@ Proposed, and already done, to be reviewed by Pierre:
   and another word for it, such as `s_malloc`, is left out.
 - (+) A key goes from a `.c` file to its header, and back: to the file with the same name, or else to the one that shares the
   most names with it. When several are at the same level, the user picks one. The message is the one of clangd.
-- (+) For now, the program `letoscope` is in `c-lsp`, with its two commands: `letoscope lsp` and `letoscope mcp`. It will move once the map
-  has a command.
 
 Proposed, for the next steps:
 

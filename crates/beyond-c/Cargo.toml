@@ -1,7 +1,0 @@
-[package]
-name = "beyond-c"
-description = "Finds the names of a project outside its C code: Kconfig, device trees, assembly and linker scripts"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true

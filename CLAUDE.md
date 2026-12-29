@@ -32,6 +32,8 @@ This project is fully vibe coded.
 ## Constraints already known
 
 - C is the first language, but nothing outside the C support may assume C.
+- C++, Objective-C, OpenCL and CUDA are not planned for a very long while. Each one would need its own parser. Only the
+  `#include` lines of the C++ files are read, to know which C headers they use.
 - Neovim is the first editor to open code in, others may follow.
 
 ## Decided
@@ -54,22 +56,27 @@ This project is fully vibe coded.
 ## Architecture (approved)
 
 Hexagonal: a pure core with adapters around it. The core knows nothing about C, SQLite, the
-web or Neovim. One Rust crate per box, so the compiler enforces the separation:
+web or Neovim. One Rust crate per box, so the compiler enforces the separation.
+A name starts with `c-` when the crate knows C. A new language brings its own parser, linker, project and queries:
 
 - `model`: nodes, links and their kind (core)
 - `analysis`: layouts, architecture rules, flows (core)
 - `c-parser`: our own C parser, which knows nothing about letoscope
 - `c-linker`: finds which definition each name refers to across files, with `c-parser`. It knows
   nothing about letoscope either. The map and the LSP server both use it
-- `beyond-c`: reads the names of assembly, linker scripts and device trees. It knows nothing about C or letoscope
+- `hardware-files`: reads the names that the files about the hardware share with the C code: assembly, linker scripts and
+  device trees. It knows nothing about C or letoscope. Only their names are read: a language that is really read one day
+  gets its own crate. No programming language goes there
 - `build-files`: which files, folders, macros and programs the build files give, with one part for
   each tool. It knows nothing about C or letoscope, and nothing else knows a build tool
-- `c-linker-program`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its
+- `c-project`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its
   commands are to try the linker by hand
-- `c-ide`: answers the questions of an editor about C, with `c-linker`. It knows nothing about LSP
-- `c-lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents
-  (MCP). It knows nothing about C.
-  For now, the program `letoscope` is there
+- `c-queries`: answers questions about C, with `c-linker`: a file and a place in, plain data out. It knows nothing about
+  LSP or editors
+- `lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents (MCP). It
+  knows nothing about C: it asks `c-queries`
+- `letoscope`: the only program. It reads the command, and starts the right part: `letoscope lsp`, `letoscope mcp`, and
+  later the map
 - `lang-c`: C code to graph, with `c-linker`
 - `store`: saves and loads the index, in SQLite
 - `editor`: opens code, Neovim first
@@ -78,6 +85,9 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
 - `render`: draws the graph in 2D and 3D, knows nothing about code
 - `ui`: the web page, in the Elm pattern: one model, changed only by update from messages,
   and a view that only draws it
+
+The crates of `tools/` are only for the tests, and no crate of `crates/` uses them: `c-parser-compare` and `c-linker-compare`
+compare our results with clang and with a real linker.
 
 ## Prototype (approved)
 
@@ -90,6 +100,7 @@ Approved for it: `wgpu`, `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-
 
 ## LSP server (approved)
 
-Approved for `c-lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`.
+Approved for `lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`. The tests of `letoscope` also
+use `lsp-server` and `serde_json`, to talk with the server.
 
 Everything else, other dependencies included, is still to be decided.

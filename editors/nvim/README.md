@@ -1,7 +1,7 @@
 # letoscope in Neovim
 
 A small plugin, for what a standard LSP client can't show. Without it, everything else works the same: see
-[c-lsp/README.md](../../crates/c-lsp/README.md).
+[lsp/README.md](../../crates/lsp/README.md).
 
 - **The conditions in the lists.** `gd`, `gr`, `gI` and `gC` group the places by condition, with the function around each one. The list needs
   [snacks.nvim](https://github.com/folke/snacks.nvim), that LazyVim has. Without it, it is the quickfix list of Neovim:
@@ -30,7 +30,7 @@ A small plugin, for what a standard LSP client can't show. Without it, everythin
 
 ## To install it
 
-It needs Neovim 0.11 or later, and the program: `cargo build --release -p c-lsp`. It uses `letoscope` when it is in the `PATH`, or else the one
+It needs Neovim 0.11 or later, and the program: `cargo build --release -p letoscope`. It uses `letoscope` when it is in the `PATH`, or else the one
 that was built in this repository.
 
 With LazyVim, or lazy.nvim, in `lua/plugins/letoscope.lua`:
@@ -46,7 +46,7 @@ vim.opt.rtp:prepend("~/letoscope/editors/nvim")
 require("letoscope").setup()
 ```
 
-Remove the configuration of `c-lsp/README.md` if it is there: the plugin has it.
+Remove the configuration of `lsp/README.md` if it is there: the plugin has it.
 
 ## The keys
 
@@ -79,7 +79,7 @@ opts = {
   completion = false,   -- `true` without a plugin such as blink.cmp, that does it alone
   filetypes = { "c" },  -- also "kconfig", "make", "dts", "asm" and "ld" for the options and the names of these files
   cmd = nil,            -- { "/path/to/letoscope", "lsp" }
-  -- For the server. `c-lsp/README.md` explains them.
+  -- For the server. `lsp/README.md` explains them.
   beside = nil,         -- "clangd" when clangd is there too: the plugin also does what is needed in clangd
   build = nil,          -- "build/sdkconfig"
   style = nil,          -- "LLVM", without any .clang-format

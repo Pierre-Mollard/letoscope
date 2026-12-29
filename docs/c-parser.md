@@ -94,7 +94,7 @@ silently.
 
 - **Against clang**: same functions, calls and types as clang, on projects that build, for the
   compilation path that clang sees. Every difference is either fixed or explained.
-  The tool is `crates/c-parser-compare`.
+  The tool is `tools/c-parser-compare`.
 - **Coverage**: the share of the code that was understood, for each project.
 - **Robustness**: no crash on any file, valid or not.
 - **Speed**: measured, with no target for now.
