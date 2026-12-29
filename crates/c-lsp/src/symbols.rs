@@ -1,6 +1,6 @@
 //! What a file declares, and the names of the project, as the editor wants them.
 
-use c_ide::{FoundName, Symbol, SymbolKind};
+use c_queries::{FoundName, Symbol, SymbolKind};
 use gen_lsp_types::{self as lsp, BaseSymbolInformation, DocumentSymbol, WorkspaceSymbol};
 
 use crate::hover::{MOST_SHOWN, shortened};

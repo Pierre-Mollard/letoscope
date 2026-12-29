@@ -8,7 +8,7 @@ function, and what does it call?**, **what is it?**, **what can I write here?**,
 thing with this name?** The next ones are in the tickets of LETO-24.
 
 This crate knows LSP, the disk, the open files and the threads. It knows nothing about C: the answers
-come from `c-ide`, and the project is read by `c-project`. The specification is the part "LSP
+come from `c-queries`, and the project is read by `c-project`. The specification is the part "LSP
 server" of `docs/spec.md`.
 
 ## In Neovim
@@ -782,7 +782,7 @@ The project has to be as it was at the start of the session.
 
 ## Tests
 
-The small cases are in the tests of `c-ide`: each one is a text, with `^` for the cursor and `[[...]]` for what must be found. Here,
+The small cases are in the tests of `c-queries`: each one is a text, with `^` for the cursor and `[[...]]` for what must be found. Here,
 `tests/server.rs` puts a small editor in front of the server.
 
 The others are only run when they are asked, because they need something more:
@@ -796,7 +796,7 @@ The others are only run when they are asked, because they need something more:
 All of them at once, on Redis:
 
 ```bash
-PROJECT=~/redis cargo test --release -p c-ide -p c-lsp -- --include-ignored --nocapture
+PROJECT=~/redis cargo test --release -p c-queries -p c-lsp -- --include-ignored --nocapture
 ```
 
 The project is copied, so nothing changes in it. `NVIM` and `CLANGD` give other programs, `SEED` other edits and other questions, and

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use c_ide::{Call, Callable, Calls, Sure};
+use c_queries::{Call, Callable, Calls, Sure};
 use gen_lsp_types::{self as lsp, CallHierarchyItem};
 
 use crate::hover::{MOST_SHOWN, shortened};

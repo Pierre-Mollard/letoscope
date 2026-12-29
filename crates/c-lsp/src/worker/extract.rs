@@ -1,6 +1,6 @@
 //! Puts the selected code in a variable, or in a function of its own.
 
-use c_ide::{Code, Extracted};
+use c_queries::{Code, Extracted};
 use gen_lsp_types::{
     CodeAction, CodeActionKind, Command, Position, TextDocumentIdentifier,
     TextDocumentPositionParams,
@@ -24,8 +24,8 @@ impl Owner {
             return Vec::new();
         }
         let selected = question.offset..end;
-        let variable = c_ide::extract_variable(code, &question.path, text, selected.clone());
-        let function = c_ide::extract_function(code, &question.path, text, selected);
+        let variable = c_queries::extract_variable(code, &question.path, text, selected.clone());
+        let function = c_queries::extract_function(code, &question.path, text, selected);
         let found = [("variable", variable), ("function", function)].into_iter();
         let found = found.filter_map(|(what, change)| {
             self.extraction(question, format!("extract a {what}"), change?)

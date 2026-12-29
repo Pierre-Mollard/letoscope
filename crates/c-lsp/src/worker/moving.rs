@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::io;
 
-use c_ide::{Code, Meanings, Moved, differences, meanings, movable, move_function};
 use c_project::{Reader, update};
+use c_queries::{Code, Meanings, Moved, differences, meanings, movable, move_function};
 use gen_lsp_types::{
     CodeAction, CodeActionKind, Command, TextDocumentIdentifier, TextDocumentPositionParams,
 };

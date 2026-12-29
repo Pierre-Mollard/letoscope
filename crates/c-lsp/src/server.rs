@@ -639,7 +639,7 @@ impl Server {
         if options::is_elsewhere(path) {
             return self.client.answer(id, None::<()>);
         }
-        let found = without_crash(|| Ok(c_ide::folds(path, text.bytes()))).unwrap_or_default();
+        let found = without_crash(|| Ok(c_queries::folds(path, text.bytes()))).unwrap_or_default();
         self.client
             .answer(id, hints::folds(&found, text, self.encoding));
     }
@@ -655,8 +655,8 @@ impl Server {
         }
         let found = params.positions.iter().map(|&position| {
             let offset = text.offset(position, self.encoding);
-            let found =
-                without_crash(|| Ok(c_ide::around(path, text.bytes(), offset))).unwrap_or_default();
+            let found = without_crash(|| Ok(c_queries::around(path, text.bytes(), offset)))
+                .unwrap_or_default();
             hints::steps(&found, position, text, self.encoding)
         });
         self.client.answer(id, found.collect::<Vec<_>>());

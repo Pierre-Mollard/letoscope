@@ -60,7 +60,7 @@ impl OptionChange {
     pub fn new(path: &str, text: &[u8], old: &str, new: &str) -> Self {
         let mut sure = Vec::new();
         for (old, new) in names_in_c(old).into_iter().zip(names_in_c(new)) {
-            let found = c_ide::words(text, old.as_bytes());
+            let found = c_queries::words(text, old.as_bytes());
             sure.extend(found.map(|word| (word, new.clone())));
         }
         // In a Makefile, the option is a part of `CONFIG_X`.
@@ -68,7 +68,7 @@ impl OptionChange {
         let own = own.filter(|one| *one.name == *old).map(|one| one.word);
         let mut own: Vec<_> = own.collect();
         let mut unsure = Vec::new();
-        for word in c_ide::words(text, old.as_bytes()) {
+        for word in c_queries::words(text, old.as_bytes()) {
             let before = &text[..word.start];
             if is_argument(before) && text[word.end..].starts_with(b")") {
                 own.push(word);

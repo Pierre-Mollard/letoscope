@@ -23,16 +23,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use build_files::{OptionIndex, OptionPlace, has_options, options_in};
-use c_ide::{
-    Cache, Call, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted,
-    ParameterName, Renamed, Renaming, Shown, Style, Sure, Written,
-};
 use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_project::{
     BuildFiles, Built, Difference, IndexFile, Installed, Late, Modes, Old, Prepared, Reader,
     SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, changed_files,
     committed, difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file,
     read_old, read_project, read_with_index, update,
+};
+use c_queries::{
+    Cache, Call, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted,
+    ParameterName, Renamed, Renaming, Shown, Style, Sure, Written,
 };
 use gen_lsp_types::{
     self as lsp, CallHierarchyIncomingCall, CallHierarchyOutgoingCall, CodeAction, CodeActionKind,
@@ -302,7 +302,7 @@ struct Opened {
     /// What to read instead of the text, and the lines that are not in it: they hide the rest until they are finished.
     half: Option<(Arc<Text>, Range<usize>)>,
     /// For a header, the `#include`s that nothing needs, and the text where they are.
-    useless: Option<(Arc<Text>, Vec<c_ide::Diagnostic>)>,
+    useless: Option<(Arc<Text>, Vec<c_queries::Diagnostic>)>,
 }
 
 impl Opened {
@@ -330,7 +330,7 @@ impl Opened {
     /// Looks at what the user has written since the last time.
     fn check(&mut self, path: &str, project: &Project) {
         let (old, new) = (self.finished.bytes(), self.text.bytes());
-        self.half = match c_ide::written(project, path, old, new) {
+        self.half = match c_queries::written(project, path, old, new) {
             Written::Finished => {
                 self.finished = self.text.clone();
                 None
@@ -999,7 +999,12 @@ impl Owner {
     }
 
     /// The functions that changed since the last commit, and not in their other version.
-    fn forgotten_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_ide::Diagnostic> {
+    fn forgotten_in(
+        &self,
+        project: &Project,
+        path: &str,
+        text: &Text,
+    ) -> Vec<c_queries::Diagnostic> {
         if self.editor.first.is_without_twins || self.is_agent() {
             return Vec::new();
         }
@@ -1008,7 +1013,7 @@ impl Owner {
         };
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let found = without_crash(|| Ok(c_ide::forgotten(&code, path, &old, text.bytes())));
+        let found = without_crash(|| Ok(c_queries::forgotten(&code, path, &old, text.bytes())));
         found.unwrap_or_else(|error| {
             eprintln!("letoscope: the other versions of {path}: {error}");
             Vec::new()
@@ -1028,12 +1033,12 @@ impl Owner {
         project: &Project,
         path: &str,
         text: &Text,
-        found: &[c_ide::Diagnostic],
+        found: &[c_queries::Diagnostic],
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Option<Vec<c_ide::Diagnostic>> {
+    ) -> Option<Vec<c_queries::Diagnostic>> {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let find = || c_ide::useless_in_header(&code, path, text.bytes(), found, is_cancelled);
+        let find = || c_queries::useless_in_header(&code, path, text.bytes(), found, is_cancelled);
         without_crash(|| Ok(find())).unwrap_or_else(|error| {
             eprintln!("letoscope: the includes of {path}: {error}");
             Some(Vec::new())
@@ -1047,10 +1052,10 @@ impl Owner {
         }
     }
 
-    fn wrong_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_ide::Diagnostic> {
+    fn wrong_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_queries::Diagnostic> {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let found = without_crash(|| Ok(c_ide::diagnostics(&code, path, text.bytes())));
+        let found = without_crash(|| Ok(c_queries::diagnostics(&code, path, text.bytes())));
         found.unwrap_or_else(|error| {
             eprintln!("letoscope: errors of {path}: {error}");
             Vec::new()
@@ -1070,7 +1075,7 @@ impl Owner {
         };
         // All the line of the cursor.
         let start = text.position(question.offset, self.editor.encoding).line;
-        let is_there = |one: &c_ide::Diagnostic| {
+        let is_there = |one: &c_queries::Diagnostic| {
             let first = text.position(one.range.start, self.editor.encoding).line;
             (start..=end.line).contains(&first)
         };
@@ -1091,7 +1096,7 @@ impl Owner {
     /// Writes the declaration of the function of this line, or its empty definition.
     fn write_half(&self, code: &Code, question: &Question) -> Option<CodeAction> {
         let half =
-            c_ide::missing_half(code, &question.path, question.text.bytes(), question.offset)?;
+            c_queries::missing_half(code, &question.path, question.text.bytes(), question.offset)?;
         let place = half.at..half.at;
         let (edit, _) = self
             .edit(vec![(half.path, vec![(place, half.text)])])
@@ -1670,7 +1675,7 @@ impl Owner {
             return true;
         };
         let text = question.text.bytes();
-        let mut files = c_ide::needed(project, &question.path, text, question.offset);
+        let mut files = c_queries::needed(project, &question.path, text, question.offset);
         if matches!(question.asked, Asked::Highlights) {
             files.retain(|file| project.file(*file).path() == question.path);
         }
@@ -1790,7 +1795,7 @@ impl Owner {
             Asked::Signature => Ok(Reply::new(self.signatures(question))),
             Asked::Highlights => {
                 let text = &question.text;
-                let found = c_ide::highlights(&code, path, text.bytes(), question.offset);
+                let found = c_queries::highlights(&code, path, text.bytes(), question.offset);
                 let found = found.iter().map(|word| lsp::DocumentHighlight {
                     range: text.range(word, self.editor.encoding),
                     kind: None,
@@ -1800,14 +1805,14 @@ impl Owner {
             Asked::Renamable
                 if options::option_at(question.text.bytes(), question.offset).is_some() =>
             {
-                let word = c_ide::word_around(question.text.bytes(), question.offset);
+                let word = c_queries::word_around(question.text.bytes(), question.offset);
                 Ok(Reply::new(word.map(|word| {
                     question.text.range(&word, self.editor.encoding)
                 })))
             }
             Asked::Renamable => {
                 let text = &question.text;
-                let found = c_ide::renamable(&code, path, text.bytes(), question.offset);
+                let found = c_queries::renamable(&code, path, text.bytes(), question.offset);
                 Ok(match found {
                     Ok(word) => Reply::new(text.range(&word, self.editor.encoding)),
                     Err(reason) => Reply::refused(reason),
@@ -1853,7 +1858,7 @@ impl Owner {
         })
     }
 
-    fn code<'a>(&'a self, project: &'a Project, read: c_ide::Read<'a>) -> Code<'a> {
+    fn code<'a>(&'a self, project: &'a Project, read: c_queries::Read<'a>) -> Code<'a> {
         Code {
             project,
             system: self.system.as_ref().map(Headers::system),
@@ -2000,14 +2005,14 @@ impl Owner {
         let path = &question.path;
         let known = self.known_text(&question);
         let (parts, names) = self.with_code(&question, |code| {
-            let names = c_ide::kinds(code, path, known.bytes());
+            let names = c_queries::kinds(code, path, known.bytes());
             // The other server has its colors.
             let names = if self.editor.first.is_beside {
                 Vec::new()
             } else {
                 names
             };
-            (c_ide::left_out(code, path, bytes), names)
+            (c_queries::left_out(code, path, bytes), names)
         });
         let moved = Moved::new(known.bytes(), bytes);
         let names = names.into_iter();
@@ -2060,7 +2065,7 @@ impl Owner {
                 .ok_or_else(|| io::Error::other("no project"))?;
             let read = |path: &str| Some(self.text(path)?.shared());
             let code = self.code(project, &read);
-            Ok(c_ide::format_file(
+            Ok(c_queries::format_file(
                 &code,
                 &question.path,
                 bytes,
@@ -2098,7 +2103,7 @@ impl Owner {
     fn style_of(&self, path: &str) -> Result<(Style, Vec<String>), String> {
         let path = self.folder.join(path);
         for folder in path.ancestors().skip(1) {
-            for name in c_ide::STYLE_FILES {
+            for name in c_queries::STYLE_FILES {
                 if let Ok(text) = std::fs::read_to_string(folder.join(name)) {
                     return Ok(Style::read(&text));
                 }
@@ -2147,7 +2152,7 @@ impl Owner {
         let moved = Moved::new(known.bytes(), text.bytes());
         let names = self.with_code(&question, |code| {
             let part = moved.around(start..end);
-            c_ide::parameter_names(code, &question.path, known.bytes(), part)
+            c_queries::parameter_names(code, &question.path, known.bytes(), part)
         });
         let names = names.into_iter().filter_map(|one| {
             let start = moved.range(one.start..one.start)?.start;
@@ -2162,7 +2167,7 @@ impl Owner {
     fn link(&self, question: Question) {
         let text = &question.text;
         let found = self.with_code(&question, |code| {
-            c_ide::includes(code, &question.path, text.bytes())
+            c_queries::includes(code, &question.path, text.bytes())
         });
         let links = found.into_iter().map(|(word, path)| DocumentLink {
             range: text.range(&word, self.editor.encoding),
@@ -2178,7 +2183,7 @@ impl Owner {
         let known = self.known_text(&question);
         let moved = Moved::new(known.bytes(), question.text.bytes());
         let found = self.with_code(&question, |code| {
-            c_ide::functions(code, &question.path, known.bytes())
+            c_queries::functions(code, &question.path, known.bytes())
         });
         let found = found.into_iter().filter_map(|one| {
             let word = moved.range(one.word.clone())?;
@@ -2225,12 +2230,12 @@ impl Owner {
         let text = self.text(&data.path)?;
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let own = c_ide::functions(&code, &data.path, text.bytes()).into_iter();
+        let own = c_queries::functions(&code, &data.path, text.bytes()).into_iter();
         let own = own.filter(|one| one.name == data.name);
         let start = own
             .map(|one| one.word.start)
             .min_by_key(|start| start.abs_diff(data.start))?;
-        let search = c_ide::uses(&code, &data.path, text.bytes(), start)?;
+        let search = c_queries::uses(&code, &data.path, text.bytes(), start)?;
         if search.count() > MOST_FILES {
             return Some(lens::Used::InFiles(search.count()));
         }
@@ -2247,7 +2252,7 @@ impl Owner {
 
     fn explain(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
-        let Some(found) = c_ide::needs(code, &question.path, text, question.offset) else {
+        let Some(found) = c_queries::needs(code, &question.path, text, question.offset) else {
             let message = "this file is not in the project";
             return Reply::nothing(MessageType::Info, message);
         };
@@ -2280,7 +2285,7 @@ impl Owner {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(self.project.as_ref()?, &read);
         let text = &question.text;
-        let found = c_ide::complete(&code, &question.path, text.bytes(), question.offset);
+        let found = c_queries::complete(&code, &question.path, text.bytes(), question.offset);
         let found = found.filter(|found| completion::is_useful(found, is_after_character))?;
         let range = text.range(&found.word, self.editor.encoding);
         let position = |offset| text.position(offset, self.editor.encoding);
@@ -2304,7 +2309,7 @@ impl Owner {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(self.project.as_ref()?, &read);
         let text = question.text.bytes();
-        let found = c_ide::signatures(&code, &question.path, text, question.offset)?;
+        let found = c_queries::signatures(&code, &question.path, text, question.offset)?;
         Some(signature::to_help(
             found,
             self.editor.client.abilities.has_offsets,
@@ -2324,8 +2329,14 @@ impl Owner {
                 .map(|opened| opened.text.clone())
                 .or_else(|| self.text(&data.path));
             let found = text.and_then(|text| {
-                let found =
-                    without_crash(|| Ok(c_ide::hover(&code, &data.path, text.bytes(), data.start)));
+                let found = without_crash(|| {
+                    Ok(c_queries::hover(
+                        &code,
+                        &data.path,
+                        text.bytes(),
+                        data.start,
+                    ))
+                });
                 let found = found.ok().flatten()?;
                 Some(hover::to_markdown(&found, |shown| self.line(shown)))
             });
@@ -2368,13 +2379,13 @@ impl Owner {
                 return Reply::new(self.locations(&places));
             }
         }
-        let found = c_ide::definition(code, &question.path, text, question.offset);
+        let found = c_queries::definition(code, &question.path, text, question.offset);
         self.lead_to(found.as_ref())
     }
 
     fn declare(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
-        let found = c_ide::declaration(code, &question.path, text, question.offset);
+        let found = c_queries::declaration(code, &question.path, text, question.offset);
         self.lead_to(found.as_ref())
     }
 
@@ -2413,7 +2424,7 @@ impl Owner {
         name: &str,
         question: &Question,
     ) -> io::Result<Reply> {
-        let renaming = match c_ide::rename(code, path, text, offset, name) {
+        let renaming = match c_queries::rename(code, path, text, offset, name) {
             Ok(renaming) => renaming,
             Err(reason) => return Ok(Reply::refused(reason)),
         };
@@ -2625,7 +2636,7 @@ impl Owner {
 
     fn outline(&self, code: &Code, question: &Question) -> Reply {
         let to_lsp = |symbol| symbols::in_file(symbol, &question.text, self.editor.encoding);
-        let found = c_ide::outline(code, &question.path);
+        let found = c_queries::outline(code, &question.path);
         let found: Option<Vec<_>> = found.map(|found| found.into_iter().map(to_lsp).collect());
         Reply::new(found)
     }
@@ -2650,7 +2661,7 @@ impl Owner {
             let found = path.and_then(|path| {
                 let text = self.text(&path)?;
                 let start = text.offset(one.range.start, self.editor.encoding);
-                let about = c_ide::about_place(&code, &path, start);
+                let about = c_queries::about_place(&code, &path, start);
                 let mut place = own::Place::new(one.clone(), text.line_at(start), about);
                 if !place.is_use() {
                     let end = text.offset(one.range.end, self.editor.encoding);
@@ -2670,7 +2681,7 @@ impl Owner {
     /// What a macro becomes, step by step.
     fn unfold(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
-        let Some((name, all)) = c_ide::macro_steps(code, &question.path, text, question.offset)
+        let Some((name, all)) = c_queries::macro_steps(code, &question.path, text, question.offset)
         else {
             return Reply::nothing(
                 MessageType::Info,
@@ -2692,7 +2703,7 @@ impl Owner {
     fn versions(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
         let nothing = |message| Reply::nothing(MessageType::Info, message);
-        let Some(found) = c_ide::versions(code, &question.path, text, question.offset) else {
+        let Some(found) = c_queries::versions(code, &question.path, text, question.offset) else {
             return nothing("there is no function, macro nor type here".to_owned());
         };
         let name = &found.name;
@@ -2722,7 +2733,7 @@ impl Owner {
 
     fn partner(&self, code: &Code, question: &Question) -> Reply {
         let path = &question.path;
-        let found = c_ide::partners(code, path);
+        let found = c_queries::partners(code, path);
         let uri = |path: &str| uri::from_path(&self.folder.join(path));
         match &found[..] {
             [] => {
@@ -2770,7 +2781,7 @@ impl Owner {
             return Ok(Reply::nothing(MessageType::Error, message));
         };
         let read = |path: &str| Some(self.text(path)?.shared());
-        let search = c_ide::search(&self.code(project, &read), typed);
+        let search = c_queries::search(&self.code(project, &read), typed);
         let parts: Vec<usize> = (0..search.parts()).collect();
         let found = in_parallel(&parts, |&part| {
             // At each letter, the editor cancels the last question.
@@ -2825,8 +2836,8 @@ impl Owner {
             if old.as_deref() == new.as_ref().map(|new| new.bytes()) {
                 return Ok(None);
             }
-            let read = |text: &[u8]| c_ide::Version::read(path, text, macros);
-            Ok(Some(c_ide::FileVersions {
+            let read = |text: &[u8]| c_queries::Version::read(path, text, macros);
+            Ok(Some(c_queries::FileVersions {
                 path: path.clone(),
                 old: old.map(|old| read(&old)).unwrap_or_default(),
                 new: new.map(|new| read(new.bytes())).unwrap_or_default(),
@@ -2836,7 +2847,7 @@ impl Owner {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
         let mut all = Vec::new();
-        for touched in c_ide::touched(&files) {
+        for touched in c_queries::touched(&files) {
             if !self.editor.client.is_waiting(id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
@@ -2845,7 +2856,7 @@ impl Owner {
                 text.position(start, self.editor.encoding).line as usize + 1
             });
             let reach = match touched.how {
-                c_ide::How::Gone => Some(self.reach_of_gone(&code, &touched.thing.name)),
+                c_queries::How::Gone => Some(self.reach_of_gone(&code, &touched.thing.name)),
                 _ => self.reach(&code, &touched.path, start, id),
             };
             all.push(changes::One {
@@ -2854,12 +2865,14 @@ impl Owner {
                 reach: reach.unwrap_or_default(),
             });
         }
-        let left = c_ide::names_left(&files).into_iter().filter_map(|name| {
-            let is_new = all.iter().any(|one| one.touched.thing.name == name);
-            let (path, start) = c_ide::unused(&code, name).filter(|_| !is_new)?;
-            let line = self.text(&path)?.position(start, self.editor.encoding).line + 1;
-            Some((name.to_owned(), format!("{path}:{line}")))
-        });
+        let left = c_queries::names_left(&files)
+            .into_iter()
+            .filter_map(|name| {
+                let is_new = all.iter().any(|one| one.touched.thing.name == name);
+                let (path, start) = c_queries::unused(&code, name).filter(|_| !is_new)?;
+                let line = self.text(&path)?.position(start, self.editor.encoding).line + 1;
+                Some((name.to_owned(), format!("{path}:{line}")))
+            });
         let left: Vec<_> = left.collect();
         Ok(Reply::new(changes::to_markdown(&all, &left)))
     }
@@ -2875,7 +2888,7 @@ impl Owner {
         /// With more files than this, counting takes too long.
         const MOST_FILES: usize = 1000;
         let text = self.text(path)?;
-        let search = c_ide::reach(code, path, text.bytes(), start)?;
+        let search = c_queries::reach(code, path, text.bytes(), start)?;
         let mut reach = changes::Reach::default();
         if search.count() > MOST_FILES {
             reach.is_far = Some(search.count());
@@ -2889,7 +2902,7 @@ impl Owner {
                 *reach.conditions.entry(when).or_default() += 1;
             }
         }
-        if let Some(callers) = c_ide::callers(code, path, text.bytes(), start) {
+        if let Some(callers) = c_queries::callers(code, path, text.bytes(), start) {
             let files: Vec<usize> = (0..callers.count()).collect();
             let found = in_parallel(&files, |&number| Ok(callers.in_file(number).addresses));
             let mut addresses = found.ok()?.concat();
@@ -2917,7 +2930,7 @@ impl Owner {
 
     /// The places that still use something that is gone.
     fn reach_of_gone(&self, code: &Code, name: &str) -> changes::Reach {
-        let left = c_ide::left_of(code, name);
+        let left = c_queries::left_of(code, name);
         let places = left.places.iter().filter_map(|(path, start)| {
             let line = self.text(path)?.position(*start, self.editor.encoding).line + 1;
             Some(format!("{path}:{line}"))
@@ -2938,7 +2951,7 @@ impl Owner {
         {
             return Reply::new(hover_of(value));
         }
-        let found = c_ide::hover(code, &question.path, text, question.offset);
+        let found = c_queries::hover(code, &question.path, text, question.offset);
         let hover = found.and_then(|found| {
             let line = |shown: &Shown| self.line(shown);
             let value = match self.editor.first.is_beside {
@@ -2965,7 +2978,7 @@ impl Owner {
         with_declarations: bool,
     ) -> io::Result<Reply> {
         let text = question.text.bytes();
-        let Some(search) = c_ide::uses(code, &question.path, text, question.offset) else {
+        let Some(search) = c_queries::uses(code, &question.path, text, question.offset) else {
             return Ok(Reply::new(None::<Vec<Location>>));
         };
         let (mut places, mut count) = self.all_uses(&search, question, with_declarations)?;
@@ -2983,7 +2996,7 @@ impl Owner {
 
     fn all_uses(
         &self,
-        search: &c_ide::Search,
+        search: &c_queries::Search,
         question: &Question,
         with_declarations: bool,
     ) -> io::Result<(Vec<Location>, Count)> {
@@ -3031,7 +3044,7 @@ impl Owner {
         /// The most folders and fields that are named.
         const MOST: usize = 8;
         let text = question.text.bytes();
-        let search = c_ide::uses(code, &question.path, text, question.offset)?;
+        let search = c_queries::uses(code, &question.path, text, question.offset)?;
         if search.is_field() && search.count() > MOST_FILES {
             return Some(format!(
                 "its name is in {} files: the uses are not counted here",
@@ -3070,7 +3083,7 @@ impl Owner {
             }
         }];
         lines.extend(count.doubt(&search.name));
-        if let Some(callers) = c_ide::callers(code, &question.path, text, question.offset) {
+        if let Some(callers) = c_queries::callers(code, &question.path, text, question.offset) {
             let files: Vec<usize> = (0..callers.count()).collect();
             let found = in_parallel(&files, |&number| Ok(callers.in_file(number).addresses));
             let mut addresses = found.ok()?.concat();
@@ -3202,7 +3215,7 @@ impl Owner {
                 _ if is_uses => self.with_code(&question, |code| {
                     let mut found = self.locations(&self.option_places(name, false));
                     for name in options::names_in_c(name) {
-                        let search = c_ide::uses_of_name(code, &name);
+                        let search = c_queries::uses_of_name(code, &name);
                         found.extend(
                             search
                                 .map(|search| self.places_of(&search))
@@ -3232,7 +3245,9 @@ impl Owner {
             };
             let reply = self.with_code(&question, |code| {
                 if is_definition {
-                    let found = c_ide::definition_from(code, path, &name).places.into_iter();
+                    let found = c_queries::definition_from(code, path, &name)
+                        .places
+                        .into_iter();
                     let places = found.map(|one| (one.path, one.word)).collect::<Vec<_>>();
                     return Some(Reply::new(self.locations(&places)));
                 }
@@ -3241,9 +3256,8 @@ impl Owner {
                         question.text.range(&name.word(), self.editor.encoding),
                     )),
                     Asked::Rename(new) => Some(self.rename_from(code, &question, &name, new)),
-                    _ => {
-                        is_uses.then(|| Reply::new(self.places_of(&c_ide::uses_from(code, &name))))
-                    }
+                    _ => is_uses
+                        .then(|| Reply::new(self.places_of(&c_queries::uses_from(code, &name)))),
                 }
             });
             (name.name, reply)
@@ -3260,7 +3274,7 @@ impl Owner {
 
     /// Gives another name to a function from the assembly.
     fn rename_from(&self, code: &Code, question: &Question, name: &OtherName, new: &str) -> Reply {
-        let Some((path, offset)) = c_ide::declaration_of(code, name) else {
+        let Some((path, offset)) = c_queries::declaration_of(code, name) else {
             return Reply::refused(format!("`{}` is not declared in the C code", name.name));
         };
         let Some(text) = self.text(&path) else {
@@ -3271,7 +3285,7 @@ impl Owner {
     }
 
     /// All the places of a search, that nobody can cancel.
-    fn places_of(&self, search: &c_ide::Search) -> Vec<Location> {
+    fn places_of(&self, search: &c_queries::Search) -> Vec<Location> {
         let files: Vec<usize> = (0..search.count()).collect();
         let found = in_parallel(&files, |&number| {
             let (path, own) = search.in_file(number);
@@ -3300,7 +3314,7 @@ impl Owner {
         if name.is_some_and(|name| !is_still(name, code, question)) {
             return Ok(Reply::nothing(MessageType::Info, CHANGED));
         }
-        let search = c_ide::callers(code, &question.path, text, question.offset);
+        let search = c_queries::callers(code, &question.path, text, question.offset);
         let Some(search) = search else {
             return Ok(Reply::new(None::<()>));
         };
@@ -3331,7 +3345,7 @@ impl Owner {
         total.possible = calls.iter().map(|call| call.places.len()).sum();
         list.extend(calls);
         let called = || {
-            let word = c_ide::word_around(text, question.offset);
+            let word = c_queries::word_around(text, question.offset);
             word.map(|word| String::from_utf8_lossy(&text[word]).into_owned())
         };
         let name = name.map(str::to_owned).or_else(called).unwrap_or_default();
@@ -3363,7 +3377,7 @@ impl Owner {
                 uri: uri.clone(),
                 range: text.range(word, self.editor.encoding),
             };
-            let about = c_ide::about_place(code, path, word.start);
+            let about = c_queries::about_place(code, path, word.start);
             let mut place = own::Place::new(location, text.line_at(word.start), about);
             place.doubt = calls::about(call);
             place
@@ -3374,7 +3388,7 @@ impl Owner {
     /// The calls that can reach a function through a pointer, also when a field is copied to another one.
     fn through_pointers(
         &self,
-        mut search: c_ide::PointerSearch,
+        mut search: c_queries::PointerSearch,
         id: &RequestId,
     ) -> io::Result<Vec<Call>> {
         let mut all: Vec<Call> = Vec::new();
@@ -3409,8 +3423,8 @@ impl Owner {
     fn find_stored(&self, code: &Code, question: &Question) -> io::Result<Reply> {
         let text = question.text.bytes();
         let path = &question.path;
-        let Some(mut search) = c_ide::stored(code, path, text, question.offset) else {
-            let found = c_ide::with_same_name(code, path, question.offset);
+        let Some(mut search) = c_queries::stored(code, path, text, question.offset) else {
+            let found = c_queries::with_same_name(code, path, question.offset);
             if found.is_empty() {
                 return Ok(self.define(code, question));
             }
@@ -3437,14 +3451,14 @@ impl Owner {
             }
         }
         if functions.is_empty() {
-            let found = c_ide::with_same_name(code, path, question.offset);
+            let found = c_queries::with_same_name(code, path, question.offset);
             if found.is_empty() {
                 let message = format!("{name}: no function of the project is stored there");
                 return Ok(Reply::nothing(MessageType::Info, message));
             }
             return Ok(self.lead_by_name(code, found));
         }
-        let found = c_ide::as_definitions(code, &name, functions);
+        let found = c_queries::as_definitions(code, &name, functions);
         let message = match &found.places[..] {
             [_] => Some(format!("{name}: the only function that is stored there")),
             _ => None,
@@ -3454,7 +3468,7 @@ impl Owner {
 
     /// Nothing says which structure it is.
     fn lead_by_name(&self, code: &Code, found: Vec<c_linker::Place>) -> Reply {
-        let found = c_ide::as_definitions(code, "", found);
+        let found = c_queries::as_definitions(code, "", found);
         let message = "found by the name of the field only: they can be in other structures";
         self.lead_to(Some(&found)).with(Some(message.to_owned()))
     }
@@ -3464,7 +3478,7 @@ impl Owner {
         if !is_still(name, code, question) {
             return Reply::nothing(MessageType::Info, CHANGED);
         }
-        let Some(mut found) = c_ide::calls(code, &question.path, text, question.offset) else {
+        let Some(mut found) = c_queries::calls(code, &question.path, text, question.offset) else {
             let message = format!("{name}: its code is not in the project");
             return Reply::nothing(MessageType::Info, message);
         };
@@ -3510,7 +3524,7 @@ const CHANGED: &str = "the code has changed since this list was made: ask again"
 
 fn callables(code: &Code, question: &Question) -> Option<Vec<Callable>> {
     let text = question.text.bytes();
-    c_ide::callables(code, &question.path, text, question.offset)
+    c_queries::callables(code, &question.path, text, question.offset)
 }
 
 /// Whether the function of a list is still at the same place: the file can have changed since then.
@@ -3664,10 +3678,10 @@ impl Headers {
         self.0.folders.framework()
     }
 
-    fn system(&self) -> c_ide::System<'_> {
+    fn system(&self) -> c_queries::System<'_> {
         let Self(system) = self;
         let has_framework = self.installed().is_some();
-        c_ide::System {
+        c_queries::System {
             project: &system.project,
             main: System::MAIN,
             headers: &system.headers,
@@ -3849,12 +3863,12 @@ mod tests {
 
     #[test]
     fn what_the_user_has_to_know() {
-        let place = c_ide::Place {
+        let place = c_queries::Place {
             path: "a.c".into(),
             word: 0..1,
             when: None,
         };
-        let say = |sure, places: &[c_ide::Place]| {
+        let say = |sure, places: &[c_queries::Place]| {
             doubt(&Definitions {
                 name: "run".into(),
                 sure,
@@ -3879,7 +3893,7 @@ mod tests {
         assert_eq!(say(Sure::Outside, &[]), "run: outside the project");
         assert!(say(Sure::Outside, &two).ends_with("only declared here"));
         let with = |when: &str| {
-            let place = c_ide::Place {
+            let place = c_queries::Place {
                 when: Some(when.into()),
                 ..place.clone()
             };

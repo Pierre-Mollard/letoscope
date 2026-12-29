@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use c_ide::{Hover, Shown, Sure};
+use c_queries::{Hover, Shown, Sure};
 
 /// More lines of a comment than this are cut.
 const MOST_LINES: usize = 20;

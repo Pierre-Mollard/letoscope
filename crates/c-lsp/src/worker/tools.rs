@@ -7,7 +7,7 @@ use std::io;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use c_ide::{Call, Code, Named, NamedField};
+use c_queries::{Call, Code, Named, NamedField};
 use lsp_server::RequestId;
 
 use c_project::{Stamp, untracked_files};
@@ -147,12 +147,12 @@ impl Owner {
 
     /// All that has a name, or what to ask instead.
     fn all_named(&self, code: &Code, name: &str, path: Option<&str>) -> Result<Vec<Named>, String> {
-        let found = c_ide::named(code, name, path);
+        let found = c_queries::named(code, name, path);
         if !found.is_empty() {
             return Ok(found);
         }
         if let Some(path) = path
-            && !c_ide::named(code, name, None).is_empty()
+            && !c_queries::named(code, name, None).is_empty()
         {
             return Err(format!(
                 "{} is not in {}, but elsewhere: ask without the path",
@@ -160,7 +160,7 @@ impl Owner {
                 quoted(path)
             ));
         }
-        let search = c_ide::search(code, name);
+        let search = c_queries::search(code, name);
         let parts: Vec<usize> = (0..search.parts()).collect();
         let near = in_parallel(&parts, |&part| Ok(search.in_part(part, 8)));
         let near = near.map(|near| search.best(near, 8)).unwrap_or_default();
@@ -241,8 +241,10 @@ impl Owner {
 
     /// The structures that have a field with this name.
     fn fields_of(&self, code: &Code, name: &str, path: Option<&str>) -> Vec<NamedField> {
-        let files = c_ide::files_with_field(code, name, path);
-        let found = in_parallel(&files, |&file| Ok(c_ide::fields_named(code, name, file)));
+        let files = c_queries::files_with_field(code, name, path);
+        let found = in_parallel(&files, |&file| {
+            Ok(c_queries::fields_named(code, name, file))
+        });
         found.unwrap_or_default().into_iter().flatten().collect()
     }
 
@@ -273,7 +275,8 @@ impl Owner {
             if !one.can_be_function {
                 continue;
             }
-            let Some(search) = c_ide::stored(code, &one.path, text.bytes(), one.word.start) else {
+            let Some(search) = c_queries::stored(code, &one.path, text.bytes(), one.word.start)
+            else {
                 continue;
             };
             let files: Vec<usize> = (0..search.count().min(MOST_FILES)).collect();
@@ -283,7 +286,7 @@ impl Owner {
                 .flatten()
                 .map(|one| one.function)
                 .collect();
-            let found = c_ide::as_definitions(code, name, found);
+            let found = c_queries::as_definitions(code, name, found);
             let names = found.places.iter().map(|place| {
                 let text = self.text(&place.path);
                 let name = text.map(|text| {
@@ -434,14 +437,14 @@ impl Owner {
             return Ok(Vec::new());
         };
         if is_up {
-            let Some(callers) = c_ide::callers(code, path, text.bytes(), *start) else {
+            let Some(callers) = c_queries::callers(code, path, text.bytes(), *start) else {
                 return Ok(Vec::new());
             };
             let files: Vec<usize> = (0..callers.count()).collect();
             let found = in_parallel(&files, |&number| Ok(callers.in_file(number).calls))?;
             return Ok(found.concat());
         }
-        let Some(found) = c_ide::calls(code, path, text.bytes(), *start) else {
+        let Some(found) = c_queries::calls(code, path, text.bytes(), *start) else {
             return Ok(Vec::new());
         };
         if found.through_pointers > 0 {
@@ -510,7 +513,7 @@ impl Owner {
             let other = (call.other.path.clone(), call.other.word.start);
             // Going further from a doubtful link would give a lot of wrong answers.
             let goes_on =
-                level < depth && call.other.kind.is_some() && call.sure < c_ide::Sure::Possible;
+                level < depth && call.other.kind.is_some() && call.sure < c_queries::Sure::Possible;
             if goes_on && tree.seen.insert(other.clone()) {
                 let calls = self.calls_of(code, tree, &other, (is_up, &"  ".repeat(level)))?;
                 self.add_level(
@@ -554,7 +557,7 @@ impl Owner {
                 self.line_of(from, first.start)
             ),
         };
-        let about = c_ide::about_place(code, from, first.start);
+        let about = c_queries::about_place(code, from, first.start);
         tree.out
             .push_str(&when(about.and_then(|about| about.when).as_ref()));
         if let Some(through) = &call.through {
@@ -562,10 +565,12 @@ impl Owner {
         }
         match call.sure {
             // Everybody knows that a pointer isn't sure.
-            c_ide::Sure::CantTell if call.is_possible => {}
-            c_ide::Sure::CantTell => tree.out.push_str(", can't tell if it is this one"),
+            c_queries::Sure::CantTell if call.is_possible => {}
+            c_queries::Sure::CantTell => tree.out.push_str(", can't tell if it is this one"),
             // For the callers, the title has all the versions.
-            c_ide::Sure::DependsOnBuild if !is_up => tree.out.push_str(", depends on the build"),
+            c_queries::Sure::DependsOnBuild if !is_up => {
+                tree.out.push_str(", depends on the build")
+            }
             _ => {}
         }
         if let Some(text) = self.text(from).filter(|_| is_up) {
@@ -602,7 +607,7 @@ impl Owner {
         let Some(text) = self.text(path) else {
             return Ok(tree.out);
         };
-        let Some(callers) = c_ide::callers(code, path, text.bytes(), *start) else {
+        let Some(callers) = c_queries::callers(code, path, text.bytes(), *start) else {
             return Ok(tree.out);
         };
         let files: Vec<usize> = (0..callers.count()).collect();
@@ -700,7 +705,7 @@ impl Owner {
             if lines.len() > MOST_CODE {
                 let _ = writeln!(out, "... {} more lines", lines.len() - MOST_CODE);
             }
-            let (needed, unknown) = c_ide::needed_by(code, &one.path, &range);
+            let (needed, unknown) = c_queries::needed_by(code, &one.path, &range);
             if !needed.is_empty() {
                 out.push_str("It needs:\n");
             }
@@ -737,7 +742,7 @@ impl Owner {
         let path = path
             .ok_or("the path of a file is needed")?
             .trim_start_matches("./");
-        let links = c_ide::file_links(code, path);
+        let links = c_queries::file_links(code, path);
         let links =
             links.ok_or_else(|| format!("{} is not a C file of this project", quoted(path)))?;
         let mut out = String::new();
@@ -802,7 +807,7 @@ impl Owner {
                 when(one.when.as_ref())
             );
             let question = self.question_at(id, &one.path, one.word.start)?;
-            let search = c_ide::uses(code, &one.path, question.text.bytes(), one.word.start)?;
+            let search = c_queries::uses(code, &one.path, question.text.bytes(), one.word.start)?;
             let (places, found) = self.all_uses(&search, &question, false).ok()?;
             let mut files: BTreeMap<String, usize> = BTreeMap::new();
             for place in &places {
@@ -879,7 +884,7 @@ impl Owner {
                 all.len()
             );
         }
-        if path.is_none() && !c_ide::files_with_field(code, name, path).is_empty() {
+        if path.is_none() && !c_queries::files_with_field(code, name, path).is_empty() {
             let _ = writeln!(
                 out,
                 "It is also the name of fields: give the path of a structure to know what uses its one."

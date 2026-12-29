@@ -5,8 +5,8 @@ use std::io;
 use std::ops::Range;
 
 use build_files::{has_options, settle_option};
-use c_ide::{Code, Settling, Unused, settle};
 use c_project::files_with_word;
+use c_queries::{Code, Settling, Unused, settle};
 use gen_lsp_types::{CodeAction, CodeActionKind, Command};
 use lsp_server::RequestId;
 
@@ -47,7 +47,8 @@ impl Owner {
     pub(super) fn offer_settling(&self, question: &Question) -> Vec<CodeAction> {
         let text = question.text.bytes();
         let option = option_at(text, question.offset).map(|name| names_in_c(&name)[0].clone());
-        let name = option.or_else(|| c_ide::tested_macro(&question.path, text, question.offset));
+        let name =
+            option.or_else(|| c_queries::tested_macro(&question.path, text, question.offset));
         let Some(name) = name else {
             return Vec::new();
         };
@@ -219,7 +220,7 @@ impl Owner {
             out.edits = found.edits;
             out.left = found.left;
         } else {
-            let mut places = c_ide::words(bytes, settling.name.as_bytes());
+            let mut places = c_queries::words(bytes, settling.name.as_bytes());
             out.left.extend(
                 places
                     .next()
@@ -254,7 +255,7 @@ impl Owner {
         if count > MOST_LEFT {
             left.push(format!("and {} other places", count - MOST_LEFT));
         }
-        let unused = c_ide::unused_without(code, gone);
+        let unused = c_queries::unused_without(code, gone);
         self.show_change(Preview {
             title,
             sure: changes,
@@ -282,7 +283,7 @@ impl Owner {
             .iter()
             .map(|one| (one.name.clone(), one.path.clone()))
             .collect();
-        let found = c_ide::delete(code, &things);
+        let found = c_queries::delete(code, &things);
         let (mut changes, mut gone, mut left) = (Vec::new(), BTreeMap::new(), Vec::new());
         for (path, one) in found {
             left.extend(

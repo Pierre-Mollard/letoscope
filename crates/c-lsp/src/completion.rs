@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use c_ide::{Proposal, ProposalKind, Proposals};
+use c_queries::{Proposal, ProposalKind, Proposals};
 use gen_lsp_types::{
     CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionItemTextEdit,
     CompletionList, CompletionOptions, Position, Range, TextEdit,

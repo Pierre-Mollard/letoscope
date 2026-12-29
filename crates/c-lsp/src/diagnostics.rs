@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use c_ide::DiagnosticKind;
+use c_queries::DiagnosticKind;
 use gen_lsp_types::{
     CodeAction, CodeActionKind, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
     DiagnosticTag, Location, TextEdit, Uri, WorkspaceEdit,
@@ -24,7 +24,7 @@ impl Place<'_> {
     }
 
     /// `has_others`: the editor can show another place.
-    pub fn diagnostic(&self, found: &c_ide::Diagnostic, has_others: bool) -> Diagnostic {
+    pub fn diagnostic(&self, found: &c_queries::Diagnostic, has_others: bool) -> Diagnostic {
         let other = found.other.as_ref().filter(|_| has_others);
         let other = other.map(|(range, message)| {
             let location = Location {
@@ -47,7 +47,7 @@ impl Place<'_> {
     }
 
     /// What repairs it.
-    pub fn action(&self, found: &c_ide::Diagnostic) -> Option<CodeAction> {
+    pub fn action(&self, found: &c_queries::Diagnostic) -> Option<CodeAction> {
         let fix = found.fix.as_ref()?;
         let edits = fix.edits.iter().map(|(range, text)| TextEdit {
             range: self.range(range),
@@ -73,7 +73,7 @@ fn is_useless(kind: DiagnosticKind) -> bool {
     matches!(kind, UselessInclude | NeverTrue | Unused)
 }
 
-fn severity_of(found: &c_ide::Diagnostic) -> DiagnosticSeverity {
+fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
     match found.kind {
         kind if is_useless(kind) => DiagnosticSeverity::Hint,
         DiagnosticKind::ForgottenTwin => DiagnosticSeverity::Hint,

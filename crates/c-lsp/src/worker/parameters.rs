@@ -2,7 +2,7 @@
 
 use std::io;
 
-use c_ide::{Code, ParameterChange};
+use c_queries::{Code, ParameterChange};
 use gen_lsp_types::{CodeAction, CodeActionKind, Command, MessageType, TextDocumentPositionParams};
 
 use super::preview::Preview;
@@ -23,7 +23,7 @@ impl Owner {
     ) -> Option<ParameterChange<'p>> {
         let old = self.committed(&question.path)?;
         let text = question.text.bytes();
-        c_ide::changed_parameters(code, &question.path, text, question.offset, &old)
+        c_queries::changed_parameters(code, &question.path, text, question.offset, &old)
     }
 
     /// Offers to change them, on the first lines of the function.

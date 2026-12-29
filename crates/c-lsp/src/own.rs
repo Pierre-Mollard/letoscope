@@ -1,6 +1,6 @@
 //! The messages that are not in LSP, for the plugin of an editor: `editors/nvim`. The others don't need them.
 
-use c_ide::{AboutPlace, AddedParameter, MacroSteps, PlaceKind};
+use c_queries::{AboutPlace, AddedParameter, MacroSteps, PlaceKind};
 use gen_lsp_types::{
     Location, Position, TextDocumentIdentifier, TextDocumentPositionParams, WorkspaceEdit,
 };

@@ -1,0 +1,414 @@
+//! What is shown as wrong while the code is written.
+
+mod common;
+
+use c_queries::{Diagnostic, diagnostics, useless_in_header};
+
+use common::{World, read};
+
+/// Each one with the code that is underlined, in the file that has the cursor.
+fn wrong(text: &str) -> Vec<String> {
+    let found = ask(text);
+    found
+        .into_iter()
+        .map(|(code, one)| format!("{code}: {}", one.message))
+        .collect()
+}
+
+fn ask(text: &str) -> Vec<(String, Diagnostic)> {
+    let files = read(text);
+    let last = files.last().unwrap();
+    let found = World::new(&files).ask(|code| {
+        let (path, text) = (&*last.path, last.code.as_bytes());
+        let mut found = diagnostics(code, path, text);
+        found.extend(useless_in_header(code, path, text, &found, &|| false).unwrap());
+        found
+    });
+    found
+        .into_iter()
+        .map(|one| (last.code[one.range.clone()].to_owned(), one))
+        .collect()
+}
+
+const HEADER: &str = "// file: a.h
+int run(int a, int b);
+int say(const char *text, ...);
+void stop(void);
+struct shape { int size; struct shape *next; };
+#define LIMIT 10
+#define PAIR(a) a, 1
+#define CHECK(a, b, c) stop()
+// file: a.c
+#include \"a.h\"
+";
+
+fn in_function(code: &str) -> Vec<String> {
+    wrong(&format!(
+        "{HEADER}int f(struct shape *s, int a) {{\n    {code}\n}}\n"
+    ))
+}
+
+#[test]
+fn code_that_is_right() {
+    for code in [
+        "return run(a, 1);",
+        "int b = a ? 1 : 2, c[2] = { 1, [1] = 2 }; return b * (a) + c[0];",
+        "for (int i = 0; i < LIMIT; i++) if (i) stop(); else run(1, 2);",
+        "do { a--; } while (a); switch (a) { case 1: default: break; } return (int)a;",
+        "return say(\"a\" \"b\", (char)a, sizeof a, s->next->size);",
+        "struct shape t = { .size = 1 }; t = (struct shape){ .size = a }; return t.size;",
+        "run(PAIR(a)); CHECK(a, ==, b); return ({ int d = 1; d; });",
+        // C23
+        "int *b = (static int[]){ 1, 2 }; return b[0] + (constexpr int){ 3 } + (static struct shape){ 4 }.size;",
+        "bool b = true; if (b == false) b = nullptr == s; return b;",
+        "goto end; end: return !a ?: 2;",
+        // Some code for another system.
+        "#ifdef _WIN32\n    WaitForSingleObject(a);\n#endif\n    return 0;",
+    ] {
+        assert_eq!(in_function(code), [] as [&str; 0], "{code}");
+    }
+}
+
+#[test]
+fn code_that_is_not_c() {
+    for (code, expected) in [
+        ("a = 1\n    return a;", "1: a `;` is missing after this"),
+        ("int b\n    b = 2;", "b: a `;` is missing after this"),
+        ("return a", "a: a `;` is missing after this"),
+        ("if (a) { stop() }", "): a `;` is missing after this"),
+        ("run(a, 1;", "1: a `)` is missing after this"),
+        ("if (a { stop(); }", "a: a `)` is missing after this"),
+        ("run(a, 1));", "): this `)` closes nothing"),
+        (
+            "run(a 1);",
+            "a: a comma or an operator is missing after this",
+        ),
+        ("return a + ;", "+: a value is missing after this"),
+        (
+            "switch (a) { case 1 stop(); }",
+            "1: a `:` is missing after this",
+        ),
+        ("int c[2]; c[1 = 2;", "2: a `]` is missing after this"),
+        ("if (a) { stop();", "{: this `{` is never closed"),
+        (
+            "#ifdef FAST\n    a = 1\n    stop();\n#endif",
+            "1: a `;` is missing after this, when defined(FAST)",
+        ),
+    ] {
+        assert_eq!(in_function(code), [expected], "{code}");
+    }
+}
+
+#[test]
+fn braces() {
+    let code = |code: &str| wrong(&format!("// file: a.c\n{code}"));
+    let last = "int g(void) {\n    return 1;\n}\n";
+    assert_eq!(
+        code(&format!(
+            "int f(int a) {{\n    if (a) {{\n        a = 1;\n    return a;\n}}\n{last}"
+        )),
+        ["{: this `{` is never closed"]
+    );
+    assert_eq!(
+        code(&format!(
+            "int f(int a) {{\n    if (a)\n        a = 1;\n    }}\n    return a;\n}}\n{last}"
+        )),
+        ["}: this `}` closes nothing: a `{` is missing before it"]
+    );
+    assert_eq!(
+        code(&format!(
+            "int f(int a)\n    a = 1;\n    return a;\n}}\n{last}"
+        )),
+        ["): a `{` is missing after this"]
+    );
+    assert_eq!(
+        code(&format!("#ifdef A\n{last}")),
+        ["#ifdef A: its `#endif` is missing"]
+    );
+}
+
+#[test]
+fn arguments() {
+    for (code, expected) in [
+        ("run(a);", "run: `run` takes 2 arguments, and not 1"),
+        (
+            "run(a, run(1, 2), 3);",
+            "run: `run` takes 2 arguments, and not 3",
+        ),
+        ("stop(1);", "stop: `stop` takes 0 arguments, and not 1"),
+        ("say();", "say: `say` takes at least 1 arguments, and not 0"),
+    ] {
+        assert_eq!(in_function(code), [expected], "{code}");
+    }
+}
+
+#[test]
+fn names() {
+    assert_eq!(
+        in_function("return s->sise;"),
+        ["sise: there is no field `sise` in this structure"]
+    );
+    assert_eq!(
+        in_function("return rnu(a, 1);"),
+        ["rnu: `rnu` is not declared anywhere"]
+    );
+    // Its header is known.
+    let files = "// file: queue.h
+void push(int a);
+// file: b.c
+#include \"queue.h\"
+void b(void) { push(1); }
+// file: a.c
+#include <stdio.h>
+void a(void) { push(2); }
+// file: /usr/include/stdio.h
+";
+    let files = files.replace("// file: /usr/include/stdio.h\n", "");
+    let found = ask(&format!(
+        "// file: /usr/include/stdio.h\nint puts(const char *a);\n{files}"
+    ));
+    let [(_, one)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        one.message,
+        "`push` is not declared here: `queue.h` gives it"
+    );
+    let fix = one.fix.as_ref().unwrap();
+    assert_eq!(fix.title, "include `queue.h`");
+    assert!(fix.edits[0].1.contains("#include \"queue.h\"\n"), "{fix:?}");
+}
+
+/// The files that go with `a.c`, and what is said of it.
+fn beside(files: &str, code: &str) -> Vec<String> {
+    let found = ask(&format!("{files}\n// file: a.c\n{code}\n"));
+    let found = found.into_iter().map(|(_, one)| {
+        let fix = one.fix.map_or(String::new(), |fix| fix.edits[0].1.clone());
+        format!("{} + {}", one.message, fix.trim())
+    });
+    found.collect()
+}
+
+#[test]
+fn functions_without_their_header() {
+    // The project has the function itself, in another file.
+    let files = "// file: queue.h
+void push(int a);
+extern int count;
+// file: queue.c
+#include \"queue.h\"
+void push(int a) { count += a; }
+int count;
+static void hide(void) { }
+// file: b.c
+#include \"queue.h\"
+void b(void) { push(1); }";
+    assert_eq!(
+        beside(files, "void a(void) { push(2); }"),
+        ["`push` is not declared here: `queue.h` gives it + #include \"queue.h\""]
+    );
+    assert_eq!(
+        beside(files, "int a(void) { return count; }"),
+        ["`count` is not declared here: `queue.h` gives it + #include \"queue.h\""]
+    );
+    for right in [
+        "#include \"queue.h\"\nvoid a(void) { push(2); }",
+        "void push(int);\nvoid a(void) { push(2); }",
+        "void a(void) { extern void push(int); push(2); }",
+        "void a(void (*push)(int)) { push(2); }",
+        // Nobody knows where it is declared.
+        "void a(void) { hide(); }",
+    ] {
+        assert_eq!(beside(files, right), [""; 0], "{right}");
+    }
+    // There can be two headers with this name.
+    let two = files.replace("queue.h", "one/queue.h") + "\n// file: two/queue.h\nint two;";
+    let code = |header: &str| format!("#include \"{header}\"\nvoid a(void) {{ push(2); }}");
+    assert_eq!(beside(&two, &code("two/queue.h")).len(), 1);
+    // What only an option includes changes nothing.
+    let options = format!("{files}\n// file: more.h\n#ifdef MORE\n#include MORE\n#endif");
+    let all = "void a(void) { push(count); push(count); }";
+    let found = beside(&options, &format!("#include \"more.h\"\n{all}"));
+    let found = found.iter().filter(|one| one.contains("is not declared"));
+    assert_eq!(found.count(), 4);
+    // Another file compiles without the header: something else gives it.
+    let files = format!("{files}\n// file: c.c\nvoid c(void) {{ push(1); }}");
+    assert_eq!(beside(&files, "void a(void) { push(2); }"), [""; 0]);
+}
+
+#[test]
+fn functions_of_the_system_without_their_header() {
+    let files = "// file: /usr/include/string.h
+#include <bits/more.h>
+long strlen(const char *text);
+// file: /usr/include/bits/more.h
+int strcoll(const char *one);
+// file: /usr/include/stdbool.h
+#define true 1
+// file: b.c
+#include <string.h>
+#include <stdbool.h>
+long b(void) { return strlen(\"b\") + strcoll(\"c\") + true; }";
+    let code = |name: &str| format!("long a(void) {{ return {name}(\"a\"); }}");
+    for name in ["strlen", "strcoll"] {
+        assert_eq!(
+            beside(files, &code(name)),
+            [format!(
+                "`{name}` is not declared here: `string.h` gives it + #include <string.h>"
+            )]
+        );
+        let right = format!("#include <string.h>\n{}", code(name));
+        assert_eq!(beside(files, &right), [""; 0]);
+        // Nobody knows what is in this header.
+        let unknown = format!("#include \"config.h\"\n{}", code(name));
+        assert_eq!(beside(files, &unknown), [""; 0]);
+        for condition in ["_WIN32", "HAVE_IT"] {
+            let elsewhere = format!("#ifdef {condition}\n{}\n#endif", code(name));
+            assert_eq!(beside(files, &elsewhere), [""; 0]);
+        }
+        let here = format!("#ifdef __GNUC__\n{}\n#endif", code(name));
+        assert_eq!(beside(files, &here).len(), 1);
+    }
+    // A word of C23.
+    assert_eq!(beside(files, "int a(void) { return true; }"), [""; 0]);
+}
+
+#[test]
+fn includes() {
+    let files = "// file: queue.h
+void push(int a);
+// file: b.c
+#include \"queue.h\"
+// file: a.c
+#include \"quue.h\"
+#include \"config.h\"
+";
+    let found = ask(files);
+    let [(code, one)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        (&**code, &*one.message),
+        ("quue.h", "`quue.h` is not found: is it `queue.h`?")
+    );
+    assert_eq!(
+        one.fix.as_ref().unwrap().edits,
+        [(one.range.clone(), "queue.h".into())]
+    );
+}
+
+const HEADERS: &str = "// file: a.h
+#ifndef A_H
+#define A_H
+void a(void);
+#endif
+// file: b.h
+#ifndef B_H
+#define B_H
+void b(void);
+#endif
+// file: main.c
+";
+
+/// What compiles, and does nothing.
+#[test]
+fn useless() {
+    let nothing = [] as [&str; 0];
+    let wrong = |code: &str| wrong(&format!("{HEADERS}{code}"));
+    assert_eq!(wrong("#include \"a.h\"\nvoid f(void) { a(); }\n"), nothing);
+    assert_eq!(
+        wrong("#include \"a.h\"\n#include \"b.h\" // b\nvoid f(void) { a(); }\n"),
+        ["#include \"b.h\": nothing needs `b.h` here"]
+    );
+    assert_eq!(
+        wrong("#include \"a.h\"\n#include \"a.h\"\nvoid f(void) { a(); }\n"),
+        ["#include \"a.h\": `a.h` is already included"]
+    );
+    // It can be for another build.
+    let code = "#include \"b.h\"\nvoid f(void) {\n#ifdef FAST\n    b();\n#endif\n}\n";
+    assert_eq!(wrong(code), nothing);
+    let found = ask(&format!(
+        "{HEADERS}#include \"b.h\"\nint f(void) {{ return 1; }}\n"
+    ));
+    let fix = found[0].1.fix.as_ref().unwrap();
+    assert_eq!(fix.edits, [(0..15, String::new())]);
+    // Functions.
+    assert_eq!(
+        wrong("static void g(void) { }\nstatic void h(void) { }\nvoid f(void) { h(); }\n"),
+        ["g: nothing uses `g`, in any build"]
+    );
+    for used in [
+        "#ifdef FAST\nvoid f(void) { g(); }\n#endif\n",
+        "#define module_init(a) int a##_there;\nmodule_init(g);\n",
+        "#define CALL() g()\nvoid f(void) { CALL(); }\n",
+    ] {
+        let code = format!("static void g(void) {{ }}\n{used}");
+        assert_eq!(wrong(&code), nothing, "{used}");
+    }
+    // The sides of an `#if`.
+    let sides = "#ifndef A\nint a;\n#endif\n#if 0\nint b;\n#endif\n#ifdef B\nint c;\n#endif\n";
+    assert_eq!(
+        wrong(&format!("#ifdef A\n{sides}#endif\n")),
+        ["#ifndef A: this is never compiled: it is inside `defined(A)`"]
+    );
+}
+
+/// The files that include the header count on it too.
+#[test]
+fn useless_in_a_header() {
+    let wrong = |user: &str, more: &str| {
+        let user = format!("// file: user.c\n#include \"c.h\"\n{user}\n");
+        let own = format!(
+            "// file: c.h\n#ifndef C_H\n#define C_H\n#include \"a.h\"\n#include \"b.h\"\n{more}void c(void);\n#endif\n"
+        );
+        let headers = HEADERS.replace("// file: main.c\n", "");
+        wrong(&format!("{headers}{user}{own}"))
+    };
+    let (a, b) = (
+        "#include \"a.h\": nothing needs `a.h` here",
+        "#include \"b.h\": nothing needs `b.h` here",
+    );
+    assert_eq!(wrong("void f(void) { c(); }", ""), [a, b]);
+    assert_eq!(wrong("void f(void) { a(); }", ""), [b]);
+    // Another build.
+    assert_eq!(
+        wrong("void f(void) {\n#ifdef X\n    b();\n#endif\n}", ""),
+        [a]
+    );
+    // The user has it by itself.
+    assert_eq!(wrong("#include \"a.h\"\nvoid f(void) { a(); }", ""), [a, b]);
+    // After a mistake, nothing is sure.
+    let found = wrong("", "int x = ;\n");
+    assert_eq!(found.len(), 3, "{found:?}");
+}
+
+/// What a header brings from outside the project can be used by the files that include it.
+#[test]
+fn useful_for_the_system() {
+    let wrong = |user: &str| {
+        wrong(&format!(
+            "// file: z.h\n#ifndef Z_H\n#define Z_H\n#include <zlib.h>\nvoid z(void);\n#endif\n// file: user.c\n#include \"c.h\"\n{user}\n// file: c.h\n#ifndef C_H\n#define C_H\n#include \"z.h\"\nvoid c(void);\n#endif\n"
+        ))
+    };
+    assert_eq!(wrong("void f(void) { inflate(); }"), [""; 0]);
+}
+
+#[test]
+fn guard_that_protects_nothing() {
+    let code = "#ifndef QUEUE_H\n#define QUEU_H\nvoid a(void);\n#endif\n";
+    let found = ask(&format!("// file: queue.h\n{code}"));
+    let [(code, one)] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(code, "#ifndef QUEUE_H");
+    assert_eq!(
+        one.message,
+        "`QUEUE_H` is never defined: this doesn't protect the header"
+    );
+    assert_eq!(
+        one.fix.as_ref().unwrap().edits,
+        [(24..30, "QUEUE_H".into())]
+    );
+    let code = "// file: a.h\n#ifndef A_H\n#define A_H\nvoid a(void);\n#endif\n";
+    assert_eq!(wrong(code), [] as [&str; 0]);
+}

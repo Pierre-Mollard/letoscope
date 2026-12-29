@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use c_ide::{How, Touched};
+use c_queries::{How, Touched};
 
 use crate::hover::quoted;
 

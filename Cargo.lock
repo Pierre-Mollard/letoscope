@@ -7,14 +7,6 @@ name = "build-files"
 version = "0.0.0"
 
 [[package]]
-name = "c-ide"
-version = "0.0.0"
-dependencies = [
- "c-linker",
- "c-parser",
-]
-
-[[package]]
 name = "c-linker"
 version = "0.0.0"
 dependencies = [
@@ -35,9 +27,9 @@ name = "c-lsp"
 version = "0.0.0"
 dependencies = [
  "build-files",
- "c-ide",
  "c-linker",
  "c-project",
+ "c-queries",
  "gen-lsp-types",
  "lsp-server",
  "serde",
@@ -63,6 +55,14 @@ dependencies = [
  "c-linker",
  "c-parser",
  "hardware-files",
+]
+
+[[package]]
+name = "c-queries"
+version = "0.0.0"
+dependencies = [
+ "c-linker",
+ "c-parser",
 ]
 
 [[package]]

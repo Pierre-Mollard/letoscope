@@ -1,6 +1,6 @@
 [package]
 name = "c-lsp"
-description = "The LSP server: messages of an editor, open files and threads. The answers come from c-ide"
+description = "The LSP server: messages of an editor, open files and threads. The answers come from c-queries"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 build-files = { path = "../build-files" }
-c-ide = { path = "../c-ide" }
+c-queries = { path = "../c-queries" }
 c-linker = { path = "../c-linker" }
 c-project = { path = "../c-project" }
 gen-lsp-types = "0.11.0"

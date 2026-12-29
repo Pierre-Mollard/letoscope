@@ -1,6 +1,6 @@
 //! The parameters of the function that is being called, as the editor wants them.
 
-use c_ide::Signature;
+use c_queries::Signature;
 use gen_lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, SignatureHelp,
     SignatureHelpOptions, SignatureInformation,

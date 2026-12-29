@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use c_ide::{Fold, FoldKind, ParameterName};
+use c_queries::{Fold, FoldKind, ParameterName};
 use gen_lsp_types::{
     FoldingRange, FoldingRangeKind, InlayHint, InlayHintKind, Position, SelectionRange,
 };
@@ -32,7 +32,7 @@ pub fn of_branches(
 ) -> Vec<InlayHint> {
     /// The end of a line can't take more.
     const MOST: usize = 80;
-    let found = c_ide::far_branches(path, text.bytes()).into_iter();
+    let found = c_queries::far_branches(path, text.bytes()).into_iter();
     let found = found.filter(|one| (part.start..=part.end).contains(&one.end));
     let hints = found.map(|one| {
         hint(

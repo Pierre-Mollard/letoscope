@@ -70,7 +70,7 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
   each tool. It knows nothing about C or letoscope, and nothing else knows a build tool
 - `c-project`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its
   commands are to try the linker by hand
-- `c-ide`: answers the questions of an editor about C, with `c-linker`. It knows nothing about LSP
+- `c-queries`: answers the questions of an editor about C, with `c-linker`. It knows nothing about LSP
 - `c-lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents
   (MCP). It knows nothing about C.
   For now, the program `letoscope` is there

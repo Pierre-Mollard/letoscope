@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use c_ide::{NameKind, Needs};
+use c_queries::{NameKind, Needs};
 use gen_lsp_types::SemanticToken;
 
 use crate::hover::{MOST_SHOWN, shortened};

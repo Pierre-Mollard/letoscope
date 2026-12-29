@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::ops::Range;
 
-use c_ide::{Code, Path, Paths, Threads};
+use c_queries::{Code, Path, Paths, Threads};
 use gen_lsp_types::MessageType;
 use lsp_server::RequestId;
 
@@ -49,7 +49,7 @@ impl Owner {
         offset: usize,
     ) -> Option<String> {
         let threads = UntilCancelled { owner: self, id };
-        let found = c_ide::paths(code, path, text, offset, &threads)?;
+        let found = c_queries::paths(code, path, text, offset, &threads)?;
         Some(self.write_paths(&found))
     }
 

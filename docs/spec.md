@@ -256,7 +256,7 @@ Decided:
 - It uses the linker, as the map does. For now, it is a part of letoscope. Whether it becomes its
   own project is decided later.
 - **At the end, the user doesn't need clangd.** clangd is only used in tests, to compare the answers.
-- Two crates: `c-ide` answers the questions of an editor (a file and a place in, plain data out) and
+- Two crates: `c-queries` answers the questions of an editor (a file and a place in, plain data out) and
   knows nothing about LSP. `c-lsp` is the server: messages, open files, threads.
 - There is one program, `letoscope`, with commands: `letoscope lsp` starts the server.
 - It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `c-lsp`.
@@ -297,7 +297,7 @@ Proposed, and already done, to be reviewed by Pierre:
 - (+) The local variables, the parameters and the labels are followed too. They are read when a question
   needs them, only for its file, so that they cost nothing to the reading of the project.
 - (+) A field is followed too: `b` in `a->b`, through the types, the `typedef`s and the macros of the project. The types
-  are read when a question needs them. This part is in `c-ide`. When a type isn't known, all the fields with this
+  are read when a question needs them. This part is in `c-queries`. When a type isn't known, all the fields with this
   name are proposed, and the list of the uses says how many were left out.
 - (+) The names of the system, such as `printf`, `uint32_t` or the fields of `struct stat`, lead to the headers of the
   compiler and of the C library. They are read apart, after the project, and never change its links. They are used
