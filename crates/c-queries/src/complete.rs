@@ -147,21 +147,8 @@ enum What {
 pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Proposals> {
     let around = code.around(path).filter(|around| !around.is_system)?;
     let cursor = Cursor::read(text, offset, path, code.project.macros())?;
-    let typed = String::from_utf8_lossy(&text[cursor.word.clone()]);
-    let mut completer = Completer {
-        code,
-        known: Known::new(*code),
-        file: around.file,
-        text,
-        written: written(text, &cursor.word),
-        typed: Typed::new(&typed),
-        found: Vec::new(),
-        is_cut: false,
-        only_written: false,
-        hidden: HashSet::new(),
-        wanted: None,
-        is_condition: matches!(cursor.kind, CursorKind::Condition),
-    };
+    let mut completer = Completer::new(code, around.file, text, &cursor.word);
+    completer.is_condition = matches!(cursor.kind, CursorKind::Condition);
     let Cursor {
         word,
         kind,
@@ -251,6 +238,38 @@ struct Completer<'c, 'p, 't> {
     /// The type of the value that is being written.
     wanted: Option<Wanted>,
     is_condition: bool,
+}
+
+/// The values of the enum of the `switch` around a `case` that is just before an offset, and whether each one is already there.
+pub fn values_of_switch(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    offset: usize,
+) -> Option<Vec<(Proposal, bool)>> {
+    let around = code.around(path).filter(|around| !around.is_system)?;
+    let completer = Completer::new(code, around.file, text, &(offset..offset));
+    Some(completer.values_of_switch(path, offset))
+}
+
+impl<'c, 'p, 't> Completer<'c, 'p, 't> {
+    fn new(code: &'c Code<'p>, file: FileId, text: &'t [u8], word: &Range<usize>) -> Self {
+        let typed = String::from_utf8_lossy(&text[word.clone()]);
+        Self {
+            code,
+            known: Known::new(*code),
+            file,
+            text,
+            written: written(text, word),
+            typed: Typed::new(&typed),
+            found: Vec::new(),
+            is_cut: false,
+            only_written: false,
+            hidden: HashSet::new(),
+            wanted: None,
+            is_condition: false,
+        }
+    }
 }
 
 impl Completer<'_, '_, '_> {
@@ -430,8 +449,24 @@ impl Completer<'_, '_, '_> {
     fn cases(&mut self, path: &str, offset: usize) {
         const FIRST: f32 = 1000.0;
         const USED: f32 = 0.01;
+        for (number, (value, is_used)) in
+            self.values_of_switch(path, offset).into_iter().enumerate()
+        {
+            let Some(quality) = self.typed.quality(&value.name) else {
+                continue;
+            };
+            // The word that is being typed is one of them.
+            let is_used = is_used && value.name != self.typed.text();
+            let order = 1.0 / (1.0 + 0.01 * number as f32);
+            let used = if is_used { USED } else { 1.0 };
+            self.propose(FIRST * quality * order * used, value);
+        }
+    }
+
+    /// The values of the enum of a `switch`, and whether each one already has its `case`.
+    fn values_of_switch(&self, path: &str, offset: usize) -> Vec<(Proposal, bool)> {
         let Some(open) = OpenSwitch::read(self.text, offset) else {
-            return;
+            return Vec::new();
         };
         let mut found = Vec::new();
         for place in self.enums_of(path, &open.value) {
@@ -444,17 +479,14 @@ impl Completer<'_, '_, '_> {
                 .find_map(|name| self.with_same_enum(name))
                 .unwrap_or_default();
         }
-        for (number, value) in found.into_iter().enumerate() {
-            let Some(quality) = self.typed.quality(&value.name) else {
-                continue;
-            };
-            let is_used = open.cases.iter().any(|name| **name == value.name);
-            // The word that is being typed is one of them.
-            let is_used = is_used && value.name != self.typed.text();
-            let order = 1.0 / (1.0 + 0.01 * number as f32);
-            let used = if is_used { USED } else { 1.0 };
-            self.propose(FIRST * quality * order * used, value);
-        }
+        let is_used = |value: &Proposal| open.cases.iter().any(|name| **name == value.name);
+        found
+            .into_iter()
+            .map(|value| {
+                let is_used = is_used(&value);
+                (value, is_used)
+            })
+            .collect()
     }
 
     /// The enums that the value of a `switch` can be.

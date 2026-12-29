@@ -8,6 +8,7 @@ mod at;
 mod branch;
 mod cache;
 mod calls;
+mod cases;
 mod changed;
 mod complete;
 mod definition;
@@ -58,6 +59,7 @@ pub use cache::Cache;
 pub use calls::{
     Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls,
 };
+pub use cases::{AddedCases, missing_cases};
 pub use changed::{
     Changed, FileVersions, How, Thing, Touched, Version, forgotten, names_left, touched,
 };

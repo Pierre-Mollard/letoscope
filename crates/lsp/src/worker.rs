@@ -1120,6 +1120,23 @@ impl Owner {
         })
     }
 
+    fn write_cases(&self, code: &Code, question: &Question) -> Option<CodeAction> {
+        let path = &question.path;
+        let added = c_queries::missing_cases(code, path, question.text.bytes(), question.offset)?;
+        let place = added.at..added.at;
+        let edits = vec![(path.clone(), vec![(place, added.text)])];
+        let (edit, _) = self.edit(edits).ok()?;
+        Some(CodeAction {
+            title: match added.count {
+                1 => "add the missing `case`".to_owned(),
+                count => format!("add the {count} missing `case`s"),
+            },
+            kind: Some(CodeActionKind::RefactorRewrite),
+            edit: Some(edit),
+            ..CodeAction::default()
+        })
+    }
+
     /// The time left before reading the files that contain a macro that has changed. `None` when there are none.
     fn pause_of_old(&self) -> Option<Duration> {
         let project = self.project.as_ref().filter(|_| !self.disk.is_behind)?;
@@ -1842,6 +1859,7 @@ impl Owner {
                 }
                 if wanted.has_others {
                     found.extend(self.write_half(&code, question));
+                    found.extend(self.write_cases(&code, question));
                     found.extend(self.offer_parameters(&code, question));
                     found.extend(self.offer_move(&code, question));
                     found.extend(self.offer_settling(question));

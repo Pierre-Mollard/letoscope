@@ -135,13 +135,13 @@ const ASSIGNMENTS: [&str; 13] = [
 const MAX_DEPTH: usize = 300;
 
 /// The words and the signs of a file, without the comments and the directives.
-struct Words<'s, 'a> {
+pub struct Words<'s, 'a> {
     source: &'s Source<'a>,
-    list: Vec<Token>,
+    pub list: Vec<Token>,
 }
 
 impl<'s, 'a> Words<'s, 'a> {
-    fn new(source: &'s Source<'a>) -> Self {
+    pub fn new(source: &'s Source<'a>) -> Self {
         let mut list = Vec::new();
         let mut is_start = true;
         let mut is_directive = false;
@@ -169,7 +169,7 @@ impl<'s, 'a> Words<'s, 'a> {
             .then_some(at)
     }
 
-    fn is(&self, at: usize, texts: &[&str]) -> bool {
+    pub fn is(&self, at: usize, texts: &[&str]) -> bool {
         self.list.get(at).is_some_and(|token| {
             let text = self.source.text(token);
             texts.iter().any(|one| *one.as_bytes() == *text)
@@ -183,7 +183,7 @@ impl<'s, 'a> Words<'s, 'a> {
     }
 
     /// After the bracket that closes the one at this place.
-    fn after_bracket(&self, open: usize) -> usize {
+    pub fn after_bracket(&self, open: usize) -> usize {
         let mut depth = 0;
         for at in open..self.list.len() {
             if self.is(at, &["(", "[", "{"]) {

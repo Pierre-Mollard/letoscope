@@ -314,6 +314,8 @@ Proposed, and already done, to be reviewed by Pierre:
   calls nothing. Nothing is said when a macro of the function has their name, or isn't known.
 - (+) On a name that nothing declares, the closest one that can be written there is offered: one letter can be wrong, or two in a long
   name. A missing `;` can be added.
+- On a `switch` over an `enum`, a code action adds the missing `case`s, each one with a `break`. (+) A value that is under an `#if` is
+  written under the same one. Nothing is offered when a `case` isn't a value of the `enum`: the same number could be there twice.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the
