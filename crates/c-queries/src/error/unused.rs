@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use c_linker::{Kind, NameId, View};
 use c_parser::{Condition, Directives, Locals, Source, Token, TokenKind, UseKind, is_header};
@@ -132,6 +133,14 @@ pub fn unused_locals(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic
         return Vec::new();
     }
     let words = Words::new(&source);
+    // Those of the macros, that several functions often use.
+    let mut texts = HashMap::new();
+    // `int a av_unused;`
+    let is_macro = |name: &str| {
+        let id = project.find_name(name);
+        let mut places = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+        places.any(|&place| project.declared(place).kind == Kind::Macro)
+    };
     let found = unused.into_iter().filter_map(|name| {
         let at = words
             .list
@@ -162,7 +171,15 @@ pub fn unused_locals(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic
         let function = outer..close.unwrap_or(words.list.len());
         let is_same = |at: &usize| *source.text(&words.list[*at]) == *shown.as_bytes();
         let same = function.clone().filter(is_same).count();
-        if same > 1 || is_in_a_macro(known, file, (&words, function), (&shown, is_label)) {
+        if same > 1
+            || is_in_a_macro(
+                known,
+                file,
+                (&words, function),
+                (&shown, is_label),
+                &mut texts,
+            )
+        {
             return None;
         }
         let when = project.condition_at(file, word.start);
@@ -214,7 +231,7 @@ pub fn unused_locals(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic
         if !is_named
             || is_tag
             || words.is(at + 1, &["("])
-            || (start..end).any(|one| one != at && is_other(one))
+            || (start..end).any(|one| is_other(one) && (one != at || is_macro(&shown)))
         {
             return None;
         }
@@ -234,7 +251,9 @@ fn is_in_a_macro(
     file: FileId,
     (words, function): (&Words, Range<usize>),
     (name, is_label): (&str, bool),
+    texts: &mut HashMap<FileId, Option<Arc<[u8]>>>,
 ) -> bool {
+    const FEW: usize = 4;
     let project = known.code.project;
     // One that the function defines itself.
     let own = project.find_name(name);
@@ -268,10 +287,15 @@ fn is_in_a_macro(
         }
         for &place in places {
             let declared = project.declared(place);
-            if declared.kind != Kind::Macro {
+            // Without the build files, the right header isn't always known. In Linux, a hundred files can have this macro.
+            let is_near = places.len() <= FEW || project.sees(file, place.file);
+            if declared.kind != Kind::Macro || !is_near {
                 continue;
             }
-            let Some(text) = known.text(Spot::own(place.file)) else {
+            let text = texts
+                .entry(place.file)
+                .or_insert_with(|| known.text(Spot::own(place.file)));
+            let Some(text) = text else {
                 continue;
             };
             let Some(body) = text.get(declared.word().end..declared.range().end) else {

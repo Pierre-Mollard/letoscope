@@ -470,6 +470,7 @@ fn variables_that_something_uses() {
         "void f(void) { int a; use(sizeof(a)); { int b; for (int i = 0; b = i; ) ; } }",
         "#define G(x) int x\nvoid f(void) { G(a); }",
         "int f(a) int a; { return 1; }",
+        "#define av_unused __attribute__((unused))\nvoid f(void) { int a av_unused; }",
         "void f(int a) { CHECK(a); cleanup: ; }",
         "void f(int a) { ASSERT_THAT(a); end: ; }",
         "void f(int a) { VerifyOrExit(a); end: ; }",
