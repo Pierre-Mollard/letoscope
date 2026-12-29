@@ -1,4 +1,4 @@
-# c-lsp
+# lsp
 
 The LSP server of letoscope: an editor starts it, and asks it where things are. It works without a
 build, and covers all the `#if` sides.
@@ -14,20 +14,20 @@ server" of `docs/spec.md`.
 ## In Neovim
 
 ```bash
-cargo build --release -p c-lsp
+cargo build --release -p letoscope
 ```
 
 **To try it** without changing your configuration, and without any plugin:
 
 ```bash
-nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
+nvim -u crates/letoscope/tests/neovim/init.lua ~/redis/src/server.c
 ```
 
 `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a
 name is. `gD` goes to the prototype, `gO` shows what is in the file, `gC` lists the functions that call this one, and `gS`
 searches a name in the project. `gH` goes from a `.c` file to its header, and back. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts. The bottom line shows how much of the project is read.
 
-**To keep it**, the shortest way is the [plugin](../editors/nvim/README.md): one line, and more than what LSP can show. Without it, with Neovim
+**To keep it**, the shortest way is the [plugin](../../editors/nvim/README.md): one line, and more than what LSP can show. Without it, with Neovim
 0.11 or later, in your configuration:
 
 ```lua
@@ -77,7 +77,7 @@ end)
 With LazyVim, only the last ones are needed: `<leader>cb`, `<leader>cw`, and `gH`, for example on `<leader>ch`. It has its own ones for the others: `gd`, `gr`,
 `gD`, `gI` and `<leader>cr`, `<leader>ss` for the outline, `<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
 nvim-cmp asks the server by itself. Without any plugin, copy the part of
-[init.lua](tests/neovim/init.lua) about it.
+[init.lua](../letoscope/tests/neovim/init.lua) about it.
 
 ## Beside clangd
 
@@ -420,7 +420,7 @@ The functions called through a field (`a->run()`) are not in the list of the use
 
 When the cursor stays on a name, its other places in the file light up: the same thing on all the `#if` sides, and not another
 one with the same name. LazyVim does it alone, and `]]` and `[[` go to the next one and to the previous one. In Neovim alone,
-copy the part of [init.lua](tests/neovim/init.lua) about it.
+copy the part of [init.lua](../letoscope/tests/neovim/init.lua) about it.
 
 ## Colors, hints and folding
 
@@ -643,7 +643,7 @@ the sides of an `#if` have other parameters, all of them are shown, each with it
 parameter is marked.
 
 LazyVim and blink.cmp ask it by themselves. In Neovim alone, `CTRL-S` asks for it in insert mode. The part of
-[init.lua](tests/neovim/init.lua) about it does it after `(` and `,`.
+[init.lua](../letoscope/tests/neovim/init.lua) about it does it after `(` and `,`.
 
 ### The `#include` that comes with a name
 
@@ -775,7 +775,7 @@ vim.lsp.config("letoscope", { cmd = { "/path/to/letoscope", "lsp", "--record", "
 play it again, and to see which answers are not the same and which ones take the longest:
 
 ```bash
-cargo run --release -p c-lsp --example replay -- /tmp/session.jsonl
+cargo run --release -p letoscope --example replay -- /tmp/session.jsonl
 ```
 
 The project has to be as it was at the start of the session.
@@ -784,6 +784,8 @@ The project has to be as it was at the start of the session.
 
 The small cases are in the tests of `c-queries`: each one is a text, with `^` for the cursor and `[[...]]` for what must be found. Here,
 `tests/server.rs` puts a small editor in front of the server.
+
+The tests of the crate `letoscope` start the real program.
 
 The others are only run when they are asked, because they need something more:
 
@@ -796,7 +798,7 @@ The others are only run when they are asked, because they need something more:
 All of them at once, on Redis:
 
 ```bash
-PROJECT=~/redis cargo test --release -p c-queries -p c-lsp -- --include-ignored --nocapture
+PROJECT=~/redis cargo test --release -p c-queries -p lsp -p letoscope -- --include-ignored --nocapture
 ```
 
 The project is copied, so nothing changes in it. `NVIM` and `CLANGD` give other programs, `SEED` other edits and other questions, and
@@ -805,7 +807,7 @@ The project is copied, so nothing changes in it. `NVIM` and `CLANGD` give other 
 The speed and the memory, to compare with an older table. Nothing else has to run at the same time:
 
 ```bash
-cargo run --release -p c-lsp --example measure -- ~/redis ~/esp-idf ~/linux
+cargo run --release -p letoscope --example measure -- ~/redis ~/esp-idf ~/linux
 ```
 
 On 4 cores, on 2026-12-28:

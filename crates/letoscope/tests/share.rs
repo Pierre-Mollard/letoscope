@@ -24,7 +24,7 @@ impl Place {
         static LAST: AtomicU32 = AtomicU32::new(0);
         let number = LAST.fetch_add(1, Ordering::Relaxed);
         // The path of a socket can't be long.
-        let name = format!("c-lsp-share-{}-{number}", std::process::id());
+        let name = format!("letoscope-share-{}-{number}", std::process::id());
         let place = Self(std::env::temp_dir().join(name));
         for (path, text) in files {
             place.write(path, text);

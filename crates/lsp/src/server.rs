@@ -85,6 +85,16 @@ impl Projects {
     }
 }
 
+/// The same as [`serve`], with stdin and stdout. All the messages are written in a file, when there is one.
+pub fn alone(record: Option<&Path>) -> Result<(), String> {
+    let (mut connection, _) = Connection::stdio();
+    if let Some(path) = record {
+        let recorded = crate::record::record(connection, path);
+        connection = recorded.map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    serve(connection)
+}
+
 /// Talks with an editor until it leaves. The project is only for it.
 pub fn serve(connection: Connection) -> Result<(), String> {
     talk(connection, |folder, first| {
@@ -818,7 +828,7 @@ mod tests {
 
     #[test]
     fn paths_through_links() {
-        let root = std::env::temp_dir().join(format!("c-lsp-links-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("lsp-links-{}", std::process::id()));
         fs::create_dir_all(root.join("project/src")).unwrap();
         fs::write(root.join("project/src/a.c"), "").unwrap();
         fs::write(root.join("curses.h"), "").unwrap();

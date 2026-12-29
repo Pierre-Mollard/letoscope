@@ -1,5 +1,5 @@
--- The configuration of Neovim for the test of the plugin. To try it, after `cargo build --release -p c-lsp`:
---   nvim -u crates/c-lsp/tests/neovim/with-plugin.lua ~/redis/src/server.c
+-- The configuration of Neovim for the test of the plugin. To try it, after `cargo build --release -p letoscope`:
+--   nvim -u crates/letoscope/tests/neovim/with-plugin.lua ~/redis/src/server.c
 local here = vim.fs.dirname(vim.fs.abspath(debug.getinfo(1, "S").source:sub(2)))
 vim.opt.rtp:prepend(vim.fs.normalize(here .. "/../../../../editors/nvim"))
 if vim.env.SNACKS then

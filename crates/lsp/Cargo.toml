@@ -1,14 +1,10 @@
 [package]
-name = "c-lsp"
+name = "lsp"
 description = "The LSP server: messages of an editor, open files and threads. The answers come from c-queries"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-
-[[bin]]
-name = "letoscope"
-path = "src/main.rs"
 
 [dependencies]
 build-files = { path = "../build-files" }

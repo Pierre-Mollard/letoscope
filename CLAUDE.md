@@ -56,7 +56,8 @@ This project is fully vibe coded.
 ## Architecture (approved)
 
 Hexagonal: a pure core with adapters around it. The core knows nothing about C, SQLite, the
-web or Neovim. One Rust crate per box, so the compiler enforces the separation:
+web or Neovim. One Rust crate per box, so the compiler enforces the separation.
+A name starts with `c-` when the crate knows C. A new language brings its own parser, linker, project and queries:
 
 - `model`: nodes, links and their kind (core)
 - `analysis`: layouts, architecture rules, flows (core)
@@ -70,10 +71,12 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
   each tool. It knows nothing about C or letoscope, and nothing else knows a build tool
 - `c-project`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its
   commands are to try the linker by hand
-- `c-queries`: answers the questions of an editor about C, with `c-linker`. It knows nothing about LSP
-- `c-lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents
-  (MCP). It knows nothing about C.
-  For now, the program `letoscope` is there
+- `c-queries`: answers questions about C, with `c-linker`: a file and a place in, plain data out. It knows nothing about
+  LSP or editors
+- `lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents (MCP). It
+  knows nothing about C: it asks `c-queries`
+- `letoscope`: the only program. It reads the command, and starts the right part: `letoscope lsp`, `letoscope mcp`, and
+  later the map
 - `lang-c`: C code to graph, with `c-linker`
 - `store`: saves and loads the index, in SQLite
 - `editor`: opens code, Neovim first
@@ -97,6 +100,7 @@ Approved for it: `wgpu`, `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-
 
 ## LSP server (approved)
 
-Approved for `c-lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`.
+Approved for `lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`. The tests of `letoscope` also
+use `lsp-server` and `serde_json`, to talk with the server.
 
 Everything else, other dependencies included, is still to be decided.

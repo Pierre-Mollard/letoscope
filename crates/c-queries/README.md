@@ -1,9 +1,9 @@
 # c-queries
 
-Answers the questions that an editor asks about C code: "where is the name at this place defined?".
+Answers questions about C code, such as those of an editor: "where is the name at this place defined?".
 A path and an offset in, plain data out.
 
-It knows C, with `c-linker`. It knows nothing about LSP, the disk or the threads: `c-lsp` does this
+It knows C, with `c-linker`. It knows nothing about LSP, the disk or the threads: `lsp` does this
 part. So the map, a command or a test can ask the same questions without an editor.
 
 The specification is the part "LSP server" of `docs/spec.md`.

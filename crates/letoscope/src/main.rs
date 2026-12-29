@@ -1,9 +1,8 @@
-//! The program `letoscope`: for now, the LSP server, and the tools of a coding agent.
+//! The program `letoscope`: it reads the command, and starts the right part. For now, the LSP server, or the tools of a
+//! coding agent.
 
 use std::process::ExitCode;
 use std::time::Duration;
-
-use lsp_server::Connection;
 
 const USAGE: &str = "\
 Usage:
@@ -26,19 +25,19 @@ fn main() -> ExitCode {
         ["lsp", "--stay", minutes] if minutes.parse::<u64>().is_ok() => {
             relay(minutes.parse().unwrap_or(STAY))
         }
-        ["lsp", "--alone"] => alone(None),
-        ["mcp"] => c_lsp::mcp(Some(Duration::from_secs(60 * STAY))),
+        ["lsp", "--alone"] => lsp::alone(None),
+        ["mcp"] => lsp::mcp(Some(Duration::from_secs(60 * STAY))),
         ["mcp", "--stay", minutes] if minutes.parse::<u64>().is_ok() => {
             let minutes = minutes.parse().unwrap_or(STAY);
-            c_lsp::mcp(Some(Duration::from_secs(60 * minutes)))
+            lsp::mcp(Some(Duration::from_secs(60 * minutes)))
         }
-        ["mcp", "--alone"] => c_lsp::mcp(None),
-        ["lsp", "--record", path] => alone(Some(path)),
+        ["mcp", "--alone"] => lsp::mcp(None),
+        ["lsp", "--record", path] => lsp::alone(Some(path.as_ref())),
         // The relay starts it.
         #[cfg(unix)]
         ["share", folder, seconds] => {
             let stay = Duration::from_secs(seconds.parse().unwrap_or_default());
-            c_lsp::share(folder.as_ref(), stay).map_err(|error| format!("{folder}: {error}"))
+            lsp::share(folder.as_ref(), stay).map_err(|error| format!("{folder}: {error}"))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -57,20 +56,11 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn relay(minutes: u64) -> Result<(), String> {
-    c_lsp::relay(Duration::from_secs(60 * minutes))
+    lsp::relay(Duration::from_secs(60 * minutes))
 }
 
 /// Without the sockets of Unix, each editor has its own server.
 #[cfg(not(unix))]
 fn relay(_: u64) -> Result<(), String> {
-    alone(None)
-}
-
-fn alone(record: Option<&str>) -> Result<(), String> {
-    let (mut connection, _) = Connection::stdio();
-    if let Some(path) = record {
-        let recorded = c_lsp::record(connection, path.as_ref());
-        connection = recorded.map_err(|error| format!("{path}: {error}"))?;
-    }
-    c_lsp::serve(connection)
+    lsp::alone(None)
 }

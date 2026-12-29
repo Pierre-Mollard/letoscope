@@ -256,10 +256,11 @@ Decided:
 - It uses the linker, as the map does. For now, it is a part of letoscope. Whether it becomes its
   own project is decided later.
 - **At the end, the user doesn't need clangd.** clangd is only used in tests, to compare the answers.
-- Two crates: `c-queries` answers the questions of an editor (a file and a place in, plain data out) and
-  knows nothing about LSP. `c-lsp` is the server: messages, open files, threads.
-- There is one program, `letoscope`, with commands: `letoscope lsp` starts the server.
-- It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `c-lsp`.
+- Two crates: `c-queries` answers questions about C (a file and a place in, plain data out) and
+  knows nothing about LSP. `lsp` is the server: messages, open files, threads.
+- There is one program, `letoscope`, in its own crate, with commands: `letoscope lsp` starts the server, and `letoscope mcp` the
+  tools of the coding agents. The map will be there too.
+- It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `lsp`.
 - Accepting a name whose header isn't included also adds the `#include`, but only when the header is clear. In doubt,
   only the name is inserted, and the list says that the header is missing.
 - A certain definition is opened at once. Several possible ones are given as a list, the best first.
@@ -446,8 +447,6 @@ Proposed, and already done, to be reviewed by Pierre:
   and another word for it, such as `s_malloc`, is left out.
 - (+) A key goes from a `.c` file to its header, and back: to the file with the same name, or else to the one that shares the
   most names with it. When several are at the same level, the user picks one. The message is the one of clangd.
-- (+) For now, the program `letoscope` is in `c-lsp`, with its two commands: `letoscope lsp` and `letoscope mcp`. It will move once the map
-  has a command.
 
 Proposed, for the next steps:
 

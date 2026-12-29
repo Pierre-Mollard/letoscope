@@ -44,7 +44,7 @@ impl Editor {
     fn new(files: &[(&str, &str)]) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let number = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("c-lsp-{}-{number} é", std::process::id());
+        let name = format!("lsp-{}-{number} é", std::process::id());
         let folder = std::env::temp_dir().join(name);
         for (path, text) in files {
             let path = folder.join(path);
@@ -55,7 +55,7 @@ impl Editor {
         Self {
             folder,
             connection,
-            server: Some(thread::spawn(|| c_lsp::serve(other))),
+            server: Some(thread::spawn(|| lsp::serve(other))),
             next: 0,
             said: Vec::new(),
             offered: Vec::new(),
@@ -72,7 +72,7 @@ impl Editor {
         assert_eq!(self.end(), Ok(()));
         let (connection, other) = Connection::memory();
         self.connection = connection;
-        self.server = Some(thread::spawn(|| c_lsp::serve(other)));
+        self.server = Some(thread::spawn(|| lsp::serve(other)));
     }
 
     /// Starts a server, and waits until the project is read.
@@ -1321,9 +1321,9 @@ fn formatting() {
 /// The messages go through, and each one has its line.
 #[test]
 fn recorded_session() {
-    let path = std::env::temp_dir().join(format!("c-lsp-record-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("lsp-record-{}", std::process::id()));
     let (editor, inside) = Connection::memory();
-    let server = c_lsp::record(inside, &path).unwrap();
+    let server = lsp::record(inside, &path).unwrap();
     let question = Request::new(1.into(), "a/b".into(), json!({ "é": "\n" }));
     editor.sender.send(question.clone().into()).unwrap();
     let through = server.receiver.recv().unwrap();

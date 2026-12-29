@@ -1,7 +1,7 @@
 //! Measures the server on some projects, and writes a table to compare with an older one:
 //!
 //! ```text
-//! cargo run --release -p c-lsp --example measure -- ~/redis ~/esp-idf ~/linux
+//! cargo run --release -p letoscope --example measure -- ~/redis ~/esp-idf ~/linux
 //! ```
 //!
 //! Nothing else has to run at the same time: it would count too. The numbers are always the same questions for the same files.
@@ -65,7 +65,7 @@ fn measure(program: &Path, folder: &Path) -> Result<Vec<String>, String> {
     if files.is_empty() {
         return Err(format!("{}: there is no C file", folder.display()));
     }
-    let index = env::temp_dir().join(format!("c-lsp-measure-{}", std::process::id()));
+    let index = env::temp_dir().join(format!("letoscope-measure-{}", std::process::id()));
     let _ = fs::remove_dir_all(&index);
     let (server, first) = start(program, &folder, &index);
     // The index is written after the answer.
@@ -210,7 +210,7 @@ fn main() -> ExitCode {
         .join("letoscope");
     if !program.is_file() {
         eprintln!(
-            "{} is not there: cargo build --release -p c-lsp",
+            "{} is not there: cargo build --release -p letoscope",
             program.display()
         );
         return ExitCode::FAILURE;

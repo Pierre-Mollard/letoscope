@@ -25,6 +25,6 @@ mod worker;
 
 pub use mcp::mcp;
 pub use record::record;
-pub use server::serve;
+pub use server::{alone, serve};
 #[cfg(unix)]
 pub use share::{relay, share};

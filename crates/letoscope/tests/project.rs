@@ -1,7 +1,7 @@
 //! The server on a real project. They are only run when they are asked, and `PROJECT` is the folder of the project:
 //!
 //! ```text
-//! PROJECT=~/redis cargo test --release -p c-lsp --test project -- --ignored --nocapture
+//! PROJECT=~/redis cargo test --release -p letoscope --test project -- --ignored --nocapture
 //! ```
 //!
 //! The project is copied first, so nothing changes in it. `SEED` gives another run, and `COUNT` a longer one.

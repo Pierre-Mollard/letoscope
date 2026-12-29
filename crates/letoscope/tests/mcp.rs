@@ -17,7 +17,8 @@ struct Agent {
 
 impl Agent {
     fn start(name: &str, files: &[(&str, &str)]) -> Self {
-        let folder = std::env::temp_dir().join(format!("c-lsp-mcp-{name}-{}", std::process::id()));
+        let folder =
+            std::env::temp_dir().join(format!("letoscope-mcp-{name}-{}", std::process::id()));
         for (path, text) in files {
             let path = folder.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

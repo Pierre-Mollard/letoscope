@@ -373,7 +373,7 @@ pub fn names(text: &str) -> Vec<(usize, &str)> {
 
 /// Copies a project somewhere else, to change it without any danger.
 pub fn copy(from: &Path, name: &str) -> PathBuf {
-    let to = std::env::temp_dir().join(format!("c-lsp-{name}-{}", std::process::id()));
+    let to = std::env::temp_dir().join(format!("letoscope-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&to);
     let mut left = vec![PathBuf::new()];
     while let Some(inside) = left.pop() {

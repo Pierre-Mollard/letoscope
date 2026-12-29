@@ -1,6 +1,6 @@
 -- The configuration of Neovim for the tests. To try the server on a project, without any other plugin:
---   cargo build --release -p c-lsp
---   nvim -u crates/c-lsp/tests/neovim/init.lua ~/redis/src/server.c
+--   cargo build --release -p letoscope
+--   nvim -u crates/letoscope/tests/neovim/init.lua ~/redis/src/server.c
 -- `gd` goes to the definition, and `CTRL-O` comes back. `gr` lists the uses. `K` shows what a name is. `gH` goes from a `.c`
 -- file to its header, and back. While you type, a list proposes the names: `CTRL-N` and `CTRL-P` choose, `CTRL-Y` accepts.
 

@@ -1,5 +1,5 @@
 //! The server in the real Neovim, 0.11 or later. It isn't on every computer, so this test is only run when it is asked:
-//! `cargo test -p c-lsp --test neovim -- --ignored`. `NVIM` gives another program than `nvim`.
+//! `cargo test -p letoscope --test neovim -- --ignored`. `NVIM` gives another program than `nvim`.
 
 use std::fs;
 use std::path::Path;
@@ -58,7 +58,7 @@ fn run(script: &str) {
 }
 
 fn run_with(script: &str, init: &str) {
-    let folder = std::env::temp_dir().join(format!("c-lsp-{script}-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("letoscope-{script}-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     for (path, text) in FILES {
         let path = folder.join(path);

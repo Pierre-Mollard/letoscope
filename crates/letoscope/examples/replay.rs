@@ -1,7 +1,7 @@
 //! Plays a recorded session again, and says which answers are not the same:
 //!
 //! ```text
-//! cargo run --release -p c-lsp --example replay -- <record> [<project>]
+//! cargo run --release -p letoscope --example replay -- <record> [<project>]
 //! ```
 //!
 //! The project has to be as it was at the start of the session. A second folder can be given when it is somewhere else now.

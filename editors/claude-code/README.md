@@ -24,7 +24,7 @@ It gives two things, with one server for both, and for the editors of the same p
 Claude Code starts the program `letoscope`, so it has to be in the `PATH`. From this repository:
 
 ```bash
-cargo install --path crates/c-lsp
+cargo install --path crates/letoscope
 ```
 
 To try the plugin once, from the folder of a C project in git:
@@ -84,7 +84,7 @@ difference says nothing.
 - Claude Code doesn't start any LSP server in its cloud sessions. The tools can still be there.
 - The tools look at the dates of the files before each answer, so they see the edits of Claude. A new C file counts even before `git add`.
 - `initializationOptions` has `"agent": true`. Without it, the server answers at once and explains the rest in messages that
-  only a person sees: see the README of `c-lsp`.
+  only a person sees: see the README of `lsp`.
 - A list doesn't say how sure it is, so the hover does it: how many uses in which folders, how many of them can be the ones of another
   function with the same name, and through which pointers the function can also be called. The hover of a name can then take some seconds in Linux.
 - After an edit, Claude gets the errors that no build would compile. The rest is left out, such as a function that is not used: Claude would
