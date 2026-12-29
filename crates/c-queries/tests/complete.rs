@@ -182,6 +182,31 @@ fn preprocessor() {
     assert_eq!(with("#define TWICE(number) (num^"), ["number"]);
 }
 
+/// Those that nobody includes yet too.
+#[test]
+fn headers_to_include() {
+    let with = |line: &str| {
+        let files = read(&format!(
+            "// file: inc/net/sock.h\n// file: inc/other.h\n// file: src/own.h\n// file: src/deep/far.h\n// file: src/b.c\n#include \"net/used.h\"\n// file: inc/net/used.h\n// file: test/hidden.h\n// file: src/a.c\n{line}\n"
+        ));
+        let (file, offset) = cursor(&files);
+        let mut world = World::with_folders(&files, &["inc"]);
+        world.installed = ["stdio.h", "sys/socket.h"].map(Into::into).to_vec();
+        let found = world.ask(|code| complete(code, &file.path, file.code.as_bytes(), offset));
+        let found = found.unwrap().list.into_iter();
+        found.map(|one| one.name).collect::<Vec<_>>()
+    };
+    let all = with("#include \"^");
+    assert_eq!(all[0], "net/used.h");
+    let mut others = all[1..].to_vec();
+    others.sort();
+    assert_eq!(others, ["deep/far.h", "net/sock.h", "other.h", "own.h"]);
+    assert_eq!(with("#include \"ow^"), ["own.h"]);
+    assert_eq!(with("#include \"soc^"), ["net/sock.h"]);
+    assert_eq!(with("#include <so^"), ["net/sock.h", "sys/socket.h"]);
+    assert_eq!(with("#include <hid^"), [""; 0]);
+}
+
 /// After `case`: the values of the enum, first those that are not there yet.
 #[test]
 fn values_of_a_switch() {

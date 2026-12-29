@@ -50,7 +50,7 @@ pub fn read(text: &str) -> Vec<File> {
     files.collect()
 }
 
-fn project<'f>(files: impl Iterator<Item = (&'f str, &'f str)>) -> Project {
+fn project<'f>(files: impl Iterator<Item = (&'f str, &'f str)>, folders: &[&str]) -> Project {
     let files: Vec<_> = files.collect();
     let mut included = IncludedFiles::default();
     for (path, code) in &files {
@@ -65,6 +65,22 @@ fn project<'f>(files: impl Iterator<Item = (&'f str, &'f str)>) -> Project {
     }
     // The compiler of the computer only looks in one folder.
     let main = files.iter().find(|(path, _)| *path == MAIN);
+    let ways: Vec<_> = files
+        .iter()
+        .filter(|(path, _)| path.ends_with(".c") && *path != MAIN && !folders.is_empty())
+        .map(|(path, code)| {
+            let folders = folders.iter().map(|path| SearchFolder {
+                path: (*path).into(),
+                when: BuildWhen::Always,
+                is_quoted: false,
+            });
+            let way = SearchPath {
+                folders: folders.collect(),
+                ..SearchPath::default()
+            };
+            (Includes::find(path, code.as_bytes()), vec![way])
+        })
+        .collect();
     let main = main.map(|(path, code)| {
         let folder = SearchFolder {
             path: SYSTEM.trim_end_matches('/').into(),
@@ -77,7 +93,7 @@ fn project<'f>(files: impl Iterator<Item = (&'f str, &'f str)>) -> Project {
         };
         (Includes::find(path, code.as_bytes()), vec![way])
     });
-    macros.set_search_paths(main);
+    macros.set_search_paths(main.into_iter().chain(ways));
     let contents = files.iter().map(|(path, code)| {
         FileContent::read(path, &Source::of_file(path, code.as_bytes()), &macros)
     });
@@ -93,6 +109,8 @@ pub struct World {
     project: Project,
     system: Project,
     headers: HashMap<Box<str>, Box<str>>,
+    /// Those that the project doesn't include.
+    pub installed: Vec<Box<str>>,
     texts: HashMap<String, Arc<[u8]>>,
     /// The build that is selected.
     pub build: Option<Arc<GivenBuild>>,
@@ -101,6 +119,11 @@ pub struct World {
 
 impl World {
     pub fn new(files: &[File]) -> Self {
+        Self::with_folders(files, &[])
+    }
+
+    /// `folders` are those of `-I`.
+    pub fn with_folders(files: &[File], folders: &[&str]) -> Self {
         let is_system = |file: &&File| file.path.starts_with(SYSTEM);
         let system: Vec<&File> = files.iter().filter(is_system).collect();
         let names = system.iter().map(|file| &file.path[SYSTEM.len()..]);
@@ -114,8 +137,9 @@ impl World {
         let inside = files.iter().filter(|file| !is_system(file));
         Self {
             headers: headers.collect(),
-            project: project(inside.map(|file| (&*file.path, &*file.code))),
-            system: project(others.chain([(MAIN, &*main)])),
+            installed: Vec::new(),
+            project: project(inside.map(|file| (&*file.path, &*file.code)), folders),
+            system: project(others.chain([(MAIN, &*main)]), &[]),
             texts: files.iter().map(own).collect(),
             build: None,
             cache: Cache::default(),
@@ -136,6 +160,7 @@ impl World {
         question(&Code {
             project: &self.project,
             system: Some(System {
+                installed: &self.installed,
                 framework,
                 project: &self.system,
                 main: MAIN,

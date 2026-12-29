@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_linker::{FileId, Kind, NameId, Place, Project};
+use c_linker::{FileId, Kind, NameId, Place, Project, View};
 use c_parser::{
     Condition, Cursor, CursorKind, Expected, FieldOf, OpenSwitch, UseKind, VisibleName, is_header,
 };
@@ -92,6 +92,39 @@ const KEYWORDS: [&str; 34] = [
     "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
     "union", "unsigned", "void", "volatile",
 ];
+
+/// The folders where the compiler looks for the headers of this file, and what each one is worth. For a header, they are
+/// those of the files that include it.
+fn folders_in_reach(
+    project: &Project,
+    file: FileId,
+    is_local: bool,
+    [beside, others]: [f32; 2],
+) -> Vec<(&str, f32)> {
+    /// The files with the same header often have the same folders.
+    const MOST_USERS: usize = 20;
+    let path = project.file(file).path();
+    let own = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut found: Vec<(&str, f32)> = Vec::new();
+    if is_local {
+        found.push((own, beside));
+    }
+    let headers = project.headers();
+    let view = View::new(project, file);
+    let users = view
+        .includers()
+        .take(MOST_USERS)
+        .map(|user| project.file(user).path());
+    for path in std::iter::once(path).chain(users) {
+        for (folder, is_quoted) in headers.folders_of(path) {
+            let is_known = found.iter().any(|(known, _)| *known == folder);
+            if (is_local || !is_quoted) && !is_known {
+                found.push((folder, others));
+            }
+        }
+    }
+    found
+}
 
 /// What decides the order.
 struct Scored {
@@ -265,27 +298,72 @@ impl Completer<'_, '_, '_> {
         self.propose(score, proposal);
     }
 
-    /// The paths that the project includes. The first ones are written in the same way, `<` or `"`.
+    /// The paths that the project includes. The first ones are written in the same way, `<` or `"`. Then the others that this
+    /// file can include.
     fn files(&mut self, is_local: bool) {
+        /// What they are worth: nobody includes them yet.
+        const BESIDE: f32 = 0.3;
+        const IN_REACH: f32 = 0.05;
+        const INSTALLED: f32 = 0.02;
         let included = self.known.cache().included(self.code.project);
         for one in &included.list {
             // The project can already have the start of the path that is being typed.
             if one.files == [self.file] {
                 continue;
             }
-            let last = one.path.rsplit('/').next().unwrap_or(&one.path);
-            let quality = self.typed.quality(&one.path);
-            let quality = quality.or_else(|| Some(self.typed.quality(last)? * 0.5));
-            let Some(quality) = quality else {
-                continue;
-            };
             let same = one.counts[usize::from(!is_local)];
             let worth = if same > 0 {
                 Self::frequency(same)
             } else {
                 0.1 * Self::frequency(one.counts[usize::from(is_local)])
             };
-            self.propose_word(quality * worth, &one.path, ProposalKind::File);
+            self.file_to_include(&one.path, worth);
+        }
+        let mut others: HashMap<&str, f32> = HashMap::new();
+        for (folder, worth) in
+            folders_in_reach(self.code.project, self.file, is_local, [BESIDE, IN_REACH])
+        {
+            let project = self.code.project;
+            let headers = project.files().filter(|&header| header != self.file);
+            for path in headers.map(|header| project.file(header).path()) {
+                let end = match folder {
+                    "" => Some(path),
+                    _ => path
+                        .strip_prefix(folder)
+                        .and_then(|end| end.strip_prefix('/')),
+                };
+                let end = end.filter(|end| is_header(end) && !end.is_empty());
+                if let Some(end) = end {
+                    let known = others.entry(end).or_insert(worth);
+                    *known = known.max(worth);
+                }
+            }
+        }
+        if let Some(system) = self.code.system {
+            // Those of a framework are written with `"` too.
+            let all = system.headers.keys().map(|path| &**path);
+            let all = all.filter(|_| !is_local || system.framework.is_some());
+            let installed = system.installed.iter().map(|path| &**path);
+            for path in all.chain(installed.filter(|_| !is_local)) {
+                others.entry(path).or_insert(INSTALLED);
+            }
+        }
+        for one in &included.list {
+            if one.files != [self.file] {
+                others.remove(&*one.path);
+            }
+        }
+        for (path, worth) in others {
+            self.file_to_include(path, worth);
+        }
+    }
+
+    fn file_to_include(&mut self, path: &str, worth: f32) {
+        let last = path.rsplit('/').next().unwrap_or(path);
+        let quality = self.typed.quality(path);
+        let quality = quality.or_else(|| Some(self.typed.quality(last)? * 0.5));
+        if let Some(quality) = quality {
+            self.propose_word(quality * worth, path, ProposalKind::File);
         }
     }
 

@@ -672,7 +672,7 @@ no definition.
 | `struct`, `union`, `enum` | their names |
 | `goto` | the labels of the function |
 | `case` | the values of the enum of the `switch`, first those that are not there yet. When the value is an `int`, the other `case`s say which enum it is |
-| `#include <` or `"` | the paths that the project includes |
+| `#include <` or `"` | the paths that the project includes, then the other headers that this file can include. After `<`, those of the system too |
 | `#if`, `#ifdef` | the macros that are tested somewhere, such as `CONFIG_SMP` |
 | anything else | the local names, then what the file sees and the words of C. From the third letter, the names of the other headers that start with them come last, and add their `#include` |
 

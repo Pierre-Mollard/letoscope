@@ -3737,6 +3737,7 @@ impl Headers {
             project: &system.project,
             main: System::MAIN,
             headers: &system.headers,
+            installed: system.folders.installed_headers(),
             framework: has_framework.then_some(self),
         }
     }
