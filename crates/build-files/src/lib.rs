@@ -11,6 +11,7 @@ mod kconfig;
 mod make;
 mod one_build;
 mod options;
+mod targets;
 mod text;
 
 use std::rc::Rc;
@@ -31,6 +32,7 @@ pub use options::{
     OptionIndex, OptionName, OptionPlace, OptionText, SettledOption, has_options, options_in,
     settle_option,
 };
+pub use targets::{Target, TargetKind, Targets};
 
 /// The variables of the environment that say where a tool or a framework is. With other values, a project isn't the same.
 pub const VARIABLES: [&str; 2] = cmake::VARIABLES;
@@ -209,6 +211,14 @@ impl Build {
         Self::read_with(paths, read, None, Part::ALL)
     }
 
+    /// The same, with the rules of the Makefiles.
+    fn read_rules<'p>(
+        paths: impl IntoIterator<Item = &'p str>,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> (Self, Vec<targets::Rule>) {
+        Self::read_all(paths, read, None, Part::ALL, true)
+    }
+
     /// In how many parts it is worth reading a project, `most` at most. Several threads can each read one with
     /// [`Self::read_part`], since a project with hundreds of files of CMake takes several seconds. Each thread needs a
     /// stack of 8 MB.
@@ -271,13 +281,23 @@ impl Build {
         configuration: Option<&dyn Configuration>,
         part: Part,
     ) -> Self {
+        Self::read_all(paths, read, configuration, part, false).0
+    }
+
+    fn read_all<'p>(
+        paths: impl IntoIterator<Item = &'p str>,
+        read: &dyn Fn(&str) -> Option<String>,
+        configuration: Option<&dyn Configuration>,
+        part: Part,
+        wants_rules: bool,
+    ) -> (Self, Vec<targets::Rule>) {
         let paths: Vec<&str> = paths.into_iter().collect();
         let files = Files::new(paths, read);
         if part.number > 0 && !cmake::has_parts(&files) {
-            return Self::default();
+            return Default::default();
         }
         let mut conditions = Conditions::new(configuration);
-        let mut found = make::read(&mut conditions, &files);
+        let mut found = make::read(&mut conditions, &files, wants_rules);
         if part.number > 0 {
             // The first one has it. It is only read to have the same conditions.
             found = make::Found::default();
@@ -297,7 +317,8 @@ impl Build {
             framework: found.framework,
         };
         build.sort();
-        build
+        let rules = found.targets.iter().map(|one| rule(&mut shown, one));
+        (build, rules.collect())
     }
 }
 
@@ -667,6 +688,29 @@ fn product(shown: &mut Shown, found: &make::Product) -> Product {
         when: shown.when(found.when),
         files,
         missing,
+    }
+}
+
+/// The readable form of a target.
+fn rule(shown: &mut Shown, target: &make::targets::Target) -> targets::Rule {
+    let conditions = shown.conditions;
+    let name = |name: &make::targets::Name| -> Box<str> {
+        let text = if name.is_name { &name.text } else { &name.path };
+        describe(conditions, text).into()
+    };
+    let is_object = |name: &make::targets::Name| make::targets::is_object(&name.path);
+    let (objects, others): (Vec<_>, Vec<_>) =
+        target.needs.iter().partition(|(_, name)| is_object(name));
+    targets::Rule {
+        is_name: target.name.is_name,
+        name: name(&target.name),
+        place: target.place.clone(),
+        when: shown.when(target.when),
+        needs: others
+            .into_iter()
+            .map(|(when, one)| (shown.when(*when), name(one)))
+            .collect(),
+        objects: objects.len(),
     }
 }
 

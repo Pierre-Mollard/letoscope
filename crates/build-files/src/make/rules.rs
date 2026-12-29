@@ -35,6 +35,7 @@ pub(crate) struct Rules {
 
 #[derive(Debug)]
 pub(crate) struct Rule {
+    pub place: Place,
     pub targets: Vec<Word>,
     /// `%.o` in `$(OBJECTS): %.o: %.c`
     pub pattern: Option<Rc<str>>,

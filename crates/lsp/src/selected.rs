@@ -20,6 +20,9 @@ pub const CHANGES: &str = "letoscope.changes";
 /// How the program arrives at the function under the cursor.
 pub const PATHS: &str = "letoscope.paths";
 
+/// The command that lists everything that the project can build.
+pub const TARGETS: &str = "letoscope.targets";
+
 /// The calls and the declarations follow the parameters of a function.
 pub const PARAMETERS: &str = "letoscope.parameters";
 

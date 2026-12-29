@@ -703,6 +703,25 @@ fn forgotten_version() {
     wait(&mut editor, &[]);
 }
 
+#[test]
+fn everything_that_can_be_built() {
+    let makefile = "prog: a.o\n\tcc -o $@ $^\nclean:\n\trm prog\n";
+    let files = [("Makefile", makefile), ("a.c", "int main(void) { }\n")];
+    let mut editor = Editor::new(&files).ready_with(&["utf-8"]);
+    let params = json!({ "command": "letoscope.targets" });
+    let answer = editor.ask("workspace/executeCommand", params);
+    let text = answer.response_result.unwrap();
+    let text = text.as_str().unwrap();
+    assert!(
+        text.starts_with("## Only names (1)\n\nclean   Makefile:3\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("## Programs (1)\n\nprog   Makefile:1\n    needs 1 object file\n"),
+        "{text}"
+    );
+}
+
 /// What is not the same as in the last commit, with its uses.
 #[test]
 fn changes_since_the_last_commit() {

@@ -1093,6 +1093,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             });
         }
         let rule = Rule {
+            place: self.place.clone(),
             targets,
             pattern: pattern.map(|pattern| simple_path(&pattern.text)),
             prerequisites: usual,

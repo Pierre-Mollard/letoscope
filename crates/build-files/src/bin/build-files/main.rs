@@ -11,7 +11,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use build_files::{
-    Build, Compiled, Condition, Configuration, FolderKind, Kbuild, OptionKind, Product, ProductKind,
+    Build, Compiled, Condition, Configuration, FolderKind, Kbuild, OptionKind, Product,
+    ProductKind, Targets,
 };
 
 /// The folders shown, from the one with the most files.
@@ -29,6 +30,9 @@ Usage:
 
   build-files products <folder> [NAME=value]...
                                        print the programs and the libraries
+  build-files targets <folder>
+                                       print everything that can be asked to the build, by kind: the
+                                       names such as `clean`, the programs, the generated files...
   build-files product <folder> <name> [NAME=value]...
                                        print the files and the libraries of one of them
 
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
         ["kbuild-products", folder] => kbuild_products(Path::new(folder), None),
         ["kbuild-products", folder, name] => kbuild_products(Path::new(folder), Some(name)),
         ["products", folder, ref values @ ..] => products(Path::new(folder), values),
+        ["targets", folder] => targets(Path::new(folder)),
         ["product", folder, name, ref values @ ..] => one_product(Path::new(folder), name, values),
         _ => {
             eprint!("{USAGE}");
@@ -159,6 +164,16 @@ fn read(folder: &Path, values: &[&str]) -> io::Result<(Vec<String>, Build)> {
         eprintln!("nothing is given for: {command}");
     }
     Ok((paths, build))
+}
+
+fn targets(folder: &Path) -> io::Result<String> {
+    let paths = paths_of(folder)?;
+    let read = |path: &str| {
+        let bytes = std::fs::read(folder.join(path)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let all = Targets::read(paths.iter().map(String::as_str), &read);
+    Ok(all.text())
 }
 
 fn every_file(folder: &Path, values: &[&str]) -> io::Result<String> {

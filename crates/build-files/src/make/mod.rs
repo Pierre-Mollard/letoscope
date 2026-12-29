@@ -9,6 +9,7 @@ mod products;
 pub(crate) mod rules;
 pub(crate) mod script;
 pub(crate) mod shell;
+pub(crate) mod targets;
 pub(crate) mod template;
 pub(crate) mod variables;
 mod walk;
@@ -24,6 +25,7 @@ pub(crate) use evaluator::relative;
 use evaluator::{Evaluator, Given, NamesRead};
 pub(crate) use products::Product;
 use products::{Step, Steps};
+use targets::Target;
 use variables::Variable;
 use walk::Walk;
 
@@ -91,6 +93,7 @@ pub(crate) struct Found {
     /// Each one has only one file.
     pub compiled: Vec<Compile>,
     pub products: Vec<Product>,
+    pub targets: Vec<Target>,
     /// The configurations that each Makefile refuses.
     pub refused: Vec<(Rc<str>, Condition)>,
     pub not_read: Vec<NotRead>,
@@ -112,7 +115,8 @@ impl Found {
     }
 }
 
-pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
+/// `wants_targets` is for [`Found::targets`].
+pub(crate) fn read(conditions: &mut Conditions, files: &Files, wants_targets: bool) -> Found {
     let root = conditions.unknown(Unknown::Text("the folder of the project".into()));
     let mut all = Makefiles {
         conditions,
@@ -123,6 +127,8 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
         names_read: Rc::default(),
         configured: HashMap::default(),
         included: HashSet::default(),
+        targets: Vec::new(),
+        with_targets: wants_targets.then(HashSet::default),
     };
     all.find();
     let mut next = 0;
@@ -152,6 +158,9 @@ struct Makefiles<'p, 'c> {
     configured: HashMap<Rc<str>, Rc<str>>,
     /// The files that those that were read include.
     included: HashSet<Box<str>>,
+    targets: Vec<Target>,
+    /// The Makefiles whose targets are known. `None` when nobody wants them.
+    with_targets: Option<HashSet<Rc<str>>>,
 }
 
 impl Makefiles<'_, '_> {
@@ -343,6 +352,11 @@ impl Makefiles<'_, '_> {
         }
         all.configured_from = self.configured.get(&folder).cloned();
         all.read_file(&file, When::ALWAYS);
+        if let Some(known) = &mut self.with_targets
+            && known.insert(file.clone())
+        {
+            self.targets.append(&mut targets::read(&mut all));
+        }
         let targets = wanted(&mut all, start.targets.as_deref());
         let exported = all.environment();
         let mut walk = Walk::new(&mut all);
@@ -545,6 +559,7 @@ impl Makefiles<'_, '_> {
         Found {
             compiled: compiled.list,
             products,
+            targets: self.targets,
             refused,
             not_read,
             compiler: None,

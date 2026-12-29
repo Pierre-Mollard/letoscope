@@ -182,6 +182,35 @@ vim.api.nvim_create_user_command("Changes", function()
 end, {})
 ```
 
+## Everything that the project can build
+
+The command `letoscope.targets`, `<leader>ct` in Neovim, lists the targets of the Makefiles, and the programs, the libraries, the images and
+the modules of CMake, of Kbuild and of the build scripts. They are sorted by kind, each with the line of its rule, its condition and what it
+needs. In Redis:
+
+```text
+## Only names (238)
+
+check   src/Makefile:550
+    needs test
+
+## Programs (150)
+
+src/redis-server$(PROG_SUFFIX)   src/Makefile:476
+    needs 125 object files
+    made of 125 files
+
+## Generated headers (3)
+
+src/fmtargs.h   src/Makefile:518
+    when PYTHON is not empty or `which python3 || which python` is not empty
+    needs utils/generate-fmtargs.py
+```
+
+A name is what `make` accepts and that is not a file: it is in `.PHONY`, or its rule doesn't seem to write anything. The object files are only
+counted. When a rule has more than 10 targets, only the first 3 are written. The build files are read again each time: it takes 0.5 s in
+Redis, and 11 s in FFmpeg or in Linux.
+
 ## The other half of a function
 
 A code action (`gra` in Neovim, `<leader>ca` in LazyVim) on the first lines of a function writes the half that is missing:

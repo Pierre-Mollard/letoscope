@@ -149,6 +149,7 @@ enum Task {
     Detail(RequestId, Box<CompletionItem>),
     /// What changed since the last commit, and what uses it.
     Changes(RequestId),
+    Targets(RequestId),
     /// A change of the whole project.
     ChangeAll(RequestId, own::WholeChange),
     /// A tool of a coding agent.
@@ -677,6 +678,10 @@ impl Worker {
         self.send(Task::Changes(id));
     }
 
+    pub fn targets(&self, id: RequestId) {
+        self.send(Task::Targets(id));
+    }
+
     pub fn change_all(&self, id: RequestId, asked: own::WholeChange) {
         self.send(Task::ChangeAll(id, asked));
     }
@@ -760,6 +765,7 @@ impl Owner {
                 Ok(Task::Search(id, typed)) => self.search(id, &typed),
                 Ok(Task::Select(id, name)) => self.select(id, name),
                 Ok(Task::Changes(id)) => self.list_changes(id),
+                Ok(Task::Targets(id)) => self.list_targets(id),
                 Ok(Task::ChangeAll(id, asked)) => self.change_all(id, asked),
                 Ok(Task::Tool(id, call)) => self.use_tool(id, call),
                 Ok(Task::Save(path)) if is_elsewhere(&path) => {
@@ -2812,6 +2818,25 @@ impl Owner {
         }
         let reply = without_crash(|| self.changes(&id));
         self.send(id, reply);
+    }
+
+    /// Everything that the project can build. The build files are read again, in another thread: it can take ten seconds, and
+    /// the other questions don't wait.
+    fn list_targets(&self, id: RequestId) {
+        let client = self.editor.client.clone();
+        let folder = self.folder.clone();
+        let work = move || {
+            let read = || c_project::targets(&folder, Modes::default());
+            let found = catch_unwind(AssertUnwindSafe(read));
+            match found {
+                _ if !client.is_waiting(&id) => {}
+                Ok(Ok(text)) => client.answer(id, text),
+                Ok(Err(error)) => client.fail(id, ErrorCode::RequestFailed, error),
+                Err(_) => client.fail(id, ErrorCode::InternalError, "a mistake in letoscope"),
+            }
+        };
+        let thread = thread::Builder::new().stack_size(STACK).spawn(work);
+        thread.expect("the computer has room for a thread");
     }
 
     fn changes(&self, id: &RequestId) -> io::Result<Reply> {
