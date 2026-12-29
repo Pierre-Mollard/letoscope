@@ -299,6 +299,10 @@ Proposed, and already done, to be reviewed by Pierre:
   declaration, there is only the message.
 - From a variable, a field, a parameter or a function, a key goes to the definition of its type, or of what the function returns. (+) A
   `typedef` leads to its structure, and stays there when there is none. A value of an `enum` leads to the `enum`.
+- When the cursor is on a name, its other places in the file are shown, with another color where a variable or a field gets a value. (+) A
+  declaration with a value gives one. `&a` doesn't, since nobody knows what is done with it.
+- (+) On a keyword, those that go with it are shown: `if` and `else`, a loop or a `switch` with its `break`s, all the `return`s of a
+  function. A macro followed by braces, such as `list_for_each_entry`, is a loop. On an `#if`, its `#else` and its `#endif`.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the

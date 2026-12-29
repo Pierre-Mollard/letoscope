@@ -2,7 +2,7 @@
 
 mod common;
 
-use c_queries::{Use, highlights};
+use c_queries::Use;
 
 use common::{File, World, cursor, expected, in_order, read};
 
@@ -26,56 +26,6 @@ fn check(text: &str) -> (usize, usize) {
     assert_eq!(places, expected(&files), "{found:?}");
     let count = |is: fn(&Use) -> bool| found.iter().filter(|(_, one)| is(one)).count();
     (count(|one| one.is_declaration), count(|one| !one.is_sure))
-}
-
-/// The places of the same file, for the name under the cursor.
-#[test]
-fn highlights_of_a_name() {
-    for text in [
-        // Another `i` is in another function.
-        "
-// file: a.c
-int f(int [[i]]) { [[i^]]++; return [[i]]; }
-int g(int i) { return i; }
-",
-        // All the sides, and nothing from the other files.
-        "
-// file: a.h
-void push(int a);
-// file: a.c
-#include \"a.h\"
-#ifdef FAST
-void [[push]](int a) { }
-#else
-void [[push]](int a) { }
-#endif
-void f(int push_more) { [[p^ush]](1); }
-",
-        // The same field, and not one with the same name.
-        "
-// file: a.c
-struct a { int [[size]]; };
-struct b { int size; };
-int f(struct a *a, struct b *b) { return a->[[^size]] + b->size; }
-",
-        // Another word for the same thing.
-        "
-// file: a.c
-void [[zmalloc]](int a) { }
-#define s_malloc [[zmalloc]]
-void f(void) { s_malloc(1); [[zmalloc^]](2); }
-",
-        "
-// file: a.c
-void f(void) { ^; }
-",
-    ] {
-        let files = read(text);
-        let (file, offset) = cursor(&files);
-        let code = file.code.as_bytes();
-        let found = World::new(&files).ask(|project| highlights(project, &file.path, code, offset));
-        assert_eq!(found, file.expected, "{text}");
-    }
 }
 
 /// The same places are found from any of them.

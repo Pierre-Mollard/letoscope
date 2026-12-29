@@ -80,21 +80,6 @@ impl Search<'_> {
     }
 }
 
-/// The places of the same file where the name at this offset is written, in order: to show them when the cursor is on one.
-/// Empty when it isn't a name.
-pub fn highlights(code: &Code, path: &str, text: &[u8], offset: usize) -> Vec<Range<usize>> {
-    let found = uses(code, path, text, offset).and_then(|search| {
-        let project = search.known.code.project;
-        let file = project.find_file(path)?;
-        let number = search.files.iter().position(|one| *one == file)?;
-        Some(search.in_file(number).1.list)
-    });
-    let found = found.unwrap_or_default().into_iter();
-    // Another word can lead to the same thing: `s_malloc`, for `zmalloc`.
-    let found = found.filter(|one| one.through.is_none());
-    found.map(|one| one.word).collect()
-}
-
 /// Prepares the search of what uses the thing whose name is at this offset of a file. `code` is the text of the file, as
 /// the project knows it. `None` when there is no name there, or when nothing says which field it is.
 pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Option<Search<'p>> {

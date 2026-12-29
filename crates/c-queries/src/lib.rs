@@ -18,6 +18,7 @@ mod expected;
 mod extract;
 mod field;
 mod format;
+mod highlight;
 mod hover;
 mod include;
 mod kind;
@@ -66,6 +67,7 @@ pub use expand::{MacroSteps, Step, macro_steps};
 pub use extract::{Extracted, extract_function, extract_variable};
 pub use field::fields_of_file;
 pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
+pub use highlight::{Access, Highlight, highlights};
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
 pub use kind::type_definition;
@@ -90,7 +92,7 @@ pub use signature::{Signature, signatures};
 pub use system::{Framework, System};
 pub use typing::{HalfWritten, Written, written};
 pub use unused::{Deleted, Unused, delete, unused_without};
-pub use uses::{FileUses, Search, Use, highlights, uses, uses_of_name};
+pub use uses::{FileUses, Search, Use, uses, uses_of_name};
 pub use versions::{OneVersion, Versions, versions};
 pub use views::{
     Fold, FoldKind, NameKind, ParameterName, around, folds, includes, kinds, parameter_names,

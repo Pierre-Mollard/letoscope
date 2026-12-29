@@ -212,6 +212,19 @@ A name is what `make` accepts and that is not a file: it is in `.PHONY`, or its 
 counted. When a rule has more than 10 targets, only the first 3 are written. The build files are read again each time: it takes 0.5 s in
 Redis, and 11 s in FFmpeg or in Linux.
 
+## The name under the cursor
+
+When the cursor stays on a name, the editor can show its other places in the file, on all the `#if` sides. A variable or a field has two
+colors: one where it gets a value (`a = 1`, `a++`, `int a = 1`), the other where it is read.
+
+On a keyword, those that go with it are shown: from `break` to its loop, from an `else` to its `if`, from a `return` to the others of the
+function, from a `goto` to its label. On an `#if`, its `#else` and its `#endif`. LazyVim shows them alone. Without a plugin:
+
+```lua
+vim.api.nvim_create_autocmd("CursorHold", { callback = vim.lsp.buf.document_highlight })
+vim.api.nvim_create_autocmd("CursorMoved", { callback = vim.lsp.buf.clear_references })
+```
+
 ## The other half of a function
 
 A code action (`gra` in Neovim, `<leader>ca` in LazyVim) on the first lines of a function writes the half that is missing:

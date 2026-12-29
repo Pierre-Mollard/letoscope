@@ -1806,9 +1806,12 @@ impl Owner {
             Asked::Highlights => {
                 let text = &question.text;
                 let found = c_queries::highlights(&code, path, text.bytes(), question.offset);
-                let found = found.iter().map(|word| lsp::DocumentHighlight {
-                    range: text.range(word, self.editor.encoding),
-                    kind: None,
+                let found = found.iter().map(|one| lsp::DocumentHighlight {
+                    range: text.range(&one.word, self.editor.encoding),
+                    kind: one.access.map(|access| match access {
+                        c_queries::Access::Read => lsp::DocumentHighlightKind::Read,
+                        c_queries::Access::Write => lsp::DocumentHighlightKind::Write,
+                    }),
                 });
                 Ok(Reply::new(found.collect::<Vec<_>>()))
             }
