@@ -1902,7 +1902,7 @@ impl Owner {
             .filter_map(|name| SelectedBuild::read(&self.folder, &name).ok())
             .collect();
         if found.is_empty() && self.editor.selected.is_none() {
-            let message = "no build is found in this project: there is no .config, sdkconfig or compile_commands.json";
+            let message = "no build is found in this project: there is no .config, sdkconfig, config.mak or compile_commands.json";
             return self.editor.client.refuse(id, MessageType::Info, message);
         }
         found.truncate(MOST_BUILDS);

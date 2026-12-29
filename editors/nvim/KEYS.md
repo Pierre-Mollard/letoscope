@@ -21,7 +21,7 @@ All of them are only in the C files. `<leader>` is the space in LazyVim. To chan
 | `<leader>cv` | the versions of a function, a macro or a type, side by side | on `mutex_lock` |
 | `<leader>cp` | how the program arrives at this function: the calls from its start down to it | on `ext4_mkdir`: from the system call `mkdirat` |
 | `<leader>cg` | what the changes since the last commit touch | |
-| `<leader>cb` | look at one build. The rest of the code is shown as a comment | needs a `.config`, an `sdkconfig` or a `compile_commands.json` |
+| `<leader>cb` | look at one build. The rest of the code is shown as a comment | needs a `.config`, an `sdkconfig`, the `config.mak` of `./configure`, or a `compile_commands.json` |
 
 `CTRL-O` comes back after a jump, and `CTRL-T` after `gd`.
 

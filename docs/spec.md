@@ -168,6 +168,14 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
   `include $(SRC_PATH)/ffbuild/common.mak`, when `ffbuild/common.mak` is in the project. `./configure`
   often writes this option in a file that is not there. Without this proof, such as in
   `-I$(ZLIB_PATH)/include`, it is another folder.
+- (+) A list whose name ends with an option, `OBJS-$(CONFIG_A) += a.o`, is `OBJS-yes` when a Makefile of the project reads this one:
+  the value comes from the project. In the other direction, `$(SRCS_$(BOARD))` is one of the lists that are there. FFmpeg goes from 214 to
+  3,446 C files, of 3,578.
+- (+) `include $(ARCH)/Makefile` reads all the folders of the project that have this file, each with its condition: `ARCH = arm`.
+- (+) A variable with a `-` in its name is never an option: a shell can't give it.
+- (+) A Makefile that another one includes, and that nothing starts, is not read alone.
+- (+) A target that is needed under more than 64 different conditions, such as a header that all the files need, is needed under all of them.
+- (+) The `config.mak` or `config.mk` that `./configure` writes describes a build, that can be selected. What it doesn't give is not given.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 Kbuild and Kconfig are written (LETO-35). The precisions added while writing it, to be reviewed:

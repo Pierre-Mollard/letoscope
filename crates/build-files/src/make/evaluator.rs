@@ -1,7 +1,9 @@
 //! Reads the lines of a Makefile in order, as Make does, but for all the configurations at once: both
 //! sides of an `ifeq` are read, each with its condition.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::rc::Rc;
 
 use super::inherited::{Inherited, Names};
@@ -25,6 +27,9 @@ const MAX_FILES: usize = 5000;
 
 /// The variables that one line can use, with all those that they use.
 const MAX_WORK: usize = 1_000_000;
+
+/// How many lists can have the same start: `OBJS-yes`, `OBJS-no`...
+const MAX_LISTS: usize = 64;
 
 pub(crate) struct Evaluator<'p, 'c> {
     pub conditions: &'p mut Conditions<'c>,
@@ -57,6 +62,8 @@ pub(crate) struct Evaluator<'p, 'c> {
     reading: Vec<Box<str>>,
     /// How many files were read.
     count: usize,
+    /// The files that it includes.
+    pub included: HashSet<Box<str>>,
     /// The variables whose value is being replaced: one that needs itself has none.
     expanding: Vec<Rc<str>>,
     /// How many variables were replaced for the line that is read.
@@ -66,6 +73,8 @@ pub(crate) struct Evaluator<'p, 'c> {
     /// The options that have only a few useful values in the name of a variable: `obj-$(CONFIG_A)` is
     /// then `obj-y`, `obj-m` or `obj-`. The other options are then empty in a name.
     pub in_names: Option<InNames>,
+    /// The names of the variables that the Makefiles of the project read, in order.
+    pub names_read: Rc<NamesRead>,
     /// The files that are missing in some configurations, for those who know which ones really count.
     pub doubts: Option<Vec<(When, NotRead)>>,
     /// The name of a variable is being replaced.
@@ -179,10 +188,12 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             depth: 0,
             reading: Vec::new(),
             count: 0,
+            included: HashSet::default(),
             expanding: Vec::new(),
             work: 0,
             is_recipe: false,
             in_names: None,
+            names_read: Rc::default(),
             doubts: None,
             is_name: false,
             recipe: None,
@@ -232,6 +243,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             // `include *.mk` in one of them.
             self.report(format!("a file that includes itself: {path}"));
             return true;
+        }
+        if !self.reading.is_empty() {
+            self.included.insert(path.into());
         }
         self.reading.push(path.into());
         let text = if path.ends_with(".in") {
@@ -477,7 +491,12 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     fn assign_line(&mut self, found: &Assignment, now: When) {
         let name = self.expand_name(&Template::read(found.name), now);
-        for name in self.words(&name) {
+        let names = self.words(&name);
+        let names = names
+            .into_iter()
+            .flat_map(|name| self.lists(name))
+            .collect::<Vec<_>>();
+        for name in names {
             let when = self.conditions.and(name.when, now);
             if when == When::NEVER {
                 continue;
@@ -694,7 +713,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         // Those that Make gives itself.
         let is_known = name.starts_with(['.', '@', '<', '^', '+', '?', '*', '%', '|'])
             || matches!(name, "MAKEFLAGS" | "MAKECMDGOALS" | "MFLAGS" | "MAKELEVEL")
-            || name.contains(char::is_whitespace);
+            || name.contains(char::is_whitespace)
+            // A shell can't give `SME-OBJS`: it is a list of the Makefiles, that is still empty.
+            || self.in_names.is_none() && name.contains('-');
         if is_number || is_known || has_unknown(name) {
             return Text::default();
         }
@@ -722,6 +743,53 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let found = self.expand(name, now);
         self.is_name = around;
         found
+    }
+
+    /// `OBJS-$(CONFIG_A)` is `OBJS-yes` when a Makefile reads this one: the value comes from the project.
+    fn lists(&mut self, name: Word) -> Vec<Word> {
+        let Some((start, option)) = ends_with_option(&name.text) else {
+            return vec![name];
+        };
+        let values = self.names_read.values_after(start);
+        let found: Vec<Word> = values
+            .iter()
+            .filter_map(|value| {
+                let is_it = self.conditions.is(option, value);
+                let when = self.conditions.and(name.when, is_it);
+                (when != When::NEVER).then(|| Word::new(when, format!("{start}{value}")))
+            })
+            .collect();
+        for list in &found {
+            // Without the option, it is empty: the user doesn't give it.
+            let variable = self.variables.entry(list.text.clone()).or_default();
+            variable.is_assigned = true;
+        }
+        if found.is_empty() { vec![name] } else { found }
+    }
+
+    /// The other way: `$(SRCS_$(BOARD))` is one of the variables that a Makefile sets, such as `SRCS_nano`.
+    fn choices_of_list(&mut self, name: &Word) -> Vec<Word> {
+        let Some((start, option)) = ends_with_option(&name.text) else {
+            return Vec::new();
+        };
+        let names = self.variables.keys();
+        let names = names.filter(|other| {
+            let is_list =
+                other.len() > start.len() && other.starts_with(start) && !has_unknown(other);
+            // `OBJ-extra`, in `OBJ-extra = $(OBJ-$(ARCH))`, can't be the one of the option.
+            is_list && !self.expanding.contains(other)
+        });
+        let mut names: Vec<Rc<str>> = names.cloned().collect();
+        if names.len() > MAX_LISTS {
+            return Vec::new();
+        }
+        names.sort();
+        let names = names.into_iter().filter_map(|other| {
+            let is_it = self.conditions.is(option, &other[start.len()..]);
+            let when = self.conditions.and(name.when, is_it);
+            (when != When::NEVER).then_some(Word::new(when, other))
+        });
+        names.collect()
     }
 
     pub fn find(&self, name: &str) -> Option<&Variable> {
@@ -788,6 +856,44 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         self.assign_line(&found, now);
     }
 
+    /// `include $(ARCH)/Makefile`: the project has the folders that the option can be. `false` when it isn't that.
+    fn include_choices(&mut self, name: &str, when: When) -> bool {
+        // The folder of the project is not an option.
+        let is_option = |one: &char| {
+            unknown_of(*one).is_some_and(|unknown| self.source_folder(unknown, "").is_none())
+        };
+        let mut options = name.chars().filter(is_option);
+        let (Some(option), None) = (options.next(), options.next()) else {
+            return false;
+        };
+        let is_part = |part: &str| part.starts_with(option) && part.chars().count() == 1;
+        let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
+        if !folder.split('/').any(is_part) || name.contains(['*', '?', '[']) {
+            return false;
+        }
+        let Some(pattern) = self.made_path(&self.folder, &name.replace(option, "*")) else {
+            return false;
+        };
+        let Some(at) = pattern.split('/').position(|part| part == "*") else {
+            return false;
+        };
+        let files = self.files.matching(&pattern);
+        let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+        if files.is_empty() || files.len() > MAX_LISTS {
+            return false;
+        }
+        let option = unknown_of(option).expect("it is one");
+        for file in files {
+            let value = file.split('/').nth(at).unwrap_or_default();
+            let is_it = self.conditions.is(option, value);
+            let when = self.conditions.and(when, is_it);
+            if when != When::NEVER {
+                self.read_file(&file, when);
+            }
+        }
+        true
+    }
+
     fn include(&mut self, names: &str, is_needed: bool, now: When) {
         let names = self.expand(&Template::read(names), now);
         for name in self.words(&names) {
@@ -796,6 +902,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 continue;
             }
             self.find_sources(&name.text);
+            if self.include_choices(&name.text, when) {
+                continue;
+            }
             let is_found = self.path(&name.text).is_some_and(|path| {
                 if path.contains(['*', '?', '[']) {
                     let mut is_found = false;
@@ -1127,6 +1236,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             let shown = name.describe(self.conditions);
             return Text::literal(self.unknown_text(format!("$({shown})")));
         };
+        let names = names.into_iter().flat_map(|name| {
+            let lists = self.choices_of_list(&name);
+            if lists.is_empty() { vec![name] } else { lists }
+        });
+        let names: Vec<Word> = names.collect();
         let mut found = Text::default();
         for name in names {
             let when = self.conditions.and(name.when, now);
@@ -1264,6 +1378,77 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         }
         found
     }
+}
+
+/// `OBJS-` and the option, in `OBJS-$(CONFIG_A)`.
+fn ends_with_option(name: &str) -> Option<(&str, UnknownId)> {
+    let last = name.chars().next_back()?;
+    let option = unknown_of(last)?;
+    let start = &name[..name.len() - last.len_utf8()];
+    let is_list = start.ends_with(['-', '_', '.']) && !has_unknown(start);
+    is_list.then_some((start, option))
+}
+
+type Values = Rc<[Box<str>]>;
+
+/// The names of the variables that the Makefiles of a project read.
+#[derive(Debug, Default)]
+pub(crate) struct NamesRead {
+    names: BTreeSet<Box<str>>,
+    /// What was already asked.
+    values: RefCell<HashMap<Box<str>, Values>>,
+}
+
+impl NamesRead {
+    pub fn new(names: BTreeSet<Box<str>>) -> Self {
+        Self {
+            names,
+            values: RefCell::default(),
+        }
+    }
+
+    /// The values that an option can have after `OBJS-`: `yes`, when `OBJS-yes` is read. Not `ffmpeg`, that is only read
+    /// after `OBJS-`, when the other lists all end with `-yes`.
+    fn values_after(&self, start: &str) -> Values {
+        if let Some(known) = self.values.borrow().get(start) {
+            return known.clone();
+        }
+        let from = (Bound::Included(start), Bound::Unbounded);
+        let names = self.names.range::<str, _>(from);
+        let names = names.take_while(|other| other.starts_with(start));
+        let values = names.map(|other| &other[start.len()..]);
+        let values: Vec<&str> = values.filter(|value| !value.is_empty()).collect();
+        let separator = start.len() - 1;
+        let counts = values.iter().map(|value| {
+            let end = format!("{}{value}", &start[separator..]);
+            let same = self.names.iter().filter(|other| other.ends_with(&end));
+            same.count()
+        });
+        let counts: Vec<usize> = counts.collect();
+        let most = counts.iter().max().copied().unwrap_or_default();
+        let values = values.iter().zip(counts);
+        let values = values.filter(|&(_, count)| 2 * count >= most);
+        let mut values: Vec<Box<str>> = values.map(|(value, _)| (*value).into()).collect();
+        if values.len() > MAX_LISTS {
+            values.clear();
+        }
+        let values: Values = values.into();
+        self.values
+            .borrow_mut()
+            .insert(start.into(), values.clone());
+        values
+    }
+}
+
+/// The names of the variables that a Makefile reads: `OBJS-yes` in `$(OBJS-yes:%.o=%.c)`.
+pub(crate) fn names_read(text: &str) -> impl Iterator<Item = &str> {
+    let is_letter = |one: char| one.is_ascii_alphanumeric() || matches!(one, '_' | '-' | '.');
+    text.split('$').skip(1).filter_map(move |rest| {
+        let inside = rest.strip_prefix(['(', '{'])?;
+        let end = inside.find(|one| !is_letter(one))?;
+        let is_name = end > 0 && inside[end..].starts_with([')', '}', ':']);
+        is_name.then_some(&inside[..end])
+    })
 }
 
 /// The first word of a line, and what is after the spaces.

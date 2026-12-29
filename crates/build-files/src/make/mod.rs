@@ -12,6 +12,7 @@ pub(crate) mod template;
 pub(crate) mod variables;
 mod walk;
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 pub(crate) use commands::{
@@ -19,7 +20,7 @@ pub(crate) use commands::{
 };
 use commands::{Done, Known, SubMake};
 pub(crate) use evaluator::relative;
-use evaluator::{Evaluator, Given};
+use evaluator::{Evaluator, Given, NamesRead};
 pub(crate) use products::Product;
 use products::{Step, Steps};
 use variables::Variable;
@@ -64,8 +65,16 @@ struct Start {
     from_own: Option<usize>,
 }
 
+/// Whether a file is a Makefile, or a part of one, from its name.
+fn is_makefile(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ends = [".mk", ".mak", ".make"];
+    name.to_ascii_lowercase().contains("makefile") || ends.iter().any(|end| name.ends_with(end))
+}
+
 /// What a Makefile does.
 struct Read {
+    included: HashSet<Box<str>>,
     done: Done,
     exported: Vec<Given>,
     refused: When,
@@ -107,12 +116,16 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
         root,
         starts: Vec::new(),
         not_read: Vec::new(),
+        names_read: Rc::default(),
+        included: HashSet::default(),
     };
     all.find();
     let mut next = 0;
     let mut has_tried = false;
     while next < all.starts.len() {
-        all.read(next);
+        if !all.is_part(next) {
+            all.read(next);
+        }
         next += 1;
         if next == all.starts.len() && !has_tried {
             has_tried = true;
@@ -128,6 +141,10 @@ struct Makefiles<'p, 'c> {
     root: UnknownId,
     starts: Vec<Start>,
     not_read: Vec<NotRead>,
+    /// The names of the variables that they read.
+    names_read: Rc<NamesRead>,
+    /// The files that those that were read include.
+    included: HashSet<Box<str>>,
 }
 
 impl Makefiles<'_, '_> {
@@ -147,6 +164,13 @@ impl Makefiles<'_, '_> {
             }
         }
         self.starts.sort_by(|one, other| one.file.cmp(&other.file));
+        let texts = self.files.paths().filter(|path| is_makefile(path));
+        let texts = texts.filter_map(|path| self.files.text(path));
+        let mut names = BTreeSet::new();
+        for text in texts {
+            names.extend(evaluator::names_read(&text).map(Box::from));
+        }
+        self.names_read = Rc::new(NamesRead::new(names));
         self.leave_kbuild();
         let given = self
             .conditions
@@ -183,13 +207,21 @@ impl Makefiles<'_, '_> {
         }
     }
 
+    /// Whether another Makefile includes this one, and nothing starts it: `tests/Makefile` in FFmpeg.
+    fn is_part(&self, number: usize) -> bool {
+        let start = &self.starts[number];
+        start.targets.is_none() && start.limit.is_none() && self.included.contains(&*start.file)
+    }
+
     fn read(&mut self, number: usize) {
         let Read {
+            included,
             mut done,
             exported,
             refused,
             mut not_read,
         } = self.read_from(number);
+        self.included.extend(included);
         if let Some(limit) = self.starts[number].limit {
             // The rest is already known from its own folder. Without any file, it is not the right one.
             let compiled = done.when_compiled(self.conditions);
@@ -222,7 +254,7 @@ impl Makefiles<'_, '_> {
             let start = &self.starts[number];
             let (folder, file) = (start.folder.clone(), start.file.clone());
             let text = self.files.text(&file).unwrap_or_default();
-            if start.targets.is_some() || !text.contains("..") {
+            if start.targets.is_some() || !text.contains("..") || self.is_part(number) {
                 continue;
             }
             // Where nothing is compiled.
@@ -255,6 +287,7 @@ impl Makefiles<'_, '_> {
         let start = &self.starts[number];
         let (folder, file) = (start.folder.clone(), start.file.clone());
         let mut all = Evaluator::new(self.conditions, self.files, &folder, &file, self.root);
+        all.names_read = self.names_read.clone();
         all.read(include_str!("usual.mk"), 1, When::ALWAYS);
         all.end_of_usual();
         let current = Text::literal(all.absolute(&folder));
@@ -279,7 +312,9 @@ impl Makefiles<'_, '_> {
         for ran in ran {
             commands::read(&mut all, ran, &mut known, &mut done);
         }
+        let included = std::mem::take(&mut all.included);
         Read {
+            included,
             done,
             exported,
             refused: all.refused,

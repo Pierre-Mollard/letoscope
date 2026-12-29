@@ -359,7 +359,8 @@ is the only one that counts, until you pick "all the builds":
   builds, they are shown with a message;
 - `gr` still lists all the uses, and says how many are not in this build.
 
-A build is a file that it left behind: `.config` for Linux and U-Boot, `sdkconfig` for ESP-IDF, and `compile_commands.json` for
+A build is a file that it left behind: `.config` for Linux and U-Boot, `sdkconfig` for ESP-IDF, the `config.mak` or `config.mk` that
+`./configure` writes, as in FFmpeg, and `compile_commands.json` for
 anything else. They are searched in the project, 4 folders deep. When the file changes, for example after `make menuconfig`, it is
 read again 2 s later.
 

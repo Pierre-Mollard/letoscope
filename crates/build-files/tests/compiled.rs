@@ -517,3 +517,75 @@ fn a_folder_that_is_given_twice() {
     agrees(&rivals, &[&[], &[("A", "1")]]);
     check_all(&files(["one/sub/x.h", "two/x.h"]), &["a.c: -Ione, -Itwo"]);
 }
+
+/// `OBJS-$(CONFIG_A) += a.o`, then `$(OBJS-yes)`: the Makefile says which value counts.
+#[test]
+fn lists_that_depend_on_an_option() {
+    let makefile = "OBJS-yes = z.o\nOBJS-$(CONFIG_A) += a.o\nOBJS-$(CONFIG_B) += b.o\nOBJS-prog = c.o\nLIBS += $(LIBS-yes)\n\
+                    prog: $(OBJS-yes) $(OBJS-prog)\n\tcc -o $@ $^\n%.o: %.c\n\tcc -c $< -o $@\n";
+    let files: Files = &[
+        ("Makefile", makefile),
+        ("a.c", ""),
+        ("b.c", ""),
+        ("c.c", ""),
+        ("z.c", ""),
+    ];
+    let expected = [
+        "a.c when CONFIG_A = yes",
+        "b.c when CONFIG_B = yes",
+        "c.c",
+        "z.c",
+    ];
+    check_all(files, &expected);
+    agrees(
+        files,
+        &[
+            &[],
+            &[("CONFIG_A", "yes")],
+            &[("CONFIG_A", "yes"), ("CONFIG_B", "no")],
+        ],
+    );
+    // The other way: the option chooses one of the lists that are there.
+    let makefile = "SRCS_nano = a.c\nSRCS_mega = b.c\nall: $(SRCS_$(BOARD):.c=.o)\n%.o: %.c\n\tcc -c $< -o $@\n";
+    let files: Files = &[("Makefile", makefile), ("a.c", ""), ("b.c", "")];
+    check_all(files, &["a.c when BOARD = nano", "b.c when BOARD = mega"]);
+    agrees(files, &[&[], &[("BOARD", "nano")], &[("BOARD", "other")]]);
+}
+
+/// The folders of the project say what an option can be.
+#[test]
+fn include_that_depends_on_an_option() {
+    let makefile =
+        "SRCS = z.c\n-include $(ARCH)/files.mk\nall: $(SRCS:.c=.o)\n%.o: %.c\n\tcc -c $< -o $@\n";
+    let files: Files = &[
+        ("Makefile", makefile),
+        ("arm/files.mk", "SRCS += arm/a.c\n"),
+        ("x86/files.mk", "SRCS += x86/a.c\n"),
+        ("arm/a.c", ""),
+        ("x86/a.c", ""),
+        ("z.c", ""),
+    ];
+    check_all(
+        files,
+        &["arm/a.c when ARCH = arm", "x86/a.c when ARCH = x86", "z.c"],
+    );
+    agrees(files, &[&[], &[("ARCH", "arm")], &[("ARCH", "mips")]]);
+}
+
+/// 300 files, each with its option: the conditions stay small.
+#[test]
+fn hundreds_of_options() {
+    let mut makefile = String::new();
+    let mut names = Vec::new();
+    for number in 0..300 {
+        makefile += &format!("OBJS-$(CONFIG_{number}) += f{number}.o\n");
+        names.push(format!("f{number}.c"));
+    }
+    makefile += "all: lib.a\nlib.a: $(OBJS-yes)\n\tar rcs $@ $^\n$(OBJS-yes): | $(sort $(dir $(OBJS-yes))) tool\n\
+                 tool:\n\tcc -o tool tool.c\n%.o: %.c\n\tcc -c $< -o $@\n";
+    let mut files = vec![("Makefile", &*makefile), ("tool.c", "")];
+    files.extend(names.iter().map(|name| (&**name, "")));
+    let found = commands(&build(&files));
+    assert_eq!(found.len(), 301);
+    assert!(found.contains(&"f7.c when CONFIG_7 = yes".to_owned()));
+}
