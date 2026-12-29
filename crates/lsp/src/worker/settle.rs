@@ -6,30 +6,16 @@ use std::ops::Range;
 
 use build_files::{has_options, settle_option};
 use c_project::files_with_word;
+use c_queries::files::{has_values, is_preprocessed};
+use c_queries::options::{names_in_c, option_at, without_prefix};
 use c_queries::{Code, Settling, Unused, settle};
 use gen_lsp_types::{CodeAction, CodeActionKind, Command};
 use lsp_server::RequestId;
 
 use super::preview::Preview;
 use super::{FileChange, Owner, Question, Reply, Task, in_parallel, to_value, without_crash};
-use crate::options::{names_in_c, option_at, without_prefix};
 use crate::own;
 use crate::selected::SETTLE;
-
-/// Whether the preprocessor of C reads a file.
-fn is_preprocessed(path: &str) -> bool {
-    let end = path.rsplit('.').next().unwrap_or_default();
-    matches!(
-        end,
-        "c" | "h" | "S" | "lds" | "dts" | "dtsi" | "def" | "inc" | "cpp" | "cc" | "hpp" | "in"
-    ) && !path.ends_with("onfig.in")
-}
-
-/// Whether a file gives values to the options: `arm_defconfig`, `sdkconfig.defaults`.
-fn has_values(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with("defconfig") || name.ends_with(".config") || name.starts_with("sdkconfig")
-}
 
 /// The most places of one kind that are listed.
 const MOST_LEFT: usize = 100;

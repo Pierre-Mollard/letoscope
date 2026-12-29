@@ -10,7 +10,6 @@ mod hover;
 mod lens;
 mod mcp;
 mod memory;
-mod options;
 mod own;
 mod record;
 mod selected;

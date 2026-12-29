@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use c_queries::files::is_elsewhere;
 use gen_lsp_types::{
     CallHierarchyIncomingCallsParams, CallHierarchyIncomingCallsRequest, CallHierarchyItem,
     CallHierarchyOutgoingCallsParams, CallHierarchyOutgoingCallsRequest,
@@ -38,7 +39,6 @@ use crate::client::{Abilities, Client, Picked};
 use crate::completion;
 use crate::hints;
 use crate::lens;
-use crate::options;
 use crate::own;
 use crate::selected::{
     CHANGES, DELETE, KINDS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE,
@@ -646,7 +646,7 @@ impl Server {
         };
         let text = &document.text;
         let path = document.path.as_deref().unwrap_or_default();
-        if options::is_elsewhere(path) {
+        if is_elsewhere(path) {
             return self.client.answer(id, None::<()>);
         }
         let found = without_crash(|| Ok(c_queries::folds(path, text.bytes()))).unwrap_or_default();
@@ -660,7 +660,7 @@ impl Server {
         };
         let text = &document.text;
         let path = document.path.as_deref().unwrap_or_default();
-        if options::is_elsewhere(path) {
+        if is_elsewhere(path) {
             return self.client.answer(id, None::<()>);
         }
         let found = params.positions.iter().map(|&position| {
@@ -785,7 +785,7 @@ impl Server {
             let document = self.documents.remove(&params.text_document.uri.0);
             let path = document.and_then(|document| document.path);
             if let (Some(work), Some(path)) = (&self.work, path)
-                && !options::is_elsewhere(&path)
+                && !is_elsewhere(&path)
             {
                 work.worker.close(&path);
             }
@@ -813,7 +813,7 @@ impl Server {
     fn tell(&self, uri: &Uri, document: &Document) {
         // The names of the other files are read from the disk.
         if let (Some(work), Some(path)) = (&self.work, &document.path)
-            && !options::is_elsewhere(path)
+            && !is_elsewhere(path)
         {
             work.worker.open(path, uri, document.text.clone());
         }

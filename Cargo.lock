@@ -47,8 +47,10 @@ dependencies = [
 name = "c-queries"
 version = "0.0.0"
 dependencies = [
+ "build-files",
  "c-linker",
  "c-parser",
+ "hardware-files",
 ]
 
 [[package]]

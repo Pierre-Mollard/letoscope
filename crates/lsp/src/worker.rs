@@ -30,6 +30,8 @@ use c_project::{
     committed, difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file,
     read_old, read_project, read_with_index, update,
 };
+use c_queries::files::{is_code, is_elsewhere, is_unit};
+use c_queries::options::{self, OptionChange};
 use c_queries::{
     Cache, Call, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted,
     ParameterName, Renamed, Renaming, Shown, Style, Sure, Written,
@@ -53,7 +55,6 @@ use crate::hints;
 use crate::hover::{self, MOST_SHOWN, quoted, shortened};
 use crate::lens;
 use crate::memory::give_memory_back;
-use crate::options::{self, OptionChange};
 use crate::own;
 use crate::selected;
 use crate::signature;
@@ -734,7 +735,7 @@ impl Owner {
                     // What was not saved is lost.
                     self.changed.insert(path);
                 }
-                Ok(Task::Answer(question)) if options::is_elsewhere(&question.path) => {
+                Ok(Task::Answer(question)) if is_elsewhere(&question.path) => {
                     self.answer_elsewhere(question);
                 }
                 Ok(Task::Answer(question)) => match question.asked {
@@ -759,7 +760,7 @@ impl Owner {
                 Ok(Task::Changes(id)) => self.list_changes(id),
                 Ok(Task::ChangeAll(id, asked)) => self.change_all(id, asked),
                 Ok(Task::Tool(id, call)) => self.use_tool(id, call),
-                Ok(Task::Save(path)) if options::is_elsewhere(&path) => {
+                Ok(Task::Save(path)) if is_elsewhere(&path) => {
                     self.options = OnceLock::new();
                     if !has_options(&path) {
                         self.changed.insert(path);
@@ -1335,9 +1336,8 @@ impl Owner {
 
     /// A C file that the user writes is one of the project before `git add`, once it is on the disk.
     fn add(&mut self, path: String) {
-        let is_code = path.ends_with(".c") || path.ends_with(".h");
         let is_known = |project: &Project| project.find_file(&path).is_some();
-        if !is_code
+        if !is_code(&path)
             || path.starts_with('/')
             || self.disk.added.contains(&path)
             || self.disk.ignored.contains(&path)
@@ -1547,7 +1547,7 @@ impl Owner {
                     needs_more |=
                         system.is_some_and(|Headers(system)| system.needs_more(project, &path));
                     // Another file can include it, even a `.c`.
-                    if count == 1 && path.ends_with(".c") {
+                    if count == 1 && is_unit(&path) {
                         self.cache.forget(project, &path);
                     } else {
                         self.cache.clear();
@@ -2471,10 +2471,11 @@ impl Owner {
     /// The comments of the files that don't use the name.
     fn mentions(&self, renaming: &Renaming, name: &str) -> io::Result<Vec<FileChange>> {
         let own: HashSet<&str> = renaming.paths().collect();
-        let paths = self.disk.stamps.keys().filter(|path| {
-            let is_code = path.ends_with(".c") || path.ends_with(".h");
-            is_code && !own.contains(&***path)
-        });
+        let paths = self
+            .disk
+            .stamps
+            .keys()
+            .filter(|path| is_code(path) && !own.contains(&***path));
         let mut paths: Vec<&String> = paths.collect();
         paths.sort();
         let found = in_parallel(&paths, |path| {
@@ -2830,8 +2831,7 @@ impl Owner {
             let new = self
                 .text(path)
                 .filter(|_| project.find_file(path).is_some());
-            let is_c =
-                project.find_file(path).is_some() || path.ends_with(".c") || path.ends_with(".h");
+            let is_c = project.find_file(path).is_some() || is_code(path);
             let old = old.filter(|_| is_c);
             if old.as_deref() == new.as_ref().map(|new| new.bytes()) {
                 return Ok(None);
@@ -3187,7 +3187,7 @@ impl Owner {
             Some((index.about(place)?, format!("{}:{line}", place.path)))
         });
         let about: Vec<_> = about.collect();
-        (!about.is_empty()).then(|| options::to_markdown(name, &about))
+        (!about.is_empty()).then(|| hover::option_to_markdown(name, &about))
     }
 
     /// A question in a file that isn't C.

@@ -131,6 +131,35 @@ fn doubt(found: &Hover) -> Option<String> {
 }
 
 /// Some code that can contain the marks of a block.
+/// What Kconfig says of an option, for each of its definitions with its file and its line.
+pub fn option_to_markdown(name: &str, found: &[(&build_files::OptionText, String)]) -> String {
+    /// The most definitions that are shown.
+    const MOST: usize = 4;
+    let parts = found.iter().take(MOST).map(|(about, place)| {
+        let mut out = String::new();
+        let mut head = format!("config {name}");
+        if let Some(kind) = &about.kind {
+            let _ = write!(head, "\n\t{kind}");
+            if let Some(title) = &about.title {
+                let _ = write!(head, " \"{title}\"");
+            }
+        }
+        for depends in &about.depends {
+            let _ = write!(head, "\n\tdepends on {depends}");
+        }
+        block(&mut out, "kconfig", &head);
+        if let Some(help) = &about.help {
+            block(&mut out, "text", help);
+        }
+        out + &quoted(place)
+    });
+    let mut parts: Vec<String> = parts.collect();
+    if found.len() > MOST {
+        parts.push(format!("and {} more", found.len() - MOST));
+    }
+    parts.join("\n\n---\n\n")
+}
+
 pub fn block(out: &mut String, language: &str, text: &str) {
     let mut mark = "```".to_owned();
     while text.contains(&mark) {

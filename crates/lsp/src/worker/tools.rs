@@ -7,6 +7,7 @@ use std::io;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use c_queries::files::is_code;
 use c_queries::{Call, Code, Named, NamedField};
 use lsp_server::RequestId;
 
@@ -90,8 +91,7 @@ impl Owner {
         }
         let mut new = untracked_files(&self.folder);
         new.retain(|path| {
-            let is_code = path.ends_with(".c") || path.ends_with(".h");
-            is_code && !self.disk.added.contains(path) && !self.disk.stamps.contains_key(path)
+            is_code(path) && !self.disk.added.contains(path) && !self.disk.stamps.contains_key(path)
         });
         if !new.is_empty() && new.len() <= MOST_NEW {
             self.disk.added.append(&mut new);
@@ -195,7 +195,7 @@ impl Owner {
 
     fn find_named(&self, code: &Code, id: &RequestId, name: &str, path: Option<&str>) -> Answer {
         const MOST: usize = 30;
-        if let Some(option) = crate::options::option_at(name.as_bytes(), name.len())
+        if let Some(option) = c_queries::options::option_at(name.as_bytes(), name.len())
             && let Some(about) = self.about_option(&option)
         {
             let places = self.option_places(&option, false).len();

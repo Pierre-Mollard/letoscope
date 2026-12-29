@@ -71,6 +71,8 @@ assert_eq!(found.places[0].word, 5..9);
 | `versions` | all the versions of a function, a macro or a type, to put them side by side |
 | `about_place` | what is at a place, for a list: its condition, and the function around it |
 | `named`, `needed_by`, `file_links` | questions by name, for somebody who has no cursor |
+| `options` | the options of Kconfig as the C code writes them, `CONFIG_X`: the one at a place, and what a renaming changes |
+| `files` | what a file is, from its name: C code, another language that is followed... |
 | `functions` | the functions that a file defines, to show something above each one |
 | `renamable`, `rename` | whether a name can be changed, and the places to change, file by file. It says why when it can't, and gives apart the places that it isn't sure about. The comments and the other languages are there too |
 | `search` | the names of the project that match some letters: `mli` finds `mutex_lock_io`. It is a `NameSearch`, cut into parts for several threads |

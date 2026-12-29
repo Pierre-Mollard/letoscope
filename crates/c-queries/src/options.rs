@@ -1,24 +1,17 @@
-//! The options of Kconfig, that the C code writes `CONFIG_X`, and the files that are not C.
+//! The options of Kconfig, that the C code writes `CONFIG_X`.
 
-use std::fmt::Write as _;
 use std::ops::Range;
 
-use build_files::{OptionText, has_options, options_in};
-use c_project::has_other_names;
+use build_files::options_in;
+use hardware_files::text_of;
 
-use crate::hover::{block, quoted};
+use crate::words;
 
 /// What the C code writes before the name of an option.
 const PREFIX: &str = "CONFIG_";
 
 /// What it adds when the option is for a module.
 const MODULE: &str = "_MODULE";
-
-/// Whether a file is in another language that is followed. A header is one of the C code, even for a linker script.
-pub fn is_elsewhere(path: &str) -> bool {
-    let is_code = path.ends_with(".h") || path.ends_with(".c");
-    !is_code && (has_options(path) || has_other_names(path))
-}
 
 /// The option under the cursor in some C code, without `CONFIG_`.
 pub fn option_at(text: &[u8], offset: usize) -> Option<String> {
@@ -60,15 +53,15 @@ impl OptionChange {
     pub fn new(path: &str, text: &[u8], old: &str, new: &str) -> Self {
         let mut sure = Vec::new();
         for (old, new) in names_in_c(old).into_iter().zip(names_in_c(new)) {
-            let found = c_queries::words(text, old.as_bytes());
+            let found = words(text, old.as_bytes());
             sure.extend(found.map(|word| (word, new.clone())));
         }
         // In a Makefile, the option is a part of `CONFIG_X`.
-        let own = options_in(path, &c_project::text_of(text)).into_iter();
+        let own = options_in(path, &text_of(text)).into_iter();
         let own = own.filter(|one| *one.name == *old).map(|one| one.word);
         let mut own: Vec<_> = own.collect();
         let mut unsure = Vec::new();
-        for word in c_queries::words(text, old.as_bytes()) {
+        for word in words(text, old.as_bytes()) {
             let before = &text[..word.start];
             if is_argument(before) && text[word.end..].starts_with(b")") {
                 own.push(word);
@@ -110,35 +103,6 @@ pub fn names_in_c(name: &str) -> [String; 2] {
     [format!("{PREFIX}{name}"), format!("{PREFIX}{name}{MODULE}")]
 }
 
-/// What Kconfig says of an option, for each of its definitions with its file and its line.
-pub fn to_markdown(name: &str, found: &[(&OptionText, String)]) -> String {
-    /// The most definitions that are shown.
-    const MOST: usize = 4;
-    let parts = found.iter().take(MOST).map(|(about, place)| {
-        let mut out = String::new();
-        let mut head = format!("config {name}");
-        if let Some(kind) = &about.kind {
-            let _ = write!(head, "\n\t{kind}");
-            if let Some(title) = &about.title {
-                let _ = write!(head, " \"{title}\"");
-            }
-        }
-        for depends in &about.depends {
-            let _ = write!(head, "\n\tdepends on {depends}");
-        }
-        block(&mut out, "kconfig", &head);
-        if let Some(help) = &about.help {
-            block(&mut out, "text", help);
-        }
-        out + &quoted(place)
-    });
-    let mut parts: Vec<String> = parts.collect();
-    if found.len() > MOST {
-        parts.push(format!("and {} more", found.len() - MOST));
-    }
-    parts.join("\n\n---\n\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,12 +118,6 @@ mod tests {
         assert_eq!(at("a;\n  mem^cpy(a);\n"), None);
         assert_eq!(at("CONFIG_^ 1"), None);
         assert_eq!(without_module("USB_MODULE"), Some("USB"));
-    }
-
-    #[test]
-    fn other_files() {
-        assert!(is_elsewhere("Kconfig") && is_elsewhere("a.S") && is_elsewhere("vmlinux.lds.S"));
-        assert!(!is_elsewhere("vmlinux.lds.h") && !is_elsewhere("a.c") && !is_elsewhere("README"));
     }
 
     /// The text after the change, with `?` before what is not sure.
