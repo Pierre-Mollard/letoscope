@@ -120,6 +120,12 @@ pub fn builds(folder: &Path) -> Vec<String> {
     found
 }
 
+/// `config.mak`, when `./configure` wrote it.
+pub fn is_made_by_configure(folder: &Path, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    MADE.contains(&name) && is_made(&folder.join(path))
+}
+
 fn is_made(path: &Path) -> bool {
     let text = fs::read(path).unwrap_or_default();
     let name = path.to_str().unwrap_or_default();

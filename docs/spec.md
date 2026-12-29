@@ -187,6 +187,7 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) A target that is not in `.PHONY` is still a name, not a file, when its commands never say it: `clean`.
 - (+) A target that is needed under more than 64 different conditions, such as a header that all the files need, is needed under all of them.
 - (+) The `config.mak` or `config.mk` that `./configure` writes describes a build, that can be selected. What it doesn't give is not given.
+  Without git, it is not read with the Makefiles: it is only one of the builds.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 Kbuild and Kconfig are written (LETO-35). The precisions added while writing it, to be reviewed:
