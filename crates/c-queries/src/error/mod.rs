@@ -3,6 +3,7 @@
 //! Not all that a compiler says: only what is wrong on every computer, on all the `#if` sides.
 
 mod names;
+mod similar;
 mod sure;
 mod unused;
 
@@ -332,6 +333,11 @@ impl Checker<'_> {
         } else {
             " after this"
         };
+        let end = found.range.end;
+        let fix = (found.kind == MistakeKind::MissingSemicolon).then(|| Fix {
+            title: "add the `;`".into(),
+            edits: vec![(end..end, ";".into())],
+        });
         let other = found
             .open
             .map(|open| (open..open + 1, "this one is not closed".to_owned()));
@@ -341,7 +347,7 @@ impl Checker<'_> {
             message: with_condition(format!("{what}{after}"), &found.when),
             is_always: found.when == Condition::Always,
             other,
-            fix: None,
+            fix,
         })
     }
 

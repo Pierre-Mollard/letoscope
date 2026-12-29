@@ -269,8 +269,8 @@ missing after this, when `defined(CONFIG_SMP)`".
 |---|---|
 | code that isn't C: a `;`, a bracket, a comma or a value that is missing, a brace that is never closed, an `#if` without its `#endif` | `syntax` |
 | a call with too many arguments, or not enough | `arguments` |
-| a field that the structure doesn't have | `unknown-field` |
-| a name that nothing declares, or whose header isn't included. It can add the `#include` | `unknown-name` |
+| a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
+| a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter` | `unknown-name` |
 | an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
 
 **What compiles, but does nothing**, is greyed out:
@@ -282,8 +282,9 @@ missing after this, when `defined(CONFIG_SMP)`".
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
 
-A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, and corrects a path or a
-guard.
+A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, corrects a name, a path or a
+guard, and adds a `;`. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
+local variable is close enough to be sure, and the other names that nothing declares are not shown.
 
 In a header that a big part of the project includes, the useless `#include`s come after the rest: up to 3 s later in Linux. The server still
 answers in the meantime. When more than 500 files include it, nothing is said: not all of them are looked at.

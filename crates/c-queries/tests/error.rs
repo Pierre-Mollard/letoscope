@@ -146,11 +146,11 @@ fn arguments() {
 fn names() {
     assert_eq!(
         in_function("return s->sise;"),
-        ["sise: there is no field `sise` in this structure"]
+        ["sise: there is no field `sise` in this structure: is it `size`?"]
     );
     assert_eq!(
         in_function("return rnu(a, 1);"),
-        ["rnu: `rnu` is not declared anywhere"]
+        ["rnu: `rnu` is not declared anywhere: is it `run`?"]
     );
     // Its header is known.
     let files = "// file: queue.h
@@ -476,4 +476,45 @@ fn variables_that_something_uses() {
     ] {
         without_unused(code);
     }
+}
+
+/// The code with the repair that is offered, when there is one.
+fn repaired(code: &str) -> Option<String> {
+    let files = read(&format!(
+        "// file: a.h\nstruct item {{ int size; int count; }};\ntypedef struct item item_t;\nint compute(int a);\nint uart1(void);\nenum {{ SMALL_ONE, LARGE_ONE }};\n// file: a.c\n#include \"a.h\"\n{code}\n"
+    ));
+    let file = &files[1];
+    let found = World::new(&files).ask(|asked| diagnostics(asked, "a.c", file.code.as_bytes()));
+    let mut fixes = found.into_iter().filter_map(|one| one.fix);
+    let fix = fixes.find(|fix| !fix.title.starts_with("remove"))?;
+    let mut text = file.code.clone();
+    for (range, new) in fix.edits {
+        text.replace_range(range, &new);
+    }
+    Some(text["#include \"a.h\"\n".len()..].trim_end().to_owned())
+}
+
+#[test]
+fn repairs() {
+    for (code, wrong, right) in [
+        ("int f(int counter) { return @; }", "conter", "counter"),
+        ("int f(void) { return @(1); }", "comptue", "compute"),
+        ("int f(struct item *i) { return i->@; }", "cuont", "count"),
+        ("int f(void) { return @; }", "SMAL_ONE", "SMALL_ONE"),
+        ("int f(int a) { @ (a) a = 0; return a; }", "whlie", "while"),
+        ("int f(struct @ *i) { return 1; }", "itme", "item"),
+        ("int f(int a) { a = 1@\n  return a; }", "", ";"),
+    ] {
+        let found = repaired(&code.replace('@', wrong));
+        assert_eq!(found, Some(code.replace('@', right)), "{code}");
+    }
+    // Not everything is known here: only a local name is sure enough.
+    let unknown = |code: &str| repaired(&format!("#include <none.h>\n{code}"));
+    let found = unknown("int f(int counter) { return conter; }").unwrap();
+    assert!(found.ends_with("return counter; }"), "{found}");
+    assert_eq!(unknown("int f(void) { return comptue(1); }"), None);
+    // Another number is another thing, and two names are as good.
+    assert_eq!(repaired("int f(void) { return uart2(); }"), None);
+    assert_eq!(repaired("int f(int cat, int car) { return cab; }"), None);
+    assert_eq!(repaired("int f(void) { return zz; }"), None);
 }
