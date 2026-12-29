@@ -477,6 +477,7 @@ These are asked by the editor by itself, and each one can be turned off there:
   the values of an enum, the types defined with `typedef`, and the parameters. The groups are `@lsp.type.macro.c`,
   `@lsp.type.enumMember.c`, `@lsp.type.type.c` and `@lsp.type.parameter.c`.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
+  Also in a call through a pointer, `ops->run(depth: 1)`, and before the values of a structure: `struct point p = { x: 1, y: 2 }`.
   `:lua vim.lsp.inlay_hint.enable(false)` turns them off. LazyVim has `<leader>uh`, and shows them from the start.
 - **How many times each function is used**, above it: `12 uses`, on all the `#if` sides, without its declarations. It is
   `used in about 7171 files` when there are more than 500, as counting would take too long. Neovim 0.12 only shows it when it is asked:

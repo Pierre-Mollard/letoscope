@@ -308,6 +308,8 @@ Proposed, and already done, to be reviewed by Pierre:
   except when the header that is shown is the one of the line, or when several lines bring it.
 - (+) After `#include`, the headers that the project includes come first, then the others that this file can include: next to it, and in
   the folders that the build gives to it. After `<`, those of the system too.
+- (+) The names of the parameters are also shown in the calls through a pointer, and the names of the fields before their values in
+  `struct point p = { 1, 2 }`. Nothing is shown for a field when an `#if` before it can change its place.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the

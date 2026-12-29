@@ -2,7 +2,7 @@
 
 mod common;
 
-use c_queries::{FoldKind, NameKind, around, folds, hover, includes, kinds, parameter_names};
+use c_queries::{FoldKind, NameKind, around, folds, hover, includes, kinds};
 
 use common::{World, cursor, read};
 
@@ -63,45 +63,6 @@ fn values() {
     // Nothing says which one is inside.
     let text = "// file: a.c\n#ifdef A\n#define SHIFT 1\n#else\n#define SHIFT 2\n#endif\n#define SIZE (1 << SHIFT)\nint a = SI^ZE;\n";
     assert_eq!(becomes(text), (String::new(), None));
-}
-
-#[test]
-fn names_of_parameters() {
-    let code = "\
-#include \"a.h\"
-void f(struct b *b, int size)
-{
-    push(b, 1, size);
-    push(b->list, b->count, SIZE);
-    push(&b, /* count */ 3, g(2));
-    old(1);
-}
-";
-    let text = format!(
-        "// file: a.h\nvoid push(struct b *list, int count, int size);\nvoid old(int);\nint g(int _value);\n// file: a.c\n{code}"
-    );
-    let code = code.trim_end();
-    World::new(&read(&text)).ask(|asked| {
-        let found = parameter_names(asked, "a.c", code.as_bytes(), 0..code.len());
-        let found = found.iter().map(|one| {
-            let line = code[one.start..].lines().next().unwrap();
-            format!("{}: {line}", one.name)
-        });
-        let expected = [
-            "list: b, 1, size);",
-            "count: 1, size);",
-            "list: &b, /* count */ 3, g(2));",
-            "size: g(2));",
-            "value: 2));",
-        ];
-        assert_eq!(found.collect::<Vec<_>>(), expected);
-        // Only a part.
-        let last = code.find("push(&b").unwrap();
-        assert_eq!(
-            parameter_names(asked, "a.c", code.as_bytes(), last..code.len()).len(),
-            3
-        );
-    });
 }
 
 #[test]

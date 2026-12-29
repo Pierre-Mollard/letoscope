@@ -1,113 +1,13 @@
-//! More ways to look at a file: the names of the parameters in the calls, what can be folded, what can be selected step by
+//! More ways to look at a file: what can be folded, what can be selected step by
 //! step, the files of the `#include`s, and the names that a simple coloring can't know.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use c_linker::{Kind, Place, View};
+use c_linker::{Kind, View};
 use c_parser::{DirectiveKind, Directives, Locals, Source, Token, TokenKind, UseKind};
 
 use crate::Code;
-use crate::known::Known;
-use c_linker::arguments::{arguments, parameter_name};
-use c_linker::types::Spot;
-
-/// The name of a parameter, before its argument.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParameterName {
-    /// The offset of the argument.
-    pub start: usize,
-    pub name: String,
-}
-
-/// The names of the parameters in the calls of a part of a file. An argument that says the same thing has none.
-pub fn parameter_names(
-    code: &Code,
-    path: &str,
-    text: &[u8],
-    part: Range<usize>,
-) -> Vec<ParameterName> {
-    let Some(file) = code.project.find_file(path) else {
-        return Vec::new();
-    };
-    // The offsets are those of the project.
-    if !code.project.has_text(file, text) {
-        return Vec::new();
-    }
-    let project = code.project;
-    let known = Known::new(*code);
-    let view = View::new(project, file);
-    let mut names: HashMap<Place, Vec<Option<String>>> = HashMap::new();
-    let mut found = Vec::new();
-    let calls = view.file().uses().iter();
-    let calls = calls.filter(|used| used.kind == UseKind::Call && part.contains(&used.start()));
-    for used in calls.filter(|used| !used.is_local() && !used.is_in_macro()) {
-        let Some(links) = view.links(used) else {
-            continue;
-        };
-        // The one that is called, or else the prototype that the file sees.
-        let mut places = links
-            .list
-            .iter()
-            .map(|link| link.place)
-            .chain(links.declared.iter().copied());
-        let Some(place) = places.find(|&place| project.declared(place).kind == Kind::Function)
-        else {
-            continue;
-        };
-        for (number, argument) in arguments(text, used.word().end).into_iter().enumerate() {
-            let names = names.entry(place).or_default();
-            while names.len() <= number {
-                let name = name_of_parameter(&known, place, names.len());
-                names.push(name);
-            }
-            let Some(name) = &names[number] else {
-                continue;
-            };
-            if !says(&text[argument.clone()], name) && !has_comment_before(text, argument.start) {
-                found.push(ParameterName {
-                    start: argument.start,
-                    name: name.clone(),
-                });
-            }
-        }
-    }
-    found.sort_by_key(|one| one.start);
-    found.dedup_by_key(|one| one.start);
-    found
-}
-
-fn name_of_parameter(known: &Known, place: Place, number: usize) -> Option<String> {
-    let declared = known.code.project.declared(place);
-    let text = known.text(Spot::own(place.file))?;
-    let signature = text.get(declared.word().end..declared.range().end)?;
-    // `int f(size_t);`: the last word is a type.
-    let name = parameter_name(signature, number)?;
-    let parts = arguments(signature, 0);
-    let part = &signature[parts.get(number)?.clone()];
-    let is_alone = part.trim_ascii() == name.as_bytes();
-    let name = name.trim_start_matches('_').to_owned();
-    (!is_alone && !name.is_empty() && !c_parser::is_keyword(&name)).then_some(name)
-}
-
-/// Whether an argument already says the name of its parameter: `size`, `a->size`, `&size`, `SIZE`.
-fn says(argument: &[u8], name: &str) -> bool {
-    let argument = String::from_utf8_lossy(argument);
-    let is_letter = |one: char| one.is_alphanumeric() || one == '_';
-    let last = argument
-        .trim_end()
-        .rsplit(|one: char| !is_letter(one))
-        .next()
-        .unwrap_or_default();
-    let kept = |text: &str| text.replace('_', "").to_lowercase();
-    let (last, name) = (kept(last), kept(name));
-    !last.is_empty() && (last == name || last.ends_with(&name) && name.len() > 2)
-}
-
-/// `f(/* size */ 1)`
-fn has_comment_before(text: &[u8], start: usize) -> bool {
-    text[..start].trim_ascii_end().ends_with(b"*/")
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FoldKind {
