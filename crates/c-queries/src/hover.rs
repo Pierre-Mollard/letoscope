@@ -10,6 +10,7 @@ use crate::at::At;
 use crate::definition::{Found, Links, Sure, of_include, of_links, shown_condition, what_is_at};
 use crate::expand::becomes;
 use crate::field::FieldAt;
+use crate::given::{declaring, include_of, uses_of_include};
 use crate::known::Known;
 use crate::local::Local;
 use crate::text::Text;
@@ -34,6 +35,10 @@ pub struct Hover {
     pub others: usize,
     /// All of them are in other builds.
     pub is_left_out: bool,
+    /// The line of the file that gives the name, when it isn't the one of the header that is shown: `#include "all.h"`.
+    pub include: Option<String>,
+    /// On an `#include`, what the file uses of it, and how many times.
+    pub used: Vec<(String, usize)>,
 }
 
 /// A definition of the name, or a declaration when it is defined outside the project.
@@ -69,9 +74,21 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
     match what_is_at(&view, text, offset, &known)? {
         Found::Name(at) => {
             let mut found = of_name(&known, &view, &at, text, around.is_system)?;
-            if let Some(system) = known.at_in_system(&around, &view, &at) {
-                add_system(&code, &mut found, &system);
+            let system = known.at_in_system(&around, &view, &at);
+            if let Some(system) = &system {
+                add_system(&code, &mut found, system);
             }
+            let links = at.uses.iter().filter_map(|used| view.links(used));
+            let mut places: Vec<Place> = at.declared.clone();
+            for links in links {
+                places.extend(declaring(project, &links));
+            }
+            let in_system = system.iter().flat_map(|system| &system.places);
+            let in_system: Vec<Place> = in_system.map(|(place, _)| *place).collect();
+            found.include = include_of(&code, &view, &places, &in_system).filter(|include| {
+                let path = include.split(['"', '<', '>']).nth(1).unwrap_or_default();
+                !found.shown.iter().any(|one| one.path.ends_with(path))
+            });
             Some(found)
         }
         Found::Include => {
@@ -94,6 +111,10 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
                 count: found.places.len(),
                 others: 0,
                 is_left_out: false,
+                include: None,
+                used: uses_of_include(&code, path, text, offset)
+                    .map(|found| found.names)
+                    .unwrap_or_default(),
             })
         }
         Found::Local(local) => Some(of_local(project, &view, text, &local)),
@@ -127,6 +148,8 @@ fn of_local(project: &Project, view: &View, code: &[u8], local: &Local) -> Hover
         count: local.declared.len(),
         others: 0,
         is_left_out: false,
+        include: None,
+        used: Vec::new(),
     }
 }
 
@@ -160,6 +183,8 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
         count: field.places.len(),
         others: 0,
         is_left_out: false,
+        include: None,
+        used: Vec::new(),
     }
 }
 
@@ -362,5 +387,7 @@ fn of_name(
         count,
         others: others.unwrap_or(0),
         is_left_out: false,
+        include: None,
+        used: Vec::new(),
     })
 }

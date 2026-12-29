@@ -649,6 +649,9 @@ It shows, in a window:
   value when it is a constant: `= 4096 (0x1000)`. A macro inside that has several definitions stays as it is;
 - the comment written just before it, or on the same line. Without any, the one of its declaration;
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
+- the `#include` of this file that gives it, when it is another header: "Given by `#include "server.h"`";
+- on an `#include`, the names of this file that come from it, and how many times: "Used here: `push` (2 times), `queue`". `gr` lists
+  their places. The fields are not counted;
 - why the answer isn't sure: "Depends on the build: 2 definitions", with each of them, up to 4.
 
 ## What the outline and the search do

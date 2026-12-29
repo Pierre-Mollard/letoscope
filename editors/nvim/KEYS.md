@@ -11,7 +11,7 @@ All of them are only in the C files. `<leader>` is the space in LazyVim. To chan
 | `gD` | the declaration | from the code of a function to its line in the header |
 | `gy` | the definition of its type. For a function, of what it returns | on `list` in `struct queue *list`: `struct queue` |
 | `gI` | the functions that a field or a variable can have | on `read` in `file->f_op->read(...)` |
-| `gr` | all the uses, and the declarations | on a function, a type, a field, a macro, `CONFIG_X` |
+| `gr` | all the uses, and the declarations | on a function, a type, a field, a macro, `CONFIG_X`. On an `#include`: what this file uses of it |
 | `grx` | the uses of a function, on the line `12 uses` above it. Neovim 0.12 has this key | |
 | `gC` | the calls of a function, also through the pointers: those are marked `possible` | on `ext4_file_read_iter`: `through file_operations.read_iter, possible` |
 | `gH` | from a `.c` file to its header, and back | |

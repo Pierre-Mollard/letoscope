@@ -303,6 +303,9 @@ Proposed, and already done, to be reviewed by Pierre:
   declaration with a value gives one. `&a` doesn't, since nobody knows what is done with it.
 - (+) On a keyword, those that go with it are shown: `if` and `else`, a loop or a `switch` with its `break`s, all the `return`s of a
   function. A macro followed by braces, such as `list_for_each_entry`, is a loop. On an `#if`, its `#else` and its `#endif`.
+- On an `#include`, the key of the uses lists what this file uses of the header, and the text says how many times. (+) What the header
+  includes itself counts too, when no other line gives it. The fields don't count. On a name, the text says which `#include` gives it,
+  except when the header that is shown is the one of the line, or when several lines bring it.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the

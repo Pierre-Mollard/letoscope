@@ -398,7 +398,11 @@ fn uses_in_the_project() {
     found.sort();
     let declared = ["queue.h 0:5", "src/queue.c 1:5"];
     assert_eq!(found, [&used[..], &declared].concat());
-    assert!(editor.uses(("main.c", 0, 0), true).is_empty());
+    // What the file uses of the header.
+    assert_eq!(
+        editor.uses(("main.c", 0, 0), true),
+        ["main.c 1:17", "main.c 1:26"]
+    );
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 
@@ -428,7 +432,7 @@ fn hover() {
         .ask("textDocument/hover", at)
         .response_result
         .unwrap();
-    let expected = "```c\nvoid push(int a)\n```\n\n```text\nAdds a number.\n```\n\n`src/queue.c:2`";
+    let expected = "```c\nvoid push(int a)\n```\n\n```text\nAdds a number.\n```\n\n`src/queue.c:2`\n\n---\n\nGiven by `#include \"queue.h\"`";
     let contents = json!({ "kind": "markdown", "value": expected });
     let place = |column| json!({ "line": 1, "character": column });
     let range = json!({ "start": place(17), "end": place(21) });

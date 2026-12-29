@@ -3018,7 +3018,20 @@ impl Owner {
     ) -> io::Result<Reply> {
         let text = question.text.bytes();
         let Some(search) = c_queries::uses(code, &question.path, text, question.offset) else {
-            return Ok(Reply::new(None::<Vec<Location>>));
+            let found = c_queries::uses_of_include(code, &question.path, text, question.offset);
+            let places = found.as_ref().map(|found| {
+                let places = found.places.iter();
+                let places = places.map(|word| self.location(&question.path, &question.text, word));
+                places.collect::<Vec<Location>>()
+            });
+            let is_empty = places.as_ref().is_some_and(Vec::is_empty);
+            let message = found.filter(|_| is_empty).map(|found| {
+                format!(
+                    "nothing here uses `{}`, except maybe its fields",
+                    found.path
+                )
+            });
+            return Ok(Reply::new(places).with(message));
         };
         let (mut places, mut count) = self.all_uses(&search, question, with_declarations)?;
         if let Some(name) = options::option_at(text, question.offset) {
