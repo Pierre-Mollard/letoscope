@@ -28,7 +28,7 @@ pub struct Shape {
     is_function: bool,
 }
 
-const QUALIFIERS: [&str; 14] = [
+pub const QUALIFIERS: [&str; 14] = [
     "const",
     "volatile",
     "restrict",
@@ -45,7 +45,7 @@ const QUALIFIERS: [&str; 14] = [
     "typedef",
 ];
 
-const NUMBERS: [&str; 11] = [
+pub const NUMBERS: [&str; 11] = [
     "int", "char", "long", "short", "signed", "unsigned", "float", "double", "bool", "_Bool",
     "void",
 ];

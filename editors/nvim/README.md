@@ -71,7 +71,7 @@ With the values that they have without anything:
 ```lua
 opts = {
   -- `keys = false` for none of them. `{ uses = false }` leaves the one of LazyVim, `{ macro = "gM" }` takes another one.
-  keys = { definition = "gd", uses = "gr", declaration = "gD", implementation = "gI", callers = "gC", header = "gH",
+  keys = { definition = "gd", uses = "gr", declaration = "gD", type = "gy", implementation = "gI", callers = "gC", header = "gH",
     rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp",
     targets = "<leader>ct",
     search = "<leader>sS", symbols = "<leader>ss" },

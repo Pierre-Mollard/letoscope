@@ -11,6 +11,7 @@ local defaults = {
     definition = "gd",
     uses = "gr",
     declaration = "gD",
+    type = "gy",
     -- The functions that a field can have.
     implementation = "gI",
     callers = "gC",
@@ -46,6 +47,7 @@ local titles = {
   definition = "Definition, with its conditions",
   uses = "Uses, with their conditions",
   declaration = "Declaration",
+  type = "Definition of its type",
   implementation = "Functions that this field can have",
   callers = "Who calls this function",
   header = "Header or source file",
@@ -91,7 +93,7 @@ local function command(name, arguments, done)
   end)
 end
 
-for _, what in ipairs({ "definition", "declaration", "implementation" }) do
+for _, what in ipairs({ "definition", "declaration", "type", "implementation" }) do
   M[what] = function() require("letoscope.places").show(what) end
 end
 
@@ -341,7 +343,7 @@ end
 -- What letoscope answers, clangd doesn't.
 local function share_with_clangd(client)
   for _, name in ipairs({
-    "definition", "declaration", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
+    "definition", "declaration", "typeDefinition", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
   }) do
     client.server_capabilities[name .. "Provider"] = false
   end

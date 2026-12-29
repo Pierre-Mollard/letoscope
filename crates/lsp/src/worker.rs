@@ -192,6 +192,8 @@ pub enum Asked {
     Definition,
     /// Where it is announced.
     Declaration,
+    /// Where its type is defined.
+    Type,
     /// The functions that a field can have.
     Implementation,
     Hover,
@@ -1851,6 +1853,7 @@ impl Owner {
             | Asked::Format(_) => Ok(Reply::new(None::<()>)),
             Asked::Outline => Ok(self.outline(&code, question)),
             Asked::Declaration => Ok(self.declare(&code, question)),
+            Asked::Type => Ok(self.define_type(&code, question)),
             Asked::Implementation => self.find_stored(&code, question),
             Asked::Partner => Ok(self.partner(&code, question)),
             Asked::Macro => Ok(self.unfold(&code, question)),
@@ -2394,6 +2397,12 @@ impl Owner {
     fn declare(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
         let found = c_queries::declaration(code, &question.path, text, question.offset);
+        self.lead_to(found.as_ref())
+    }
+
+    fn define_type(&self, code: &Code, question: &Question) -> Reply {
+        let text = question.text.bytes();
+        let found = c_queries::type_definition(code, &question.path, text, question.offset);
         self.lead_to(found.as_ref())
     }
 

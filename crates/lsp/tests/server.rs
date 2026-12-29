@@ -2206,6 +2206,22 @@ fn search_in_the_project() {
 }
 
 #[test]
+fn type_of_a_variable() {
+    let files = [
+        ("queue.h", "struct queue { int count; };\n"),
+        (
+            "main.c",
+            "#include \"queue.h\"\nint size(struct queue *q) { return q->count; }\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("main.c", files[1].1);
+    let place = editor.at("main.c", 1, 35);
+    let found = editor.places("textDocument/typeDefinition", place);
+    assert_eq!(found, ["queue.h 0:7"]);
+}
+
+#[test]
 fn declarations() {
     let mut editor = Editor::ready(&FILES, &["utf-8"]);
     editor.open("main.c", FILES[2].1);

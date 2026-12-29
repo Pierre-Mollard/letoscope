@@ -51,6 +51,7 @@ vim.lsp.enable("letoscope")
 vim.keymap.set("n", "gd", vim.lsp.buf.definition)
 vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
 vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
+vim.keymap.set("n", "gy", vim.lsp.buf.type_definition)
 vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
 vim.keymap.set("n", "gI", vim.lsp.buf.implementation)
 vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
@@ -86,7 +87,7 @@ question has to go to only one of them:
 
 | | Who answers |
 |---|---|
-| definition, declaration, uses, callers, outline, search, renaming | `letoscope`: it sees all the builds |
+| definition, declaration, type, uses, callers, outline, search, renaming | `letoscope`: it sees all the builds |
 | completion, signature, formatting, colors, hints, folding | clangd: it knows the types of one build |
 | `K` | both. `letoscope` only says what clangd can't: the other builds and their conditions |
 | what is wrong | both. `letoscope` only shows the broken guards, and the sides of the `#if`s that no build has |
@@ -100,7 +101,7 @@ vim.api.nvim_create_autocmd("LspAttach", {
     local client = vim.lsp.get_client_by_id(event.data.client_id)
     if client.name ~= "clangd" or vim.bo[event.buf].filetype ~= "c" then return end
     for _, name in ipairs({
-      "definition", "declaration", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
+      "definition", "declaration", "typeDefinition", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
     }) do
       client.server_capabilities[name .. "Provider"] = false
     end
@@ -418,6 +419,9 @@ For another editor, the commands are `letoscope.selectBuild`, with a name or not
 | one of several, or depends on the build | shows the list. When there is only one place, goes there and says why it isn't sure |
 | from the system, such as `printf` | opens the header of the compiler or of the C library |
 | outside the project | goes to the declaration when there is one, and says it |
+
+`gy` goes to the type instead: from a variable, a parameter, a field, or a function, for what it returns. A `typedef` leads to its
+structure when it has one.
 
 From a definition, it goes to its declaration. On an `#include`, it opens the file. On the field of `a->b`, it
 goes to its line in the structure of `a`: the type is followed from file to file, through the macros such as

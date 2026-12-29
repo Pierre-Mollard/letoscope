@@ -28,8 +28,8 @@ use gen_lsp_types::{
     SemanticTokensOptions, SemanticTokensParams, SemanticTokensRequest, ServerCapabilities,
     ServerInfo, ShutdownRequest, SignatureHelpParams, SignatureHelpRequest,
     TextDocumentContentChangeEvent as Change, TextDocumentIdentifier, TextDocumentPositionParams,
-    TextDocumentSyncKind, TextDocumentSyncOptions, Uri, WorkDoneProgressOptions, WorkspaceFolders,
-    WorkspaceSymbolParams, WorkspaceSymbolRequest,
+    TextDocumentSyncKind, TextDocumentSyncOptions, TypeDefinitionParams, TypeDefinitionRequest,
+    Uri, WorkDoneProgressOptions, WorkspaceFolders, WorkspaceSymbolParams, WorkspaceSymbolRequest,
 };
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use serde::de::DeserializeOwned;
@@ -234,6 +234,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         document_formatting_provider: Some(true.into()),
         document_range_formatting_provider: Some(true.into()),
         implementation_provider: Some(true.into()),
+        type_definition_provider: Some(true.into()),
         execute_command_provider: Some(ExecuteCommandOptions {
             commands: [
                 SELECT, NEEDS, CHANGES, PATHS, PARAMETERS, SETTLE, DELETE, NAME, TARGETS,
@@ -477,6 +478,10 @@ impl Server {
                 let wanted = Wanted::new(params.context.only.as_deref());
                 (Asked::Fixes(params.range.end, wanted), place)
             })
+        } else if method == TypeDefinitionRequest::METHOD.as_str() {
+            read(request.params).map(|params: TypeDefinitionParams| {
+                (Asked::Type, params.text_document_position_params)
+            })
         } else if method == ImplementationRequest::METHOD.as_str() {
             read(request.params).map(|params: ImplementationParams| {
                 (Asked::Implementation, params.text_document_position_params)
@@ -579,6 +584,7 @@ impl Server {
                     let asked = match what {
                         own::What::Definition => Asked::Definition,
                         own::What::Declaration => Asked::Declaration,
+                        own::What::Type => Asked::Type,
                         own::What::Implementation => Asked::Implementation,
                         own::What::References => Asked::Uses {
                             with_declarations: true,

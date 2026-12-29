@@ -297,6 +297,8 @@ Proposed, and already done, to be reviewed by Pierre:
 - (+) When only one place is found but it isn't sure, the editor goes there and a message says why.
 - (+) A name defined outside the project leads to its declaration, with a message. Without a
   declaration, there is only the message.
+- From a variable, a field, a parameter or a function, a key goes to the definition of its type, or of what the function returns. (+) A
+  `typedef` leads to its structure, and stays there when there is none. A value of an `enum` leads to the `enum`.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the

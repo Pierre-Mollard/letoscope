@@ -20,6 +20,7 @@ mod field;
 mod format;
 mod hover;
 mod include;
+mod kind;
 mod known;
 mod lens;
 mod local;
@@ -67,6 +68,7 @@ pub use field::fields_of_file;
 pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
+pub use kind::type_definition;
 pub use lens::{Defined, functions};
 pub use moving::{Changes, Meanings, Moved, differences, meanings, movable, move_function};
 pub use named::{
