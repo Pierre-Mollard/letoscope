@@ -445,6 +445,10 @@ fn unused_variables() {
         left,
         "void f(int a) {\n  int c = 1, e;\n  char *h;\n  use(c, e, h);\n}"
     );
+    assert_eq!(
+        without_unused("void f(void) {\n  int [[unused]];\n}"),
+        "void f(void) {\n}"
+    );
     // The call stays.
     let code = "void f(void) {\n  int [[b]] = use(1);\n}";
     assert_eq!(

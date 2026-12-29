@@ -211,7 +211,11 @@ pub fn unused_locals(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic
         // `struct a { ... };`, `int f(void);`, or what a macro declares: `DECLARE_BITMAP(map, 3);`
         let is_named = start < at && words.list[start].kind == TokenKind::Word;
         let is_tag = words.is(at - 1, &["struct", "union", "enum"]);
-        if !is_named || is_tag || words.is(at + 1, &["("]) || (start..end).any(is_other) {
+        if !is_named
+            || is_tag
+            || words.is(at + 1, &["("])
+            || (start..end).any(|one| one != at && is_other(one))
+        {
             return None;
         }
         diagnostic.message = with_condition(format!("nothing uses `{shown}`"), when);
