@@ -310,6 +310,8 @@ Proposed, and already done, to be reviewed by Pierre:
   the folders that the build gives to it. After `<`, those of the system too.
 - (+) The names of the parameters are also shown in the calls through a pointer, and the names of the fields before their values in
   `struct point p = { 1, 2 }`. Nothing is shown for a field when an `#if` before it can change its place.
+- (+) The local variables and the labels that nothing uses, on any side, are in grey, with a repair that deletes them when their value
+  calls nothing. Nothing is said when a macro of the function has their name, or isn't known.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the

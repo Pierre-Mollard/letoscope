@@ -2,7 +2,7 @@
 
 mod common;
 
-use c_queries::{Diagnostic, diagnostics, useless_in_header};
+use c_queries::{Diagnostic, DiagnosticKind, diagnostics, useless_in_header};
 
 use common::{World, read};
 
@@ -411,4 +411,69 @@ fn guard_that_protects_nothing() {
     );
     let code = "// file: a.h\n#ifndef A_H\n#define A_H\nvoid a(void);\n#endif\n";
     assert_eq!(wrong(code), [] as [&str; 0]);
+}
+
+/// `[[...]]` is what nothing uses. Gives the text of the file once all the repairs are done.
+#[track_caller]
+fn without_unused(code: &str) -> String {
+    let files = read(&format!(
+        "// file: a.h\n#define USE(a) use(a, hidden)\n#define CHECK(a) if (a) goto cleanup\nint use(int, ...);\n// file: a.c\n#include \"a.h\"\n{code}\n"
+    ));
+    let file = &files[1];
+    let found = World::new(&files).ask(|asked| diagnostics(asked, "a.c", file.code.as_bytes()));
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|one| one.kind == DiagnosticKind::Unused)
+        .collect();
+    let words: Vec<_> = found.iter().map(|one| one.range.clone()).collect();
+    assert_eq!(words, file.expected, "{found:?}");
+    let mut text = file.code.clone();
+    for one in found.iter().rev() {
+        for (range, new) in one.fix.iter().flat_map(|fix| &fix.edits) {
+            text.replace_range(range.clone(), new);
+        }
+    }
+    text["#include \"a.h\"\n".len()..].trim_end().to_owned()
+}
+
+#[test]
+fn unused_variables() {
+    let left = without_unused(
+        "void f(int a) {\n  int [[b]];\n  int c = 1, [[d]] = 2, e;\n  char *[[g]], *h;\n  use(c, e, h);\n}",
+    );
+    assert_eq!(
+        left,
+        "void f(int a) {\n  int c = 1, e;\n  char *h;\n  use(c, e, h);\n}"
+    );
+    // The call stays.
+    let code = "void f(void) {\n  int [[b]] = use(1);\n}";
+    assert_eq!(
+        without_unused(code),
+        code.replace("[[", "").replace("]]", "")
+    );
+    let left = without_unused("int f(void) {\n  int a = 1;\n[[end]]:\n  return a;\n}");
+    assert_eq!(left, "int f(void) {\n  int a = 1;\n  return a;\n}");
+}
+
+#[test]
+fn variables_that_something_uses() {
+    for code in [
+        "void f(int a) { int hidden = 1; USE(1); }",
+        "void f(void) { int a;\n#ifdef FAST\n a = 1;\n#endif\n}",
+        "void f(void) { int a __attribute__((unused)); (void)0; }",
+        "void f(void) { enum { A, B }; struct s { int x; }; typedef int t; int g(void); extern int h; }",
+        "void f(void (*g)(int b)) { asm(\"%0\" : : \"r\"(1) : : out); out: ; }",
+        "void f(void) { int a; use(sizeof(a)); { int b; for (int i = 0; b = i; ) ; } }",
+        "#define G(x) int x\nvoid f(void) { G(a); }",
+        "int f(a) int a; { return 1; }",
+        "void f(int a) { CHECK(a); cleanup: ; }",
+        "void f(int a) { ASSERT_THAT(a); end: ; }",
+        "void f(int a) { VerifyOrExit(a); end: ; }",
+        "void f(int a) { int ret; ASSERT_THAT(a); }",
+        "#define SHOW(a) use(1, k_##a)\nvoid f(void) { int k_size; SHOW(size); }",
+        "#define SHOW(a) use(a, first)\nvoid f(void) { int first; SHOW(1); }",
+        "void f(int a) { USE({ b = { audio: true }; }); }",
+    ] {
+        without_unused(code);
+    }
 }

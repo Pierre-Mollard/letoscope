@@ -4,6 +4,7 @@
 
 mod names;
 mod sure;
+mod unused;
 
 use std::ops::Range;
 
@@ -49,7 +50,7 @@ pub enum DiagnosticKind {
     UselessInclude,
     /// The side of an `#if` that no build has.
     NeverTrue,
-    /// A `static` function.
+    /// A `static` function, a local variable or a label.
     Unused,
     /// It changed, and another version of it still has the old code.
     ForgottenTwin,
@@ -164,6 +165,7 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             sure.guard().into_iter().collect(),
             sure.never_true(),
             sure.unused(),
+            unused::unused_locals(&known, file, text),
         ];
         [all.concat(), useless.concat()].concat()
     } else {
