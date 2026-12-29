@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use c_parser::{
-    Argument, Base, Derived, Expression, Field, FieldOf, Placed, Source, Structure, Type, Types,
-    UseKind, Written,
+    Argument, Base, Block, Derived, Expression, Field, FieldOf, Placed, PlacedIn, Source,
+    Structure, Type, Types, UseKind, Written,
 };
 
 use crate::kept::Kept;
@@ -130,19 +130,27 @@ impl FileTypes {
         Self::new(Types::read(&source, path, project.macros()))
     }
 
-    /// Without what is inside the functions that don't contain a word.
+    /// Without what is inside the functions and the lists of values that don't contain a word.
     pub fn read_with(project: &Project, file: FileId, code: &[u8], word: &str) -> Self {
+        let has_word = |block: &Block| contains(&code[block.range.clone()], word.as_bytes());
+        Self::read_some(project, file, code, has_word)
+    }
+
+    /// Without what isn't needed: see [`Types::read_some`].
+    pub fn read_some(
+        project: &Project,
+        file: FileId,
+        code: &[u8],
+        is_needed: impl Fn(&Block) -> bool,
+    ) -> Self {
         let path = project.file(file).path();
         let source = Source::of_file(path, code);
-        let has_word = |range: Range<usize>| contains(&code[range], word.as_bytes());
-        Self::new(Types::read_some(&source, path, project.macros(), has_word))
+        Self::new(Types::read_some(&source, path, project.macros(), is_needed))
     }
 
     /// Only what the other files can use.
     fn read_outside(project: &Project, file: FileId, code: &[u8]) -> Self {
-        let path = project.file(file).path();
-        let source = Source::of_file(path, code);
-        Self::new(Types::read_some(&source, path, project.macros(), |_| false))
+        Self::read_some(project, file, code, |_| false)
     }
 
     pub fn new(types: Types) -> Self {
@@ -429,11 +437,17 @@ impl<'k, 'p> Follower<'k, 'p> {
 
     /// The field of a value in a list: the second one for `f` in `{ 1, f }`.
     pub fn field_of(&self, file: Spot, placed: &Placed) -> Vec<(FieldPlace, LinkKind)> {
+        let number = match &placed.field {
+            PlacedIn::Number(number) => *number,
+            PlacedIn::Field(field) => {
+                return self.fields(file, &field.name, &FieldOf::Value(placed.of.clone()));
+            }
+        };
         self.steps.set(0);
         let lists = self.values(&placed.of, &Scope::of(file), 0).into_iter();
         let lists = lists.flat_map(|one| self.structures(&one, 0));
         let fields = lists.filter_map(|(file, types, at, sure)| {
-            let field = types.structure(at)?.fields.get(placed.number)?;
+            let field = types.structure(at)?.fields.get(number)?;
             field.name.as_ref()?;
             Some((FieldPlace { file, at: field.at }, sure))
         });

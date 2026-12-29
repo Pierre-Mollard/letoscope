@@ -154,3 +154,63 @@ fn parameters_and_global_variables() {
         &["start: hook, one three", "start: hooks, three two"],
     );
 }
+
+const FUNCTIONS: (&str, &str) = (
+    "one.c",
+    "#include \"ops.h\"\nvoid one(int a) { }\nvoid two(int a) { }\n",
+);
+
+/// The macro says which field gets the function.
+#[test]
+fn stored_by_a_macro() {
+    let call = "#include \"ops.h\"\nvoid call(struct ops *ops, struct other *other) { ops->run(1); other->run(1); }\n";
+    let macros = "#define RUN(f) { .size = 1, .run = (f) }\n#define NAMED(name) struct ops ops_##name = RUN(name##_run)\n\
+                  #define VALUES(f, size) size, f\n#define SET(ops, f) do { (ops)->run = (f); } while (0)\n";
+    // By the name of the field, by its place, with a name that the macro makes, and in a function.
+    for code in [
+        "static struct ops a = RUN(one);\n",
+        "static struct ops a[] = { RUN(two), RUN(one) };\n",
+        "static struct ops a[] = { { VALUES(one, 1) }, { VALUES(two, 2) } };\n",
+        "void one_run(int a) { }\nstatic NAMED(one);\n",
+        "void start(struct ops *a) { SET(a, two); }\n",
+        "struct both { int a; struct ops ops; };\nstatic struct both a = { 1, RUN(&one) };\n",
+    ] {
+        let has = |name: &str| code.contains(name);
+        let names = ["one", "one_run", "two"]
+            .into_iter()
+            .filter(|name| match *name {
+                "one" => has("(one, 1)") || has("RUN(one)") || has("&one"),
+                "one_run" => has("one_run"),
+                name => has(name),
+            });
+        let names: Vec<_> = names.collect();
+        let expected = format!("call: ops.run, {}", names.join(" "));
+        let code = format!("#include \"ops.h\"\n#include \"macros.h\"\n{code}");
+        let files = [
+            OPS,
+            FUNCTIONS,
+            ("macros.h", macros),
+            ("a.c", &code),
+            ("call.c", call),
+        ];
+        check(&files, &[&expected, "call: other.run, "]);
+    }
+}
+
+/// The table is in a file without any macro: those of the files that include it are used.
+#[test]
+fn stored_by_a_macro_of_another_file() {
+    let table =
+        "struct TABLE table[] = {\n{ENTRY(\"one\", 1, one)},\n{ENTRY(\"two\", 2, two)},\n{0}\n};\n";
+    let server = "#include \"ops.h\"\n#define ENTRY(name, size, f) size, f\n#define TABLE ops\n#include \"table.def\"\n\
+                  void call(struct ops *ops) { ops->run(1); }\n";
+    let client = "struct help { const char *name; int size; };\n#define ENTRY(name, size, f) name, size\n#define TABLE help\n#include \"table.def\"\n";
+    let files = [
+        OPS,
+        FUNCTIONS,
+        ("table.def", table),
+        ("server.c", server),
+        ("client.c", client),
+    ];
+    check(&files, &["call: ops.run, one two"]);
+}

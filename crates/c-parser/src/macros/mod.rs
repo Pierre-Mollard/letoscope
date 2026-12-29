@@ -4,6 +4,7 @@
 //! - `local` has the macros of one file, and their places.
 //! - `lookup` finds the definitions that apply at a place.
 //! - `summary` says what a definition does: its `shape`, and how it uses each argument.
+//! - `stored` finds the macros that put an argument in a structure.
 //! - `expand` replaces macros in a list of tokens, and `replace` in a file. When a macro has
 //!   several definitions, they become the sides of an `#if`, so all of them are read.
 //! - The new `text` is read like any other file.
@@ -19,11 +20,13 @@ mod replace;
 mod restore;
 mod shape;
 mod shared;
+mod stored;
 mod summary;
 mod text;
 
 pub use compare::Comparison;
 pub(crate) use definition_uses::read as definition_uses;
+pub(crate) use local::starts_condition;
 pub use shared::{Changes, Macros};
 pub(crate) use text::CHOICE;
 

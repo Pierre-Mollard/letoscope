@@ -74,6 +74,16 @@ pub struct ReadWhen {
 /// The number of a [`SearchPath`].
 pub(crate) type WayId = u32;
 
+/// Where the compiler looks for the headers of some files, and what these files include.
+#[derive(Debug, Default)]
+pub struct SearchPaths(pub(crate) Compiled);
+
+impl SearchPaths {
+    pub fn new(files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>) -> Self {
+        Self(Compiled::new(files))
+    }
+}
+
 /// The files whose folders are known.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Compiled {

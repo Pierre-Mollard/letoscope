@@ -335,3 +335,97 @@ fn fields_that_are_not_pointers() {
         assert!(is_searched(field), "{field}");
     }
 }
+
+/// Only the macros have the name of the field, and the type.
+#[test]
+fn stored_by_a_macro() {
+    let code = format!(
+        "{HEADER}
+// file: macros.h
+#define __IO(_read) {{ .size = 1, .read = _read }}
+#define IO(name, _read) struct io io_##name = __IO(_read)
+#define IO_RO(name) IO(name, name##_read)
+#define WITH(f) IO(all, f)
+#define OTHER(f) struct other other_##f = {{ .read = f }}
+// file: b.c
+#include \"a.h\"
+#include \"macros.h\"
+int one(int a) {{ return a; }} int two(int a) {{ return a; }} int three(int a) {{ return a; }}
+static IO(a, one);
+static OTHER(two);
+// file: c.c
+#include \"a.h\"
+#include \"macros.h\"
+int four_read(int a) {{ return a; }}
+static IO_RO(four);
+// file: d.c
+#include \"a.h\"
+#include \"macros.h\"
+static WITH(three);
+// file: e.c
+#include \"a.h\"
+int f(struct loop *a) {{ return a->io->re^ad(1); }}
+"
+    );
+    assert_eq!(found(&code), ["four_read", "one", "three"]);
+    let code = code
+        .replace("re^ad", "read")
+        .replace("int four_read(", "int four_re^ad(");
+    assert_eq!(found_callers(&code), ["f: io.read"]);
+}
+
+/// A table without any macro nor type by itself, as `commands.def` of Redis.
+#[test]
+fn stored_in_a_table_of_macros() {
+    let code = format!(
+        "{HEADER}
+// file: table.def
+struct TABLE table[] = {{
+{{ENTRY(\"one\", one, 1)}},
+{{ENTRY(\"two\", two, 2)}},
+}};
+// file: b.c
+#include \"a.h\"
+#define ENTRY(name, function, size) size, function
+#define TABLE io
+#include \"table.def\"
+// file: help.c
+struct help {{ const char *name; int size; }};
+#define ENTRY(name, function, size) name, size
+#define TABLE help
+#include \"table.def\"
+// file: c.c
+#include \"a.h\"
+int one(int a) {{ return a; }} int two(int a) {{ return a; }}
+int f(struct loop *a) {{ return a->io->re^ad(1); }}
+"
+    );
+    assert_eq!(found(&code), ["one", "two"]);
+    let code = code
+        .replace("re^ad", "read")
+        .replace("int one(int a) {", "int o^ne(int a) {");
+    assert_eq!(found_callers(&code), ["f: io.read"]);
+}
+
+/// The function that uses the macro doesn't have the name of the field, nor the one of the structure.
+#[test]
+fn stored_by_a_macro_in_a_function() {
+    let code = format!(
+        "{HEADER}
+// file: macros.h
+#define SET_IO(_io, f) do {{ (_io)->size = 1; (_io)->read = (f); }} while (0)
+// file: b.c
+#include \"a.h\"
+#include \"macros.h\"
+struct own {{ struct io io; }};
+int one(int a) {{ return a; }} int two(int a) {{ return a; }}
+void other(void) {{ }}
+void start(struct own *own) {{ SET_IO(&own->io, one); }}
+void other_start(void) {{ struct io a = {{ 1, two }}; }}
+// file: c.c
+#include \"a.h\"
+int f(struct loop *a) {{ return a->io->re^ad(1); }}
+"
+    );
+    assert_eq!(found(&code), ["one", "two"]);
+}

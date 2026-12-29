@@ -6,10 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use c_linker::TextHash;
-use c_parser::is_template;
+use c_parser::{Includes, Saved, is_template, saved_struct};
 
 use super::{Modes, files, has_other_names, in_parallel, is_c_file, is_other};
 
@@ -17,6 +17,8 @@ use super::{Modes, files, has_other_names, in_parallel, is_c_file, is_other};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     modified: Option<SystemTime>,
+    /// When the system has changed something of it for the last time: a program can't choose it. Only on Unix.
+    touched: Option<(i64, i64)>,
     size: u64,
 }
 
@@ -24,10 +26,84 @@ impl Stamp {
     /// `None` when the file isn't there.
     pub fn of(path: &Path) -> Option<Self> {
         let found = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let touched = {
+            use std::os::unix::fs::MetadataExt;
+            Some((found.ctime(), found.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let touched = None;
         Some(Self {
             modified: found.modified().ok(),
+            touched,
             size: found.len(),
         })
+    }
+
+    /// Whether the file is older than a moment by some seconds. Otherwise, it can have changed again since then with the same
+    /// stamp: the clock of a disk is not always precise.
+    fn is_before(&self, moment: SystemTime) -> bool {
+        const LONG: Duration = Duration::from_secs(3);
+        let limit = moment.checked_sub(LONG).unwrap_or(UNIX_EPOCH);
+        let since = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let touched = self.touched.map_or(0, |(seconds, _)| seconds);
+        self.modified.is_some_and(|modified| modified < limit)
+            && touched < since(limit).as_secs() as i64
+    }
+}
+
+impl Saved for Stamp {
+    fn save(&self, out: &mut Vec<u8>) {
+        let since = |time: SystemTime| time.duration_since(UNIX_EPOCH).ok();
+        let modified = self.modified.and_then(since);
+        let modified = modified.map(|time| (time.as_secs(), time.subsec_nanos()));
+        let touched = self.touched;
+        let touched = touched.map(|(seconds, nanos)| (seconds as u64, nanos as u32));
+        modified.save(out);
+        touched.save(out);
+        self.size.save(out);
+    }
+
+    fn load(from: &mut &[u8]) -> Option<Self> {
+        let modified = Option::<(u64, u32)>::load(from)?;
+        let touched = Option::<(u64, u32)>::load(from)?;
+        let modified = modified.map(|(seconds, nanos)| Duration::new(seconds, nanos));
+        Some(Self {
+            modified: modified.map(|time| UNIX_EPOCH + time),
+            touched: touched.map(|(seconds, nanos)| (seconds as i64, nanos.into())),
+            size: u64::load(from)?,
+        })
+    }
+}
+
+/// What the first part of the reading of a project needs from a file. It is in the index, so a file that has the same stamp isn't read.
+#[derive(Clone, Debug)]
+pub struct Summary {
+    /// `None` when it can't say later whether the file is the same.
+    stamp: Option<Stamp>,
+    pub text: TextHash,
+    /// The `#include` lines, as [`Includes::find`] sees them.
+    pub includes: Includes,
+}
+
+saved_struct!(Summary {
+    stamp,
+    text,
+    includes
+});
+
+impl Summary {
+    /// `stamp` is from before this moment, when the file was read.
+    pub fn new(path: &str, bytes: &[u8], stamp: Option<Stamp>, moment: SystemTime) -> Self {
+        Self {
+            stamp: stamp.filter(|stamp| stamp.is_before(moment)),
+            text: TextHash::new(bytes),
+            includes: Includes::find(path, bytes),
+        }
+    }
+
+    pub fn is_for(&self, stamp: &Option<Stamp>) -> bool {
+        self.stamp.is_some() && self.stamp == *stamp
     }
 }
 
@@ -45,7 +121,17 @@ pub struct BuildFile {
 /// build can make them later, such as `sdkconfig`.
 pub type BuildFiles = HashMap<String, BuildFile>;
 
+saved_struct!(BuildFile { stamp, text });
+
 impl BuildFile {
+    /// The same for an index, that is read much later than this moment.
+    pub fn for_later(self, moment: SystemTime) -> Self {
+        Self {
+            stamp: self.stamp.filter(|stamp| stamp.is_before(moment)),
+            ..self
+        }
+    }
+
     /// Its text comes with it.
     fn read(path: &Path) -> (Self, Option<Vec<u8>>) {
         // Before it is read: when it changes in the meantime, it is read again.

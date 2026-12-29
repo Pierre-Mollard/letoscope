@@ -228,6 +228,9 @@ own kind, "possible", with the name of the field: `file_operations.read`. So the
 - The key is the field of one structure, not its name alone: this needs the type of `file->f_op`, that is followed from file to file.
 - A function is stored there with `.read = f`, `a->read = f`, or in a list of values, `{ 1, f }`. It can also be given to a function
   that stores its parameter, `register(a, f)`, or copied from another field.
+- A macro can also store it: `DEVICE_ATTR(name, 0444, show, store)` in Linux, or `{MAKE_CMD("get", ..., getCommand, 2, ...)}` in Redis.
+  The macro says which field gets its argument, also through other macros, and when it makes the name: `DEVICE_ATTR_RO(name)` stores
+  `name_show`. (+) A table such as `commands.def` has no macros by itself: those of the files that include it are used, up to 10 times.
 - The calls through a variable or a parameter are followed too: `handler = a->read; handler(1);`, `each(list, f)`, and the variables
   outside of the functions, such as `static handler_t all[] = { f, g };`. (+) In the map, their link has the name of the variable.
 - (+) What is taken from a `void *data` isn't followed: it can be anything.
@@ -239,11 +242,11 @@ Measured on 2026-12-28, with 4 threads. "By the name" is what there is without t
 
 | | Calls through a field | With a known field | Functions for each one | By the name | Calls through a variable | With functions | Reading the project | More time |
 |---|---|---|---|---|---|---|---|---|
-| Linux | 52,222 | 95.6 % | 12.2 | 213 | 5,334 | 69 % | 38 s | 48 s |
-| U-Boot | 4,789 | 96.2 % | 10.5 | 31.5 | 3,118 | 21 % | 7 s | 4 s |
+| Linux | 52,222 | 95.6 % | 13.6 | 213 | 5,334 | 69 % | 38 s | 48 s |
+| U-Boot | 4,789 | 96.2 % | 17.4 | 31.5 | 3,118 | 21 % | 7 s | 4 s |
 | ESP-IDF | 3,799 | 83.7 % | 4.1 | 12.1 | 675 | 70 % | 8 s | 5 s |
-| Redis | 563 | 93.3 % | 4.0 | 2.8 | 5,044 | 4 % | 1 s | 0.4 s |
-| Git | 361 | 98.9 % | 5.9 | 5.7 | 218 | 90 % | 5 s | 0.5 s |
+| Redis | 563 | 93.3 % | 7.7 | 2.8 | 5,044 | 4 % | 1 s | 0.4 s |
+| Git | 361 | 98.9 % | 7.0 | 5.7 | 218 | 90 % | 5 s | 0.5 s |
 
 Nearly all the variables of Redis are the functions of its API for modules, that each module finds by their names when it starts: no link can say it.
 
@@ -332,6 +335,10 @@ Each answer comes with its kind of link and its `#ifdef` condition.
   constant such as `#define QUEUE_SIZE MAX_CLIENTS` is often something else.
 - (+) The callers of the callers don't go further from a "can't tell" link: the answers would be
   mostly wrong. The places where the address of the function is taken are given apart.
+- The uses of a field need the types, so the files that write its name are read again. (+) Most of them are left out from their text
+  alone, when nothing there can have this structure: a file has to write its name, or the name of a variable, a function, a macro or
+  another field that has this type. In Linux, 20,000 files have a field `name`, and a question about the one of `struct net_device`
+  takes 5 s instead of 20 s. The files that can't have it are not in the count of the places that nobody knows.
 
 ### In one build
 

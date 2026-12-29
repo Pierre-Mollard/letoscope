@@ -28,6 +28,36 @@ pub fn word_around(code: &[u8], offset: usize) -> Option<Range<usize>> {
     Some(word_at(code, at - before))
 }
 
+/// The words of a text, also those of the comments.
+pub fn all_words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        at += text[at..].iter().position(|&byte| is_letter(byte))?;
+        let word = word_at(text, at);
+        at = word.end;
+        Some(&text[word])
+    })
+}
+
+/// The bracket that the last one of a text closes.
+pub fn open_before(text: &[u8]) -> Option<usize> {
+    let mut depth = 0;
+    for (at, byte) in text.iter().enumerate().rev() {
+        match byte {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            b';' | b'{' | b'}' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Where a whole word is.
 pub fn words<'t>(text: &'t [u8], word: &'t [u8]) -> impl Iterator<Item = Range<usize>> + 't {
     let is_letter =

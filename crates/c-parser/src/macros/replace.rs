@@ -14,6 +14,7 @@ use crate::code::{Code, Shape as Bracket};
 use crate::condition::Condition;
 use crate::declaration::DeclarationKind;
 use crate::directive::{Directive, DirectiveKind, Directives};
+use crate::file::Asked;
 use crate::hash::HashSet;
 use crate::mark::Mark;
 use crate::problem::Problem;
@@ -35,6 +36,8 @@ pub(super) struct Replacer<'l, 's, 'a> {
     closing: Vec<u32>,
     /// The offsets of the macros that become too long.
     too_long: RefCell<HashSet<usize>>,
+    /// See [`Run::opens_stored`].
+    opens_stored: bool,
 }
 
 /// The file, once its macros are replaced.
@@ -95,6 +98,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
                 .map(|used| (used.name.start(), used.kind, used.is_local))
                 .collect(),
             too_long: RefCell::default(),
+            opens_stored: first.asked == Asked::Types,
         }
     }
 
@@ -216,6 +220,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         let is_attribute = shapes().all(|shape| matches!(shape, Shape::Nothing | Shape::Attribute));
         let mut run = Run::new(&self.lookup, moment, None);
         run.has_content = self.with_code.contains(&start);
+        run.opens_stored = self.opens_stored;
         let mut last = index;
         if known.has_parameters() {
             last = self.call_end(index)?;

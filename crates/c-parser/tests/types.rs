@@ -1,6 +1,8 @@
 //! What the types and the expressions are, without following the names to other files.
 
-use c_parser::{Argument, Base, Derived, Expression, FieldOf, Macros, Source, Type, Types};
+use c_parser::{
+    Argument, Base, Derived, Expression, FieldOf, Macros, Placed, PlacedIn, Source, Type, Types,
+};
 
 fn kind(kind: &Type) -> String {
     let base = match &kind.base {
@@ -321,4 +323,104 @@ fn function_with_two_first_lines() {
         declared(&format!("{block}struct s *g;\n")),
         "g: pointer to struct s"
     );
+}
+
+/// The names that go in a structure: `run` is the field, or the number of the value.
+fn placed_in(header: &str, code: &str) -> Vec<String> {
+    let mut macros = Macros::default();
+    macros.add("a.h", &Source::new(header.as_bytes()));
+    let code = format!("#include \"a.h\"\n{code}\n");
+    let types = Types::read(&Source::new(code.as_bytes()), "a.c", &macros);
+    let mut placed: Vec<_> = types
+        .placed
+        .iter()
+        .map(|one| show(one, code.as_bytes()))
+        .collect();
+    placed.sort();
+    placed
+}
+
+fn show(one: &Placed, code: &[u8]) -> String {
+    let word = &code[one.name.start()..one.name.end()];
+    let name = one
+        .full
+        .as_deref()
+        .map_or_else(|| String::from_utf8_lossy(word), |full| full.into());
+    let field = match &one.field {
+        PlacedIn::Number(number) => number.to_string(),
+        PlacedIn::Field(field) => field.name.to_string(),
+    };
+    format!("{name}: {field} of {}", value(&one.of))
+}
+
+#[test]
+fn placed_in_a_list() {
+    let code = "struct s a[] = { { 1, f }, { &g, (foo_t)h, SIZE, i(1), j + k }, { [2] = l } };";
+    let found = [
+        "f: 1 of <array of struct s>#0",
+        "g: 0 of <array of struct s>#1",
+        "h: 1 of <array of struct s>#1",
+        "l: 0 of <array of struct s>#2",
+    ];
+    assert_eq!(placed_in("", code), found);
+    // The field is written in the file: [`Types::fields`] has it.
+    assert!(placed_in("", "struct s a = { .run = f };").is_empty());
+    // Each side of the `#if` starts from the same number.
+    let code = "struct s a = { 1,\n#if A\n    2, f,\n#else\n    g,\n#endif\n    3 };";
+    assert_eq!(
+        placed_in("", code),
+        ["f: 2 of <struct s>", "g: 1 of <struct s>"]
+    );
+}
+
+/// Only the macro says which field it is.
+#[test]
+fn placed_by_a_macro() {
+    let header = "#define __ATTR(_name, _show) { .attr = { .name = #_name }, .show = (_show) }\n\
+                  #define ATTR(_name, _show) struct attr attr_##_name = __ATTR(_name, _show)\n\
+                  #define ATTR_RO(_name) ATTR(_name, _name##_show)\n\
+                  #define VALUES(name, function, count) name, count, function\n\
+                  #define set_run(a, f) do { (a)->run = f; } while (0)\n\
+                  #define call(f) run((f), 1)\n#define both(a, f) ((a) == f)\n";
+    let check =
+        |code: &str, expected: &[&str]| assert_eq!(placed_in(header, code), expected, "{code}");
+    check("static ATTR(a, f);", &["f: show of <struct attr>"]);
+    check("static ATTR_RO(a);", &["a_show: show of <struct attr>"]);
+    check(
+        "struct s a = { 1, __ATTR(b, f) };",
+        &["f: show of <struct s>#1"],
+    );
+    check(
+        "struct s a[] = { { VALUES(\"a\", f, 1), g } };",
+        &[
+            "f: 2 of <array of struct s>#0",
+            "g: 3 of <array of struct s>#0",
+        ],
+    );
+    check(
+        "void f(struct s *a) { set_run(&a->b, g); }",
+        &["g: run of *(&(*(a).b))"],
+    );
+    // They are not in a structure.
+    check("void f(struct s *a) { call(g); both(a, g); }", &[]);
+    // Of several definitions, the first one that stores it.
+    let header = "#if A\n#define RUN(f) { }\n#elif B\n#define RUN(f) { 1, f }\n#else\n#define RUN(f) { f }\n#endif\n";
+    let found = placed_in(header, "struct s a = RUN(f);");
+    assert_eq!(found, ["f: 1 of <struct s>"]);
+}
+
+/// The file that includes it has the macros.
+#[test]
+fn placed_after_the_includer() {
+    let before =
+        "#include \"a.h\"\nint a = 1;\n#ifdef B\n#define ENTRY(a, f) a, f\n#define TABLE s\n";
+    let code = "struct TABLE table[] = {\n{ENTRY(1, f)},\n};\n";
+    let (source, before) = (Source::new(code.as_bytes()), Source::new(before.as_bytes()));
+    let placed = Types::placed_after(&source, &before, "a.c", &Macros::default());
+    let placed: Vec<_> = placed
+        .iter()
+        .map(|one| show(one, code.as_bytes()))
+        .collect();
+    // `TABLE` can be followed from where it is written.
+    assert_eq!(placed, ["f: 1 of <array of struct TABLE>#0"]);
 }

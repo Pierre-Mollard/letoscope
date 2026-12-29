@@ -1,16 +1,123 @@
 //! The index of a project: what was read, on the disk, to start quickly the next time.
 
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use std::{env, fs, io, process, thread};
+use std::{env, fs, io, iter, process, thread};
 
 use c_linker::{Project, SavedProject, TextHash};
-use c_parser::Saved;
+use c_parser::{Saved, saved_struct};
 
+use super::disk::{BuildFile, Summary};
 use super::in_parallel;
 
 /// The start of each file.
 const START: &[u8] = b"index of letoscope\n";
+
+/// The length of what is before the first part.
+const HEAD: usize = 64;
+
+/// What is known of each file of a project, by its path.
+pub type Summaries = HashMap<Box<str>, Arc<Summary>>;
+
+/// What an index says of the build files, to start before they are read again.
+#[derive(Debug)]
+pub struct SavedBuild {
+    /// All the files that were read, and those that were not there.
+    pub files: Vec<(String, BuildFile)>,
+    /// The paths of all the files of the project: the build files can look for some of them.
+    pub paths: TextHash,
+    /// The folders of the headers of the system.
+    pub folders: Vec<String>,
+}
+
+saved_struct!(SavedBuild {
+    files,
+    paths,
+    folders
+});
+
+/// What an index has besides the project.
+#[derive(Debug, Default)]
+pub struct ForIndex {
+    pub summaries: Summaries,
+    /// `None` when the next start has to wait for the build files.
+    pub build: Option<SavedBuild>,
+}
+
+/// How many summaries are in each part.
+const PART: usize = 5000;
+
+/// A part of an index, on the disk.
+struct Part {
+    start: u64,
+    length: usize,
+    hash: TextHash,
+}
+
+/// An index whose parts are not read yet.
+pub(crate) struct OpenIndex {
+    path: PathBuf,
+    build: Vec<Part>,
+    summaries: Vec<Part>,
+    project: Vec<Part>,
+}
+
+impl OpenIndex {
+    /// `None` when the bytes are not those that were written.
+    fn read(&self, parts: &[Part]) -> Option<Vec<Vec<u8>>> {
+        let read = |part: &Part| {
+            let mut file = fs::File::open(&self.path)?;
+            file.seek(SeekFrom::Start(part.start))?;
+            let mut bytes = vec![0; part.length];
+            file.read_exact(&mut bytes)?;
+            match TextHash::new(&bytes) == part.hash {
+                true => Ok(bytes),
+                false => Err(io::Error::other("it is broken")),
+            }
+        };
+        in_parallel(parts, read).ok()
+    }
+
+    /// Everything but the project.
+    pub fn others(&self) -> Option<ForIndex> {
+        let build = self.read(&self.build)?;
+        let build = Option::<SavedBuild>::load(&mut build.first()?.as_slice())?;
+        let parts = self.read(&self.summaries)?;
+        let load = |part: &Vec<u8>| Ok(Vec::<Summary>::load(&mut &part[..]));
+        let found = in_parallel(&parts, load).ok()?.into_iter();
+        let found = found.collect::<Option<Vec<_>>>()?.into_iter().flatten();
+        let summaries = found.map(|one| (one.includes.path.clone(), Arc::new(one)));
+        Some(ForIndex {
+            summaries: summaries.collect(),
+            build,
+        })
+    }
+
+    pub fn project(&self) -> Option<SavedProject> {
+        let parts = self.read(&self.project)?;
+        // Those that nobody opens for a long time are removed.
+        if let Ok(file) = fs::File::options().append(true).open(&self.path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        SavedProject::read(&parts)
+    }
+}
+
+fn save_summaries(summaries: Summaries) -> Vec<Vec<u8>> {
+    let mut all: Vec<Arc<Summary>> = summaries.into_values().collect();
+    all.sort_by(|one, other| one.includes.path.cmp(&other.includes.path));
+    let parts = all.chunks(PART).map(|part| {
+        let mut out = Vec::new();
+        part.len().save(&mut out);
+        part.iter().for_each(|one| one.save(&mut out));
+        out
+    });
+    parts.collect()
+}
 
 /// A place on the disk for each project, out of its folder.
 #[derive(Clone, Debug)]
@@ -70,54 +177,71 @@ impl IndexFile {
     }
 
     /// `None` when there is nothing, or something that can't be used: the project is then read as the first time.
-    pub(crate) fn load(&self) -> Option<SavedProject> {
-        let bytes = fs::read(&self.path).ok()?;
-        let mut rest = bytes.strip_prefix(START)?;
+    pub(crate) fn open(&self) -> Option<OpenIndex> {
+        let mut file = fs::File::open(&self.path).ok()?;
+        let head = read_head(&mut file)?;
+        let mut rest = &head[..];
         if String::load(&mut rest)? != self.owner {
             return None;
         }
-        let lengths = Vec::<(usize, TextHash)>::load(&mut rest)?;
-        let mut parts = Vec::with_capacity(lengths.len());
-        for (length, hash) in lengths {
-            let (part, others) = rest.split_at_checked(length)?;
-            parts.push((part, hash));
-            rest = others;
+        let summaries = usize::load(&mut rest)?;
+        let mut parts = Vec::new();
+        let mut at = file.stream_position().ok()?;
+        for (length, hash) in Vec::<(usize, TextHash)>::load(&mut rest)? {
+            parts.push(Part {
+                start: at,
+                length,
+                hash,
+            });
+            at += length as u64;
         }
-        let is_right = |&(part, hash): &(&[u8], TextHash)| Ok(hash == TextHash::new(part));
-        let are_right = in_parallel(&parts, is_right).ok()?;
-        let parts: Vec<&[u8]> = parts.into_iter().map(|(part, _)| part).collect();
-        are_right.into_iter().all(|one| one).then(|| self.touch())?;
-        SavedProject::read(&parts)
+        let build = parts.drain(..parts.len().min(1)).collect();
+        let summaries = parts.drain(..summaries.min(parts.len())).collect();
+        Some(OpenIndex {
+            path: self.path.clone(),
+            build,
+            summaries,
+            project: parts,
+        })
     }
 
     /// Writes it without making anybody wait for the disk. `then` is called at the end, once its memory is free.
-    pub fn save(self, project: &Project, then: impl FnOnce() + Send + 'static) {
-        let body = project.save();
+    pub fn save(self, project: &Project, others: ForIndex, then: impl FnOnce() + Send + 'static) {
+        let project = project.save();
         let write = move || {
-            if let Err(error) = self.write(&body) {
+            let mut build = Vec::new();
+            others.build.save(&mut build);
+            let summaries = save_summaries(others.summaries);
+            if let Err(error) = self.write(&build, &summaries, &project) {
                 eprintln!("letoscope: the index {}: {error}", self.path.display());
             }
-            drop(body);
+            drop((summaries, project));
             then();
         };
         // Without a thread, the next start is only slower.
         let _ = thread::Builder::new().spawn(write);
     }
 
-    fn write(&self, body: &[Vec<u8>]) -> io::Result<()> {
-        let mut head = START.to_vec();
+    fn write(&self, build: &Vec<u8>, summaries: &[Vec<u8>], project: &[Vec<u8>]) -> io::Result<()> {
+        let mut head = Vec::new();
         self.owner.save(&mut head);
-        let parts = body.iter().map(|part| (part.len(), TextHash::new(part)));
-        parts.collect::<Vec<_>>().save(&mut head);
+        summaries.len().save(&mut head);
+        let parts = || iter::once(build).chain(summaries).chain(project);
+        let lengths = parts().map(|part| (part.len(), TextHash::new(part)));
+        lengths.collect::<Vec<_>>().save(&mut head);
         let folder = self.path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(folder)?;
         // Another program can read it, or write it: it is there whole, or not at all.
         let new = self.path.with_extension(format!("{}.new", process::id()));
         let written = (|| {
-            use io::Write as _;
             let mut file = fs::File::create(&new)?;
+            let mut start = START.to_vec();
+            head.len().save(&mut start);
+            TextHash::new(&head).save(&mut start);
+            start.resize(HEAD, 0);
+            file.write_all(&start)?;
             file.write_all(&head)?;
-            for part in body {
+            for part in parts() {
                 file.write_all(part)?;
             }
             fs::rename(&new, &self.path)
@@ -152,22 +276,25 @@ impl IndexFile {
             }
         }
     }
-
-    /// The index is useful: it stays for a long time again.
-    fn touch(&self) {
-        let file = fs::File::options().append(true).open(&self.path);
-        let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
-    }
 }
 
-/// The project of an index, from its start.
-fn project_of(index: &Path) -> Option<PathBuf> {
-    /// A path isn't longer.
-    const LONGEST: u64 = 1 << 14;
-    let mut start = Vec::new();
-    let file = fs::File::open(index).ok()?;
-    io::Read::read_to_end(&mut io::Read::take(file, LONGEST), &mut start).ok()?;
+/// The first part of an index, that says what the others are.
+fn read_head(file: &mut fs::File) -> Option<Vec<u8>> {
+    let mut start = [0; HEAD];
+    file.read_exact(&mut start).ok()?;
     let mut rest = start.strip_prefix(START)?;
-    let owner = String::load(&mut rest)?;
+    let (length, hash) = (usize::load(&mut rest)?, TextHash::load(&mut rest)?);
+    if rest.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    let mut head = Vec::new();
+    file.take(length as u64).read_to_end(&mut head).ok()?;
+    (TextHash::new(&head) == hash).then_some(head)
+}
+
+/// The project of an index.
+fn project_of(index: &Path) -> Option<PathBuf> {
+    let head = read_head(&mut fs::File::open(index).ok()?)?;
+    let owner = String::load(&mut &head[..])?;
     Some(PathBuf::from(owner.lines().next()?))
 }

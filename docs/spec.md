@@ -359,6 +359,9 @@ Proposed, and already done, to be reviewed by Pierre:
   save is only for it, and so are its build and its style. The server stops by itself, 10 minutes after the last editor. (+) Another
   version of letoscope has its own server. The indexes of `~/.cache/letoscope` that nobody opened for 90 days are removed, and those
   whose project isn't there any more.
+- (+) From its second start, the server answers before it reads the build files again, when neither these files nor the list of the files
+  have changed. Some seconds later, the answers know the builds again. What changes the code, a selected build and the coding agents
+  wait for it.
 - A name is changed everywhere at once: on all the `#if` sides, in the assembly, in the linker scripts and in the comments. An option of
   Kconfig changes there, in the Makefiles and in the C code together. When some places are not sure, the user picks before anything
   changes: only the sure ones, all of them, or nothing. (+) It is refused when the new name is already used where it goes, or when a file

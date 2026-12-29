@@ -281,3 +281,87 @@ void f(void) { [[s_malloc]](LIMIT); [[z^malloc]](2); }
         .replace("LIMIT MAX", "LIMIT [[MAX]]");
     assert_eq!(check(&text), (1, 0));
 }
+
+/// A file is only read when it can have the structure. Each way to have it is there, and the other files have the same field in another one.
+#[test]
+fn files_that_can_have_the_structure() {
+    let header = "
+// file: a.h
+struct [[item]] { int [[na^me]]; int kind; };
+typedef struct item item_t;
+struct box { int size; struct item *inside, table[2]; };
+struct other { int name; struct other *next; };
+struct item *first(void);
+extern struct item *all;
+#define TO_ITEM(a) ((struct item *)(a))
+#define CURRENT all
+#define DECLARE(a) struct item *a
+#define show_name(a) print((a)->[[name]])
+";
+    let header = header.replace("struct [[item]]", "struct item");
+    for (code, count) in [
+        // Without the structure: nothing.
+        (
+            "void f(struct other *a) { a->name = 1; a->next->name = 2; } struct other b = { .name = 1 };",
+            0,
+        ),
+        ("void f(struct item *a) { a->[[name]] = 1; }", 1),
+        ("void f(item_t *a) { a->[[name]] = 1; }", 1),
+        (
+            "void f(struct box *a) { a->inside->[[name]] = a->table[1].[[name]]; }",
+            2,
+        ),
+        (
+            "void f(void) { first()->[[name]] = all->[[name]]; all[1].[[name]] = 2; }",
+            3,
+        ),
+        (
+            "void f(void *a) { TO_ITEM(a)->[[name]] = CURRENT->[[name]]; }",
+            2,
+        ),
+        ("void f(void *a) { DECLARE(b); b->[[name]] = 1; }", 1),
+        (
+            "void f(struct box *a) { __typeof__(a->inside) b = a->inside; b->[[name]] = (*a->inside).[[name]]; }",
+            2,
+        ),
+        (
+            "struct box a = { .table = { { .[[name]] = 1 }, [1] = { .[[name]] = 2 } } };",
+            2,
+        ),
+        ("struct box a[] = { { 1, 0, { { .[[name]] = 1 } } } };", 1),
+        (
+            "int f(void) { return __builtin_offsetof(struct box, table[1].[[name]]); }",
+            1,
+        ),
+    ] {
+        let text = format!("{header}// file: b.c\n#include \"a.h\"\n{code}\n");
+        let files = read(&text);
+        let found = ask(&files).expect("there is a name under the cursor");
+        let found = found.iter().filter(|(path, _)| path == "b.c").count();
+        assert_eq!(found, count, "{code}");
+    }
+}
+
+/// The types can come from the file that includes this one, or from a header that is not found.
+#[test]
+fn structure_from_elsewhere() {
+    check(
+        "
+// file: a.h
+struct item { int [[na^me]]; };
+// file: list.h
+TYPE last;
+static void clear(TYPE *a) { a->[[name]] = 0; }
+// file: b.c
+#include \"a.h\"
+#define TYPE struct item
+#include \"list.h\"
+// file: part.c
+void g(struct own *a) { a->item.[[name]] = 1; }
+// file: c.c
+#include \"a.h\"
+struct own { struct item item; };
+#include \"part.c\"
+",
+    );
+}

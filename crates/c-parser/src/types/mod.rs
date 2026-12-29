@@ -10,10 +10,12 @@ mod reader;
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::code::Code;
+pub use crate::cursor::Block;
 use crate::cursor::closed_blocks;
 use crate::directive::{DirectiveKind, Directives};
 use crate::file::{Asked, read_file};
-use crate::macros::Macros;
+use crate::macros::{Macros, starts_condition};
 use crate::source::Source;
 use crate::token::Token;
 use crate::uses::LocalNames;
@@ -29,7 +31,8 @@ pub struct Types {
     pub fields: Vec<FieldUse>,
     /// The calls whose arguments can be the name of a field.
     pub calls: Vec<Expression>,
-    /// The names that are alone in a list of values, without the name of their field: `f` in `{ 1, f }`.
+    /// The names that are alone in a list of values, without the name of their field: `f` in `{ 1, f }`. And those that a
+    /// macro puts in a field, when only the macro says which one: `f` in `HANDLER(f)`, that becomes `{ .run = f }`.
     pub placed: Vec<Placed>,
     pub structures: Vec<Structure>,
     /// The variables, the parameters, the functions and the types defined with `typedef`.
@@ -44,14 +47,23 @@ pub struct FieldUse {
     pub of: FieldOf,
 }
 
-/// A name in a list of values.
+/// A name that goes in a structure.
 #[derive(Clone, Debug)]
 pub struct Placed {
     pub name: Token,
-    /// What the list is for: a structure or an array.
+    /// The whole name, when a macro makes it from the one that is written: `a_show` from `a`.
+    pub full: Option<Box<str>>,
+    /// A structure, or an array when it is in a list of values.
     pub of: Expression,
+    pub field: PlacedIn,
+}
+
+/// The place of a name in its structure.
+#[derive(Clone, Debug)]
+pub enum PlacedIn {
     /// The number of the value in the list, from 0.
-    pub number: usize,
+    Number(usize),
+    Field(Written),
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +190,7 @@ pub struct MacroValue {
 pub(crate) struct Definitions {
     pub structures: Vec<Structure>,
     pub declared: Vec<TypedName>,
+    pub placed: Vec<Placed>,
 }
 
 impl Types {
@@ -186,21 +199,62 @@ impl Types {
         Self::read_locals(source, path, macros).0
     }
 
-    /// The same, without what is inside some functions: it takes most of the time. `is_needed` is asked for each function,
-    /// with the offsets of its code.
+    /// The same, without what is inside some functions, or inside the lists of values of some variables: it takes most of the
+    /// time. `is_needed` is asked for each of them, with its offsets.
     pub fn read_some(
         source: &Source,
         path: &str,
         macros: &Macros,
-        is_needed: impl Fn(Range<usize>) -> bool,
+        is_needed: impl Fn(&Block) -> bool,
     ) -> Self {
         let mut text = Cow::Borrowed(source.bytes());
-        for range in closed_blocks(source) {
-            if !is_needed(range.clone()) {
-                text.to_mut()[range].fill(b' ');
+        for block in closed_blocks(source) {
+            if !is_needed(&block) {
+                text.to_mut()[block.range].fill(b' ');
             }
         }
         Self::read(&Source::of_file(path, &text), path, macros)
+    }
+
+    /// What [`Types::placed`] is for a file that has no meaning alone, such as a table that another file includes once it
+    /// defined some macros. `before` is this other file until its `#include`, and `path` its path.
+    pub fn placed_after(
+        source: &Source,
+        before: &Source,
+        path: &str,
+        macros: &Macros,
+    ) -> Vec<Placed> {
+        let mut text = Vec::new();
+        let mut open: usize = 0;
+        let tokens = before.tokens();
+        let code = Code {
+            source: before,
+            tokens: &tokens,
+        };
+        for line in Directives::read(before, &tokens).list {
+            if starts_condition(code, &line) {
+                open += 1;
+            } else if matches!(line.kind, DirectiveKind::Endif) {
+                open = open.saturating_sub(1);
+            }
+            text.extend_from_slice(&before.bytes()[line.start..line.end]);
+            text.push(b'\n');
+        }
+        // The file is inside these ones.
+        for _ in 0..open {
+            text.extend_from_slice(b"#endif\n");
+        }
+        let count = text.len();
+        text.extend_from_slice(source.bytes());
+        let mut placed = Self::read(&Source::of_file(path, &text), path, macros).placed;
+        let place = |at: usize| at.checked_sub(count);
+        placed.retain_mut(|one| {
+            let name = one.name.without_before(count);
+            one.name = name.unwrap_or(one.name);
+            one.restore(&place, &|_| 0);
+            name.is_some()
+        });
+        placed
     }
 
     /// The same, with the local names.
@@ -209,7 +263,8 @@ impl Types {
         let directives = Directives::read(source, &tokens);
         let found = read_file(source, &tokens, &directives, path, macros, Asked::Types);
         let reader = Reader::new(source, &tokens, &directives, &found.uses);
-        let definitions = found.definitions.unwrap_or_else(|| reader.definitions());
+        let mut definitions = found.definitions.unwrap_or_else(|| reader.definitions());
+        definitions.placed.retain(Placed::is_new);
         let (mut fields, calls) = reader.fields();
         let mut values = Vec::new();
         for directive in &directives.list {
@@ -220,7 +275,7 @@ impl Types {
         let types = Self {
             fields,
             calls,
-            placed: reader.placed(),
+            placed: definitions.placed,
             structures: definitions.structures,
             declared: definitions.declared,
             macros: values,
@@ -230,12 +285,13 @@ impl Types {
 }
 
 impl Definitions {
-    /// Puts the offsets of a text without macros back in the file. `place` gives the offset when it is written there, and
-    /// `call` the macro that gives it.
+    /// Puts the offsets of a text without macros back in the file. `place` gives the offset when it is written there,
+    /// `call` the macro that gives it, and `name` the name that is written, with the whole one when a macro makes it.
     pub fn restore(
         &mut self,
         place: &dyn Fn(usize) -> Option<usize>,
         call: &dyn Fn(usize) -> usize,
+        name: NameOf,
     ) {
         let near = |at: usize| place(at).unwrap_or_else(|| call(at));
         for structure in &mut self.structures {
@@ -249,11 +305,37 @@ impl Definitions {
             one.at = near(one.at);
             one.kind.restore(place, call);
         }
+        self.placed.retain_mut(|one| {
+            let Some((written, full)) = name(&one.name) else {
+                return false;
+            };
+            (one.name, one.full) = (written, full);
+            one.restore(place, call);
+            true
+        });
+    }
+}
+
+impl Placed {
+    fn restore(&mut self, place: Place, call: Call) {
+        self.of.restore(place, call);
+        if let PlacedIn::Field(field) = &mut self.field {
+            field.restore(place, call);
+        }
+    }
+
+    /// Whether [`Types::fields`] doesn't say the same: the name of its field isn't in the file.
+    fn is_new(&self) -> bool {
+        match &self.field {
+            PlacedIn::Number(_) => true,
+            PlacedIn::Field(field) => field.at.is_none(),
+        }
     }
 }
 
 type Place<'p> = &'p dyn Fn(usize) -> Option<usize>;
 type Call<'p> = &'p dyn Fn(usize) -> usize;
+type NameOf<'p> = &'p dyn Fn(&Token) -> Option<(Token, Option<Box<str>>)>;
 
 impl Type {
     fn restore(&mut self, place: Place, call: Call) {

@@ -113,9 +113,17 @@ function M.versions() require("letoscope.versions").show() end
 --- Looks at one build. Without a name, a list shows those that are on the disk. An empty one is for all of them.
 function M.build(name) command("letoscope.selectBuild", name and { name } or {}) end
 
+-- In a small window at the cursor. It goes away when the cursor moves, or with `q` once it is entered with a second `<leader>cw`.
 function M.needs()
   local client = M.client(0)
-  if client then command("letoscope.needs", { vim.lsp.util.make_position_params(0, client.offset_encoding) }) end
+  if not client then return end
+  local place = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  command("letoscope.needs", { place }, function(text)
+    -- One line for each thing that is said.
+    local lines = vim.split(text, ". ", { plain = true })
+    local options = { border = "rounded", title = " compiled when ", focus_id = "letoscope.needs", wrap = true, max_width = 100 }
+    vim.lsp.util.open_floating_preview(lines, "", options)
+  end)
 end
 
 function M.header()

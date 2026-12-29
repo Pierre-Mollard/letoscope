@@ -6,9 +6,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_linker::pointers::{
-    Spread, StoredIn, StoredSearch, VariableCall, can_know, taken_from, through,
-};
+use c_linker::pointers::{Spread, StoredIn, StoredSearch, VariableCall, taken_from, through};
+use c_linker::structures::Owners;
 use c_linker::{FileId, Kind, Place, Used, View};
 use c_parser::UseKind;
 
@@ -29,7 +28,7 @@ pub fn stored<'p>(
         return StoredSearch::of_variable(&code.typed(), file, word);
     }
     let search = uses(code, path, text, offset)?;
-    let Subject::Field(places) = search.subject else {
+    let Subject::Field(places, _) = search.subject else {
         return None;
     };
     let known = code.typed();
@@ -130,11 +129,11 @@ impl<'p> PointerSearch<'p> {
             let mut files: Vec<FileId> = files;
             files.sort();
             files.dedup();
-            files.retain(|file| can_know(&known, *file, &one.places));
+            let owners = Owners::new(&known, &one.name, &one.places);
             let search = Search {
                 name: one.name.clone(),
                 known: Known::new(*code),
-                subject: Subject::Field(one.places.clone()),
+                subject: Subject::Field(one.places.clone(), owners),
                 files,
                 elsewhere: Vec::new(),
             };

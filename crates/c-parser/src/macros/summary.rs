@@ -8,6 +8,7 @@ use super::definition::Definition;
 use super::expand::{Names, Run};
 use super::lookup::Lookup;
 use super::shape::{STATEMENTS, Shape, is_in, shape};
+use super::stored::stores_argument;
 use super::text::{Item, Origin, Piece, Text};
 use crate::code::Code;
 use crate::declaration::words::{ALIAS, WEAK};
@@ -54,6 +55,8 @@ pub(super) struct Summary {
     is_variadic: bool,
     /// For an attribute.
     pub effects: Effects,
+    /// An argument goes in a structure, here or in a macro inside this one: see [`stores_argument`].
+    pub stores_argument: bool,
 }
 
 /// What an attribute says about what is declared.
@@ -124,6 +127,7 @@ impl Summary {
             roles: Vec::new(),
             is_variadic: definition.is_variadic,
             effects: Effects::default(),
+            stores_argument: false,
         };
         if definition.pastes_parameter() {
             return summary;
@@ -153,6 +157,7 @@ impl Summary {
             return summary;
         }
         summary.shape = shape(&items);
+        summary.stores_argument = run.has_stored() || stores_argument(&items);
         let piece = |item: Option<&Item<'l>>| match item {
             Some(Item::Piece(piece)) => (piece.kind, piece.text.to_vec()),
             _ => (TokenKind::Unknown, Vec::new()),

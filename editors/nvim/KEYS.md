@@ -16,7 +16,7 @@ All of them are only in the C files. `<leader>` is the space in LazyVim. To chan
 | `gH` | from a `.c` file to its header, and back | |
 | `<leader>sS` | search a name in the project: functions, types, macros, variables. Needs snacks.nvim | `mutex_lo` |
 | `<leader>ss` | search a name in this file. Needs snacks.nvim | |
-| `<leader>cw` | what this line needs to be compiled | `this line needs CONFIG_SMP` |
+| `<leader>cw` | what this line needs to be compiled, in a small window that goes away when the cursor moves | `this line needs CONFIG_SMP` |
 | `<leader>ce` | what a macro becomes, step by step | on `container_of` |
 | `<leader>cv` | the versions of a function, a macro or a type, side by side | on `mutex_lock` |
 | `<leader>cp` | how the program arrives at this function: the calls from its start down to it | on `ext4_mkdir`: from the system call `mkdirat` |

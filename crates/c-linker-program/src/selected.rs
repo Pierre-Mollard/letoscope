@@ -71,6 +71,13 @@ impl Ways {
         }
         Self { files }
     }
+
+    /// The files, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let mut names: Vec<&str> = self.files.keys().map(|name| &**name).collect();
+        names.sort();
+        names.into_iter()
+    }
 }
 
 /// The files that describe a build in a project, from its folder. Git ignores most of them.

@@ -16,7 +16,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::directive::{self, DirectiveKind, Directives};
 use crate::hash::{HashMap, HashSet};
-use crate::search_path::{BuildWhen, Compiled, InFolder, InWay, ReadWhen, SearchPath, WayId};
+use crate::search_path::{
+    BuildWhen, Compiled, InFolder, InWay, ReadWhen, SearchPath, SearchPaths, WayId,
+};
 use crate::source::Source;
 use crate::system::is_system_header;
 use crate::template::{header_name, is_template};
@@ -715,29 +717,35 @@ fn folders_in(path: &str) -> impl Iterator<Item = &str> {
 impl IncludedFiles {
     /// Looks for the `#include` lines of a file.
     pub fn add(&mut self, path: &str, code: &[u8]) {
+        self.add_found(&Includes::find(path, code));
+    }
+
+    /// The same, when they are already found.
+    pub fn add_found(&mut self, includes: &Includes) {
+        let path = &*includes.path;
         let mut template = is_template(path).then(|| Template {
             path: path.into(),
             names: Vec::new(),
         });
-        for line in code.split(|&byte| byte == b'\n') {
-            let Some((included, is_local)) = included_path(line) else {
-                continue;
-            };
-            if included.ends_with(b".h") {
-                let name = included.rsplit(|&byte| byte == b'/').next();
-                let name = String::from_utf8_lossy(name.unwrap_or_default());
+        for IncludedPath {
+            path: included,
+            is_local,
+            ..
+        } in &includes.list
+        {
+            if included.ends_with(".h") {
+                let name = included.rsplit('/').next().unwrap_or_default();
                 if let Some(template) = &mut template {
                     template.names.push(name.into());
-                } else if !self.names.contains(&*name) {
+                } else if !self.names.contains(name) {
                     self.names.insert(name.into());
                 }
                 continue;
             }
-            let included = String::from_utf8_lossy(included);
-            let exact = is_local.then(|| from_folder_of(path, &included).join("/").into());
-            let mut end: Vec<_> = folders_in(&included).collect();
+            let exact = is_local.then(|| from_folder_of(path, included).join("/").into());
+            let mut end: Vec<_> = folders_in(included).collect();
             end.reverse();
-            end.extend(names(&included).next_back());
+            end.extend(names(included).next_back());
             self.others.insert(OtherFile {
                 exact,
                 end: end.join("/").into(),
@@ -1041,12 +1049,29 @@ impl Headers {
 
     /// Says where the compiler looks for the headers of some files, from the build files, and what
     /// these files include.
-    pub(crate) fn set_search_paths(
-        &mut self,
-        files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>,
-    ) {
-        self.compiled = Compiled::new(files);
+    pub(crate) fn set_search_paths(&mut self, paths: SearchPaths) {
+        self.compiled = paths.0;
         self.forget();
+    }
+
+    /// Whether the build files say where the headers of this file are.
+    pub fn is_compiled(&self, path: &str) -> bool {
+        self.compiled.files.contains_key(path)
+    }
+
+    pub(crate) fn has_search_paths(
+        &self,
+        paths: &SearchPaths,
+        has_changed: impl Fn(&str) -> bool,
+    ) -> bool {
+        let (own, other) = (&self.compiled, &paths.0);
+        let mut pairs = own.files.iter().zip(&other.files);
+        own.ways == other.ways
+            && own.files.len() == other.files.len()
+            && pairs.all(|((path, own), (other_path, other))| {
+                let has_same = || has_same_includes(&own.includes, &other.includes);
+                path == other_path && own.ways == other.ways && (has_changed(path) || has_same())
+            })
     }
 
     /// Replaces what a compiled file includes. Some headers then have other folders, and can lead to other ones.
@@ -2228,6 +2253,12 @@ impl Links {
     }
 }
 
+saved_struct!(Candidates {
+    headers,
+    is_exact,
+    can_be_missing,
+    is_in_folders
+});
 saved_struct!(Includes { path, list });
 saved_struct!(IncludedPath {
     start,

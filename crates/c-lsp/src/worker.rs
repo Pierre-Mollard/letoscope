@@ -1196,15 +1196,18 @@ impl Owner {
         let done = match found {
             Ok(found) => {
                 let project = found.project;
-                let system = read_system(&project, found.system);
+                let system = thread::scope(|scope| {
+                    // The first question would wait for it.
+                    scope.spawn(|| self.cache.prepare(&project));
+                    read_system(&project, found.system)
+                });
                 let missing = found.missing;
                 (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
-                // The first question would wait for it.
-                self.cache.prepare(&project);
                 let count = project.files().count();
-                let is_long = found.count >= INDEXED.max(count / INDEXED_PART);
+                let is_long =
+                    found.is_index_old || found.count >= INDEXED.max(count / INDEXED_PART);
                 match index.filter(|_| is_long) {
-                    Some(index) => index.save(&project, give_memory_back),
+                    Some(index) => index.save(&project, found.for_index, give_memory_back),
                     None => give_memory_back(),
                 }
                 let time = start.elapsed().as_secs_f32();
@@ -1265,7 +1268,20 @@ impl Owner {
             eprintln!("letoscope: a mistake while reading Kbuild");
             return;
         };
-        (self.built, self.disk.build) = settled.apply(project);
+        let applied = settled.apply(project);
+        (self.built, self.disk.build) = (applied.built, applied.files);
+        if let Some(ways) = applied.ways {
+            self.ways = ways;
+            self.options = OnceLock::new();
+        }
+        // A compiler that was installed since the last time.
+        let is_other = |folders: &SystemFolders| {
+            let known = self.system.as_ref();
+            known.is_some_and(|Headers(system)| system.folders != *folders)
+        };
+        if let Some(folders) = applied.system.filter(is_other) {
+            self.system = read_system(project, folders);
+        }
         self.cache = Cache::default();
         self.cache.prepare(project);
         give_memory_back();
@@ -2241,7 +2257,9 @@ impl Owner {
             .as_ref()
             .and_then(|built| built.when(&question.path));
         let message = selected::explain(&found, build, built.as_deref());
-        Reply::new(&message).with(Some(message))
+        // Our plugin has a window for it.
+        let said = (!self.editor.client.abilities.has_plugin).then(|| message.clone());
+        Reply::new(message).with(said)
     }
 
     /// The changes of the other files wait for a pause: this is asked at each letter, and the text of this file comes

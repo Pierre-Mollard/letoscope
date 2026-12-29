@@ -393,14 +393,19 @@ parameters as `CFile::read_with`.
 | `declared` | the `Type` of each variable, parameter, function and `typedef` |
 | `fields` | each place where a field is used, and the `Expression` that gives its structure: `*a` for `a->b` |
 | `macros` | what each macro becomes, as an expression, with its parameters |
+| `placed` | the names that go in a structure without the name of the field next to them: `f` in `{ 1, f }`, with its number in the list, and `f` in `ENTRY(f)`, when this macro becomes `.run = f` |
 | `calls` | the calls that can have the name of a field in their arguments, such as `container_of(a, struct foo, list)` |
 
 A `Type` is a base, such as `struct foo` or `foo_t`, and what is around it: pointers, arrays, functions. The names
 of the other files are only given, with their offset: `c-linker` knows what they are, and `c-ide` follows them.
 What is not understood is `Unknown` or `Other`, never an error.
 
-`Types::read_some(&source, path, &macros, is_needed)` leaves out the code of the functions that are not needed, which
-is most of the time.
+`Types::read_some(&source, path, &macros, is_needed)` leaves out the code of the functions and the lists of values that
+are not needed, which is most of the time.
+
+`Types::placed_after(&source, &before, path, &macros)` gives `placed` for a file that has no meaning alone: a table
+of `ENTRY(a, f)` that another file includes, once it defined `ENTRY`. `before` is this other file until its
+`#include`, and `path` its path.
 
 ## `Cursor`: what can be written at a place
 

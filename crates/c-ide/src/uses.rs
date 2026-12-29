@@ -12,6 +12,7 @@ use crate::definition::{Found, Sure, what_is_at};
 use crate::elsewhere;
 use crate::known::Known;
 use crate::{Around, Code};
+use c_linker::structures::Owners;
 use c_linker::types::{FieldPlace, FileTypes, Follower, Spot};
 
 /// The search of the uses of a name, in all the project. It is cut into files, so that several threads can share it, and
@@ -38,8 +39,8 @@ pub(crate) enum Subject {
     },
     /// All the places of a local name: they are in one file.
     Local(Vec<Use>),
-    /// Where a field is declared.
-    Field(Vec<FieldPlace>),
+    /// Where a field is declared, and which files can use it.
+    Field(Vec<FieldPlace>, Option<Owners>),
     /// The text of a device: all its places.
     Text(Vec<(FileId, Range<usize>)>),
 }
@@ -146,11 +147,13 @@ pub fn uses<'p>(code: &Code<'p>, path: &str, text: &[u8], offset: usize) -> Opti
             let mut places: Vec<_> = places.collect();
             places.sort();
             places.dedup();
+            let files = project.files_with_field(project.find_name(&field.name)?);
+            let owners = Owners::new(&known, &field.name, &places);
             return Some(Search {
-                files: project.files_with_field(project.find_name(&field.name)?),
+                files,
                 name: field.name,
                 known,
-                subject: Subject::Field(places),
+                subject: Subject::Field(places, owners),
                 elsewhere: Vec::new(),
             });
         }
@@ -318,7 +321,7 @@ fn from_system<'p>(
                 ..*place
             });
             let files = project.files_with_field(project.find_name(&field.name)?);
-            (field.name, Subject::Field(places.collect()), files)
+            (field.name, Subject::Field(places.collect(), None), files)
         }
         Found::Include | Found::Local(_) | Found::Field(_) => return None,
     };
@@ -338,12 +341,12 @@ impl<'p> Search<'p> {
             Subject::Name { declared, .. } => !declared.is_empty(),
             Subject::Local(places) => places.iter().any(|one| one.is_declaration),
             Subject::Text(_) => true,
-            Subject::Field(places) => !places.iter().any(|place| place.file.is_system),
+            Subject::Field(places, _) => !places.iter().any(|place| place.file.is_system),
         }
     }
 
     pub fn is_field(&self) -> bool {
-        matches!(self.subject, Subject::Field(_))
+        matches!(self.subject, Subject::Field(..))
     }
 
     pub(crate) fn is_local(&self) -> bool {
@@ -449,7 +452,7 @@ impl<'p> Search<'p> {
 
     /// Whether it is a field, and no other structure has one with this name.
     pub(crate) fn is_only_field(&self) -> bool {
-        let Subject::Field(places) = &self.subject else {
+        let Subject::Field(places, _) = &self.subject else {
             return false;
         };
         let code = self.known.code;
@@ -533,10 +536,20 @@ impl<'p> Search<'p> {
                 let list = list.collect();
                 (path, FileUses { list, unknown: 0 })
             }
-            Subject::Field(places) => (
-                path,
-                self.of_field(Spot::own(file), places).unwrap_or_default(),
-            ),
+            Subject::Field(places, owners) => {
+                let spot = Spot::own(file);
+                let is_left_out = owners.as_ref().is_some_and(|owners| {
+                    let text = self.known.text(spot);
+                    text.is_none_or(|text| !owners.can_be_used_in(project, file, &text))
+                });
+                let found = || self.of_field(spot, places).unwrap_or_default();
+                let found = if is_left_out {
+                    FileUses::default()
+                } else {
+                    found()
+                };
+                (path, found)
+            }
             Subject::Name {
                 targets,
                 others,

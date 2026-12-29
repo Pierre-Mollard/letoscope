@@ -324,15 +324,21 @@ All the Neovim of a project, and the coding agents, use one server: on Linux, th
 What was read is written on the disk, in `~/.cache/letoscope` or in `$XDG_CACHE_HOME/letoscope`. The next time, only what has
 changed since is read, and the answers are the same as after a complete reading.
 
-| | First start | Second start | Memory, some seconds later | Index |
+| | First start | Next starts | Memory, some seconds later | Index |
 |---|---|---|---|---|
-| U-Boot | 8 s | 4.7 s | 0.3 GB | 56 MB |
-| ESP-IDF | 8 s | 6 s | 0.6 GB | 93 MB |
-| Linux | 30 s | 4.5 s | 1.5 to 1.8 GB | 480 MB |
+| U-Boot | 7 s | 0.8 s | 0.3 GB | 60 MB |
+| ESP-IDF | 8 s | 0.9 s | 0.6 GB | 96 MB |
+| Linux | 28 s | 1.9 s | 1.5 to 1.8 GB | 500 MB |
+
+With 4 threads, and the files already in the memory of the computer.
 
 - A project with less than 500 C files has no index: reading it takes less than a second.
-- What Kbuild says of Linux comes 3 s later. Until then, `gd` can show some definitions that are never in the same build. A
-  renaming, a selected build and a coding agent wait for it.
+- A file isn't read when it has the same size and the same dates as the last time.
+- The build files (Makefiles, CMake, Kconfig...) are read after the first answers: 3 to 4 s later in these projects. Until then, `gd` can
+  show some definitions that are never in the same build. A renaming, a selected build and a coding agent wait for it. When one of
+  them has changed, or when files were added or removed, they are read first.
+- With more than 50 files that have changed, or more than 3 headers, such as after a `git pull`, the start takes some seconds more. The
+  index is then written again.
 - The index is only for one version of `letoscope`: after an update, the next start is a first one.
 - The index of a project that is not there any more, or that nobody opened for 90 days, is removed when another one is written. The whole
   folder can be deleted at any time.
@@ -562,9 +568,10 @@ From `main`, in 4 calls, 1 of them possible:
 On `file->f_op->read(...)`, `gI` lists the functions that can be called: those that the project stores in the field `read` of a
 `struct file_operations`, and not in the one of another structure. It works from the declaration of the field too. They are found
 in `.read = f`, `a->read = f`, `{ 1, f }`, through a function such as `set_read(a, f)`, and in a field that is copied from another
-one.
+one. A macro can store them too: `DEVICE_ATTR(name, 0444, show, store)`, `INIT_WORK(&a->work, f)`, or a whole table of
+`MAKE_CMD(...)` in a file that others include.
 
-A list is never sure: a function that comes through a macro, a `void *` or a list of structures can be missing. When nothing says
+A list is never sure: a function that comes through a `void *`, or that a macro names in its own definition, can be missing. When nothing says
 which structure it is, or when nothing is stored in it, the functions of all the fields with this name are shown, with a message.
 
 It works on the call of a variable or of a parameter too: `gI` on `handler(1)` lists all that `handler` can be. On anything else, it does

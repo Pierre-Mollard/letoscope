@@ -27,7 +27,46 @@ pub struct Kept {
     pub(super) conditions: Conditions,
 }
 
+/// The files of a project, with the same numbers for all their names: see [`Kept::join`].
+#[derive(Debug)]
+pub struct AllFiles {
+    pub(super) files: Vec<File>,
+    pub(super) names: Names,
+    pub(super) conditions: Conditions,
+}
+
 impl Kept {
+    /// Puts together the files that are kept and the other ones. `paths` are all of them, in order, and so are `contents`: they are
+    /// asked one by one, so they can still be read in the meantime.
+    pub fn join<'p>(
+        self,
+        paths: impl IntoIterator<Item = &'p str>,
+        contents: impl IntoIterator<Item = FileContent>,
+    ) -> AllFiles {
+        let Self {
+            files: mut kept,
+            mut names,
+            mut conditions,
+        } = self;
+        let mut contents = contents.into_iter().peekable();
+        let files = paths
+            .into_iter()
+            .filter_map(|path| match kept.remove(path) {
+                Some(file) => Some(file),
+                None => {
+                    let content = contents.next_if(|content| content.path() == path)?;
+                    Some(content.join(&mut names, &mut conditions))
+                }
+            });
+        let files = files.collect();
+        names.shrink();
+        AllFiles {
+            files,
+            names,
+            conditions,
+        }
+    }
+
     pub fn has(&self, path: &str) -> bool {
         self.files.contains_key(path)
     }

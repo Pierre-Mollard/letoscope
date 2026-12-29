@@ -958,23 +958,10 @@ impl Saved for TextHash {
     }
 }
 
-/// The headers that it can be are not written: they have other numbers in another reading.
-impl Saved for Included {
-    fn save(&self, out: &mut Vec<u8>) {
-        let Self {
-            condition,
-            possible: _,
-        } = self;
-        condition.save(out);
-    }
-
-    fn load(from: &mut &[u8]) -> Option<Self> {
-        Some(Self {
-            condition: Saved::load(from)?,
-            possible: Candidates::default(),
-        })
-    }
-}
+saved_struct!(Included {
+    condition,
+    possible
+});
 
 impl File {
     /// All the numbers of names in it, some of them many times.
@@ -995,7 +982,8 @@ impl File {
     }
 
     /// Whether no number leads outside the lists of the project.
-    pub(crate) fn is_right(&self, names: usize, conditions: usize) -> bool {
+    pub(crate) fn is_right(&self, names: usize, conditions: usize, headers: usize) -> bool {
+        let mut possible = self.included.iter().flat_map(|one| &one.possible.headers);
         let is_known = |one: &ConditionId| one.index() < conditions;
         self.names().all(|name| name.index() < names)
             && self.declared.iter().all(|one| is_known(&one.condition))
@@ -1006,5 +994,6 @@ impl File {
                 .iter()
                 .all(|(_, used)| (*used as usize) < self.uses.len())
             && self.included.len() == self.includes.list.len()
+            && possible.all(|header| (*header as usize) < headers)
     }
 }

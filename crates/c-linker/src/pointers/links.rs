@@ -2,24 +2,46 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use c_parser::{Source, Token, UseKind};
 
 use super::variables::{given_to_variables, values_after};
-use super::{Looked, StoredIn, Value, Variable, is_called, through};
+use super::{Looked, StoredIn, Value, Variable, is_called, through, with_includers};
 use crate::arguments::{Parameter, names_given, parameters};
 use crate::types::{FieldPlace, FileTypes, Spot, Typed};
 use crate::{FileId, Kind, NameId, Place, Project, Used, View};
 
-/// The names of the fields that matter: those that some code calls, and those where a function is stored.
-pub struct CalledNames(HashSet<NameId>);
+/// The names that matter, to read only what can say something.
+pub struct CalledNames {
+    /// The fields that some code calls, and those where a function is stored.
+    fields: HashSet<NameId>,
+    /// The macros that were already looked at, and whether they can put an argument in a structure.
+    macros: Mutex<HashMap<NameId, bool>>,
+}
 
 impl CalledNames {
+    /// Whether a macro can put an argument in a structure, from the places where it is defined.
+    fn can_store(&self, project: &Project, places: &[Place]) -> bool {
+        let Some(&first) = places.first() else {
+            return false;
+        };
+        let name = project.declared(first).name();
+        let known = self.macros.lock().unwrap().get(&name).copied();
+        let known = known.unwrap_or_else(|| {
+            let found = project.macros().can_store(project.name(name));
+            self.macros.lock().unwrap().insert(name, found);
+            found
+        });
+        // Only the headers are known there.
+        let is_source = |place: &Place| project.file(place.file).path().ends_with(".c");
+        known || places.iter().any(is_source)
+    }
+
     fn has(&self, project: &Project, name: &[u8]) -> bool {
         let name = std::str::from_utf8(name).ok();
         let name = name.and_then(|name| project.find_name(name));
-        name.is_some_and(|name| self.0.contains(&name))
+        name.is_some_and(|name| self.fields.contains(&name))
     }
 
     pub fn new(project: &Project) -> Self {
@@ -34,7 +56,10 @@ impl CalledNames {
             });
             stored.map(|(field, _)| field)
         });
-        Self(called.map(Used::name).chain(stored).collect())
+        Self {
+            fields: called.map(Used::name).chain(stored).collect(),
+            macros: Mutex::default(),
+        }
     }
 }
 
@@ -89,6 +114,7 @@ impl FilePointers {
             return reading.found;
         }
         let types = FileTypes::read(project, id, &text);
+        let types = with_includers(known, id, &text, types);
         let looked = Looked::new(known, id, text.clone(), types);
         reading.fields(&looked);
         for (number, functions) in left {
@@ -339,6 +365,7 @@ impl Reading<'_, '_> {
         let mut called: HashMap<usize, Vec<Place>> = HashMap::new();
         for one in names_given(&source, &source.tokens()) {
             let value = Value {
+                full: None,
                 word: one.start..one.end,
                 is_field: one.is_field,
             };
@@ -355,7 +382,16 @@ impl Reading<'_, '_> {
                 callees.map(|&place| Slot::Variable(Variable::Parameter(place, one.number)));
             let callees: Vec<Slot> = callees.collect();
             self.goes(&value, &callees);
-            self.gone.extend(self.number_of(one.start));
+            // The types say where a macro puts it.
+            let is_stored = || {
+                let number = self.number_of(one.call);
+                let macros = number.map(|number| self.places_of(number, Kind::Macro));
+                let known = self.known.project;
+                macros.is_some_and(|macros| self.names.can_store(known, &macros))
+            };
+            if !callees.is_empty() || !is_stored() {
+                self.gone.extend(self.number_of(one.start));
+            }
         }
     }
 

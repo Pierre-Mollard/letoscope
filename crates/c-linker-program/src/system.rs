@@ -109,6 +109,24 @@ impl SystemFolders {
         folders.unwrap_or_default()
     }
 
+    /// Those of an older reading. `None` when one of them is not there any more.
+    pub fn saved(folders: &[String]) -> Option<Self> {
+        let of_compiler: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+        let are_there = of_compiler.iter().all(|folder| folder.is_dir());
+        are_there.then_some(Self {
+            of_compiler,
+            framework: None,
+        })
+    }
+
+    /// What [`SystemFolders::saved`] needs. `None` when it can't be used.
+    pub fn to_save(&self) -> Option<Vec<String>> {
+        let folders = self.of_compiler.iter().map(|folder| folder.to_str());
+        let folders = folders.map(|folder| folder.map(str::to_owned));
+        let folders: Option<Vec<String>> = folders.collect();
+        folders.filter(|_| self.framework.is_none())
+    }
+
     fn under(root: &Path, processor: &str) -> Self {
         let own = |path: &PathBuf| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -220,11 +238,19 @@ impl System {
 
     /// Reads the headers that a project includes and doesn't have.
     pub fn read(project: &Project, folders: SystemFolders) -> io::Result<Self> {
-        let files = project.files();
-        let asked = files
-            .flat_map(|file| needed(project, file))
-            .map(Box::from)
-            .collect();
+        // The same paths are in thousands of files.
+        let mut is_missing: HashMap<&str, bool> = HashMap::new();
+        let mut asked: BTreeSet<Box<str>> = BTreeSet::new();
+        for include in project
+            .files()
+            .flat_map(|file| project.file(file).includes())
+        {
+            let same_name = || project.headers().with_same_name(include);
+            let is_missing = is_missing.entry(&include.path);
+            if include.is_from_system() || *is_missing.or_insert_with(|| same_name().is_empty()) {
+                asked.insert(include.path.clone());
+            }
+        }
         Self::of_headers(asked, folders)
     }
 

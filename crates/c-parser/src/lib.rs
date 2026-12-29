@@ -50,13 +50,15 @@ pub fn is_keyword(word: &str) -> bool {
 pub use mistake::{Mistake, MistakeKind, Mistakes};
 pub use problem::{Problem, ProblemKind};
 pub use saved::Saved;
-pub use search_path::{BuildWhen, InFolder, InWay, ReadWhen, SearchFolder, SearchPath};
+pub use search_path::{
+    BuildWhen, InFolder, InWay, ReadWhen, SearchFolder, SearchPath, SearchPaths,
+};
 pub use source::{Position, Source};
 pub use template::{is_header, is_template};
 pub use token::{Token, TokenKind};
 pub use types::{
-    Argument, Base, Derived, Expression, Field, FieldOf, FieldUse, MacroValue, Placed, Structure,
-    Type, TypedName, Types, Written,
+    Argument, Base, Block, Derived, Expression, Field, FieldOf, FieldUse, MacroValue, Placed,
+    PlacedIn, Structure, Type, TypedName, Types, Written,
 };
 pub use uses::{Use, UseKind, Uses};
 

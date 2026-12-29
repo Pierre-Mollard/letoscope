@@ -35,6 +35,16 @@ impl Token {
         self.end as usize
     }
 
+    /// The same, when there is less text before it. `None` when it was in this text.
+    pub(crate) fn without_before(self, count: usize) -> Option<Self> {
+        let less = |at: u32| at.checked_sub(count as u32);
+        Some(Self {
+            start: less(self.start)?,
+            end: less(self.end)?,
+            ..self
+        })
+    }
+
     #[inline]
     pub(crate) fn has_backslash(&self) -> bool {
         self.has_backslash

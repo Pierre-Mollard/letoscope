@@ -19,11 +19,12 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_parser::{OpenCall, Source, Token, TokenKind, UseKind};
+use c_parser::{Block, OpenCall, PlacedIn, Source, Token, TokenKind, Types, UseKind};
 
 use crate::arguments::{argument, is_type_of_number, parameter_name, parameter_number, parameters};
+use crate::structures::{Owners, users_of};
 use crate::types::{FieldPlace, FileTypes, Follower, Spot, Typed};
-use crate::words::{word_around, word_at, words};
+use crate::words::{all_words, open_before, word_around, word_at, words};
 use crate::{FileId, Kind, LinkKind, NameId, Place, Project, Reference, Targets, Used, View};
 pub use links::{CalledNames, CalledPointer, FilePointers, PointerLinks};
 use variables::{target_of, values_after};
@@ -45,6 +46,12 @@ pub(crate) enum Variable {
 /// A function that everybody calls says nothing. The same for a variable.
 const MOST_FILES: usize = 300;
 
+/// How many times a file is read again, with the macros of a file that includes it.
+const MOST_INCLUDES: usize = 10;
+
+/// How many macros can be inside each other.
+const MOST_MACROS: usize = 1000;
+
 /// How many fields can be copied into each other.
 const MOST_COPIES: usize = 20;
 
@@ -54,16 +61,89 @@ pub struct StoredSearch<'p> {
     name: String,
     /// It is a variable: the only place to follow is the one where it is called.
     variable: Option<(FileId, Value)>,
-    fields: Vec<FieldPlace>,
-    /// The numbers of the fields in their structures.
-    numbers: Vec<usize>,
-    /// The same, for other fields that are searched at the same time.
-    others: Vec<(String, Vec<FieldPlace>, Vec<usize>)>,
+    /// Several of them can be searched at the same time.
+    fields: Vec<Wanted>,
     files: Vec<FileId>,
-    /// Those that can have a list of values without the names of the fields.
-    with_lists: HashSet<FileId>,
     /// All the fields that were searched.
     seen: Vec<StoredIn>,
+}
+
+/// A field that is searched.
+struct Wanted {
+    field: StoredIn,
+    owners: Owners,
+    /// The files that can have a list of values without the names of the fields.
+    with_lists: HashSet<FileId>,
+    /// The files that use a macro that has the name of the field.
+    with_macros: HashSet<FileId>,
+    /// The names of the structures, and of the macros that have them.
+    names: HashSet<Box<[u8]>>,
+    /// The macros that have the name of the field.
+    macros: HashSet<Box<[u8]>>,
+}
+
+impl Wanted {
+    /// The macros of a file that have the name of the field: those of the headers are already there.
+    fn macros_of(&self, project: &Project, file: FileId, text: &[u8]) -> HashSet<Box<[u8]>> {
+        let own = project.places(file).map(|place| project.declared(place));
+        let own = own.filter(|one| one.kind == Kind::Macro);
+        let own: Vec<_> = own
+            .filter_map(|one| Some((project.name(one.name()).as_bytes(), text.get(one.range())?)))
+            .collect();
+        let mut found: HashSet<Box<[u8]>> = HashSet::new();
+        // A macro can use another one.
+        loop {
+            let count = found.len();
+            for (name, content) in &own {
+                let is_ours = |word: &[u8]| self.stores(word) || self.names.contains(word);
+                let has_name = |word: &[u8]| found.contains(word) || is_ours(word);
+                if !found.contains(*name) && all_words(content).any(has_name) {
+                    found.insert((*name).into());
+                }
+            }
+            if found.len() == count {
+                return found;
+            }
+        }
+    }
+
+    fn stores(&self, word: &[u8]) -> bool {
+        self.macros.contains(word) || *word == *self.field.name.as_bytes()
+    }
+
+    /// Whether a part of a file can store something in the field. `macros` has the ones of the file.
+    fn can_be_in(&self, text: &[u8], block: &Block, macros: &HashSet<Box<[u8]>>) -> bool {
+        // `struct a b[] = {`: the type is before the list.
+        let start = match block.is_list {
+            true => {
+                let mut before = text[..block.range.start].iter();
+                let last = before.rposition(|byte| matches!(byte, b';' | b'}'));
+                last.unwrap_or(0)
+            }
+            false => block.range.start,
+        };
+        let text = &text[start..block.range.end];
+        // `struct a b = { 1, f };` or `(struct a){ 1, f }`, in a function.
+        let is_list = |(at, byte): (usize, &u8)| {
+            let before = text[..at].trim_ascii_end();
+            let is_typed = || {
+                let open = open_before(before);
+                let mut words = open.into_iter().flat_map(|open| all_words(&before[open..]));
+                words.any(|word| self.names.contains(word))
+            };
+            *byte == b'{'
+                && match before.last() {
+                    Some(b'=') => true,
+                    Some(b')') => is_typed(),
+                    _ => false,
+                }
+        };
+        let has_list = block.is_list || text.iter().enumerate().any(is_list);
+        let is_it = |word: &[u8]| {
+            self.stores(word) || macros.contains(word) || has_list && self.names.contains(word)
+        };
+        all_words(text).any(is_it)
+    }
 }
 
 /// What some code stores in a field.
@@ -127,48 +207,48 @@ impl<'p> StoredSearch<'p> {
             Some(name) => project.files_with_field(name),
             None => Vec::new(),
         };
+        let owners = Owners::new(&known, &name, &fields)?;
         // The lists of values without names: only where a variable has the type.
-        let mut numbers = Vec::new();
-        let mut with_lists = HashSet::new();
-        for place in &fields {
-            let mut types = known.file(place.file)?;
-            let is_there = |types: &FileTypes| {
-                let mut all = types.types.structures.iter().flat_map(|one| &one.fields);
-                all.any(|field| field.at == place.at)
-            };
-            // Inside a function, only its own file knows it.
-            if !place.file.is_system && !is_there(&types) {
-                let text = known.text(place.file)?;
-                types = Arc::new(FileTypes::read_with(project, place.file.file, &text, &name));
-            }
-            for one in &types.types.structures {
-                let Some(number) = one.fields.iter().position(|field| field.at == place.at) else {
-                    continue;
-                };
-                numbers.push(number);
-                with_lists.extend(files_with(&known, place.file, one.at));
-                // The structure can have no name: `static struct { ... } commands[] = { ... };`
-                with_lists.extend((!place.file.is_system).then_some(place.file.file));
-            }
-        }
-        files.extend(&with_lists);
-        files.retain(|&file| can_know(&known, file, &fields));
+        // `#define ENTRY(f) struct a a_##f = { 1, f }`
+        let names = with_macros(project, owners.names.clone());
+        let mut with_lists: HashSet<FileId> = files_with(project, &names).into_iter().collect();
+        // The structure can have no name: `static struct { ... } commands[] = { ... };`
+        let own = fields.iter().filter(|place| !place.file.is_system);
+        with_lists.extend(own.map(|place| place.file.file));
+        // `DEVICE_ATTR(name, 0444, show, store)`: only the macro has the names of the fields.
+        let structures = owners.names.iter().map(|&one| project.name(one));
+        let structures: Vec<&str> = structures.collect();
+        let macros = project.macros().storing(&name, &structures).into_iter();
+        let macros = macros.filter_map(|one| project.find_name(one)).collect();
+        let macros = with_macros(project, macros);
+        let with_macros = macros.iter().flat_map(|&one| project.used_in(one));
+        let with_macros: HashSet<FileId> = with_macros.copied().collect();
+        let bytes = |one: NameId| -> Box<[u8]> { project.name(one).as_bytes().into() };
+        let names = names.into_iter().map(bytes).collect();
+        let macros = macros.into_iter().map(bytes).collect();
+        // The same name can be another macro there.
+        let can_see = |file: &&FileId| owners.can_be_seen_from(project, **file);
+        files.extend(with_lists.iter().chain(&with_macros).filter(can_see));
         files.sort();
         files.dedup();
-        let own = StoredIn {
+        let field = StoredIn {
             name: name.clone(),
-            places: fields.clone(),
+            places: fields,
         };
         Some(Self {
             known,
             name,
             variable: None,
-            fields,
-            numbers,
-            others: Vec::new(),
             files,
-            with_lists,
-            seen: vec![own],
+            seen: vec![field.clone()],
+            fields: vec![Wanted {
+                field,
+                owners,
+                with_lists,
+                with_macros,
+                names,
+                macros,
+            }],
         })
     }
 
@@ -178,6 +258,7 @@ impl<'p> StoredSearch<'p> {
         let name = String::from_utf8_lossy(text.get(word.clone())?).into_owned();
         let value = Value {
             word,
+            full: None,
             is_field: false,
         };
         Some(Self {
@@ -185,10 +266,7 @@ impl<'p> StoredSearch<'p> {
             name,
             variable: Some((file, value)),
             fields: Vec::new(),
-            numbers: Vec::new(),
-            others: Vec::new(),
             files: vec![file],
-            with_lists: HashSet::new(),
             seen: Vec::new(),
         })
     }
@@ -207,7 +285,7 @@ impl<'p> StoredSearch<'p> {
 
     /// The same for all the places that are the same field.
     pub fn key(&self) -> String {
-        format!("{} {:?} {:?}", self.name, self.fields, self.variable)
+        format!("{} {:?} {:?}", self.name, self.seen.first(), self.variable)
     }
 
     pub fn count(&self) -> usize {
@@ -246,9 +324,7 @@ impl<'p> StoredSearch<'p> {
             };
             match &mut next {
                 Some(known) => {
-                    known
-                        .others
-                        .push((search.name, search.fields, search.numbers));
+                    known.fields.extend(search.fields);
                     known.files.extend(search.files);
                 }
                 None => next = Some(search),
@@ -263,31 +339,28 @@ impl<'p> StoredSearch<'p> {
 
     /// The values that a file stores in the field.
     fn stored_at(&self, id: FileId) -> Vec<Value> {
-        let own = (&self.name, &self.fields, &self.numbers);
-        let others = self.others.iter();
-        let others = others.map(|(name, fields, numbers)| (name, fields, numbers));
-        let all = [own].into_iter().chain(others);
-        all.flat_map(|(name, fields, numbers)| self.stored_with(id, name, fields, numbers))
-            .collect()
+        let all = self.fields.iter();
+        all.flat_map(|field| self.stored_with(id, field)).collect()
     }
 
-    fn stored_with(
-        &self,
-        id: FileId,
-        name: &str,
-        fields: &[FieldPlace],
-        numbers: &[usize],
-    ) -> Vec<Value> {
-        let project = self.known.project;
+    fn stored_with(&self, id: FileId, wanted: &Wanted) -> Vec<Value> {
+        let (name, fields) = (&*wanted.field.name, &wanted.field.places);
         let file = Spot::own(id);
         let Some(text) = self.known.text(file) else {
             return Vec::new();
         };
-        let has_value = is_assigned(&text, name.as_bytes());
-        if !has_value && !self.with_lists.contains(&id) {
+        let (project, owners) = (self.known.project, &wanted.owners);
+        let is_in_macro =
+            || wanted.with_macros.contains(&id) && owners.can_be_in(project, id, &text);
+        let is_written =
+            || is_assigned(&text, name.as_bytes()) && owners.can_be_used_in(project, id, &text);
+        if !wanted.with_lists.contains(&id) && !is_in_macro() && !is_written() {
             return Vec::new();
         }
-        let types = Arc::new(FileTypes::read_with(project, id, &text, name));
+        let macros = wanted.macros_of(project, id, &text);
+        let is_needed = |block: &Block| wanted.can_be_in(&text, block, &macros);
+        let types = FileTypes::read_some(project, id, &text, is_needed);
+        let types = Arc::new(with_includers(&self.known, id, &text, types));
         let follower = Follower::new(&self.known, Some((file, types.clone())));
         let is_it = |found: &[(FieldPlace, LinkKind)]| {
             found.iter().any(|(place, _)| fields.contains(place))
@@ -304,15 +377,59 @@ impl<'p> StoredSearch<'p> {
             }
         }
         for placed in &types.types.placed {
-            if numbers.contains(&placed.number) && is_it(&follower.field_of(file, placed)) {
+            let can_be = match &placed.field {
+                PlacedIn::Number(number) => wanted.owners.numbers.contains(number),
+                PlacedIn::Field(field) => *field.name == *name,
+            };
+            if can_be && is_it(&follower.field_of(file, placed)) {
                 found.push(Value {
                     word: placed.name.start()..placed.name.end(),
+                    full: placed.full.clone(),
                     is_field: false,
                 });
             }
         }
         found
     }
+}
+
+/// Adds to the types of a file what the macros of the files that include it put in the structures.
+fn with_includers(known: &Typed, id: FileId, text: &[u8], mut types: FileTypes) -> FileTypes {
+    let project = known.project;
+    let includes = project.included_by(id);
+    let is_source = |file: FileId| project.file(file).path().ends_with(".c");
+    if !includes.iter().any(|&(from, _)| is_source(from)) {
+        return types;
+    }
+    // Those of the headers are already known.
+    let mut givers = BTreeSet::new();
+    let calls = project.file(id).uses().iter();
+    for used in calls.filter(|used| used.kind == UseKind::Call && !used.is_in_macro()) {
+        let macros = project.declared_as(used.name()).iter();
+        let macros = macros.filter(|place| project.declared(**place).kind == Kind::Macro);
+        givers.extend(
+            macros
+                .map(|place| place.file)
+                .filter(|&file| is_source(file)),
+        );
+    }
+    let includes = includes.iter().filter(|(from, _)| givers.contains(from));
+    let path = project.file(id).path();
+    let source = Source::of_file(path, text);
+    for &(from, number) in includes.take(MOST_INCLUDES) {
+        let content = project.file(from);
+        let (Some(code), Some(include)) = (
+            known.text(Spot::own(from)),
+            content.includes().get(number as usize),
+        ) else {
+            continue;
+        };
+        let before = Source::new(code.get(..include.start).unwrap_or_default());
+        let macros = project.macros();
+        let placed = Types::placed_after(&source, &before, content.path(), macros);
+        types.types.placed.extend(placed);
+    }
+    types
 }
 
 /// Whether a text has `name =`.
@@ -327,11 +444,22 @@ fn is_assigned(text: &[u8], name: &[u8]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Value {
     word: Range<usize>,
+    /// The whole name, when a macro makes it from this word: `a_show` from `a`.
+    full: Option<Box<str>>,
     /// `a->run`: what this other field has.
     is_field: bool,
 }
 
 impl Value {
+    /// The use that the linker knows at this place. A macro can make several names from the same word.
+    fn used<'p>(&self, project: &'p Project, file: FileId) -> Option<&'p Used> {
+        let uses = project.file(file).uses();
+        let first = uses.partition_point(|used| used.start() < self.word.start);
+        let all = uses[first..].iter();
+        let mut all = all.take_while(|used| used.start() == self.word.start);
+        all.find(|used| is_named(project, used, self.full.as_deref()))
+    }
+
     /// The value between two signs, when it is only a name.
     fn of(source: &Source, value: &[&Token], start: usize) -> Option<Self> {
         let is = |token: &Token, all: &[&[u8]]| all.contains(&&*source.text(token));
@@ -357,53 +485,37 @@ impl Value {
             .is_none_or(|token| is(token, &[b"&", b"(", b")"]));
         (is_field || is_alone).then(|| Self {
             word: start + last.start()..start + last.end(),
+            full: None,
             is_field,
         })
     }
 }
 
-/// Whether a file can use a field: it sees its structure. A header can take it from the files that include it.
-pub fn can_know(known: &Typed, file: FileId, fields: &[FieldPlace]) -> bool {
-    let project = known.project;
-    let is_seen = |place: &FieldPlace| place.file.is_system || project.sees(file, place.file.file);
-    // `kernel/sched/build_policy.c` includes `rt.c`, that has nothing by itself.
-    let is_part = || !project.included_by(file).is_empty();
-    !project.file(file).path().ends_with(".c") || fields.iter().any(is_seen) || is_part()
+/// Whether a use has this whole name, or the one of the word that is written. A macro can make several names from the same word.
+fn is_named(project: &Project, used: &Used, full: Option<&str>) -> bool {
+    let name = project.name(used.name());
+    match full {
+        Some(full) => name == full,
+        None => name.len() == used.word().len(),
+    }
 }
 
-/// The files where a variable can have a structure as its type.
-fn files_with(known: &Typed, file: Spot, structure: usize) -> Vec<FileId> {
-    let project = known.project;
-    if file.is_system {
-        return Vec::new();
-    }
-    let mut names: Vec<NameId> = Vec::new();
-    for place in project.places(file.file) {
-        let one = project.declared(place);
-        let is_it = one.start() == structure
-            || one.kind == Kind::Typedef && one.range().contains(&structure);
-        if is_it {
-            names.push(one.name());
+/// The same names, with all the macros that use one of them: see [`users_of`].
+fn with_macros(project: &Project, names: Vec<NameId>) -> Vec<NameId> {
+    let mut left = names;
+    let mut found = BTreeSet::new();
+    while let Some(name) = left.pop() {
+        if found.insert(name) && found.len() < MOST_MACROS {
+            left.extend(users_of(project, name, Kind::Macro));
         }
     }
-    // `typedef struct a a_t;` can be anywhere.
-    let tags = names.clone();
-    for &tag in &tags {
-        for &user in project.used_in(tag) {
-            let uses = project.file(user).uses().iter();
-            for used in uses.filter(|used| used.name() == tag && used.kind != UseKind::Value) {
-                let around = View::new(project, user).around_use(used);
-                let around = around.map(|place| project.declared(place));
-                if let Some(one) = around.filter(|one| one.kind == Kind::Typedef) {
-                    names.push(one.name());
-                }
-            }
-        }
-    }
-    names.sort();
-    names.dedup();
+    found.into_iter().collect()
+}
+
+/// The files where a variable can have as its type a structure that has these names.
+fn files_with(project: &Project, names: &[NameId]) -> Vec<FileId> {
     let mut found = Vec::new();
-    for name in names {
+    for &name in names {
         let users = project.used_in(name);
         for &user in users {
             let mut places = project.places(user);
@@ -429,9 +541,7 @@ fn follow(known: &Typed, mut left: Vec<(FileId, Value)>, found: &mut StoredFunct
             found.copies.extend(copied(known, file, &value));
             continue;
         }
-        let uses = project.file(file).uses();
-        let used = uses.binary_search_by_key(&value.word.start, Used::start);
-        let used = used.ok().map(|at| &uses[at]);
+        let used = value.used(project, file);
         let mut variables = Vec::new();
         if let Some(used) = used.filter(|used| !used.is_local()) {
             let links = View::new(project, file).links(used);
@@ -646,7 +756,16 @@ fn given(known: &Typed, function: Place, number: usize) -> Vec<(FileId, Value)> 
         };
         for call in calls {
             let word = argument(&text, call.used.word().end, number);
-            found.extend(word.map(|(word, is_field)| (file, Value { word, is_field })));
+            found.extend(word.map(|(word, is_field)| {
+                (
+                    file,
+                    Value {
+                        word,
+                        full: None,
+                        is_field,
+                    },
+                )
+            }));
         }
     }
     found
@@ -765,8 +884,9 @@ pub fn spread_of(known: &Typed, uses: &[(FileId, Reference)]) -> Spread {
         let Some(text) = known.text(Spot::own(*file)) else {
             continue;
         };
-        let word = known.project.name(one.used.name());
-        let looked = Looked::with_word(known, *file, text, word);
+        // `a`, in `ENTRY(a)`, can be a part of the name.
+        let word = String::from_utf8_lossy(&text[one.used.word()]).into_owned();
+        let looked = Looked::with_word(known, *file, text, &word);
         let uses = known.project.file(*file).uses();
         if let Ok(number) = uses.binary_search_by_key(&one.used.start(), Used::start)
             && !looked.stored_with(number, &mut found.fields)
@@ -853,10 +973,8 @@ impl<'k, 'p> Looked<'k, 'p> {
 
     fn read(&self) -> &(Arc<FileTypes>, Follower<'k, 'p>) {
         self.types.get_or_init(|| {
-            let project = self.known.project;
-            self.follow(FileTypes::read_with(
-                project, self.id, &self.text, &self.word,
-            ))
+            let types = FileTypes::read_with(self.known.project, self.id, &self.text, &self.word);
+            self.follow(with_includers(self.known, self.id, &self.text, types))
         })
     }
 
@@ -894,14 +1012,18 @@ impl<'k, 'p> Looked<'k, 'p> {
             return true;
         }
         let (types, follower) = self.read();
-        let mut placed = types.types.placed.iter();
-        if let Some(placed) = placed.find(|one| one.name.start() == used.start()) {
-            let places = follower.field_of(file, placed);
-            let is_known = !places.is_empty();
-            add(places);
-            return is_known;
+        // A macro can put it in several fields.
+        let mut is_known = false;
+        for placed in &types.types.placed {
+            if placed.name.start() == used.start()
+                && is_named(known.project, used, placed.full.as_deref())
+            {
+                let places = follower.field_of(file, placed);
+                is_known |= !places.is_empty();
+                add(places);
+            }
         }
-        false
+        is_known
     }
 
     /// Where the value at this offset goes: to a field, a variable, or the function that gets it.

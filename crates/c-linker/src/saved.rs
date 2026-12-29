@@ -96,7 +96,22 @@ impl SavedProject {
             && self
                 .files
                 .iter()
-                .all(|file| file.is_right(names, conditions))
+                .all(|file| file.is_right(names, conditions, self.macros.headers().len() as usize))
+    }
+
+    /// The macros of its headers.
+    pub fn macros(&self) -> &Macros {
+        &self.macros
+    }
+
+    /// Its files, in order, with their texts.
+    pub fn files(&self) -> impl ExactSizeIterator<Item = (&str, TextHash)> {
+        self.files.iter().map(|file| (file.path(), file.text))
+    }
+
+    /// The project that was saved, as it was. What has changed in some files since then is for [`Project::change`].
+    pub fn into_project(self) -> Project {
+        Project::of_files(self.macros, self.names, self.conditions, self.files)
     }
 
     /// See [`Project::keep`].

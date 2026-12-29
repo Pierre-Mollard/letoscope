@@ -94,6 +94,8 @@ struct Open {
     lines: usize,
     /// Where its content starts, for the code of a function, of an `if`...
     code: Option<usize>,
+    /// The same, for the values of a variable outside of the functions.
+    list: Option<usize>,
     /// Where `NAME(...)` starts, for `NAME(...) { ... }` outside the functions.
     from: Option<usize>,
 }
@@ -106,6 +108,8 @@ struct Unfinished {
     conditions: Vec<usize>,
     /// What is inside the blocks that are closed, as offsets: the names that they declare are not known after them.
     closed: Vec<Range<usize>>,
+    /// What is inside the lists of values outside of the functions.
+    lists: Vec<Range<usize>>,
 }
 
 /// Whether these parentheses are in `struct __attribute__((packed)) {`, and not after the name of a function. When it
@@ -124,13 +128,24 @@ fn is_before_semicolon(code: Code, close: usize) -> bool {
     next.is_some_and(|next| code.is(next, ";"))
 }
 
-/// What is inside the blocks of code that are closed, the ones of the functions most of the time. Those that share something
-/// with an `#if` are left out.
-pub(crate) fn closed_blocks(source: &Source) -> Vec<Range<usize>> {
+/// What is inside some braces that are closed.
+pub struct Block {
+    pub range: Range<usize>,
+    /// The values of a variable outside of the functions: `a = { ... }`. Otherwise, it is code.
+    pub is_list: bool,
+}
+
+/// The blocks of code that are closed, the ones of the functions most of the time, and the lists of values outside of them. Those
+/// that share something with an `#if` are left out.
+pub(crate) fn closed_blocks(source: &Source) -> Vec<Block> {
     let tokens = source.tokens();
     let directives = Directives::read(source, &tokens);
     let tokens = &tokens;
-    Unfinished::read(Code { source, tokens }, &directives).closed
+    let read = Unfinished::read(Code { source, tokens }, &directives);
+    let block = |is_list| move |range| Block { range, is_list };
+    let code = read.closed.into_iter().map(block(false));
+    code.chain(read.lists.into_iter().map(block(true)))
+        .collect()
 }
 
 impl Unfinished {
@@ -140,7 +155,17 @@ impl Unfinished {
         // All the sides of an `#if` start from the same brackets.
         let mut before: Vec<Vec<Open>> = Vec::new();
         let mut closed: Vec<Range<usize>> = Vec::new();
+        let mut lists = Vec::new();
+        // The number of directives, without the `#if ... #endif` that are whole.
         let mut count = 0;
+        // For each `#if` that is open: this number, and whether it has another directive, or a bracket that isn't closed with it.
+        let mut whole: Vec<(usize, bool)> = Vec::new();
+        let changes = |before: &[Open], open: &[Open], whole: &mut [(usize, bool)]| {
+            let is_same = |(one, other): (&Open, &Open)| one.index == other.index;
+            if before.len() != open.len() || !before.iter().zip(open).all(is_same) {
+                whole.iter_mut().for_each(|one| one.1 = true);
+            }
+        };
         let mut index = 0;
         let mut previous = None;
         // The parenthesis that opens the last ones that are closed.
@@ -155,14 +180,25 @@ impl Unfinished {
                 let word = words.find(|one| one.kind == TokenKind::Word);
                 let is_if = word.is_some_and(|word| code.source.text(word).starts_with(b"if"));
                 match &line.kind {
-                    DirectiveKind::Branch(_) if is_if => before.push(open.clone()),
+                    DirectiveKind::Branch(_) if is_if => {
+                        before.push(open.clone());
+                        whole.push((count - 1, false));
+                    }
                     DirectiveKind::Branch(_) => {
                         if let Some(before) = before.last() {
+                            changes(before, &open, &mut whole);
                             open.clone_from(before);
                         }
                     }
-                    DirectiveKind::Endif => _ = before.pop(),
-                    _ => {}
+                    DirectiveKind::Endif => {
+                        if let Some(before) = before.pop() {
+                            changes(&before, &open, &mut whole);
+                        }
+                        if let Some((start, false)) = whole.pop() {
+                            count = start;
+                        }
+                    }
+                    _ => whole.iter_mut().for_each(|one| one.1 = true),
                 }
                 while index < code.tokens.len() && code.tokens[index].start() < line.end {
                     index += 1;
@@ -194,6 +230,8 @@ impl Unfinished {
                             && (is_in_value || is_after(&["=", ",", "("])),
                         lines: count,
                         code: is_code.then(|| code.tokens[index].end()),
+                        list: (open.is_empty() && shape == Shape::Curly && is_after(&["="]))
+                            .then(|| code.tokens[index].end()),
                         from,
                     });
                 }
@@ -203,6 +241,9 @@ impl Unfinished {
                         open.truncate(at);
                         if shape == Shape::Round {
                             last_round = one.index;
+                        }
+                        if let Some(start) = one.list.filter(|_| one.lines == count) {
+                            lists.push(start..code.tokens[index].start());
                         }
                         // The sides of an `#if` can share a block.
                         if let Some(start) = one.code.filter(|_| one.lines == count)
@@ -236,6 +277,7 @@ impl Unfinished {
             brackets: open,
             conditions: before.iter().map(Vec::len).collect(),
             closed,
+            lists,
         }
     }
 

@@ -2,12 +2,13 @@
 
 mod update;
 
-pub use update::Kept;
+pub use update::{AllFiles, Kept};
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::thread;
 
 use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, Seen};
 
@@ -236,20 +237,21 @@ impl Project {
         paths: impl IntoIterator<Item = &'p str>,
         contents: Vec<FileContent>,
     ) -> Self {
-        let Kept {
-            files: mut kept,
-            mut names,
-            mut conditions,
-        } = kept;
-        let mut contents = contents.into_iter().peekable();
-        let files = paths.into_iter().filter_map(|path| {
-            if let Some(content) = contents.next_if(|content| content.path() == path) {
-                return Some(content.join(&mut names, &mut conditions));
-            }
-            kept.remove(path)
-        });
-        let files: Vec<File> = files.collect();
-        names.shrink();
+        Self::with_files(macros, kept.join(paths, contents))
+    }
+
+    /// The same, once all the files are together.
+    pub fn with_files(macros: Macros, files: AllFiles) -> Self {
+        Self::of_files(macros, files.names, files.conditions, files.files)
+    }
+
+    /// `files` are all the files, in order.
+    pub(crate) fn of_files(
+        macros: Macros,
+        names: Names,
+        conditions: Conditions,
+        files: Vec<File>,
+    ) -> Self {
         let ids = (0..files.len() as u32).map(FileId);
         let by_path: HashMap<_, _> = files
             .iter()
@@ -314,34 +316,38 @@ impl Project {
         project
     }
 
+    /// Makes the lists, which takes a second in a huge project: each one has a thread.
     fn index(&mut self) {
-        for file in &mut self.files {
-            if file.used_names.is_empty() {
-                file.used_names = distinct(file.uses.iter().map(|used| used.name));
+        let threads = thread::available_parallelism().map_or(1, |count| count.get());
+        let share = self.files.len().div_ceil(threads).max(1);
+        thread::scope(|scope| {
+            for files in self.files.chunks_mut(share) {
+                scope.spawn(|| {
+                    for file in files.iter_mut().filter(|file| file.used_names.is_empty()) {
+                        file.used_names = distinct(file.uses.iter().map(|used| used.name));
+                    }
+                });
             }
-        }
+        });
         let project = &*self;
         let files = || project.files().zip(&project.files);
+        let count = self.names.len();
         let declared = files().flat_map(|(file, content)| {
             let list = content.declared.iter().zip(0..);
             list.map(move |(one, number)| (one.name.index(), Place { file, number }))
         });
-        let declared = Lists::new(self.names.len(), declared);
         let used_in = files().flat_map(|(file, content)| {
             let names = content.used_names.iter();
             names.map(move |name| (name.index(), file))
         });
-        let used_in = Lists::new(self.names.len(), used_in);
         let with_field = files().flat_map(|(file, content)| {
             let names = content.own_fields.iter();
             names.map(move |name| (name.index(), file))
         });
-        let with_field = Lists::new(self.names.len(), with_field);
         let stored = files().flat_map(|(file, content)| {
             let list = content.stored.iter();
             list.map(move |&(field, used)| (field.index(), (file, used)))
         });
-        let stored = Lists::new(self.names.len(), stored);
         let included_by = files().flat_map(|(file, content)| {
             let list = content.included.iter().zip(0..);
             list.flat_map(move |(one, number)| {
@@ -350,24 +356,45 @@ impl Project {
                 possible.map(move |included| (included.index(), (file, number)))
             })
         });
-        let included_by = Lists::new(self.files.len(), included_by);
-        let mut changes = vec![0; self.names.len()];
-        for (file, content) in files() {
-            if self.header_of[file.index()].is_none() {
-                for name in content.changed_macros() {
-                    changes[name.index()] += 1;
+        let changes = || {
+            let mut changes = vec![0; count];
+            for (file, content) in files() {
+                if project.header_of[file.index()].is_none() {
+                    for name in content.changed_macros() {
+                        changes[name.index()] += 1;
+                    }
                 }
             }
-        }
+            changes
+        };
+        let (declared, used_in, with_field, stored, included_by, changes) =
+            thread::scope(|scope| {
+                let declared = scope.spawn(|| Lists::new(count, declared));
+                let used_in = scope.spawn(|| Lists::new(count, used_in));
+                let with_field = scope.spawn(|| Lists::new(count, with_field));
+                let stored = scope.spawn(|| Lists::new(count, stored));
+                let included_by = scope.spawn(|| Lists::new(project.files.len(), included_by));
+                // Everything that comes after needs it.
+                scope.spawn(|| project.macros.headers().prepare());
+                let changes = changes();
+                (
+                    declared.join().expect(NO_CRASH),
+                    used_in.join().expect(NO_CRASH),
+                    with_field.join().expect(NO_CRASH),
+                    stored.join().expect(NO_CRASH),
+                    included_by.join().expect(NO_CRASH),
+                    changes,
+                )
+            });
         self.declared = declared;
         self.used_in = used_in;
         self.with_field = with_field;
-        for file in &mut self.files {
-            file.used_names = Vec::new();
-        }
         self.stored = stored;
         self.included_by = included_by;
         self.changes = changes;
+        for file in &mut self.files {
+            file.used_names = Vec::new();
+        }
         let doubtful = self.files().filter(|&file| self.file(file).has_doubt());
         self.doubtful = doubtful.collect();
     }

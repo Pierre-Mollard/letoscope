@@ -27,8 +27,8 @@ pub(crate) struct Reader<'s, 'a> {
     pair: Vec<u32>,
     /// The bracket that contains each token.
     around: Vec<u32>,
-    /// For a bracket, how many commas are before it in the one around it.
-    rank: HashMap<u32, usize>,
+    /// For each token, how many commas are before it in the bracket around it, on its side of the `#if`.
+    rank: Vec<u32>,
     /// The offsets of the names that are types.
     types: HashSet<usize>,
     /// Where each local name is declared.
@@ -40,6 +40,8 @@ pub(crate) struct Reader<'s, 'a> {
     /// The macros with several definitions, which are all there, by the place of the first one: where each one starts,
     /// then the end of the last one. Those inside another one are first.
     choices: HashMap<usize, Vec<Vec<usize>>>,
+    /// The places where a side of an `#if` starts, and the ends of the last ones.
+    sides: Vec<usize>,
     /// Inside a `#define`: its parameters.
     parameters: Option<Vec<Box<str>>>,
 }
@@ -48,7 +50,7 @@ pub(crate) struct Reader<'s, 'a> {
 #[derive(Clone, Default)]
 struct Open {
     /// The open brackets, and the commas after each one.
-    stack: Vec<(u32, usize)>,
+    stack: Vec<(u32, u32)>,
 }
 
 impl<'s, 'a> Reader<'s, 'a> {
@@ -78,6 +80,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                     .filter(|one| one.kind == TokenKind::Word);
                 match &line.kind {
                     DirectiveKind::Branch(_) => {
+                        found.sides.push(found.tokens.len());
                         let word = words.next().map(|word| source.text(word));
                         let place = found.tokens.len();
                         if word.is_some_and(|word| word.starts_with(b"if")) {
@@ -97,6 +100,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                         }
                     }
                     DirectiveKind::Endif => {
+                        found.sides.push(found.tokens.len());
                         before.pop();
                         for end in ends.pop().unwrap_or_default() {
                             found.add_twins(&end, &open);
@@ -142,12 +146,13 @@ impl<'s, 'a> Reader<'s, 'a> {
             tokens: Vec::new(),
             pair: Vec::new(),
             around: Vec::new(),
-            rank: HashMap::default(),
+            rank: Vec::new(),
             types: HashSet::default(),
             locals: HashMap::default(),
             structures: HashMap::default(),
             twins: HashMap::default(),
             choices: HashMap::default(),
+            sides: Vec::new(),
             parameters: None,
         }
     }
@@ -187,7 +192,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.pair.push(NOWHERE);
         let mark = self.code.mark(index);
         if let Some(Bracket::Close(shape)) = mark.bracket() {
-            let is_same = |&(at, _): &(u32, usize)| self.mark(at as usize) == Mark::Open(shape);
+            let is_same = |&(at, _): &(u32, u32)| self.mark(at as usize) == Mark::Open(shape);
             if let Some(at) = open.stack.iter().rposition(is_same) {
                 let start = open.stack[at].0;
                 open.stack.truncate(at);
@@ -204,12 +209,10 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
         let around = open.stack.last().map_or(NOWHERE, |&(at, _)| at);
         self.around.push(around);
+        self.rank
+            .push(open.stack.last().map_or(0, |&(_, commas)| commas));
         match mark {
-            Mark::Open(_) => {
-                let rank = open.stack.last().map_or(0, |&(_, commas)| commas);
-                self.rank.insert(place, rank);
-                open.stack.push((place, 0));
-            }
+            Mark::Open(_) => open.stack.push((place, 0)),
             Mark::Comma => {
                 if let Some((_, commas)) = open.stack.last_mut() {
                     *commas += 1;
@@ -381,6 +384,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         Definitions {
             structures,
             declared,
+            placed: self.placed(),
         }
     }
 
@@ -1131,47 +1135,101 @@ impl<'s, 'a> Reader<'s, 'a> {
         (fields, calls)
     }
 
-    /// The names that are alone in a list of values. A constant, `SIZE`, is left out: tables have thousands of them.
-    pub fn placed(&self) -> Vec<Placed> {
+    /// The names that are alone in a list of values, and those that a macro puts in a field. A constant, `SIZE`, is left out:
+    /// tables have thousands of them.
+    fn placed(&self) -> Vec<Placed> {
         let mut found = Vec::new();
         for open in 0..self.tokens.len() {
-            if !self.is_open(open, Shape::Curly) || !self.is_list(open) {
-                continue;
-            }
-            let close = self.close(open, self.tokens.len());
-            let mut place = open + 1;
-            let mut number = 0;
-            let mut of = None;
-            while place < close {
-                let stop = self.find(place..close, Mark::Comma).unwrap_or(close);
-                // `.a = 1`, then what comes after `a`: nobody writes it.
-                if self.mark(place) == Mark::Access {
-                    break;
-                }
-                let mut value = place;
-                // `[A] = f`
-                while self.is_open(value, Shape::Square) {
-                    value = self.close(value, stop) + 1;
-                }
-                value += usize::from(value > place && self.is(value, "="));
-                // `(handler_t)f`, `&f`
-                if self.is_open(value, Shape::Round) && self.close(value, stop) + 1 < stop {
-                    value = self.close(value, stop) + 1;
-                }
-                value += usize::from(self.is(value, "&"));
-                if value + 1 == stop && self.is_name(value) && !self.is_constant(value) {
-                    let of = of.get_or_insert_with(|| self.in_braces(open, 0)).clone();
-                    found.push(Placed {
-                        name: self.code.tokens[self.index(value)],
-                        of,
-                        number,
-                    });
-                }
-                number += 1;
-                place = stop + 1;
+            match self.mark(open) {
+                Mark::Access => found.extend(self.placed_in_field(open)),
+                Mark::Open(Shape::Curly) if self.is_list(open) => self.in_list(open, &mut found),
+                _ => {}
             }
         }
         found
+    }
+
+    fn in_list(&self, open: usize, found: &mut Vec<Placed>) {
+        let close = self.close(open, self.tokens.len());
+        let mut place = open + 1;
+        let mut of = None;
+        while place < close {
+            let comma = self.find(place..close, Mark::Comma).unwrap_or(close);
+            // `#if A`, `a, b`, `#else`, `c, d`, `#endif`: nothing is written between `b` and `c`.
+            let side = self.sides.partition_point(|&side| side <= place);
+            let side = self.sides.get(side).copied().unwrap_or(close);
+            let stop = comma.min(side);
+            // `.a = 1`, then what comes after `a`: nobody writes it.
+            if self.mark(place) == Mark::Access {
+                break;
+            }
+            let mut value = place;
+            // `[A] = f`
+            while self.is_open(value, Shape::Square) {
+                value = self.close(value, stop) + 1;
+            }
+            value += usize::from(value > place && self.is(value, "="));
+            if let Some(value) = self.lone_name(value, stop) {
+                let of = of.get_or_insert_with(|| self.in_braces(open, 0)).clone();
+                found.push(Placed {
+                    name: self.code.tokens[self.index(value)],
+                    full: None,
+                    of,
+                    field: PlacedIn::Number(self.rank[place] as usize),
+                });
+            }
+            place = if stop == comma { stop + 1 } else { stop };
+        }
+    }
+
+    /// `.a = f` or `a->b = f`, from its `.`
+    fn placed_in_field(&self, access: usize) -> Option<Placed> {
+        let field = access + 1;
+        if !self.is_word(field) || !self.is(field + 1, "=") {
+            return None;
+        }
+        let end = |place: &usize| {
+            matches!(
+                self.mark(*place),
+                Mark::Comma | Mark::Semicolon | Mark::Close(_)
+            )
+        };
+        let start = field + 2;
+        let mut places = std::iter::successors(Some(start), |&place| {
+            Some(self.after(place, self.tokens.len()))
+        });
+        let stop = places.find(end)?;
+        let value = self.lone_name(start, stop)?;
+        Some(Placed {
+            name: self.code.tokens[self.index(value)],
+            full: None,
+            of: self.structure_before(access),
+            field: PlacedIn::Field(Written {
+                name: self.string(field),
+                at: Some(self.start(field)),
+                declared: Vec::new(),
+            }),
+        })
+    }
+
+    /// `f`, `&f`, `(f)` or `(handler_t)f`: the place of `f`.
+    fn lone_name(&self, mut start: usize, mut end: usize) -> Option<usize> {
+        while start < end {
+            if self.is_open(start, Shape::Round) {
+                let close = self.close(start, end);
+                if close + 1 == end {
+                    end = close;
+                    start += 1;
+                } else {
+                    start = close + 1;
+                }
+            } else if self.is(start, "&") {
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        (start + 1 == end && self.is_name(start) && !self.is_constant(start)).then_some(start)
     }
 
     /// Whether this brace starts a list of values, and not a block.
@@ -1370,7 +1428,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             },
             Mark::Open(Shape::Curly) | Mark::Comma => match self.around(open) {
                 Some(around) if self.is_open(around, Shape::Curly) => {
-                    let rank = self.rank.get(&(open as u32)).copied().unwrap_or(0);
+                    let rank = self.rank[open] as usize;
                     Expression::Element(Box::new(self.in_braces(around, depth + 1)), rank)
                 }
                 _ => Expression::Unknown,

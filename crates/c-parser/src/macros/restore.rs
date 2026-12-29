@@ -48,7 +48,11 @@ pub(super) fn restore(
     if let Some(definitions) = &mut first.definitions {
         let place = |start: usize| restorer.origin(start).0;
         let call = |start: usize| restorer.origin(start).1.unwrap_or(start);
-        definitions.restore(&place, &call);
+        let name = |token: &Token| {
+            let name = restorer.name(token)?;
+            Some((name.token, name.full))
+        };
+        definitions.restore(&place, &call, &name);
     }
     let locals =
         (first.asked >= Asked::Locals).then(|| restorer.locals(&uses.locals, &first.uses.locals));

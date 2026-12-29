@@ -26,6 +26,11 @@ const MAX_LENGTH: usize = 100_000;
 const MAX_DEPTH: usize = 40;
 /// The definitions that change the syntax, for one macro.
 const MAX_SIDES: usize = 24;
+/// The ways to read a macro inside others that have several definitions too: `FIELD(a, FIELD(b, FIELD(c, ...)))`. Each level
+/// multiplies them.
+const MAX_WAYS: usize = 1 << 12;
+/// Inside macros that have more definitions than this, such as `TRACE_EVENT`, nothing more is opened: see [`Run::opens_stored`].
+const MAX_OPENED: usize = 2;
 
 pub(super) struct TooLong;
 
@@ -42,6 +47,12 @@ pub(super) struct Run<'r, 'l> {
     rest: Option<usize>,
     /// `{` follows the macro of the file: `STRUCT(a) { int b; };`
     pub has_content: bool,
+    /// The macros that put an argument in a structure are opened: what they do with it is needed.
+    pub opens_stored: bool,
+    /// How many ways there are to read what is being replaced.
+    ways: Cell<usize>,
+    /// There was one, that wasn't opened.
+    has_stored: Cell<bool>,
     /// How many arguments the last parameter has changes the result.
     needs_arguments: Cell<bool>,
 }
@@ -92,12 +103,19 @@ impl<'l> Run<'_, 'l> {
             length: Cell::new(0),
             rest,
             has_content: false,
+            opens_stored: false,
+            ways: Cell::new(1),
+            has_stored: Cell::new(false),
             needs_arguments: Cell::new(false),
         }
     }
 
     pub fn needs_arguments(&self) -> bool {
         self.needs_arguments.get()
+    }
+
+    pub fn has_stored(&self) -> bool {
+        self.has_stored.get()
     }
 
     pub fn replaced(self) -> Vec<(usize, UseKind)> {
@@ -269,6 +287,12 @@ impl<'l> Run<'_, 'l> {
         depth: usize,
     ) -> Result<Vec<Item<'l>>, TooLong> {
         let mut choice: Vec<Vec<Item>> = Vec::new();
+        let ways = self.ways.get();
+        let more = ways.saturating_mul(sides.len());
+        if more > MAX_WAYS {
+            return Err(TooLong);
+        }
+        self.ways.set(more);
         for side in sides {
             let items = match side {
                 Side::Pieces(pieces) => self.pieces(pieces, brackets, depth + 1)?,
@@ -278,6 +302,7 @@ impl<'l> Run<'_, 'l> {
                 choice.push(items);
             }
         }
+        self.ways.set(ways);
         Ok(if choice.len() == 1 {
             choice.remove(0)
         } else {
@@ -549,8 +574,22 @@ impl<'l> Run<'_, 'l> {
             {
                 syntax.push(at);
             } else {
+                self.has_stored
+                    .set(self.has_stored.get() || summary.stores_argument);
                 simple.push((at, summary));
             }
+        }
+        // One of them is enough: the others usually store it at the same place, or do nothing. All of them together could make the code
+        // around impossible to read.
+        if self.opens_stored
+            && self.ways.get() <= MAX_OPENED
+            && has_small_name(&call.arguments)
+            && let Some((at, _)) = simple.iter().find(|(_, summary)| summary.stores_argument)
+        {
+            return Meaning {
+                syntax: vec![*at],
+                simple: None,
+            };
         }
         let mut shape = if is_function {
             Shape::Value
@@ -725,6 +764,14 @@ impl<'l> Run<'_, 'l> {
         out.extend(after);
         Ok(())
     }
+}
+
+/// Whether a name of the file is there, and not only numbers and constants: a table has thousands of them.
+fn has_small_name(arguments: &Arguments) -> bool {
+    arguments.iter().flatten().any(|piece| {
+        let is_name = piece.is_word() && piece.is_original() && !piece.mark.is_keyword();
+        is_name && piece.text.iter().any(u8::is_ascii_lowercase)
+    })
 }
 
 /// The name, when it is the whole argument.

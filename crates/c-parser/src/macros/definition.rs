@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use super::local::hash;
 use super::text::{Context, Origin, Piece};
-use crate::code::Code;
+use crate::code::{Code, Shape};
 use crate::declaration::words::ALIAS;
 use crate::directive::Macro;
 use crate::mark::Mark;
@@ -123,6 +123,77 @@ impl Definition {
             [Part::Token(TokenKind::Word, _, name)] => Some(name),
             _ => None,
         }
+    }
+
+    /// The names of the structures that are written in it.
+    pub fn tags(&self) -> impl Iterator<Item = &[u8]> {
+        self.body.windows(2).filter_map(|part| match part {
+            [
+                Part::Token(_, Mark::Tag, _),
+                Part::Token(TokenKind::Word, _, name),
+            ] => Some(&**name),
+            _ => None,
+        })
+    }
+
+    /// `.field = PARAMETER`, or `a->field = PARAMETER`
+    pub fn writes_field(&self, field: &[u8]) -> bool {
+        let is_end = |part: &Part| matches!(part, Part::Token(_, Mark::Comma | Mark::Semicolon, _));
+        self.body.windows(3).enumerate().any(|(at, part)| {
+            let [
+                Part::Token(_, Mark::Access, _),
+                Part::Token(_, _, name),
+                Part::Token(_, _, sign),
+            ] = part
+            else {
+                return false;
+            };
+            let value = self.body[at + 3..].iter().take_while(|part| !is_end(part));
+            let mut value = value.map(|part| matches!(part, Part::Parameter(_)));
+            **name == *field && **sign == *b"=" && value.any(|is_parameter| is_parameter)
+        })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &[u8]> {
+        self.body.iter().filter_map(|part| match part {
+            Part::Token(TokenKind::Word, _, name) => Some(&**name),
+            _ => None,
+        })
+    }
+
+    /// Whether it writes something in a field, or has a list of values.
+    pub fn can_store(&self) -> bool {
+        let mark = |part: &Part| match part {
+            Part::Token(_, mark, _) => *mark,
+            _ => Mark::None,
+        };
+        let is =
+            |part: &Part, text: &[u8]| matches!(part, Part::Token(_, _, own) if **own == *text);
+        let is_field = |part: &[Part]| mark(&part[0]) == Mark::Access && is(&part[2], b"=");
+        if self.body.windows(3).any(is_field) {
+            return true;
+        }
+        // The brackets that are open: whether they are braces, without a semicolon until now.
+        let mut open: Vec<bool> = Vec::new();
+        for part in &self.body {
+            match mark(part) {
+                Mark::Comma if open.last().is_none_or(|is_list| *is_list) => return true,
+                Mark::Open(shape) => open.push(shape == Shape::Curly),
+                Mark::Close(shape) => {
+                    let is_list = open.pop().unwrap_or(false);
+                    if is_list && shape == Shape::Curly {
+                        return true;
+                    }
+                }
+                _ if is(part, b";") => {
+                    if let Some(is_list) = open.last_mut() {
+                        *is_list = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     pub fn is_same(&self, other: &Self) -> bool {

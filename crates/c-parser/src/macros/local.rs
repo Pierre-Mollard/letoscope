@@ -352,7 +352,7 @@ fn includes_itself(code: Code, include: &Include, path: &str) -> bool {
 }
 
 /// Whether a directive is `#if`, `#ifdef` or `#ifndef`, and not `#else` or something else.
-pub(super) fn starts_condition(code: Code, directive: &Directive) -> bool {
+pub(crate) fn starts_condition(code: Code, directive: &Directive) -> bool {
     let hash = code.index_at(directive.start);
     let mut after = code.significant(hash + 1..code.tokens.len());
     matches!(directive.kind, DirectiveKind::Branch(_))

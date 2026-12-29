@@ -9,7 +9,7 @@ use crate::directive::Directives;
 use crate::hash::{HashMap, HashSet};
 use crate::headers::{HeaderId, Headers, Includes};
 use crate::saved_struct;
-use crate::search_path::SearchPath;
+use crate::search_path::{SearchPath, SearchPaths};
 use crate::source::Source;
 
 /// The files that a change makes different, besides the one that changed.
@@ -97,7 +97,21 @@ impl Macros {
         &mut self,
         files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>,
     ) {
-        self.headers.set_search_paths(files);
+        self.set_paths(SearchPaths::new(files));
+    }
+
+    /// The same, when they are already compared with other ones.
+    pub fn set_paths(&mut self, paths: SearchPaths) {
+        self.headers.set_search_paths(paths);
+    }
+
+    /// Whether they are the ones that it has. What the files that have changed include doesn't count.
+    pub fn has_search_paths(
+        &self,
+        paths: &SearchPaths,
+        has_changed: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.headers.has_search_paths(paths, has_changed)
     }
 
     /// Replaces what a file of [`Macros::set_search_paths`] includes.
@@ -118,6 +132,40 @@ impl Macros {
             names: names.collect(),
             headers: moved,
         }
+    }
+
+    /// Whether a macro of the headers can put one of its arguments in a structure, alone or with the macros that it uses. Only
+    /// their text is looked at.
+    pub fn can_store(&self, name: &str) -> bool {
+        let mut seen = HashSet::default();
+        let mut left = vec![name.as_bytes()];
+        while let Some(name) = left.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            for shared in self.definitions.get(name).into_iter().flatten() {
+                if shared.definition.can_store() {
+                    return true;
+                }
+                left.extend(shared.definition.names());
+            }
+        }
+        false
+    }
+
+    /// The macros of the headers that write an argument in a field: `.show = _show`, for `show`. Those that have the name of a
+    /// structure are left out when it isn't one of these.
+    pub fn storing(&self, field: &str, structures: &[&str]) -> Vec<&str> {
+        let is_there = |shared: &Shared| {
+            let mut tags = shared.definition.tags().peekable();
+            let is_ours = |tag: &[u8]| structures.iter().any(|one| one.as_bytes() == tag);
+            shared.definition.writes_field(field.as_bytes())
+                && (tags.peek().is_none() || tags.any(is_ours))
+        };
+        let all = self.definitions.iter();
+        let all = all.filter(|(_, list)| list.iter().any(is_there));
+        all.filter_map(|(name, _)| std::str::from_utf8(name).ok())
+            .collect()
     }
 
     /// The headers that were added, and which ones each file can see.

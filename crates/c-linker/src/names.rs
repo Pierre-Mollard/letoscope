@@ -2,6 +2,9 @@
 
 use c_parser::Saved;
 use std::ops::Range;
+use std::thread;
+
+use crate::project::NO_CRASH;
 
 /// The number of a name in [`Names`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,13 +145,17 @@ impl Names {
         self.ends.shrink_to_fit();
     }
 
-    /// Makes the table bigger if needed. A quarter of it stays empty, so that a name is found quickly.
+    /// The length of the table for some names. A quarter of it stays empty, so that a name is found quickly.
+    fn size_for(count: usize) -> usize {
+        (count.div_ceil(3) * 4).next_power_of_two().max(64)
+    }
+
+    /// Makes the table bigger if needed.
     fn make_room(&mut self, count: usize) {
-        let needed = (self.ends.len() + count).div_ceil(3) * 4;
-        if self.table.len() >= needed {
+        let size = Self::size_for(self.ends.len() + count);
+        if self.table.len() >= size {
             return;
         }
-        let size = needed.next_power_of_two().max(64);
         let old = std::mem::replace(&mut self.table, vec![Slot::default(); size]);
         for slot in old {
             if slot.number != 0 {
@@ -209,27 +216,86 @@ impl Saved for Names {
         if count > from.len() {
             return None;
         }
+        let mut ends = Vec::with_capacity(count);
+        let mut end = 0;
+        for _ in 0..count {
+            end += u32::load(from)? as usize;
+            ends.push(u32::try_from(end).ok()?);
+        }
+        // Each name has to start and to end between two letters.
+        let is_right = |&end: &u32| text.is_char_boundary(end as usize);
+        if end != text.len() || !ends.iter().all(is_right) {
+            return None;
+        }
         let mut names = Self {
             text,
-            ends: Vec::with_capacity(count),
+            ends,
             table: Vec::new(),
         };
-        names.make_room(count);
-        let mask = names.table.len() - 1;
-        let mut start = 0;
-        for number in 1..=count as u32 {
-            let end = start + usize::load(from)?;
-            let hash = hash(names.text.get(start..end)?);
-            // They are all different.
-            let mut at = hash as usize & mask;
-            while names.table[at].number != 0 {
+        names.fill();
+        Some(names)
+    }
+}
+
+impl Names {
+    /// Makes the table from the names, which are all different. Several threads share it: each one has a part of the table.
+    fn fill(&mut self) {
+        let count = self.ends.len();
+        let size = Self::size_for(count);
+        let mask = size - 1;
+        let threads = thread::available_parallelism().map_or(1, |count| count.get());
+        let share = count.div_ceil(threads).max(1);
+        let names = &*self;
+        let hashes = |numbers: Range<usize>| {
+            let texts = numbers.map(|at| names.text(NameId::new(at)));
+            texts.map(hash).collect::<Vec<u32>>()
+        };
+        let hashes: Vec<u32> = thread::scope(|scope| {
+            let parts = (0..count)
+                .step_by(share)
+                .map(|start| scope.spawn(move || hashes(start..count.min(start + share))));
+            let parts: Vec<_> = parts.collect();
+            let parts = parts.into_iter().map(|part| part.join());
+            parts.flat_map(|part| part.expect(NO_CRASH)).collect()
+        });
+        let mut table = vec![Slot::default(); size];
+        let part = size.div_ceil(threads);
+        let hashes = &hashes;
+        // The names whose place is after the end of their part.
+        let left: Vec<Slot> = thread::scope(|scope| {
+            let parts = table.chunks_mut(part).enumerate().map(|(number, table)| {
+                scope.spawn(move || {
+                    let start = number * part;
+                    let mut left = Vec::new();
+                    for (&hash, number) in hashes.iter().zip(1..) {
+                        let slot = Slot { number, hash };
+                        let Some(at) = (hash as usize & mask).checked_sub(start) else {
+                            continue;
+                        };
+                        let Some(places) = table.get_mut(at..).filter(|places| !places.is_empty())
+                        else {
+                            continue;
+                        };
+                        match places.iter_mut().find(|place| place.number == 0) {
+                            Some(place) => *place = slot,
+                            None => left.push(slot),
+                        }
+                    }
+                    left
+                })
+            });
+            let parts: Vec<_> = parts.collect();
+            let parts = parts.into_iter().map(|part| part.join());
+            parts.flat_map(|part| part.expect(NO_CRASH)).collect()
+        });
+        for slot in left {
+            let mut at = slot.hash as usize & mask;
+            while table[at].number != 0 {
                 at = (at + 1) & mask;
             }
-            names.table[at] = Slot { number, hash };
-            names.ends.push(end as u32);
-            start = end;
+            table[at] = slot;
         }
-        (start == names.text.len()).then_some(names)
+        self.table = table;
     }
 }
 
@@ -250,6 +316,28 @@ mod tests {
         }
         assert_eq!(names.find("other"), None);
         assert_eq!(Names::default().find("other"), None);
+    }
+
+    #[test]
+    fn saved_and_read() {
+        for count in [0, 1, 47, 48, 49, 5000] {
+            let mut names = Names::default();
+            let ids = (0..count).map(|n| names.add(&format!("é_{n}")));
+            let ids: Vec<_> = ids.collect();
+            let mut bytes = Vec::new();
+            names.save(&mut bytes);
+            let mut read = Names::load(&mut &bytes[..]).unwrap();
+            for (n, &id) in ids.iter().enumerate() {
+                assert_eq!(read.find(&format!("é_{n}")), Some(id));
+            }
+            assert_eq!(read.find("other"), None);
+            assert_eq!(read.add("other").index(), count);
+            // A name that ends inside a letter.
+            if let Some(last) = bytes.last_mut().filter(|_| count > 0) {
+                *last -= 1;
+                assert!(Names::load(&mut &bytes[..]).is_none());
+            }
+        }
     }
 
     #[test]

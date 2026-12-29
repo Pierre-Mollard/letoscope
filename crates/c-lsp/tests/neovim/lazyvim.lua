@@ -49,10 +49,22 @@ local ok, wrong = pcall(function()
   vim.wait(300)
   check(key("gd") == "Definition, with its conditions", "with another server, gd is " .. tostring(key("gd")))
 
+  require("letoscope").build("nowhere")
+  wait(function() return #said > 0 end, "the message is lost")
+  check(said[1][1]:find("nowhere", 1, true) and said[1][3] == "letoscope", vim.inspect(said))
+
+  -- What a line needs is in a window at the cursor, and not in a message.
+  said = {}
   vim.fn.cursor(2, 1)
   require("letoscope").needs()
-  wait(function() return #said > 0 end, "the message is lost")
-  check(vim.deep_equal(said[1], { "this line needs CONFIG_FAST", vim.log.levels.INFO, "letoscope" }), vim.inspect(said))
+  local window
+  wait(function()
+    window = vim.iter(vim.api.nvim_list_wins()):find(function(one) return vim.api.nvim_win_get_config(one).relative ~= "" end)
+    return window ~= nil
+  end, "the window is not there")
+  local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(window), 0, -1, true)
+  check(vim.deep_equal(lines, { "this line needs CONFIG_FAST" }), "the window says " .. vim.inspect(lines))
+  check(#said == 0, "it is also in a message: " .. vim.inspect(said))
 end)
 if not ok then io.stderr:write(tostring(wrong) .. "\n") end
 vim.cmd(ok and "qa!" or "cquit!")
