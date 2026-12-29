@@ -265,10 +265,6 @@ fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator
             found.push(format!("{} {tool}", count(files, "file")));
         }
     }
-    let scripts = paths.iter().filter(|path| path.ends_with(".sh")).count();
-    if scripts > 0 {
-        found.push(count(scripts, "shell script"));
-    }
     if !found.is_empty() {
         let _ = writeln!(out, "These files are not read: {}", found.join(", "));
     }

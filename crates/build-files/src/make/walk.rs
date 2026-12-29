@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use super::commands::Folders;
 use super::evaluator::{Evaluator, Scope};
 use super::inherited::{Inherited, Names};
 use super::rules::{Match, Recipe};
@@ -67,6 +68,8 @@ pub(crate) struct Ran {
     pub place: Place,
     pub when: When,
     pub commands: Commands,
+    /// Where they run, when it isn't the folder of the Makefile.
+    pub folders: Option<Folders>,
 }
 
 /// What a recipe can use: `$@`, `$<`...
@@ -489,6 +492,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
                 },
                 when,
                 commands,
+                folders: None,
             }),
             None => self.all.report("a command with too many different values"),
         }

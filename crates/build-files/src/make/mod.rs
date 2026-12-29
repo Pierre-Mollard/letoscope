@@ -7,6 +7,7 @@ mod inherited;
 mod lines;
 mod products;
 pub(crate) mod rules;
+pub(crate) mod script;
 pub(crate) mod shell;
 pub(crate) mod template;
 pub(crate) mod variables;
@@ -40,6 +41,9 @@ const BUILD_FOLDER: &str = "build";
 
 /// Beyond this, the Makefiles start each other in too many different ways.
 const MAX_STARTS: usize = 4000;
+
+/// How many times the same script is read, with different arguments.
+const MOST_OF_SCRIPT: usize = 64;
 
 /// A Makefile, and how Make is started on it.
 #[derive(Debug, Default)]
@@ -117,6 +121,7 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
         starts: Vec::new(),
         not_read: Vec::new(),
         names_read: Rc::default(),
+        configured: HashMap::default(),
         included: HashSet::default(),
     };
     all.find();
@@ -143,6 +148,8 @@ struct Makefiles<'p, 'c> {
     not_read: Vec<NotRead>,
     /// The names of the variables that they read.
     names_read: Rc<NamesRead>,
+    /// The folders where `../configure` writes the Makefiles, and the folder of this one.
+    configured: HashMap<Rc<str>, Rc<str>>,
     /// The files that those that were read include.
     included: HashSet<Box<str>>,
 }
@@ -163,6 +170,13 @@ impl Makefiles<'_, '_> {
                 }
             }
         }
+        // The build often starts with one: `build.sh`. Those of the other folders only count when something starts them.
+        let scripts = self.files.paths();
+        let scripts = scripts.filter(|path| !path.contains('/') && script::is_script(path));
+        self.starts.extend(scripts.map(|path| Start {
+            file: path.into(),
+            ..Start::default()
+        }));
         self.starts.sort_by(|one, other| one.file.cmp(&other.file));
         let texts = self.files.paths().filter(|path| is_makefile(path));
         let texts = texts.filter_map(|path| self.files.text(path));
@@ -238,7 +252,17 @@ impl Makefiles<'_, '_> {
                 }
             }
         }
+        for (folder, source) in done.configured.drain(..) {
+            self.configured.insert(folder.into(), source.into());
+        }
         for found in done.makes {
+            // A script that starts itself, with other arguments, does nothing new.
+            if let Some(file) = found.file.as_deref().filter(|file| script::is_script(file)) {
+                let same = self.starts.iter().filter(|start| *start.file == *file);
+                if *file == *self.starts[number].file || same.count() >= MOST_OF_SCRIPT {
+                    continue;
+                }
+            }
             self.start(number, found, &exported);
         }
         self.starts[number].compiled = done.compiled;
@@ -254,7 +278,11 @@ impl Makefiles<'_, '_> {
             let start = &self.starts[number];
             let (folder, file) = (start.folder.clone(), start.file.clone());
             let text = self.files.text(&file).unwrap_or_default();
-            if start.targets.is_some() || !text.contains("..") || self.is_part(number) {
+            if script::is_script(&file)
+                || start.targets.is_some()
+                || !text.contains("..")
+                || self.is_part(number)
+            {
                 continue;
             }
             // Where nothing is compiled.
@@ -299,6 +327,21 @@ impl Makefiles<'_, '_> {
         for given in &start.variables {
             all.give(given, true);
         }
+        if script::is_script(&file) {
+            let mut done = Done::default();
+            let mut known = Known::default();
+            for ran in script::read(&mut all, &file) {
+                commands::read(&mut all, ran, &mut known, &mut done);
+            }
+            return Read {
+                exported: all.environment(),
+                included: std::mem::take(&mut all.included),
+                done,
+                refused: When::NEVER,
+                not_read: std::mem::take(&mut all.not_read),
+            };
+        }
+        all.configured_from = self.configured.get(&folder).cloned();
         all.read_file(&file, When::ALWAYS);
         let targets = wanted(&mut all, start.targets.as_deref());
         let exported = all.environment();
@@ -336,7 +379,16 @@ impl Makefiles<'_, '_> {
                 .find(|path| self.files.has(path))
         };
         let file = found.file.clone().filter(|file| self.files.has(file));
-        let Some(file) = file.or_else(usual) else {
+        // `../configure` writes it: its text is the one of `../Makefile.in`.
+        let configured = || {
+            let source = self.configured.get(folder)?;
+            let names = NAMES.iter().map(|name| match &**source {
+                "" => (*name).to_owned(),
+                source => format!("{source}/{name}"),
+            });
+            names.into_iter().find(|path| self.files.has(path))
+        };
+        let Some(file) = file.or_else(usual).or_else(configured) else {
             return;
         };
         let around = &self.starts[from];
@@ -410,7 +462,9 @@ impl Makefiles<'_, '_> {
         // options, and reading the Makefile alone says nothing more.
         let mut known: HashMap<(Rc<str>, Rc<str>), When> = HashMap::default();
         for (start, &around) in self.starts.iter().zip(&whens) {
-            if start.targets.is_none() {
+            // A script is only one way to start it.
+            let mut from = start.from.iter();
+            if from.all(|&(from, _)| script::is_script(&self.starts[from].file)) {
                 continue;
             }
             for one in &start.compiled {

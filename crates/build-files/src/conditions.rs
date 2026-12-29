@@ -595,6 +595,11 @@ impl<'c> Conditions<'c> {
         self.test(Test::On(unknown, usual))
     }
 
+    /// How much the conditions take.
+    pub fn size(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub fn test(&mut self, test: Test) -> When {
         let id = self.unknown(Unknown::Test(test.into()));
         self.node(id, vec![(TRUE, When::ALWAYS)], When::NEVER)

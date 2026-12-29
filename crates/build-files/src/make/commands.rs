@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::evaluator::{Evaluator, Given, simple_path};
 use super::products::{self, Step};
+use super::script::is_script;
 use super::shell::{Command, Commands, has_quoted};
 use super::walk::Ran;
 use crate::conditions::{Conditions, When};
@@ -63,6 +64,8 @@ pub(crate) struct Done {
     pub compiled: Vec<Compile>,
     pub makes: Vec<SubMake>,
     pub steps: Vec<Step>,
+    /// The folders where `../configure` writes the Makefiles, and the folder of this one.
+    pub configured: Vec<(String, String)>,
 }
 
 /// When something is compiled.
@@ -99,19 +102,14 @@ impl Done {
     }
 }
 
-/// Where a command runs.
-#[derive(Clone)]
-struct Around {
-    /// The folder of `cd`, for each configuration. `None` when it is not known.
-    folders: Vec<(When, Option<String>)>,
-}
+/// Where a command runs: the folder of `cd`, for each configuration. `None` when it is not known.
+pub(crate) type Folders = Vec<(When, Option<String>)>;
 
 /// Reads the commands of a line.
 pub(crate) fn read(all: &mut Evaluator, mut ran: Ran, known: &mut Known, done: &mut Done) {
     let folder = Some(all.folder.to_string());
-    let around = Around {
-        folders: vec![(When::ALWAYS, folder)],
-    };
+    let around = ran.folders.take();
+    let around = around.unwrap_or_else(|| vec![(When::ALWAYS, folder)]);
     // One for each `(` that is open.
     let mut arounds = vec![around];
     // The variables of `for file in a b c`.
@@ -192,7 +190,7 @@ fn one(
     all: &mut Evaluator,
     ran: &Ran,
     mut command: Command,
-    around: &mut Around,
+    around: &mut Folders,
     known: &mut Known,
     done: &mut Done,
 ) {
@@ -224,7 +222,7 @@ fn one(
     if name == "cd" {
         return change_folder(all, command, around);
     }
-    for (when, folder) in around.folders.clone() {
+    for (when, folder) in around.clone() {
         let when = all.conditions.and(when, command.when);
         if when == When::NEVER {
             continue;
@@ -239,15 +237,25 @@ fn one(
             sub_make(all, commands, command, when, &folder, done);
             continue;
         }
+        if start_script(all, command, when, &folder, done) {
+            continue;
+        }
+        if name == "configure" {
+            let source = all.path_from(&folder, &first);
+            let source =
+                source.map(|path| path.rsplit_once('/').map_or("", |(at, _)| at).to_owned());
+            done.configured
+                .extend(source.map(|source| (folder.clone(), source)));
+        }
         done.compiled
             .extend(compile(all, command, when, &folder, known));
         products::read(all, command, target, when, &folder, &mut done.steps);
     }
 }
 
-fn change_folder(all: &mut Evaluator, command: &Command, around: &mut Around) {
+pub(crate) fn change_folder(all: &mut Evaluator, command: &Command, around: &mut Folders) {
     let mut folders = Vec::new();
-    for (when, folder) in std::mem::take(&mut around.folders) {
+    for (when, folder) in std::mem::take(around) {
         let without = all.conditions.without(when, command.when);
         let with = all.conditions.and(when, command.when);
         for word in command.words.iter().skip(1) {
@@ -262,7 +270,47 @@ fn change_folder(all: &mut Evaluator, command: &Command, around: &mut Around) {
             folders.push((without, folder));
         }
     }
-    around.folders = folders;
+    *around = folders;
+}
+
+/// `./build.sh release`, or `sh build.sh`. `false` when it is something else.
+fn start_script(
+    all: &mut Evaluator,
+    command: &Command,
+    when: When,
+    folder: &str,
+    done: &mut Done,
+) -> bool {
+    let Some(first) = command.words.first() else {
+        return false;
+    };
+    let is_shell = matches!(
+        &*first.text,
+        "sh" | "bash" | "dash" | "/bin/sh" | "/bin/bash" | "exec"
+    );
+    let mut words = command.words.iter().skip(usize::from(is_shell));
+    let is_option = |word: &&Word| is_shell && word.text.starts_with('-');
+    let Some(script) = words.find(|word| !is_option(word)) else {
+        return false;
+    };
+    let path = all.path_from(folder, &script.text);
+    let path = path.filter(|path| is_script(path) && all.files.has(path));
+    let Some(path) = path else {
+        return false;
+    };
+    let given = (1..).zip(words).map(|(number, word)| Given {
+        name: number.to_string().into(),
+        when: word.when,
+        value: Text::literal(word.text.clone()),
+    });
+    done.makes.push(SubMake {
+        when,
+        folder: folder.to_owned(),
+        file: Some(path),
+        targets: Vec::new(),
+        variables: given.collect(),
+    });
+    true
 }
 
 fn sub_make(

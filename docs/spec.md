@@ -174,6 +174,14 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) `include $(ARCH)/Makefile` reads all the folders of the project that have this file, each with its condition: `ARCH = arm`.
 - (+) A variable with a `-` in its name is never an option: a shell can't give it.
 - (+) A Makefile that another one includes, and that nothing starts, is not read alone.
+- The build scripts are read, not run: those at the top of the project, `build.sh`, and those that a Makefile or another script starts.
+  They say how the Makefiles are started (`make BUILD=out`, `make -f build.mk`), from which folder, and compile files themselves.
+- (+) Both sides of an `if` and of a `case` are read, each with its condition: `$1 = release`. In a loop over the arguments, several
+  options can be given at once: `an argument is -d`. What a command prints is not known.
+- (+) A Makefile is still read as `make` alone does, even when a script always starts it in another way. Both are given.
+- (+) `../configure` in a folder writes there the Makefile of `../Makefile.in`. A Makefile that a script writes itself,
+  `cat > Makefile`, is not read.
+- (+) A script whose conditions become too big is read until there, and reported.
 - (+) A target that is needed under more than 64 different conditions, such as a header that all the files need, is needed under all of them.
 - (+) The `config.mak` or `config.mk` that `./configure` writes describes a build, that can be selected. What it doesn't give is not given.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).

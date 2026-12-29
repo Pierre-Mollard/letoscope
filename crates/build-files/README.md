@@ -220,9 +220,11 @@ For both:
 
 For Makefiles:
 
-- Only the commands that compile, link, copy or start Make are read. What a script does is not
-  known: `./build.sh`. So a Makefile with an unusual name, `build.mk`, is only read when another one
-  includes it or starts it.
+- Only the commands that compile, link, copy, or start Make or a script are read. A Makefile with an unusual name,
+  `build.mk`, is only read when another one or a script includes it or starts it.
+- A script (`make/script.rs`) is read when it is at the top of the project, or when something starts it by its name, with
+  `.sh` or `.bash` at the end. What a command prints is one unknown, and so are arrays, `${A%.c}` and `$((A + 1))`. The body of a
+  `while` is read once. `eval`, `xargs`, `find -exec` and a Makefile that a script writes are not followed.
 - An image made of several files, with `cat`, `dd` or `mkimage`, is not found.
 - `$(MAKE)` in its own folder is not followed: `$(MAKE) CFLAGS=-g all` is another way to start the
   same thing.
