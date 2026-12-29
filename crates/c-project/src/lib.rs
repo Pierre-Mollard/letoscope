@@ -51,7 +51,7 @@ use std::time::SystemTime;
 
 use build_files::{
     Build, Compiled, Condition, Folder, FolderKind, Framework, KbuildMacro, KbuildSearches,
-    ProductKind, Unknown,
+    ProductKind, Targets, Unknown,
 };
 use c_linker::{
     FileContent, FileId, GivenMacro, Kept, OtherFile, Part, Program, Project, SavedProject,
@@ -793,6 +793,15 @@ const NO_CRASH: &str = "a thread crashed";
 
 /// The one of the first thread, on Linux.
 const STACK: usize = 8 << 20;
+
+/// Everything that a project can build, and the names that can be asked to its build tool, as a text. The files are read
+/// again: it can take some seconds. It needs a stack of 8 MB.
+pub fn targets(folder: &Path, modes: Modes) -> io::Result<String> {
+    let paths = disk::paths(folder, &[], modes)?;
+    let texts = BuildTexts::new(folder);
+    let read = |path: &str| texts.read(path);
+    Ok(Targets::read(paths.iter().map(String::as_str), &read).text())
+}
 
 /// Reads the Makefiles of a project, without running them.
 pub fn read_build(texts: &BuildTexts, paths: &[String]) -> Build {

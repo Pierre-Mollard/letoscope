@@ -73,6 +73,7 @@ opts = {
   -- `keys = false` for none of them. `{ uses = false }` leaves the one of LazyVim, `{ macro = "gM" }` takes another one.
   keys = { definition = "gd", uses = "gr", declaration = "gD", implementation = "gI", callers = "gC", header = "gH",
     rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp",
+    targets = "<leader>ct",
     search = "<leader>sS", symbols = "<leader>ss" },
   hints = true,         -- the names of the parameters, and the condition after a far `#endif`
   counts = true,        -- how many times each function is used

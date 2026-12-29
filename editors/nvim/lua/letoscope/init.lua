@@ -22,6 +22,7 @@ local defaults = {
     changes = "<leader>cg",
     versions = "<leader>cv",
     paths = "<leader>cp",
+    targets = "<leader>ct",
     -- Only with snacks.nvim: LazyVim hides the macros and the variables there.
     search = "<leader>sS",
     symbols = "<leader>ss",
@@ -55,6 +56,7 @@ local titles = {
   changes = "What my changes touch",
   versions = "Versions side by side",
   paths = "How the program arrives here",
+  targets = "Everything that the project can build",
   search = "Names of the project, with the macros",
   symbols = "Names of this file, with the macros",
 }
@@ -149,6 +151,9 @@ end
 
 --- What the changes since the last commit touch.
 function M.changes() command("letoscope.changes", {}, function(text) show_text(text, M.client()) end) end
+
+--- The programs, the libraries, the generated files, and the names such as `clean`.
+function M.targets() command("letoscope.targets", {}, function(text) show_text(text, M.client()) end) end
 
 --- The calls from the start of the program to the function under the cursor.
 function M.paths()

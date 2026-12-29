@@ -35,6 +35,7 @@ pub(crate) struct Rules {
 
 #[derive(Debug)]
 pub(crate) struct Rule {
+    pub place: Place,
     pub targets: Vec<Word>,
     /// `%.o` in `$(OBJECTS): %.o: %.c`
     pub pattern: Option<Rc<str>>,
@@ -288,7 +289,10 @@ impl Rules {
     pub fn prerequisites(&self, found: &Match) -> Vec<(Word, bool)> {
         let rule = &self.all[found.rule];
         let has_stem = rule.pattern.is_some() || rule.targets[0].text.contains('%');
+        // `$(OBJS): | $(dir $(OBJS))`: a folder compiles nothing, and each file would need all of them.
+        let is_folder = |word: &Word| word.text.ends_with('/');
         let words = rule.prerequisites.iter();
+        let words = words.filter(|(word, is_order_only)| !(*is_order_only && is_folder(word)));
         let words = words.map(|(word, is_order_only)| {
             let text = if has_stem && word.text.contains('%') {
                 let name = with_stem(&word.text, &found.stem);

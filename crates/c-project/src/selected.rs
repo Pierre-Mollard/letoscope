@@ -16,6 +16,9 @@ use super::with_path;
 /// The files that a build leaves behind, and that describe it.
 const NAMES: [&str; 3] = [".config", "sdkconfig", "compile_commands.json"];
 
+/// Those that `./configure` writes for the Makefiles. A person can also write a file with this name.
+const MADE: [&str; 2] = ["config.mak", "config.mk"];
+
 /// How deep they are searched, from the folder of the project: `examples/wifi/scan/sdkconfig`.
 const DEEPEST: usize = 4;
 /// A project of this size has its build at its top.
@@ -107,7 +110,7 @@ pub fn builds(folder: &Path) -> Vec<String> {
                 if depth < DEEPEST && !name.starts_with('.') && name != "node_modules" {
                     folders.push((path, depth + 1));
                 }
-            } else if NAMES.contains(&name) {
+            } else if NAMES.contains(&name) || MADE.contains(&name) && is_made(&entry.path()) {
                 found.extend(path.to_str().map(str::to_owned));
             }
         }
@@ -115,6 +118,18 @@ pub fn builds(folder: &Path) -> Vec<String> {
         left.extend(folders);
     }
     found
+}
+
+/// `config.mak`, when `./configure` wrote it.
+pub fn is_made_by_configure(folder: &Path, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    MADE.contains(&name) && is_made(&folder.join(path))
+}
+
+fn is_made(path: &Path) -> bool {
+    let text = fs::read(path).unwrap_or_default();
+    let name = path.to_str().unwrap_or_default();
+    OneBuild::read(name, &String::from_utf8_lossy(&text)).is_some()
 }
 
 impl SelectedBuild {

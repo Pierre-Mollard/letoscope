@@ -21,7 +21,8 @@ All of them are only in the C files. `<leader>` is the space in LazyVim. To chan
 | `<leader>cv` | the versions of a function, a macro or a type, side by side | on `mutex_lock` |
 | `<leader>cp` | how the program arrives at this function: the calls from its start down to it | on `ext4_mkdir`: from the system call `mkdirat` |
 | `<leader>cg` | what the changes since the last commit touch | |
-| `<leader>cb` | look at one build. The rest of the code is shown as a comment | needs a `.config`, an `sdkconfig` or a `compile_commands.json` |
+| `<leader>ct` | everything that the project can build, by kind: the names such as `clean`, the programs, the libraries, the images, the generated files | |
+| `<leader>cb` | look at one build. The rest of the code is shown as a comment | needs a `.config`, an `sdkconfig`, the `config.mak` of `./configure`, or a `compile_commands.json` |
 
 `CTRL-O` comes back after a jump, and `CTRL-T` after `gd`.
 
@@ -52,7 +53,7 @@ The changes in several files are shown before they are made, and nothing is save
 | `:Letoscope settle CONFIG_X on`, or `off` | removes an option from the whole project, as if it was always on, or always off |
 | `:Letoscope build sdkconfig` | looks at this build. Without a name, a list |
 | `:Letoscope all-builds` | comes back to all the builds |
-| `:Letoscope definition` | the same as `gd`. Each key has its command: `definition`, `declaration`, `implementation`, `uses`, `callers`, `header`, `search`, `symbols`, `needs`, `macro`, `versions`, `paths`, `changes`, `rename` |
+| `:Letoscope definition` | the same as `gd`. Each key has its command: `definition`, `declaration`, `implementation`, `uses`, `callers`, `header`, `search`, `symbols`, `needs`, `macro`, `versions`, `paths`, `changes`, `targets`, `rename` |
 
 `<Tab>` completes them.
 
@@ -78,7 +79,7 @@ Without snacks.nvim, the places go to the quickfix list of Neovim, with the cond
 |---|---|
 | a macro, step by step | `n` and `p`, or `Tab` and `Shift-Tab`: the next step, the one before. `d`: another definition. `q`: closes |
 | the versions side by side | `Enter`: goes to this line. `o`: another version there. `q`: closes |
-| what my changes touch, how the program arrives here | `gF`: goes to a line. `q`: closes |
+| what my changes touch, how the program arrives here, what the project can build | `gF`: goes to a line. `q`: closes |
 | a change, before it is made | `Enter`: makes it. `a`: also the places that are not sure. `gF`: goes to a line. `q`: changes nothing |
 | what nothing uses any more, after an option is removed | `dd`: keeps this one. `Enter`: deletes the others. `gF`: looks at it. `q`: deletes nothing |
 

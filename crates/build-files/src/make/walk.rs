@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use super::commands::Folders;
 use super::evaluator::{Evaluator, Scope};
 use super::inherited::{Inherited, Names};
 use super::rules::{Match, Recipe};
@@ -24,6 +25,8 @@ pub(crate) struct Walk<'e, 'p, 'c> {
     /// What is already done for each target.
     done: HashMap<Rc<str>, Vec<Visit>>,
     only_files: HashMap<Rc<str>, bool>,
+    /// How many times something needs each target.
+    asked: HashMap<Rc<str>, usize>,
     /// The variables that some targets have, and that those they need also have.
     scopes: Vec<Rc<Scope>>,
     /// The number of each one, and what was read of those around to make it.
@@ -56,12 +59,17 @@ struct Visit {
     read: Option<Names>,
 }
 
+/// Beyond this, a target that is needed under many conditions is needed under all of them.
+const MOST_REASONS: usize = 64;
+
 /// The commands of a line.
 pub(crate) struct Ran {
     pub target: Rc<str>,
     pub place: Place,
     pub when: When,
     pub commands: Commands,
+    /// Where they run, when it isn't the folder of the Makefile.
+    pub folders: Option<Folders>,
 }
 
 /// What a recipe can use: `$@`, `$<`...
@@ -83,6 +91,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             all,
             done: HashMap::default(),
             only_files: HashMap::default(),
+            asked: HashMap::default(),
             scopes: vec![Rc::default()],
             scope_numbers: HashMap::default(),
             found: Vec::new(),
@@ -231,7 +240,16 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
     }
 
     fn need(&mut self, word: &Word, when: When, scope: usize) {
-        let when = self.all.conditions.and(word.when, when);
+        if self.is_only_file(&word.text) {
+            return;
+        }
+        let asked = self.asked.entry(word.text.clone()).or_default();
+        *asked += 1;
+        // A header that thousands of files need, each with its option: what is left out is when none of them is there.
+        let when = match *asked > MOST_REASONS {
+            true => word.when,
+            false => self.all.conditions.and(word.when, when),
+        };
         if when != When::NEVER {
             self.target(&word.text, when, scope);
         }
@@ -474,6 +492,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
                 },
                 when,
                 commands,
+                folders: None,
             }),
             None => self.all.report("a command with too many different values"),
         }

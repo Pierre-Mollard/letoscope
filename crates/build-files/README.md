@@ -107,6 +107,9 @@ this one. Both must agree: the tests check it.
 6. **Products** (`make/products.rs`): what `cc -o`, `ar`, `ld`, `objcopy`, `cp`, `ln` and `mv` make, joined by
    the paths of the files, also between Makefiles.
 
+7. **Targets** (`make/targets.rs`, then `targets.rs`): everything that can be asked to the build, by kind. Only `Targets::read`
+   does it.
+
 ### CMake
 
 It is another language, with its own evaluator, in `cmake/`. Both sides of each `if` are read, each with its
@@ -218,11 +221,16 @@ For both:
 - A condition with more than 1000 tests only says how many options it depends on, and the names of the first ones.
 - A new file is not seen before `git add`.
 
+For the targets: the custom ones of CMake (`add_custom_target`) and the names of Kbuild (`menuconfig`) are not listed. A rule that gives
+`$@` to a script can write a file or not: its target is then said to be a file, as the tests of FFmpeg.
+
 For Makefiles:
 
-- Only the commands that compile, link, copy or start Make are read. What a script does is not
-  known: `./build.sh`. So a Makefile with an unusual name, `build.mk`, is only read when another one
-  includes it or starts it.
+- Only the commands that compile, link, copy, or start Make or a script are read. A Makefile with an unusual name,
+  `build.mk`, is only read when another one or a script includes it or starts it.
+- A script (`make/script.rs`) is read when it is at the top of the project, or when something starts it by its name, with
+  `.sh` or `.bash` at the end. What a command prints is one unknown, and so are arrays, `${A%.c}` and `$((A + 1))`. The body of a
+  `while` is read once. `eval`, `xargs`, `find -exec` and a Makefile that a script writes are not followed.
 - An image made of several files, with `cat`, `dd` or `mkimage`, is not found.
 - `$(MAKE)` in its own folder is not followed: `$(MAKE) CFLAGS=-g all` is another way to start the
   same thing.

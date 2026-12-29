@@ -625,7 +625,11 @@ pub(crate) fn describe(conditions: &Conditions, text: &str) -> String {
             None => shown.push(letter),
         }
     }
-    shown
+    // The name of an unknown can have others, always older than it: `$(patsubst %.h,%.o,$(NAME)/a.h)`.
+    match has_unknown(&shown) {
+        true => describe(conditions, &shown),
+        false => shown,
+    }
 }
 
 #[cfg(test)]

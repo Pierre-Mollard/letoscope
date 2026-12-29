@@ -41,7 +41,7 @@ use crate::hints;
 use crate::lens;
 use crate::own;
 use crate::selected::{
-    CHANGES, DELETE, KINDS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE,
+    CHANGES, DELETE, KINDS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
 };
 use crate::signature;
 use crate::text::{Encoding, Text};
@@ -236,7 +236,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         implementation_provider: Some(true.into()),
         execute_command_provider: Some(ExecuteCommandOptions {
             commands: [
-                SELECT, NEEDS, CHANGES, PATHS, PARAMETERS, SETTLE, DELETE, NAME,
+                SELECT, NEEDS, CHANGES, PATHS, PARAMETERS, SETTLE, DELETE, NAME, TARGETS,
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -524,6 +524,12 @@ impl Server {
                 CHANGES => {
                     return match &self.work {
                         Some(work) => work.worker.changes(id),
+                        None => self.client.answer(id, None::<()>),
+                    };
+                }
+                TARGETS => {
+                    return match &self.work {
+                        Some(work) => work.worker.targets(id),
                         None => self.client.answer(id, None::<()>),
                     };
                 }

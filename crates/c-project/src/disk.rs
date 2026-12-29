@@ -325,6 +325,8 @@ pub fn paths(folder: &Path, added: &[String], modes: Modes) -> io::Result<Vec<St
     paths.dedup();
     if modes.templates_first && !is_tracked {
         files::remove_configured(folder, &mut paths);
+        // It is one build, among all of them.
+        paths.retain(|path| !crate::selected::is_made_by_configure(folder, path));
     }
     Ok(paths)
 }
