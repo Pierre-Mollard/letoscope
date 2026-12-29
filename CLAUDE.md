@@ -32,6 +32,8 @@ This project is fully vibe coded.
 ## Constraints already known
 
 - C is the first language, but nothing outside the C support may assume C.
+- C++, Objective-C, OpenCL and CUDA are not planned for a very long while. Each one would need its own parser. Only the
+  `#include` lines of the C++ files are read, to know which C headers they use.
 - Neovim is the first editor to open code in, others may follow.
 
 ## Decided
@@ -61,7 +63,9 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
 - `c-parser`: our own C parser, which knows nothing about letoscope
 - `c-linker`: finds which definition each name refers to across files, with `c-parser`. It knows
   nothing about letoscope either. The map and the LSP server both use it
-- `beyond-c`: reads the names of assembly, linker scripts and device trees. It knows nothing about C or letoscope
+- `hardware-files`: reads the names that the files about the hardware share with the C code: assembly, linker scripts and
+  device trees. It knows nothing about C or letoscope. Only their names are read: a language that is really read one day
+  gets its own crate. No programming language goes there
 - `build-files`: which files, folders, macros and programs the build files give, with one part for
   each tool. It knows nothing about C or letoscope, and nothing else knows a build tool
 - `c-linker-program`: reads a project from the disk, and gives `c-linker` what `build-files` finds. Its

@@ -1499,7 +1499,7 @@ fn second_start() {
 
 /// The names that go from C to the other files, and back.
 #[test]
-fn beyond_c() {
+fn hardware_files() {
     let kconfig = "config FAST\n\tbool \"Faster é\"\n\tdepends on NET\n\thelp\n\t  It is fast.\nconfig NET\n\tbool\n";
     let main = "\
 #ifdef CONFIG_FAST

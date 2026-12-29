@@ -3,10 +3,6 @@
 version = 4
 
 [[package]]
-name = "beyond-c"
-version = "0.0.0"
-
-[[package]]
 name = "build-files"
 version = "0.0.0"
 
@@ -38,10 +34,10 @@ dependencies = [
 name = "c-linker-program"
 version = "0.0.0"
 dependencies = [
- "beyond-c",
  "build-files",
  "c-linker",
  "c-parser",
+ "hardware-files",
 ]
 
 [[package]]
@@ -93,6 +89,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "hardware-files"
+version = "0.0.0"
 
 [[package]]
 name = "itoa"

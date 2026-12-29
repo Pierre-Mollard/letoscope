@@ -1,7 +1,7 @@
 //! The files in other languages: assembly, linker scripts and device trees.
 
-use beyond_c::{COMPATIBLE, Kind, Language, text_of};
 use c_linker::{OtherFile, OtherKind, OtherName};
+use hardware_files::{COMPATIBLE, Kind, Language, text_of};
 
 /// Whether the names of a file in another language are read. A header can also be a part of a linker script.
 pub fn has_other_names(path: &str) -> bool {

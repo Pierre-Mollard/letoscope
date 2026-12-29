@@ -22,7 +22,6 @@ mod system;
 #[path = "together.rs"]
 mod together;
 
-pub use beyond_c::text_of;
 pub use build_files::VARIABLES;
 use disk::Summary;
 pub use disk::{
@@ -31,6 +30,7 @@ pub use disk::{
 };
 use folders::FolderConditions;
 pub use framework::{Installed, Written};
+pub use hardware_files::text_of;
 pub use index::{ForIndex, IndexFile, SavedBuild, Summaries};
 pub use modes::Modes;
 pub use other::{has_other_names, other_file};
