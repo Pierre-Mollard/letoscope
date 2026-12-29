@@ -151,6 +151,8 @@ pub struct PlacesParams {
 pub enum What {
     Definition,
     Declaration,
+    /// Where the type of the variable is defined.
+    Type,
     Implementation,
     References,
     /// The calls of the function, also through the pointers.

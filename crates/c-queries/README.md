@@ -54,7 +54,7 @@ assert_eq!(found.places[0].word, 5..9);
 | `folds`, `around` | what can be folded, and what can be selected step by step. They only need the text |
 | `format_file` | the spaces and the line ends to change so that the code follows a `Style`, from the text of a `.clang-format`. Never anything else: the result is checked. `format` does it without a project |
 | `far_branches` | the `#else` and the `#endif` that are far from their `#if`, with their condition. It only needs the text |
-| `highlights` | the places of the same name in the same file, for the one under the cursor |
+| `highlights` | the places of the same name in the same file, for the one under the cursor, and whether a variable is written or read there. For a keyword such as `break`, those that go with it |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
 | `partners` | the header that goes with a `.c` file, or the `.c` file that goes with a header. Several when nothing chooses between them |
 | `Version`, `forgotten` | what changed between two texts of a file, and the functions whose other version still has the old code |

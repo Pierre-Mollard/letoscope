@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::expected::{NUMBERS, QUALIFIERS};
 use c_linker::{Kind, Place, Project};
 use c_parser::{Source, Token, TokenKind, comment_before, comment_of};
 
@@ -210,6 +211,37 @@ impl<'c> Text<'c> {
         let ends: &[&str] = if is_parameter { &[",", ";"] } else { &[";"] };
         let end = self.next_of(start, ends).map_or(bytes.len(), Token::start);
         start..end
+    }
+
+    /// Where the words that can be the type of what is declared at this offset are: `u32` for `const u32 __user *a`, and
+    /// also `__user`. The first ones are the most probable.
+    pub fn words_of_type(&self, start: usize) -> Vec<usize> {
+        let range = self.around(start);
+        let mut found = Vec::new();
+        let mut depth = 0;
+        for index in self.from(range.start) {
+            let token = &self.tokens[index];
+            if token.start() >= start {
+                break;
+            }
+            // `__attribute__((packed))`
+            if self.is(index, &["("]) {
+                depth += 1;
+            } else if self.is(index, &[")"]) {
+                depth -= 1;
+            }
+            if depth > 0 || self.is(index, &["(", ")"]) {
+                continue;
+            }
+            if token.kind != TokenKind::Word {
+                break;
+            }
+            let word = self.string(token.start()..token.end());
+            if !QUALIFIERS.contains(&&*word) && !NUMBERS.contains(&&*word) {
+                found.push(token.start());
+            }
+        }
+        found
     }
 
     /// The offsets of the braces around a place.

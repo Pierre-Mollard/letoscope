@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use c_linker::{Declared, FileId, Kind, LinkKind, NameId, Place, Project, Used, View};
@@ -13,6 +14,7 @@ use c_parser::{
     is_header,
 };
 
+use super::similar::Best;
 use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::definition::Sure;
 use crate::include::{AddedInclude, Includer};
@@ -175,22 +177,49 @@ impl<'p> Names<'_, 'p, '_> {
                 }
                 None => format!("`{name}` is not declared anywhere"),
             };
+            let similar = match unknown.header {
+                None => self.similar_name(name, used.kind, used.start()),
+                Some(_) => None,
+            };
+            // `gchar` can come from a header that isn't there, but `conter` is `counter` when this one is just above.
+            let similar = similar.filter(|(other, is_local)| {
+                let is_alone = || self.count_words(name) == 1;
+                unknown.is_sure
+                    || *is_local
+                        && !other.eq_ignore_ascii_case(name)
+                        && is_alone()
+                        && !self.is_in_macro_call(used.start())
+            });
+            let similar = similar.map(|(name, _)| name);
+            let message = match &similar {
+                Some(similar) => format!("{message}: is it `{similar}`?"),
+                None if !unknown.is_sure => continue,
+                None => message,
+            };
+            let include = unknown.header.as_ref().map(|header| Fix {
+                title: format!("include `{}`", header.path),
+                edits: vec![(header.at..header.at, header.text.clone())],
+            });
             found.push(Diagnostic {
                 range: used.word(),
                 kind: DiagnosticKind::UnknownName,
                 message: with_condition(message, when),
                 is_always: *when == Condition::Always,
                 other: None,
-                fix: unknown.header.as_ref().map(|header| Fix {
-                    title: format!("include `{}`", header.path),
-                    edits: vec![(header.at..header.at, header.text.clone())],
-                }),
+                fix: include.or_else(|| similar.map(|similar| written_as(used.word(), similar))),
             });
         }
-        let (mut found, others): (Vec<_>, Vec<_>) =
-            found.into_iter().partition(|one| one.fix.is_some());
+        let (mut found, others): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|one| !one.message.contains("not declared anywhere"));
         found.extend(only_some(others, self.text));
         found
+    }
+
+    fn count_words(&self, name: &str) -> usize {
+        let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        let words = self.text.split(|byte| !is_letter(byte));
+        words.filter(|word| *word == name.as_bytes()).count()
     }
 
     /// What the functions of the file declare for all of it.
@@ -253,7 +282,10 @@ impl<'p> Names<'_, 'p, '_> {
         if places.is_empty() {
             let can_be_known =
                 links.kind != LinkKind::Outside || project.used_in(used.name()).len() > 1;
-            return (!can_be_known && is_all_known()).then_some(Unknown::default());
+            return (!can_be_known).then(|| Unknown {
+                is_sure: is_all_known(),
+                ..Unknown::default()
+            });
         }
         // What is `static` somewhere else can't be the one.
         let is_reachable = |place: &&Place| {
@@ -275,6 +307,7 @@ impl<'p> Names<'_, 'p, '_> {
         Some(Unknown {
             header: Some(header),
             is_of_system: false,
+            is_sure: true,
         })
     }
 
@@ -324,6 +357,7 @@ impl<'p> Names<'_, 'p, '_> {
         Some(Unknown {
             header: Some(header),
             is_of_system: true,
+            is_sure: true,
         })
     }
 
@@ -556,16 +590,23 @@ impl<'p> Names<'_, 'p, '_> {
                 continue;
             }
             let when = project.condition_at(self.file, word.start);
+            let mut best = Best::default();
+            for field in all.iter().filter_map(|(_, field, _)| field.name.as_deref()) {
+                best.add(&name, field, 0);
+            }
+            let similar = best.find().map(|(name, _)| name);
+            let message = format!("there is no field `{name}` in this structure");
+            let message = match &similar {
+                Some(similar) => format!("{message}: is it `{similar}`?"),
+                None => message,
+            };
             found.push(Diagnostic {
-                message: with_condition(
-                    format!("there is no field `{name}` in this structure"),
-                    when,
-                ),
+                message: with_condition(message, when),
                 is_always: *when == Condition::Always,
+                fix: similar.map(|similar| written_as(word.clone(), similar)),
                 range: word,
                 kind: DiagnosticKind::UnknownField,
                 other: None,
-                fix: None,
             });
         }
         only_some(found, self.text)
@@ -639,6 +680,15 @@ struct Unknown {
     header: Option<AddedInclude>,
     /// It is a header of the compiler or of the C library.
     is_of_system: bool,
+    /// Everything that the file includes is known. Otherwise, only a name that is close to another one is a mistake.
+    is_sure: bool,
+}
+
+fn written_as(word: Range<usize>, name: String) -> Fix {
+    Fix {
+        title: format!("write `{name}`"),
+        edits: vec![(word, name)],
+    }
 }
 
 /// Someone who types makes a few mistakes at a time. When there are more, it is the project that isn't understood: some names
@@ -695,7 +745,7 @@ fn are_similar(one: &str, other: &str) -> bool {
 }
 
 /// How many letters to add, to remove, to change, or to swap with the next one.
-fn distance(one: &[u8], other: &[u8]) -> usize {
+pub fn distance(one: &[u8], other: &[u8]) -> usize {
     let mut lines: Vec<Vec<usize>> = vec![(0..=other.len()).collect()];
     for row in 1..=one.len() {
         let mut line = vec![row; other.len() + 1];

@@ -57,6 +57,15 @@ impl Names {
         names
     }
 
+    pub fn all(&self) -> impl Iterator<Item = (&str, &Entry)> {
+        let mut start = 0;
+        self.list.iter().map(move |(end, one)| {
+            let name = &self.text[start..*end as usize];
+            start = *end as usize;
+            (name, one)
+        })
+    }
+
     /// Those that match, and how well.
     pub fn matching<'n>(
         &'n self,

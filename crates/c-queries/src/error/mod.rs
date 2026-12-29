@@ -3,7 +3,9 @@
 //! Not all that a compiler says: only what is wrong on every computer, on all the `#if` sides.
 
 mod names;
+mod similar;
 mod sure;
+mod unused;
 
 use std::ops::Range;
 
@@ -49,7 +51,7 @@ pub enum DiagnosticKind {
     UselessInclude,
     /// The side of an `#if` that no build has.
     NeverTrue,
-    /// A `static` function.
+    /// A `static` function, a local variable or a label.
     Unused,
     /// It changed, and another version of it still has the old code.
     ForgottenTwin,
@@ -164,6 +166,7 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             sure.guard().into_iter().collect(),
             sure.never_true(),
             sure.unused(),
+            unused::unused_locals(&known, file, text),
         ];
         [all.concat(), useless.concat()].concat()
     } else {
@@ -330,6 +333,11 @@ impl Checker<'_> {
         } else {
             " after this"
         };
+        let end = found.range.end;
+        let fix = (found.kind == MistakeKind::MissingSemicolon).then(|| Fix {
+            title: "add the `;`".into(),
+            edits: vec![(end..end, ";".into())],
+        });
         let other = found
             .open
             .map(|open| (open..open + 1, "this one is not closed".to_owned()));
@@ -339,7 +347,7 @@ impl Checker<'_> {
             message: with_condition(format!("{what}{after}"), &found.when),
             is_always: found.when == Condition::Always,
             other,
-            fix: None,
+            fix,
         })
     }
 

@@ -7,6 +7,9 @@ use c_queries::{Hover, Shown, Sure};
 /// More lines of a comment than this are cut.
 const MOST_LINES: usize = 20;
 
+/// The names of an `#include` that are listed.
+const MOST_USED: usize = 20;
+
 /// `line` gives the line of a definition, from 1.
 pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> String {
     let mut parts = Vec::new();
@@ -67,6 +70,24 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
     if found.others > 0 {
         parts.push(format!("{} in other builds", found.others));
     }
+    if let Some(include) = &found.include {
+        parts.push(format!("Given by {}", quoted(include)));
+    }
+    if !found.used.is_empty() {
+        let used = found
+            .used
+            .iter()
+            .take(MOST_USED)
+            .map(|(name, count)| match count {
+                1 => quoted(name),
+                _ => format!("{} ({count} times)", quoted(name)),
+            });
+        let mut used: Vec<String> = used.collect();
+        if found.used.len() > MOST_USED {
+            used.push(format!("and {} others", found.used.len() - MOST_USED));
+        }
+        parts.push(format!("Used here: {}", used.join(", ")));
+    }
     parts.join("\n\n---\n\n")
 }
 
@@ -90,6 +111,8 @@ pub fn of_builds(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Optio
     let shown = found.shown.iter().map(without_code).collect();
     let found = Hover {
         shown,
+        include: None,
+        used: Vec::new(),
         ..found.clone()
     };
     Some(to_markdown(&found, |_| None).replace("\n\n---\n\n", "\n\n"))
@@ -213,6 +236,8 @@ mod tests {
             count,
             others: 0,
             is_left_out: false,
+            include: None,
+            used: Vec::new(),
         };
         to_markdown(&found, |_| Some(12))
     }

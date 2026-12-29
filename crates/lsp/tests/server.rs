@@ -398,7 +398,11 @@ fn uses_in_the_project() {
     found.sort();
     let declared = ["queue.h 0:5", "src/queue.c 1:5"];
     assert_eq!(found, [&used[..], &declared].concat());
-    assert!(editor.uses(("main.c", 0, 0), true).is_empty());
+    // What the file uses of the header.
+    assert_eq!(
+        editor.uses(("main.c", 0, 0), true),
+        ["main.c 1:17", "main.c 1:26"]
+    );
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 
@@ -428,7 +432,7 @@ fn hover() {
         .ask("textDocument/hover", at)
         .response_result
         .unwrap();
-    let expected = "```c\nvoid push(int a)\n```\n\n```text\nAdds a number.\n```\n\n`src/queue.c:2`";
+    let expected = "```c\nvoid push(int a)\n```\n\n```text\nAdds a number.\n```\n\n`src/queue.c:2`\n\n---\n\nGiven by `#include \"queue.h\"`";
     let contents = json!({ "kind": "markdown", "value": expected });
     let place = |column| json!({ "line": 1, "character": column });
     let range = json!({ "start": place(17), "end": place(21) });
@@ -2203,6 +2207,22 @@ fn search_in_the_project() {
     assert!(ask(&mut editor, "").is_empty());
     assert!(ask(&mut editor, "nothing").is_empty());
     assert!(editor.said.is_empty(), "{:?}", editor.said);
+}
+
+#[test]
+fn type_of_a_variable() {
+    let files = [
+        ("queue.h", "struct queue { int count; };\n"),
+        (
+            "main.c",
+            "#include \"queue.h\"\nint size(struct queue *q) { return q->count; }\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("main.c", files[1].1);
+    let place = editor.at("main.c", 1, 35);
+    let found = editor.places("textDocument/typeDefinition", place);
+    assert_eq!(found, ["queue.h 0:7"]);
 }
 
 #[test]

@@ -192,6 +192,8 @@ pub enum Asked {
     Definition,
     /// Where it is announced.
     Declaration,
+    /// Where its type is defined.
+    Type,
     /// The functions that a field can have.
     Implementation,
     Hover,
@@ -1118,6 +1120,23 @@ impl Owner {
         })
     }
 
+    fn write_cases(&self, code: &Code, question: &Question) -> Option<CodeAction> {
+        let path = &question.path;
+        let added = c_queries::missing_cases(code, path, question.text.bytes(), question.offset)?;
+        let place = added.at..added.at;
+        let edits = vec![(path.clone(), vec![(place, added.text)])];
+        let (edit, _) = self.edit(edits).ok()?;
+        Some(CodeAction {
+            title: match added.count {
+                1 => "add the missing `case`".to_owned(),
+                count => format!("add the {count} missing `case`s"),
+            },
+            kind: Some(CodeActionKind::RefactorRewrite),
+            edit: Some(edit),
+            ..CodeAction::default()
+        })
+    }
+
     /// The time left before reading the files that contain a macro that has changed. `None` when there are none.
     fn pause_of_old(&self) -> Option<Duration> {
         let project = self.project.as_ref().filter(|_| !self.disk.is_behind)?;
@@ -1804,9 +1823,12 @@ impl Owner {
             Asked::Highlights => {
                 let text = &question.text;
                 let found = c_queries::highlights(&code, path, text.bytes(), question.offset);
-                let found = found.iter().map(|word| lsp::DocumentHighlight {
-                    range: text.range(word, self.editor.encoding),
-                    kind: None,
+                let found = found.iter().map(|one| lsp::DocumentHighlight {
+                    range: text.range(&one.word, self.editor.encoding),
+                    kind: one.access.map(|access| match access {
+                        c_queries::Access::Read => lsp::DocumentHighlightKind::Read,
+                        c_queries::Access::Write => lsp::DocumentHighlightKind::Write,
+                    }),
                 });
                 Ok(Reply::new(found.collect::<Vec<_>>()))
             }
@@ -1837,6 +1859,7 @@ impl Owner {
                 }
                 if wanted.has_others {
                     found.extend(self.write_half(&code, question));
+                    found.extend(self.write_cases(&code, question));
                     found.extend(self.offer_parameters(&code, question));
                     found.extend(self.offer_move(&code, question));
                     found.extend(self.offer_settling(question));
@@ -1851,6 +1874,7 @@ impl Owner {
             | Asked::Format(_) => Ok(Reply::new(None::<()>)),
             Asked::Outline => Ok(self.outline(&code, question)),
             Asked::Declaration => Ok(self.declare(&code, question)),
+            Asked::Type => Ok(self.define_type(&code, question)),
             Asked::Implementation => self.find_stored(&code, question),
             Asked::Partner => Ok(self.partner(&code, question)),
             Asked::Macro => Ok(self.unfold(&code, question)),
@@ -2394,6 +2418,12 @@ impl Owner {
     fn declare(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
         let found = c_queries::declaration(code, &question.path, text, question.offset);
+        self.lead_to(found.as_ref())
+    }
+
+    fn define_type(&self, code: &Code, question: &Question) -> Reply {
+        let text = question.text.bytes();
+        let found = c_queries::type_definition(code, &question.path, text, question.offset);
         self.lead_to(found.as_ref())
     }
 
@@ -3006,7 +3036,20 @@ impl Owner {
     ) -> io::Result<Reply> {
         let text = question.text.bytes();
         let Some(search) = c_queries::uses(code, &question.path, text, question.offset) else {
-            return Ok(Reply::new(None::<Vec<Location>>));
+            let found = c_queries::uses_of_include(code, &question.path, text, question.offset);
+            let places = found.as_ref().map(|found| {
+                let places = found.places.iter();
+                let places = places.map(|word| self.location(&question.path, &question.text, word));
+                places.collect::<Vec<Location>>()
+            });
+            let is_empty = places.as_ref().is_some_and(Vec::is_empty);
+            let message = found.filter(|_| is_empty).map(|found| {
+                format!(
+                    "nothing here uses `{}`, except maybe its fields",
+                    found.path
+                )
+            });
+            return Ok(Reply::new(places).with(message));
         };
         let (mut places, mut count) = self.all_uses(&search, question, with_declarations)?;
         if let Some(name) = options::option_at(text, question.offset) {
@@ -3712,6 +3755,7 @@ impl Headers {
             project: &system.project,
             main: System::MAIN,
             headers: &system.headers,
+            installed: system.folders.installed_headers(),
             framework: has_framework.then_some(self),
         }
     }

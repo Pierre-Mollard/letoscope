@@ -53,6 +53,9 @@ fn function() {
         let files = QUEUE.replace(at, &format!("p^{}", &at[1..]));
         let mut same = ask(&files).unwrap();
         same.word = found.word.clone();
+        // Nothing gives it to its own file.
+        assert_eq!(same.include.take(), None);
+        same.include = found.include.clone();
         assert_eq!(same, found);
     }
 }

@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use build_files::Compiler;
 use c_linker::{FileContent, FileId, Project};
@@ -50,6 +50,18 @@ pub struct SystemFolders {
     of_compiler: Vec<PathBuf>,
     /// They come first.
     framework: Option<Arc<Installed>>,
+    /// All their headers, once somebody asks for them.
+    headers: Arc<Listed>,
+}
+
+#[derive(Debug, Default)]
+struct Listed(OnceLock<Vec<Box<str>>>);
+
+impl PartialEq for Listed {
+    /// They come from the folders.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The folders inside a folder, the ones of the newest version first: `14.2.0` before `9.3.0`.
@@ -81,7 +93,7 @@ impl From<Vec<PathBuf>> for SystemFolders {
     fn from(of_compiler: Vec<PathBuf>) -> Self {
         Self {
             of_compiler,
-            framework: None,
+            ..Self::default()
         }
     }
 }
@@ -115,7 +127,39 @@ impl SystemFolders {
         let are_there = of_compiler.iter().all(|folder| folder.is_dir());
         are_there.then_some(Self {
             of_compiler,
-            framework: None,
+            ..Self::default()
+        })
+    }
+
+    /// How to write the `#include` of each header of the compiler and of the C library. Those that are only a part of
+    /// another one, such as `bits/types.h`, are left out.
+    pub fn installed_headers(&self) -> &[Box<str>] {
+        /// `linux/usb/ch9.h`
+        const DEEPEST: usize = 3;
+        self.headers.0.get_or_init(|| {
+            let mut found: BTreeSet<Box<str>> = BTreeSet::new();
+            for root in &self.of_compiler {
+                let mut left = vec![(root.clone(), String::new(), 0)];
+                while let Some((folder, start, depth)) = left.pop() {
+                    for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str().filter(|name| !name.starts_with('_')) else {
+                            continue;
+                        };
+                        if name.ends_with(".h") {
+                            found.insert(format!("{start}{name}").into());
+                            continue;
+                        }
+                        let path = entry.path();
+                        let is_part = ["bits", "gnu", "c++"].contains(&name) || name.contains('.');
+                        let is_root = self.of_compiler.contains(&path);
+                        if depth < DEEPEST && !is_part && !is_root && path.is_dir() {
+                            left.push((path, format!("{start}{name}/"), depth + 1));
+                        }
+                    }
+                }
+            }
+            found.into_iter().collect()
         })
     }
 

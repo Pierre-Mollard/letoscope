@@ -297,6 +297,25 @@ Proposed, and already done, to be reviewed by Pierre:
 - (+) When only one place is found but it isn't sure, the editor goes there and a message says why.
 - (+) A name defined outside the project leads to its declaration, with a message. Without a
   declaration, there is only the message.
+- From a variable, a field, a parameter or a function, a key goes to the definition of its type, or of what the function returns. (+) A
+  `typedef` leads to its structure, and stays there when there is none. A value of an `enum` leads to the `enum`.
+- When the cursor is on a name, its other places in the file are shown, with another color where a variable or a field gets a value. (+) A
+  declaration with a value gives one. `&a` doesn't, since nobody knows what is done with it.
+- (+) On a keyword, those that go with it are shown: `if` and `else`, a loop or a `switch` with its `break`s, all the `return`s of a
+  function. A macro followed by braces, such as `list_for_each_entry`, is a loop. On an `#if`, its `#else` and its `#endif`.
+- On an `#include`, the key of the uses lists what this file uses of the header, and the text says how many times. (+) What the header
+  includes itself counts too, when no other line gives it. The fields don't count. On a name, the text says which `#include` gives it,
+  except when the header that is shown is the one of the line, or when several lines bring it.
+- (+) After `#include`, the headers that the project includes come first, then the others that this file can include: next to it, and in
+  the folders that the build gives to it. After `<`, those of the system too.
+- (+) The names of the parameters are also shown in the calls through a pointer, and the names of the fields before their values in
+  `struct point p = { 1, 2 }`. Nothing is shown for a field when an `#if` before it can change its place.
+- (+) The local variables and the labels that nothing uses, on any side, are in grey, with a repair that deletes them when their value
+  calls nothing. Nothing is said when a macro of the function has their name, or isn't known.
+- (+) On a name that nothing declares, the closest one that can be written there is offered: one letter can be wrong, or two in a long
+  name. A missing `;` can be added.
+- On a `switch` over an `enum`, a code action adds the missing `case`s, each one with a `break`. (+) A value that is under an `#if` is
+  written under the same one. Nothing is offered when a `case` isn't a value of the `enum`: the same number could be there twice.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
 - (+) What is not saved counts, in all the open files.
 - (+) While the project is being read, the server answers at once that it isn't ready. Otherwise, the

@@ -1072,6 +1072,15 @@ impl Headers {
         self.compiled.files.contains_key(path)
     }
 
+    /// The folders where the compiler looks for the headers of a file, in order, from the build files. Those that are only for
+    /// `#include "a.h"` come with `true`. The same folder can be there several times.
+    pub fn folders_of(&self, path: &str) -> impl Iterator<Item = (&str, bool)> {
+        let ways = self.compiled.files.get(path);
+        let ways = ways.into_iter().flat_map(|file| file.numbers());
+        let folders = ways.flat_map(|way| &*self.compiled.ways[way as usize].folders);
+        folders.map(|folder| (&*folder.path, folder.is_quoted))
+    }
+
     pub(crate) fn has_search_paths(
         &self,
         paths: &SearchPaths,

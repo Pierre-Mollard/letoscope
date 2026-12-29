@@ -51,6 +51,7 @@ vim.lsp.enable("letoscope")
 vim.keymap.set("n", "gd", vim.lsp.buf.definition)
 vim.keymap.set("n", "gr", vim.lsp.buf.references, { nowait = true })
 vim.keymap.set("n", "gD", vim.lsp.buf.declaration)
+vim.keymap.set("n", "gy", vim.lsp.buf.type_definition)
 vim.keymap.set("n", "gC", vim.lsp.buf.incoming_calls)
 vim.keymap.set("n", "gI", vim.lsp.buf.implementation)
 vim.keymap.set("n", "gS", vim.lsp.buf.workspace_symbol)
@@ -86,7 +87,7 @@ question has to go to only one of them:
 
 | | Who answers |
 |---|---|
-| definition, declaration, uses, callers, outline, search, renaming | `letoscope`: it sees all the builds |
+| definition, declaration, type, uses, callers, outline, search, renaming | `letoscope`: it sees all the builds |
 | completion, signature, formatting, colors, hints, folding | clangd: it knows the types of one build |
 | `K` | both. `letoscope` only says what clangd can't: the other builds and their conditions |
 | what is wrong | both. `letoscope` only shows the broken guards, and the sides of the `#if`s that no build has |
@@ -100,7 +101,7 @@ vim.api.nvim_create_autocmd("LspAttach", {
     local client = vim.lsp.get_client_by_id(event.data.client_id)
     if client.name ~= "clangd" or vim.bo[event.buf].filetype ~= "c" then return end
     for _, name in ipairs({
-      "definition", "declaration", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
+      "definition", "declaration", "typeDefinition", "implementation", "references", "callHierarchy", "documentSymbol", "workspaceSymbol", "rename",
     }) do
       client.server_capabilities[name .. "Provider"] = false
     end
@@ -211,6 +212,19 @@ A name is what `make` accepts and that is not a file: it is in `.PHONY`, or its 
 counted. When a rule has more than 10 targets, only the first 3 are written. The build files are read again each time: it takes 0.5 s in
 Redis, and 11 s in FFmpeg or in Linux.
 
+## The name under the cursor
+
+When the cursor stays on a name, the editor can show its other places in the file, on all the `#if` sides. A variable or a field has two
+colors: one where it gets a value (`a = 1`, `a++`, `int a = 1`), the other where it is read.
+
+On a keyword, those that go with it are shown: from `break` to its loop, from an `else` to its `if`, from a `return` to the others of the
+function, from a `goto` to its label. On an `#if`, its `#else` and its `#endif`. LazyVim shows them alone. Without a plugin:
+
+```lua
+vim.api.nvim_create_autocmd("CursorHold", { callback = vim.lsp.buf.document_highlight })
+vim.api.nvim_create_autocmd("CursorMoved", { callback = vim.lsp.buf.clear_references })
+```
+
 ## The other half of a function
 
 A code action (`gra` in Neovim, `<leader>ca` in LazyVim) on the first lines of a function writes the half that is missing:
@@ -255,8 +269,8 @@ missing after this, when `defined(CONFIG_SMP)`".
 |---|---|
 | code that isn't C: a `;`, a bracket, a comma or a value that is missing, a brace that is never closed, an `#if` without its `#endif` | `syntax` |
 | a call with too many arguments, or not enough | `arguments` |
-| a field that the structure doesn't have | `unknown-field` |
-| a name that nothing declares, or whose header isn't included. It can add the `#include` | `unknown-name` |
+| a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
+| a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter` | `unknown-name` |
 | an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
 
 **What compiles, but does nothing**, is greyed out:
@@ -264,12 +278,13 @@ missing after this, when `defined(CONFIG_SMP)`".
 | It shows | Its code |
 |---|---|
 | an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it. With `// IWYU pragma: keep` after it, or `export`, nothing is said | `useless-include` |
-| a `static` function that nothing uses, in any build | `unused` |
+| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. A parameter is not shown, nor what a macro of the function can use | `unused` |
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
 
-A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, and corrects a path or a
-guard.
+A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, corrects a name, a path or a
+guard, and adds a `;`. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
+local variable is close enough to be sure, and the other names that nothing declares are not shown.
 
 In a header that a big part of the project includes, the useless `#include`s come after the rest: up to 3 s later in Linux. The server still
 answers in the meantime. When more than 500 files include it, nothing is said: not all of them are looked at.
@@ -419,6 +434,9 @@ For another editor, the commands are `letoscope.selectBuild`, with a name or not
 | from the system, such as `printf` | opens the header of the compiler or of the C library |
 | outside the project | goes to the declaration when there is one, and says it |
 
+`gy` goes to the type instead: from a variable, a parameter, a field, or a function, for what it returns. A `typedef` leads to its
+structure when it has one.
+
 From a definition, it goes to its declaration. On an `#include`, it opens the file. On the field of `a->b`, it
 goes to its line in the structure of `a`: the type is followed from file to file, through the macros such as
 `container_of`. When it isn't known, all the fields with this name are shown, if they are not too many.
@@ -460,6 +478,7 @@ These are asked by the editor by itself, and each one can be turned off there:
   the values of an enum, the types defined with `typedef`, and the parameters. The groups are `@lsp.type.macro.c`,
   `@lsp.type.enumMember.c`, `@lsp.type.type.c` and `@lsp.type.parameter.c`.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
+  Also in a call through a pointer, `ops->run(depth: 1)`, and before the values of a structure: `struct point p = { x: 1, y: 2 }`.
   `:lua vim.lsp.inlay_hint.enable(false)` turns them off. LazyVim has `<leader>uh`, and shows them from the start.
 - **How many times each function is used**, above it: `12 uses`, on all the `#if` sides, without its declarations. It is
   `used in about 7171 files` when there are more than 500, as counting would take too long. Neovim 0.12 only shows it when it is asked:
@@ -632,6 +651,9 @@ It shows, in a window:
   value when it is a constant: `= 4096 (0x1000)`. A macro inside that has several definitions stays as it is;
 - the comment written just before it, or on the same line. Without any, the one of its declaration;
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
+- the `#include` of this file that gives it, when it is another header: "Given by `#include "server.h"`";
+- on an `#include`, the names of this file that come from it, and how many times: "Used here: `push` (2 times), `queue`". `gr` lists
+  their places. The fields are not counted;
 - why the answer isn't sure: "Depends on the build: 2 definitions", with each of them, up to 4.
 
 ## What the outline and the search do
@@ -652,7 +674,7 @@ no definition.
 | `struct`, `union`, `enum` | their names |
 | `goto` | the labels of the function |
 | `case` | the values of the enum of the `switch`, first those that are not there yet. When the value is an `int`, the other `case`s say which enum it is |
-| `#include <` or `"` | the paths that the project includes |
+| `#include <` or `"` | the paths that the project includes, then the other headers that this file can include. After `<`, those of the system too |
 | `#if`, `#ifdef` | the macros that are tested somewhere, such as `CONFIG_SMP` |
 | anything else | the local names, then what the file sees and the words of C. From the third letter, the names of the other headers that start with them come last, and add their `#include` |
 

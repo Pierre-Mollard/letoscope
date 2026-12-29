@@ -18,6 +18,8 @@ pub struct System<'p> {
     pub main: &'p str,
     /// The path of each header, from the one of its `#include`.
     pub headers: &'p HashMap<Box<str>, Box<str>>,
+    /// All the headers that are installed, as an `#include` writes them.
+    pub installed: &'p [Box<str>],
     /// What the project uses outside its folder, such as ESP-IDF for an application.
     pub framework: Option<&'p (dyn Framework + Sync)>,
 }
