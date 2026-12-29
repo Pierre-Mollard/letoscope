@@ -2482,6 +2482,37 @@ fn cancelled_question() {
     }
 }
 
+/// The editor asks for the hints of the whole file at each letter, and cancels those of the letter before.
+#[test]
+fn cancelled_hints_take_no_time() {
+    let calls = "    f(1, 2);\n".repeat(500);
+    let code = format!("void f(int first, int second);\nvoid g(void)\n{{\n{calls}}}\n");
+    let mut editor = Editor::ready(&[("a.c", &code)], &["utf-8"]);
+    editor.open("a.c", &code);
+    let params = json!({
+        "textDocument": { "uri": editor.uri("a.c") },
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 4000, "character": 0 } },
+    });
+    let start = Instant::now();
+    let hints = editor.ask("textDocument/inlayHint", params.clone());
+    assert_eq!(
+        hints.response_result.unwrap().as_array().unwrap().len(),
+        1000
+    );
+    let one = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..100 {
+        let id = editor.send("textDocument/inlayHint", params.clone());
+        editor.tell("$/cancelRequest", json!({ "id": id }));
+    }
+    let place = editor.at("a.c", 3, 4);
+    let last = editor.send("textDocument/definition", place);
+    // The cancelled ones are answered too.
+    while !matches!(editor.receive(), Message::Response(one) if one.id == last) {}
+    let all = start.elapsed();
+    assert!(all < one * 30, "{all:?}, and {one:?} for one");
+}
+
 impl Editor {
     fn definition_after(&mut self, id: &RequestId) -> Places {
         let first = loop {

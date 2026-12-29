@@ -735,6 +735,8 @@ impl Owner {
                     // What was not saved is lost.
                     self.changed.insert(path);
                 }
+                // At each letter, the editor cancels what it has asked for the text before.
+                Ok(Task::Answer(question)) if !self.editor.client.is_waiting(&question.id) => {}
                 Ok(Task::Answer(question)) if is_elsewhere(&question.path) => {
                     self.answer_elsewhere(question);
                 }
