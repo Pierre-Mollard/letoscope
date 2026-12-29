@@ -459,9 +459,11 @@ impl Restorer<'_, '_, '_> {
             }
             Some(lost)
         });
+        let global = found.global.iter();
         LocalNames {
             names,
             sets,
+            global: global.filter_map(|&start| part_at(start).0).collect(),
             cursor,
         }
     }

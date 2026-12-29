@@ -165,8 +165,9 @@ ones.
 - C++ is not read, even in a `.h` file.
 - The only templates that are read are those of `./configure`, `config.h.in`. The `#cmakedefine` of
   CMake is an unknown directive.
-- Old C and the extensions of GNU are read without any option. C23 is not, except its
-  `[[attributes]]`, nor are the extensions of other compilers, such as IAR, Keil or MSVC.
+- Old C, C23 and the extensions of GNU are read without any option. The next version of C is not, such as
+  `if (int a = f(); a > 1)` or `break outer;`, nor are the extensions of other compilers, such as IAR, Keil or MSVC.
+- The file that an `#embed` gives is not known.
 - `int a[] { #include "values.c"`: when the closing brace is in another file, the rest of the file
   can't be read.
 - A name with letters written `\u00E9` is kept as it is written: it isn't the same name as `é`.

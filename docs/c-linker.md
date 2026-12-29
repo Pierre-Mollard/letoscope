@@ -361,6 +361,7 @@ tell". Nothing is read again.
 | Only for what it includes | the file only uses headers that this one includes, and no other `#include` gives them: without it, the build breaks |
 | (+) Only for the files that include this one | the file is a header that doesn't need it, but other files rely on it |
 | Useless | everything works without it |
+| (+) Kept | the same, but a comment says to keep it: `// IWYU pragma: keep`, or `export` |
 | (+) Can't tell | it could be needed: for a field that several structures have, to change the headers of the system, for a `#pragma` or an `#undef`, or because a file in C++ or assembly includes this header |
 | Outside the project | nothing is known about it |
 

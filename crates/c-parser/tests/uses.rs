@@ -140,6 +140,11 @@ fn types() {
         "a = ((struct c){ .d = g }).d;",
         &["struct c", "value g in .d"],
     );
+    // C23
+    check_body(
+        "a = (static foo[]){ g } + (constexpr struct c){ .d = h }.d;",
+        &["type foo", "value g", "struct c", "value h in .d"],
+    );
 }
 
 #[test]

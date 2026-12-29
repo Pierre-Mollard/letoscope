@@ -30,6 +30,8 @@ pub enum Usefulness {
     ForOthers,
     /// Everything works without it, as long as [`IncludeUse::if_stays`] is there.
     Useless,
+    /// The same, but a comment says to keep it: `// IWYU pragma: keep`.
+    Kept,
     /// The header is not in the project.
     Outside,
 }
@@ -57,6 +59,8 @@ struct Line<'p> {
     from: FileId,
     start: usize,
     condition: &'p Condition,
+    /// A comment says so.
+    is_kept: bool,
     /// It can also be a header that is not in the project.
     is_doubtful: bool,
     /// The headers it can be.
@@ -264,10 +268,10 @@ impl<'p> View<'p> {
             && !line.is_doubtful
             && !headers.any(|&file| project.sets_the_system(file))
             && !self.does_more(lines, number);
-        line.answer(if is_sure {
-            Usefulness::Useless
-        } else {
-            Usefulness::CantTell
+        line.answer(match is_sure {
+            true if line.is_kept => Usefulness::Kept,
+            true => Usefulness::Useless,
+            false => Usefulness::CantTell,
         })
     }
 
@@ -295,6 +299,7 @@ impl<'p> View<'p> {
                 from: self.id(),
                 start: include.start,
                 condition: project.condition_at(self.id(), include.start),
+                is_kept: include.is_kept,
                 is_doubtful: included.possible.can_be_missing
                     || (include.is_from_system() && !is_exact),
                 headers,
@@ -376,7 +381,7 @@ impl<'p> View<'p> {
                     answers[number].usefulness,
                     Usefulness::Used | Usefulness::Useless | Usefulness::ForItsIncludes
                 );
-                if is_useless {
+                if is_useless && !line.is_kept {
                     answers[number] = IncludeUse {
                         if_stays: vec![same.start],
                         ..line.answer(Usefulness::Useless)

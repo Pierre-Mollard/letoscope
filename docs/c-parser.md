@@ -103,8 +103,8 @@ silently.
 
 - Types of expressions, for data flow and for calls through function pointers
 - Conditions and loops, for control flow
-- C23, except what is already read: the separators in numbers (`1'000`), the characters such as
-  `u8'a'`, the type of the values of an enum (`enum color : int;`), and the `[[attributes]]`
+- C23 is read, except the file that an `#embed` gives. Later, the next version of C: `if (int a = f(); a > 1)`, or
+  `break outer;`
 
 ## Open questions
 

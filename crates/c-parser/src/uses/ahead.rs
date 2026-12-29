@@ -533,6 +533,10 @@ impl<'a> Walker<'_, 'a> {
         };
         match self.word(first) {
             Word::Type | Word::Qualifier | Word::Tag | Word::TypeOf => return cast,
+            // C23: `(static int[]){ 1, 2 }`
+            Word::Storage if after.is_some_and(|after| self.code.is_in(after, &["{", "<%"])) => {
+                return cast;
+            }
             Word::Name => {}
             // `(__attribute__((a)) foo_t)b`: nothing else can start like this.
             Word::Attribute if self.code.is_in(first, &["__attribute__", "__attribute"]) => {

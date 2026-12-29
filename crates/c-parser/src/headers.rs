@@ -14,8 +14,9 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::directive::{self, DirectiveKind, Directives};
+use crate::directive::{self, Directive, DirectiveKind, Directives};
 use crate::hash::{HashMap, HashSet};
+use crate::kept::kept;
 use crate::search_path::{
     BuildWhen, Compiled, InFolder, InWay, ReadWhen, SearchPath, SearchPaths, WayId,
 };
@@ -58,6 +59,8 @@ pub struct IncludedPath {
     pub path: Box<str>,
     /// `"name"`: first looked for in the folder of the file.
     pub is_local: bool,
+    /// A comment says to keep it, `// IWYU pragma: keep`, even if nothing needs it.
+    pub is_kept: bool,
 }
 
 /// What an `#include` can be.
@@ -888,6 +891,14 @@ impl TargetKind {
 
 impl Includes {
     pub fn read(path: &str, source: &Source, directives: &Directives) -> Self {
+        let is_include =
+            |directive: &&Directive| matches!(directive.kind, DirectiveKind::Include(_));
+        let last = directives.list.iter().rfind(is_include);
+        let kept = last.map_or(Vec::new(), |last| {
+            let code = source.bytes();
+            let end = code[last.end..].iter().position(|&byte| byte == b'\n');
+            kept(&code[..end.map_or(code.len(), |end| last.end + end)])
+        });
         let includes = directives.list.iter().filter_map(|directive| {
             let (token, is_local) = match &directive.kind {
                 DirectiveKind::Include(directive::Include::System(token)) => (token, false),
@@ -901,6 +912,7 @@ impl Includes {
                 start: directive.start,
                 path: text.into(),
                 is_local,
+                is_kept: kept.iter().any(|part| part.contains(&directive.start)),
             })
         });
         Self {
@@ -919,6 +931,7 @@ impl Includes {
                     start,
                     path: String::from_utf8_lossy(path).into(),
                     is_local,
+                    is_kept: false,
                 });
             }
             start += line.len();
@@ -2263,7 +2276,8 @@ saved_struct!(Includes { path, list });
 saved_struct!(IncludedPath {
     start,
     path,
-    is_local
+    is_local,
+    is_kept
 });
 
 impl Headers {

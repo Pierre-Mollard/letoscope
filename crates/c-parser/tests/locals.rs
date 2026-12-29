@@ -64,6 +64,15 @@ fn check_nothing(marked: &str) {
 }
 
 #[test]
+fn global_names_that_a_function_declares() {
+    let code = "#define KEEP extern\nint z;\nvoid f(int a) { extern int b, c[2]; int d, g(int e); KEEP int h; b = d; }\n\
+                void i(void) { extern void (*j)(void); k(); }";
+    let global = locals(code).global.into_iter();
+    let global = global.map(|name| &code[name.start()..name.end()]);
+    assert_eq!(global.collect::<String>(), "bcghj");
+}
+
+#[test]
 fn variables_and_parameters() {
     check("int f(int [[a]], char *b) { return «a» + b[«a»]; }");
     check("int f(void) { int b, *[[a]] = &b; *«a» = 1; return b + *«a»; }");

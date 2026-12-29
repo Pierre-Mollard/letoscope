@@ -11,12 +11,13 @@ use crate::load::in_parallel;
 /// How many names are printed for one `#include`.
 const SHOWN: usize = 5;
 
-const ALL: [Usefulness; 6] = [
+const ALL: [Usefulness; 7] = [
     Usefulness::Used,
     Usefulness::CantTell,
     Usefulness::ForItsIncludes,
     Usefulness::ForOthers,
     Usefulness::Useless,
+    Usefulness::Kept,
     Usefulness::Outside,
 ];
 
@@ -27,6 +28,7 @@ fn usefulness_name(usefulness: Usefulness) -> &'static str {
         Usefulness::ForItsIncludes => "only for what it includes",
         Usefulness::ForOthers => "only for the files that include this one",
         Usefulness::Useless => "useless",
+        Usefulness::Kept => "useless, but a comment says to keep it",
         Usefulness::Outside => "outside the project",
     }
 }

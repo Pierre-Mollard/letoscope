@@ -234,7 +234,7 @@ missing after this, when `defined(CONFIG_SMP)`".
 
 | It shows | Its code |
 |---|---|
-| an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it | `useless-include` |
+| an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it. With `// IWYU pragma: keep` after it, or `export`, nothing is said | `useless-include` |
 | a `static` function that nothing uses, in any build | `unused` |
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |

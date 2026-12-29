@@ -16,6 +16,8 @@ use crate::token::Token;
 pub struct Locals {
     /// Each place where one of them is written, in the order of the file.
     pub names: Vec<LocalName>,
+    /// Where a function declares something that isn't local: `extern int a;`, or `int f(void);`.
+    pub global: Vec<Token>,
 }
 
 /// A local name, at one place.
@@ -38,6 +40,8 @@ impl Locals {
             tokens: &tokens,
         };
         let found = uses.locals;
+        let global = found.global.iter();
+        let global = global.map(|&start| tokens[code.index_at(start)]);
         let names = found.names.iter();
         let names = names.map(|&(start, set)| LocalName {
             name: tokens[code.index_at(start)],
@@ -63,7 +67,10 @@ impl Locals {
             one.declared.sort();
             one.declared.dedup();
         }
-        Self { names }
+        Self {
+            names,
+            global: global.collect(),
+        }
     }
 
     /// The name at an offset.

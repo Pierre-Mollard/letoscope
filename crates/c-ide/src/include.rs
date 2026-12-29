@@ -358,6 +358,7 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             start: 0,
             path: path.into(),
             is_local,
+            is_kept: false,
         };
         let from = |file: FileId| Includes {
             path: project.file(file).path().into(),
@@ -394,6 +395,7 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             start: 0,
             path: path.into(),
             is_local,
+            is_kept: false,
         };
         let file = Includes {
             path: project.file(from).path().into(),

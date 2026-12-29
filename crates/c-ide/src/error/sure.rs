@@ -177,7 +177,9 @@ impl Sure<'_, '_> {
     pub fn repeated_includes(&self) -> Vec<Diagnostic> {
         let view = View::new(self.project, self.file);
         let includes = view.file().includes();
-        let found = includes.iter().enumerate().filter_map(|(number, include)| {
+        let asked = includes.iter().enumerate();
+        let asked = asked.filter(|(_, include)| !include.is_kept);
+        let found = asked.filter_map(|(number, include)| {
             let when = self.project.condition_at(self.file, include.start);
             let first = includes[..number].iter().find(|other| {
                 other.path == include.path

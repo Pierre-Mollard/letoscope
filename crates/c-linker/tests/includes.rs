@@ -250,6 +250,17 @@ fn content_needed_without_its_name() {
 }
 
 #[test]
+fn kept_by_a_comment() {
+    let code = "#include \"queue.h\" // IWYU pragma: keep\n#include \"list.h\"\nint a;";
+    check(&[("main.c", code), QUEUE, LIST], &["Kept", "Useless"]);
+    let code = "#include \"queue.h\" // IWYU pragma: keep\nvoid f(void) { push(1); }";
+    check(&[("main.c", code), QUEUE], &["Used push"]);
+    let code = "#include \"queue.h\"\n#include \"queue.h\" /* IWYU pragma: export */\nint a;";
+    let queue = ("queue.h", "#pragma once\nvoid push(int a);");
+    check(&[("main.c", code), queue], &["Useless", "Kept"]);
+}
+
+#[test]
 fn files_in_other_languages() {
     let files = [
         ("start.h", "#include \"queue.h\"\nint start;"),

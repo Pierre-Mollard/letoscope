@@ -58,6 +58,9 @@ fn code_that_is_right() {
         "return say(\"a\" \"b\", (char)a, sizeof a, s->next->size);",
         "struct shape t = { .size = 1 }; t = (struct shape){ .size = a }; return t.size;",
         "run(PAIR(a)); CHECK(a, ==, b); return ({ int d = 1; d; });",
+        // C23
+        "int *b = (static int[]){ 1, 2 }; return b[0] + (constexpr int){ 3 } + (static struct shape){ 4 }.size;",
+        "bool b = true; if (b == false) b = nullptr == s; return b;",
         "goto end; end: return !a ?: 2;",
         // Some code for another system.
         "#ifdef _WIN32\n    WaitForSingleObject(a);\n#endif\n    return 0;",
@@ -174,6 +177,100 @@ void a(void) { push(2); }
     let fix = one.fix.as_ref().unwrap();
     assert_eq!(fix.title, "include `queue.h`");
     assert!(fix.edits[0].1.contains("#include \"queue.h\"\n"), "{fix:?}");
+}
+
+/// The files that go with `a.c`, and what is said of it.
+fn beside(files: &str, code: &str) -> Vec<String> {
+    let found = ask(&format!("{files}\n// file: a.c\n{code}\n"));
+    let found = found.into_iter().map(|(_, one)| {
+        let fix = one.fix.map_or(String::new(), |fix| fix.edits[0].1.clone());
+        format!("{} + {}", one.message, fix.trim())
+    });
+    found.collect()
+}
+
+#[test]
+fn functions_without_their_header() {
+    // The project has the function itself, in another file.
+    let files = "// file: queue.h
+void push(int a);
+extern int count;
+// file: queue.c
+#include \"queue.h\"
+void push(int a) { count += a; }
+int count;
+static void hide(void) { }
+// file: b.c
+#include \"queue.h\"
+void b(void) { push(1); }";
+    assert_eq!(
+        beside(files, "void a(void) { push(2); }"),
+        ["`push` is not declared here: `queue.h` gives it + #include \"queue.h\""]
+    );
+    assert_eq!(
+        beside(files, "int a(void) { return count; }"),
+        ["`count` is not declared here: `queue.h` gives it + #include \"queue.h\""]
+    );
+    for right in [
+        "#include \"queue.h\"\nvoid a(void) { push(2); }",
+        "void push(int);\nvoid a(void) { push(2); }",
+        "void a(void) { extern void push(int); push(2); }",
+        "void a(void (*push)(int)) { push(2); }",
+        // Nobody knows where it is declared.
+        "void a(void) { hide(); }",
+    ] {
+        assert_eq!(beside(files, right), [""; 0], "{right}");
+    }
+    // There can be two headers with this name.
+    let two = files.replace("queue.h", "one/queue.h") + "\n// file: two/queue.h\nint two;";
+    let code = |header: &str| format!("#include \"{header}\"\nvoid a(void) {{ push(2); }}");
+    assert_eq!(beside(&two, &code("two/queue.h")).len(), 1);
+    // What only an option includes changes nothing.
+    let options = format!("{files}\n// file: more.h\n#ifdef MORE\n#include MORE\n#endif");
+    let all = "void a(void) { push(count); push(count); }";
+    let found = beside(&options, &format!("#include \"more.h\"\n{all}"));
+    let found = found.iter().filter(|one| one.contains("is not declared"));
+    assert_eq!(found.count(), 4);
+    // Another file compiles without the header: something else gives it.
+    let files = format!("{files}\n// file: c.c\nvoid c(void) {{ push(1); }}");
+    assert_eq!(beside(&files, "void a(void) { push(2); }"), [""; 0]);
+}
+
+#[test]
+fn functions_of_the_system_without_their_header() {
+    let files = "// file: /usr/include/string.h
+#include <bits/more.h>
+long strlen(const char *text);
+// file: /usr/include/bits/more.h
+int strcoll(const char *one);
+// file: /usr/include/stdbool.h
+#define true 1
+// file: b.c
+#include <string.h>
+#include <stdbool.h>
+long b(void) { return strlen(\"b\") + strcoll(\"c\") + true; }";
+    let code = |name: &str| format!("long a(void) {{ return {name}(\"a\"); }}");
+    for name in ["strlen", "strcoll"] {
+        assert_eq!(
+            beside(files, &code(name)),
+            [format!(
+                "`{name}` is not declared here: `string.h` gives it + #include <string.h>"
+            )]
+        );
+        let right = format!("#include <string.h>\n{}", code(name));
+        assert_eq!(beside(files, &right), [""; 0]);
+        // Nobody knows what is in this header.
+        let unknown = format!("#include \"config.h\"\n{}", code(name));
+        assert_eq!(beside(files, &unknown), [""; 0]);
+        for condition in ["_WIN32", "HAVE_IT"] {
+            let elsewhere = format!("#ifdef {condition}\n{}\n#endif", code(name));
+            assert_eq!(beside(files, &elsewhere), [""; 0]);
+        }
+        let here = format!("#ifdef __GNUC__\n{}\n#endif", code(name));
+        assert_eq!(beside(files, &here).len(), 1);
+    }
+    // A word of C23.
+    assert_eq!(beside(files, "int a(void) { return true; }"), [""; 0]);
 }
 
 #[test]

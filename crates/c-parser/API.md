@@ -163,8 +163,8 @@ They come from `Macros::headers`. Each header has a number, a `HeaderId`.
 read, such as C++ or assembly.
 
 `CFile::includes` is what they need: the path of the file, and the `list` of its `#include`s, with
-their `start`, their `path` without the quotes, and `is_local` for `"name"`. An `#include` whose
-name comes from a macro is not in it. `is_from_system()` says whether an `#include` usually comes
+their `start`, their `path` without the quotes, `is_local` for `"name"`, and `is_kept` when a comment says to keep
+it: `// IWYU pragma: keep`. An `#include` whose name comes from a macro is not in it. `is_from_system()` says whether an `#include` usually comes
 with the compiler or the system, such as `<stdio.h>` or `"stdio.h"`.
 
 The closest header is chosen:
@@ -367,6 +367,7 @@ and the functions defined inside, and the parameters of the macros.
 | `names` | each place where one is written, in order: a `LocalName` with its `name`, and the offsets where it is `declared` |
 | `at(offset)` | the one at an offset |
 | `same_as(&one)` | all the places of the same thing, its declarations included |
+| `global` | where a function declares something that isn't local: `extern int a;`, or `int f(void);` |
 
 `declared` has several offsets when each side of an `#if` declares the name. In a declaration, it is the
 declaration itself. When a macro declares the name without having it in its arguments, it is where the macro is

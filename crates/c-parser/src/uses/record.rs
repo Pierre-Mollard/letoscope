@@ -14,6 +14,8 @@ pub(crate) struct LocalNames {
     pub names: Vec<(usize, SetId)>,
     /// The offsets of declarations: a name has several of them when each side of an `#if` declares it.
     pub sets: Vec<Vec<usize>>,
+    /// Where a function declares a name that isn't local: `extern int a;`.
+    pub global: Vec<usize>,
     /// What is known at the invented name, when the text has it: see [`Cursor`](crate::Cursor).
     pub cursor: Option<AtCursor>,
 }
@@ -76,6 +78,13 @@ impl<'a> Recorder<'a> {
     pub fn declare_without_type(&mut self, start: usize) {
         if self.is_on {
             self.without_type.insert(start);
+        }
+    }
+
+    /// `extern int a;` or `int f(void);`, inside a function.
+    pub fn declare_global(&mut self, start: usize) {
+        if self.is_on {
+            self.found.global.push(start);
         }
     }
 

@@ -11,6 +11,7 @@ mod file_info;
 mod guard;
 mod hash;
 mod headers;
+mod kept;
 mod locals;
 mod macros;
 mod mark;

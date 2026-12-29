@@ -1157,10 +1157,14 @@ impl<'s, 'a> Walker<'s, 'a> {
                 let name = self.code.text(index);
                 if !is_global {
                     self.declare_local(state, index, name, depth);
-                } else if self.local(state, &name).is_some() {
-                    self.declare_in(state, name, 0, depth);
-                    if let Some(last) = state.locals.last_mut() {
-                        last.kind = LocalKind::Global;
+                } else {
+                    let start = self.code.tokens[index].start();
+                    self.recorder.declare_global(start);
+                    if self.local(state, &name).is_some() {
+                        self.declare_in(state, name, 0, depth);
+                        if let Some(last) = state.locals.last_mut() {
+                            last.kind = LocalKind::Global;
+                        }
                     }
                 }
             }

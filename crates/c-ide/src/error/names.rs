@@ -3,13 +3,13 @@
 //! A project that compiles has none of them. But what the project knows isn't complete: a header that the build makes, a
 //! library that isn't installed here... So a name is only reported when no other file uses it, or when its header is known.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use c_linker::{Declared, FileId, Kind, LinkKind, NameId, Place, Project, Used, View};
 use c_parser::{
-    Condition, Directives, Field, FieldOf, IncludedPath, Source, Token, TokenKind, UseKind,
+    Condition, Directives, Field, FieldOf, IncludedPath, Locals, Source, Token, TokenKind, UseKind,
     is_header,
 };
 
@@ -17,7 +17,9 @@ use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::definition::Sure;
 use crate::include::{AddedInclude, Includer};
 use crate::known::Known;
+use crate::system::System;
 use crate::text::Text;
+use c_linker::system::value;
 use c_linker::types::{FileTypes, Follower, Spot};
 
 pub struct Names<'c, 'p, 't> {
@@ -106,11 +108,12 @@ impl<'p> Names<'_, 'p, '_> {
         let mut files = project.headers_of(self.file).chain([self.file]);
         files.all(|file| {
             let view = View::new(project, file);
+            // `#include LUA_USER_H`
+            let is_always = |at: usize| *project.condition_at(file, at) == Condition::Always;
+            let has_computed = view.file().computed_includes().any(|(at, _)| is_always(at));
             let is_known = |include: &IncludedPath| {
-                *project.condition_at(file, include.start) != Condition::Always
-                    || self.leads_somewhere(&view, include)
+                !is_always(include.start) || self.leads_somewhere(&view, include)
             };
-            let has_computed = view.file().computed_includes().next().is_some();
             !has_computed && view.file().includes().iter().all(is_known)
         })
     }
@@ -119,8 +122,12 @@ impl<'p> Names<'_, 'p, '_> {
     fn is_alone(&self) -> bool {
         let project = self.project();
         let path = project.file(self.file).path();
+        let is_compiled = |path: &str| project.headers().is_compiled(path);
         let included = self.known.cache().included(project);
-        path.ends_with(".c") && included.with_name(path).next().is_none()
+        let mut includers = included.with_name(path).flat_map(|one| &one.files);
+        // `onelua.c` includes all the files of Lua, but the build compiles each one, and not `onelua.c`.
+        path.ends_with(".c")
+            && includers.all(|&file| is_compiled(path) && !is_compiled(project.file(file).path()))
     }
 
     /// The names that nothing declares, or whose header isn't included.
@@ -133,6 +140,7 @@ impl<'p> Names<'_, 'p, '_> {
             return found;
         }
         let is_complete = Cell::new(None);
+        let inside = OnceCell::new();
         for used in view.file().uses() {
             if used.is_local() || used.is_test() || used.is_in_macro() || !is_name(used.kind) {
                 continue;
@@ -143,13 +151,22 @@ impl<'p> Names<'_, 'p, '_> {
                 continue;
             };
             let name = project.name(used.name());
+            // `extern void push(int);` in a function: the project doesn't have it.
+            let inside = inside.get_or_init(|| self.declared_inside());
+            if inside.contains(name) {
+                continue;
+            }
             // A macro can make it from another word.
             if self.text.get(used.word()) != Some(name.as_bytes()) {
                 continue;
             }
             let when = project.condition_at(self.file, used.start());
             // The code for another system, whose names nobody can know here.
-            if unknown.header.is_none() && *when != Condition::Always {
+            let is_known = match &unknown.header {
+                None => *when == Condition::Always,
+                Some(_) => !unknown.is_of_system || value(when) == Some(true),
+            };
+            if !is_known {
                 continue;
             }
             let message = match &unknown.header {
@@ -170,7 +187,21 @@ impl<'p> Names<'_, 'p, '_> {
                 }),
             });
         }
-        only_some(found, self.text)
+        let (mut found, others): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|one| one.fix.is_some());
+        found.extend(only_some(others, self.text));
+        found
+    }
+
+    /// What the functions of the file declare for all of it.
+    fn declared_inside(&self) -> HashSet<String> {
+        let path = self.project().file(self.file).path();
+        let source = Source::of_file(path, self.text);
+        let locals = Locals::read(&source, path, self.project().macros());
+        let names = locals.global.iter().map(|name| source.text(name));
+        names
+            .map(|name| String::from_utf8_lossy(&name).into_owned())
+            .collect()
     }
 
     /// `None` when something can declare it.
@@ -192,8 +223,16 @@ impl<'p> Names<'_, 'p, '_> {
         let links = view.links(used)?;
         let places: Vec<Place> = links.list.iter().map(|link| link.place).collect();
         let mut places = [&places[..], &links.declared].concat();
+        let all = project.declared_as(used.name());
+        let is_code = |place: &&Place| {
+            let kind = project.declared(**place).kind;
+            matches!(kind, Kind::Function | Kind::Variable)
+        };
         if places.is_empty() {
-            places = project.declared_as(used.name()).to_vec();
+            places = all.to_vec();
+        } else if places.iter().any(|place| is_code(&place)) {
+            // What is found is its definition, in a `.c` file. The headers that declare it are not seen.
+            places.extend(all.iter().filter(is_code));
         }
         if places
             .iter()
@@ -202,18 +241,19 @@ impl<'p> Names<'_, 'p, '_> {
             return None;
         }
         let system = self.known.code.system?;
-        if system.project.find_name(name).is_some() {
-            return None;
-        }
         let is_all_known = || {
             let found = is_complete.get().unwrap_or_else(|| self.is_complete());
             is_complete.set(Some(found));
             found
         };
+        if system.project.find_name(name).is_some() {
+            let is_only_there = places.is_empty() && is_all_known();
+            return is_only_there.then(|| self.unknown_in_system(&system, used))?;
+        }
         if places.is_empty() {
             let can_be_known =
                 links.kind != LinkKind::Outside || project.used_in(used.name()).len() > 1;
-            return (!can_be_known && is_all_known()).then_some(Unknown { header: None });
+            return (!can_be_known && is_all_known()).then_some(Unknown::default());
         }
         // What is `static` somewhere else can't be the one.
         let is_reachable = |place: &&Place| {
@@ -222,22 +262,68 @@ impl<'p> Names<'_, 'p, '_> {
         };
         let headers: Vec<Place> = places.iter().filter(is_reachable).copied().collect();
         // The other files that use it all include one of its headers: this one should too.
-        const MOST: usize = 50;
-        let users = project.used_in(used.name()).iter().copied();
-        let mut users =
-            users.filter(|&user| user != self.file && !is_header(project.file(user).path()));
         let sees = |user: FileId| headers.iter().any(|place| project.sees(user, place.file));
-        let first = users.next()?;
-        if !sees(first) || !users.take(MOST).all(sees) {
+        let mut users = self.other_users(used.name());
+        if !sees(users.next()?) || !users.all(sees) {
             return None;
         }
-        if !is_all_known() {
+        if !is_all_known() || headers.iter().any(|place| self.includes_its_name(place)) {
             return None;
         }
         let includer = Includer::new(self.known, self.file, self.text, used.start());
         let header = includer.for_project(*headers.first()?)?;
         Some(Unknown {
             header: Some(header),
+            is_of_system: false,
+        })
+    }
+
+    /// Whether the file includes a header with the same name as the one of a place: `"evsel.h"`, when the project has
+    /// several of them. The build can take this one.
+    fn includes_its_name(&self, place: &Place) -> bool {
+        let project = self.project();
+        let name = |path: &'_ str| path.rfind('/').map_or(0, |at| at + 1);
+        let path = project.file(place.file).path();
+        let includes = project.file(self.file).includes();
+        let mut paths = includes.iter().map(|include| &*include.path);
+        paths.any(|one| one[name(one)..] == path[name(path)..])
+    }
+
+    /// Some of the other `.c` files that use a name.
+    fn other_users(&self, name: NameId) -> impl Iterator<Item = FileId> {
+        const MOST: usize = 50;
+        let project = self.project();
+        let users = project.used_in(name).iter().copied();
+        let users =
+            users.filter(|&user| user != self.file && !is_header(project.file(user).path()));
+        users.take(MOST)
+    }
+
+    /// A name that only the headers of the system give, such as `strlen`. `None` when the file includes one of them.
+    fn unknown_in_system(&self, system: &System, used: &Used) -> Option<Unknown> {
+        let name = self.project().name(used.name());
+        let linked = system.linked();
+        let all = system.project.find_name(name)?;
+        let all = system.project.declared_as(all);
+        let sees = |file: FileId| {
+            let seen = self.known.seen_of_system(&linked, file);
+            all.iter().any(|place| seen.contains(&place.file))
+        };
+        if sees(self.file) || !self.other_users(used.name()).all(sees) {
+            return None;
+        }
+        let places = linked.find(name, used.kind);
+        if places.is_empty() {
+            return None;
+        }
+        let includer = Includer::new(self.known, self.file, self.text, used.start());
+        let mut places = places.iter().map(|(place, _)| *place);
+        let header = includer.for_standard(name);
+        let header =
+            header.or_else(|| places.find_map(|place| includer.for_system(system, place)))?;
+        Some(Unknown {
+            header: Some(header),
+            is_of_system: true,
         })
     }
 
@@ -547,10 +633,12 @@ impl<'p> Names<'_, 'p, '_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Unknown {
     /// What to include to have it.
     header: Option<AddedInclude>,
+    /// It is a header of the compiler or of the C library.
+    is_of_system: bool,
 }
 
 /// Someone who types makes a few mistakes at a time. When there are more, it is the project that isn't understood: some names
@@ -575,8 +663,10 @@ fn is_name(kind: UseKind) -> bool {
 
 /// No header declares them.
 fn is_known_by_compiler(name: &str) -> bool {
-    const NAMES: [&str; 8] = [
-        "defined", "asm", "typeof", "alignof", "alloca", "main", "nullptr", "linux",
+    // `true` is a word of C23, and a name of `stdbool.h` before.
+    const NAMES: [&str; 11] = [
+        "defined", "asm", "typeof", "alignof", "alloca", "main", "nullptr", "linux", "bool",
+        "true", "false",
     ];
     NAMES.contains(&name)
         || name.starts_with("_") && name[1..].starts_with(|one: char| one.is_ascii_uppercase())

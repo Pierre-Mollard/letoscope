@@ -338,7 +338,8 @@ Proposed, and already done, to be reviewed by Pierre:
   or `{`, are left out until they are. Saving the file reads them as they are, and so does a question about them.
 - The most common errors are shown while typing: code that isn't C, a wrong number of arguments, a field or a name that doesn't
   exist, an `#include` that leads nowhere. (+) They come after a pause of 0.3 s. An error on some `#if` sides only is a warning,
-  and says when. (+) A name is unknown only when no other file uses it, and when all that the file includes is known.
+  and says when. (+) A name is unknown only when no other file uses it, and when all that the file includes is known. A name whose
+  header isn't included, of the project or of the system, is shown when the other files that use it include this header.
 - On a call through a field, the functions that can be called are listed: those that are stored in this field of this structure.
   The callers of a function include the calls through a pointer that can be for it, marked "possible", also when it goes through a variable or
   a parameter. (+) It is never said to be
@@ -389,6 +390,7 @@ Proposed, and already done, to be reviewed by Pierre:
   remembered in the cache folder of the user, never in the project, and a message says it. (+) A coding agent always starts with all the
   builds. The uses of the other builds stay
   in the list, with a message. (+) Another command says what a line needs to be compiled.
+- (+) An `#include` with `// IWYU pragma: keep` after it, or `export`, is never called useless.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
   `#include` is only useless when no file of the project counts on it. When more than 500 files include the header, nothing is said.
