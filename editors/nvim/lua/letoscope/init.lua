@@ -136,13 +136,29 @@ function M.header()
   end, vim.api.nvim_get_current_buf())
 end
 
+-- With more lines, the plugins that draw markdown stop Neovim for minutes.
+local MOST_MARKDOWN = 1000
+
+-- What stands out in a text that isn't markdown. Neovim only looks at the lines on the screen.
+local marks = {
+  { "Title", [[^## .*$]] },
+  { "Directory", [[\S\+:\d\+$]] },
+  { "Conditional", [[^    when ]] },
+  { "Comment", [[^    \%(needs\|made of\|and\) ]] },
+}
+
 -- A text of the server, in a window. `gF` goes to a place.
-local function show_text(text, client)
+local function show_text(text, client, is_markdown)
   vim.cmd("botright new")
   local buffer = vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_lines(buffer, 0, -1, true, vim.split(vim.trim(text), "\n"))
   vim.bo[buffer].buftype, vim.bo[buffer].bufhidden = "nofile", "wipe"
-  vim.bo[buffer].filetype, vim.bo[buffer].modifiable = "markdown", false
+  is_markdown = is_markdown ~= false and vim.api.nvim_buf_line_count(buffer) <= MOST_MARKDOWN
+  vim.bo[buffer].filetype, vim.bo[buffer].modifiable = is_markdown and "markdown" or "letoscope", false
+  for number, mark in ipairs(is_markdown and {} or marks) do
+    local name = "letoscopeMark" .. number
+    vim.cmd(("syntax match %s /%s/ | highlight default link %s %s"):format(name, mark[2], name, mark[1]))
+  end
   -- The paths start from the folder of the project.
   vim.bo[buffer].path = client and client.root_dir or vim.fn.getcwd()
   vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = buffer, desc = "Close" })
@@ -153,7 +169,7 @@ end
 function M.changes() command("letoscope.changes", {}, function(text) show_text(text, M.client()) end) end
 
 --- The programs, the libraries, the generated files, and the names such as `clean`.
-function M.targets() command("letoscope.targets", {}, function(text) show_text(text, M.client()) end) end
+function M.targets() command("letoscope.targets", {}, function(text) show_text(text, M.client(), false) end) end
 
 --- The calls from the start of the program to the function under the cursor.
 function M.paths()
