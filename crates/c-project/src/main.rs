@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use ask::{Asked, OneBuild};
 use c_linker::Project;
-use c_linker_load as load;
+use c_project as load;
 
 const USAGE: &str = "\
 Usage:

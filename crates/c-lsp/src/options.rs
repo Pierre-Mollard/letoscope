@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use build_files::{OptionText, has_options, options_in};
-use c_linker_load::has_other_names;
+use c_project::has_other_names;
 
 use crate::hover::{block, quoted};
 
@@ -64,7 +64,7 @@ impl OptionChange {
             sure.extend(found.map(|word| (word, new.clone())));
         }
         // In a Makefile, the option is a part of `CONFIG_X`.
-        let own = options_in(path, &c_linker_load::text_of(text)).into_iter();
+        let own = options_in(path, &c_project::text_of(text)).into_iter();
         let own = own.filter(|one| *one.name == *old).map(|one| one.word);
         let mut own: Vec<_> = own.collect();
         let mut unsure = Vec::new();

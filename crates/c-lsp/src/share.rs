@@ -53,7 +53,7 @@ impl Place {
             written.modified()?,
         )
             .hash(&mut hash);
-        for name in c_linker_load::VARIABLES {
+        for name in c_project::VARIABLES {
             env::var_os(name).hash(&mut hash);
         }
         let name = format!("{:016x}", hash.finish());

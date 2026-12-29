@@ -8,7 +8,7 @@ function, and what does it call?**, **what is it?**, **what can I write here?**,
 thing with this name?** The next ones are in the tickets of LETO-24.
 
 This crate knows LSP, the disk, the open files and the threads. It knows nothing about C: the answers
-come from `c-ide`, and the project is read by `c-linker-program`. The specification is the part "LSP
+come from `c-ide`, and the project is read by `c-project`. The specification is the part "LSP
 server" of `docs/spec.md`.
 
 ## In Neovim

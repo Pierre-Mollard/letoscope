@@ -28,7 +28,7 @@ use c_ide::{
     ParameterName, Renamed, Renaming, Shown, Style, Sure, Written,
 };
 use c_linker::{FileId, GivenBuild, OtherName, Project};
-use c_linker_load::{
+use c_project::{
     BuildFiles, Built, Difference, IndexFile, Installed, Late, Modes, Old, Prepared, Reader,
     SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, changed_files,
     committed, difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file,
@@ -3107,7 +3107,7 @@ impl Owner {
                 for path in *group {
                     // One that is gone has nothing.
                     let bytes = std::fs::read(self.folder.join(path)).unwrap_or_default();
-                    index.add(path, &c_linker_load::text_of(&bytes));
+                    index.add(path, &c_project::text_of(&bytes));
                 }
                 Ok(index)
             });
@@ -3189,7 +3189,7 @@ impl Owner {
             Asked::Definition | Asked::Declaration | Asked::Implementation
         );
         let is_uses = matches!(asked, Asked::Uses { .. });
-        let mut found = options_in(path, &c_linker_load::text_of(bytes)).into_iter();
+        let mut found = options_in(path, &c_project::text_of(bytes)).into_iter();
         let (name, reply) = if let Some(option) = found.find(|one| is_there(&one.word)) {
             let name = &option.name;
             let reply = match asked {

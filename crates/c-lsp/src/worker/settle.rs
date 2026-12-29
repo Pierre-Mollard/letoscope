@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use build_files::{has_options, settle_option};
 use c_ide::{Code, Settling, Unused, settle};
-use c_linker_load::files_with_word;
+use c_project::files_with_word;
 use gen_lsp_types::{CodeAction, CodeActionKind, Command};
 use lsp_server::RequestId;
 

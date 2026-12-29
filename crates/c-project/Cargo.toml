@@ -1,14 +1,10 @@
 [package]
-name = "c-linker-program"
+name = "c-project"
 description = "Reads a project from the disk, with its build files, and the commands to try the linker by hand"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-
-[lib]
-name = "c_linker_load"
-path = "src/load.rs"
 
 [[bin]]
 name = "c-linker"

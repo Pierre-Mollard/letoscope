@@ -8,5 +8,5 @@ publish.workspace = true
 
 [dependencies]
 c-linker = { path = "../../crates/c-linker" }
-c-linker-program = { path = "../../crates/c-linker-program" }
+c-project = { path = "../../crates/c-project" }
 c-parser = { path = "../../crates/c-parser" }

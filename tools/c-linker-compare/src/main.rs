@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use c_linker::FileId;
 
-use c_linker_load as load;
+use c_project as load;
 use clang::{Clang, Command};
 use facts::{Fact, Shared, Target};
 use load::in_parallel;

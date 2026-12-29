@@ -14,7 +14,7 @@ path = "src/main.rs"
 build-files = { path = "../build-files" }
 c-ide = { path = "../c-ide" }
 c-linker = { path = "../c-linker" }
-c-linker-program = { path = "../c-linker-program" }
+c-project = { path = "../c-project" }
 gen-lsp-types = "0.11.0"
 lsp-server = "0.10.0"
 serde = "1.0.230"

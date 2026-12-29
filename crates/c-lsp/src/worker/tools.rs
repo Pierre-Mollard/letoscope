@@ -10,7 +10,7 @@ use std::time::Instant;
 use c_ide::{Call, Code, Named, NamedField};
 use lsp_server::RequestId;
 
-use c_linker_load::{Stamp, untracked_files};
+use c_project::{Stamp, untracked_files};
 
 use super::{Asked, Owner, Question, Reply, Task, in_parallel, without_crash};
 use crate::changes;

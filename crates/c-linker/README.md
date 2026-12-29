@@ -42,10 +42,10 @@ assert_eq!(project.file(place.file).path(), "queue.c");
 
 ## Commands
 
-They are in their own crate, `c-linker-program`, which also reads the disk and the Makefiles (with
+They are in their own crate, `c-project`, which also reads the disk and the Makefiles (with
 `build-files`): the linker doesn't depend on any build tool.
 
-`cargo run --release -p c-linker-program -- <command> <folder> <about>`
+`cargo run --release -p c-project -- <command> <folder> <about>`
 
 | Command | Shows |
 |---|---|

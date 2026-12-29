@@ -26,18 +26,8 @@ name = "c-linker-compare"
 version = "0.0.0"
 dependencies = [
  "c-linker",
- "c-linker-program",
  "c-parser",
-]
-
-[[package]]
-name = "c-linker-program"
-version = "0.0.0"
-dependencies = [
- "build-files",
- "c-linker",
- "c-parser",
- "hardware-files",
+ "c-project",
 ]
 
 [[package]]
@@ -47,7 +37,7 @@ dependencies = [
  "build-files",
  "c-ide",
  "c-linker",
- "c-linker-program",
+ "c-project",
  "gen-lsp-types",
  "lsp-server",
  "serde",
@@ -63,6 +53,16 @@ name = "c-parser-compare"
 version = "0.0.0"
 dependencies = [
  "c-parser",
+]
+
+[[package]]
+name = "c-project"
+version = "0.0.0"
+dependencies = [
+ "build-files",
+ "c-linker",
+ "c-parser",
+ "hardware-files",
 ]
 
 [[package]]
