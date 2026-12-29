@@ -83,6 +83,9 @@ web or Neovim. One Rust crate per box, so the compiler enforces the separation:
 - `ui`: the web page, in the Elm pattern: one model, changed only by update from messages,
   and a view that only draws it
 
+The crates of `tools/` are only for the tests, and no crate of `crates/` uses them: `c-parser-compare` and `c-linker-compare`
+compare our results with clang and with a real linker.
+
 ## Prototype (approved)
 
 In `prototypes/holistic/`, a standalone crate: one page with 500k fake points and 2M links,

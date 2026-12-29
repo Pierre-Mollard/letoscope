@@ -7,4 +7,4 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-c-parser = { path = "../c-parser" }
+c-parser = { path = "../../crates/c-parser" }
