@@ -1,5 +1,6 @@
 //! Reads the types, and measures them.
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use c_linker::types::Spot;
@@ -259,7 +260,148 @@ impl Type {
     }
 }
 
+/// A type without its `typedef`s nor its qualifiers, to compare it with another one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Shape {
+    base: ShapeBase,
+    derived: Vec<Derived>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ShapeBase {
+    Void,
+    Number(Number),
+    /// It can also be the number that keeps it.
+    Enum,
+    Tag(UseKind, String),
+    /// A structure without a name.
+    At(Spot, usize),
+}
+
+/// What a function takes and gives.
+pub(crate) struct Signature {
+    pub result: Shape,
+    /// `None` for `int f()`, that says nothing.
+    pub parameters: Option<Vec<Shape>>,
+    /// `...`
+    pub is_open: bool,
+}
+
+impl Shape {
+    pub fn is_same(&self, other: &Self) -> bool {
+        let is_number = |one: &Self| matches!(one.base, ShapeBase::Number(number) if number.size == 4 && !number.is_float);
+        let is_enum = |one: &Self| one.base == ShapeBase::Enum;
+        self.derived == other.derived
+            && (self.base == other.base
+                || is_enum(self) && is_number(other)
+                || is_number(self) && is_enum(other))
+    }
+}
+
 impl Measurer<'_, '_> {
+    fn shape(&self, kind: Type) -> Answer<Shape> {
+        let kind = self.plain(kind)?;
+        let base = match &kind.base {
+            Base::Void => ShapeBase::Void,
+            Base::Number(number) => ShapeBase::Number(*number),
+            Base::Name(_) => return Err(Why::Unknown),
+            Base::Tag(UseKind::Enum, _) => ShapeBase::Enum,
+            Base::Body(body) if body.kind == UseKind::Enum => ShapeBase::Enum,
+            Base::Tag(tag, name) => ShapeBase::Tag(*tag, name.clone()),
+            Base::Body(body) => match &body.name {
+                Some(name) => ShapeBase::Tag(body.kind, name.clone()),
+                None => {
+                    let first = body.code.first().and_then(|piece| piece.at);
+                    ShapeBase::At(kind.file, first.ok_or(Why::Unknown)?)
+                }
+            },
+        };
+        let derived = kind.derived.iter().map(|one| match one {
+            // `int a[3]` and `int a[]` can be the same.
+            Derived::Array(_) => Derived::Array(None),
+            other => *other,
+        });
+        Ok(Shape {
+            base,
+            derived: derived.collect(),
+        })
+    }
+
+    /// What a function takes and gives, from the code before its `{`.
+    pub fn signature(&self, file: Spot, head: Range<usize>, place: Place) -> Answer<Signature> {
+        let project = self.known.project_of(file);
+        let declared = project.declared(place);
+        let code = self.code(file, head, declared.start())?;
+        if code.iter().any(|piece| piece.text == MAYBE) {
+            return Err(Why::Build);
+        }
+        let name = project.name(declared.name());
+        let mut reader = Reader::new(&code);
+        let (base, marks) = self.specifiers(file, &mut reader)?;
+        let (own, mut derived, _) = self.declarator(file, &mut reader)?;
+        if own.is_none_or(|own| own.text != name) || derived.first() != Some(&Derived::Function) {
+            return Err(Why::Unknown);
+        }
+        derived.remove(0);
+        let result = self.shape(self.with(&base, derived, &marks)?)?;
+        let at = (0..code.len())
+            .find(|&at| {
+                code[at].text == name && code.get(at + 1).is_some_and(|next| next.text == "(")
+            })
+            .ok_or(Why::Unknown)?;
+        let inside = Reader {
+            code: &code,
+            at: at + 1,
+        }
+        .inside()?;
+        let mut found = Signature {
+            result,
+            parameters: None,
+            is_open: false,
+        };
+        let mut parameters = Vec::new();
+        let mut start = 0;
+        let mut depth = 0;
+        for (at, piece) in inside.iter().map(Some).chain([None]).enumerate() {
+            match piece.map(|piece| &*piece.text) {
+                Some("(" | "[" | "{") => depth += 1,
+                Some(")" | "]" | "}") => depth -= 1,
+                Some(",") | None if depth == 0 => {
+                    let one = &inside[start..at];
+                    start = at + 1;
+                    match one {
+                        [] => return Ok(found),
+                        [only] if only.text == "..." => found.is_open = true,
+                        [only] if only.text == "void" => {}
+                        _ => {
+                            let mut kind = self.type_name(file, one)?;
+                            match kind.derived.first() {
+                                Some(Derived::Array(_)) => kind.derived[0] = Derived::Pointer,
+                                Some(Derived::Function) => {
+                                    kind.derived.insert(0, Derived::Pointer);
+                                }
+                                _ => {}
+                            }
+                            let mut shape = self.shape(kind)?;
+                            // The array can be in a `typedef`.
+                            match shape.derived.first() {
+                                Some(Derived::Array(_)) => shape.derived[0] = Derived::Pointer,
+                                Some(Derived::Function) => {
+                                    shape.derived.insert(0, Derived::Pointer);
+                                }
+                                _ => {}
+                            }
+                            parameters.push(shape);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.parameters = Some(parameters);
+        Ok(found)
+    }
+
     /// Whether a type starts there.
     pub(super) fn is_type(&self, file: Spot, reader: &Reader) -> bool {
         let word = reader.text();

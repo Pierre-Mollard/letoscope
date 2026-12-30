@@ -126,6 +126,81 @@ pub fn attribute(text: &str) -> (&str, Option<Form>) {
     }
 }
 
+/// What an attribute does.
+pub fn about_attribute(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "unused" => "No warning when nothing uses it.",
+        "maybe_unused" => "No warning when nothing uses it.",
+        "packed" => {
+            "No hole between the fields: some of them are then not aligned, and slower to read."
+        }
+        "aligned" => "Its address is a multiple of this number.",
+        "noreturn" => "The function never returns.",
+        "deprecated" => "It is old: the compiler warns where it is used, with this text.",
+        "format" => {
+            "The arguments must match the text, as for `printf`: the kind, the number of the parameter that has the text, and the number of the first value."
+        }
+        "weak" => "Another definition of the same name replaces it, without an error.",
+        "section" => "It is put in this part of the program.",
+        "always_inline" => "It is always copied where it is called.",
+        "noinline" => "It is never copied where it is called.",
+        "nonnull" => {
+            "These parameters are never `NULL`: the compiler can remove the tests of them."
+        }
+        "warn_unused_result" => "The compiler warns when a call forgets the result.",
+        "nodiscard" => "The compiler warns when a call forgets the result.",
+        "used" => "It is kept in the program, even when nothing seems to use it.",
+        "constructor" => "It is called before `main`.",
+        "destructor" => "It is called after `main`, or by `exit`.",
+        "cleanup" => "This function is called with its address, at the end of its block.",
+        "const" => "The result only depends on the arguments: the compiler can call it less often.",
+        "pure" => {
+            "It changes nothing: the compiler can call it less often. The result can depend on the memory."
+        }
+        "malloc" => "The pointer that it returns is a new one: nothing else leads to this memory.",
+        "hot" => "It is called often: it is made faster.",
+        "cold" => {
+            "It is rarely called: it is made smaller, and the paths that lead to it are the unlikely ones."
+        }
+        "alias" => "It is another name for this function or this variable.",
+        "visibility" => "Whether the programs that use the library see it.",
+        "fallthrough" => "The next `case` is executed too, and it is wanted.",
+        "returns_nonnull" => "It never returns `NULL`.",
+        "sentinel" => "The last argument must be `NULL`.",
+        "vector_size" => "Several values at once, on this number of bytes.",
+        "may_alias" => "It can be at the same place as something of another type.",
+        "mode" => "The size of the number: `QI`, `HI`, `SI` and `DI` have 1, 2, 4 and 8 bytes.",
+        "nothrow" => "It never throws an exception of C++.",
+        "leaf" => "It never calls back the file that calls it.",
+        "flatten" => "All that it calls is copied in it.",
+        "naked" => "The compiler adds nothing before nor after its code, that must be assembly.",
+        "interrupt" => "It is called by an interruption: it keeps all the registers.",
+        "no_instrument_function" => "It is left out of the measures of the calls.",
+        "optimize" => "It is compiled with these options.",
+        "target" => "It is compiled for this processor.",
+        "transparent_union" => "An argument can be any of its fields, without a cast.",
+        "designated_init" => "The fields must be named in `{ .a = 1 }`.",
+        "nonstring" => "It is not a text: it can have no 0 at the end.",
+        "access" => {
+            "How the function uses the memory of a pointer: `read_only`, `write_only`, `read_write` or `none`."
+        }
+        "alloc_size" => "Which parameters say how much memory it returns.",
+        "error" => {
+            "A call that is still there after the optimizations is an error, with this text."
+        }
+        "warning" => {
+            "A call that is still there after the optimizations is a warning, with this text."
+        }
+        "gnu_inline" => "`extern inline` as before C99: this code is only for the copies.",
+        "artificial" => "The debugger shows it as a part of the function that calls it.",
+        "externally_visible" => "It is kept, even when the whole program is compiled at once.",
+        "tls_model" => "How the variable of a thread is found.",
+        "unsequenced" => "The same arguments give the same result, and nothing else changes.",
+        "reproducible" => "Calling it twice does the same as once.",
+        _ => return None,
+    })
+}
+
 /// The names of the C library that a file often needs, with their header. A function has `(`, and `)` when it takes nothing.
 const LIBRARY: &[(&str, &str)] = &[
     ("assert.h", "assert( static_assert("),

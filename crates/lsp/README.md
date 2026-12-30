@@ -120,10 +120,15 @@ Neovim, `:lua vim.cmd.edit(vim.lsp.log.get_filename())`.
 `:lua vim.lsp.buf.format()`, or `<leader>cf` in LazyVim, formats the file, or the lines that are selected. No other program is
 needed: letoscope reads the `.clang-format` of the project, and formats by itself.
 
-- **Only spaces and line ends change.** The result is read again, and nothing is changed if one word or one symbol is not the same.
+- **The code stays the same.** The result is read again, and nothing is changed if one word or one symbol is not the same.
 - All the `#if` sides are formatted.
 - It does the indentation, the spaces inside the lines, the empty lines and the braces. With a `ColumnLimit`, each statement is put on one
   line, and cut again if it is too long, with the same costs as clang-format.
+- **The comments** that are too long go on the next line, unless `ReflowComments` is `false`, and `//a` becomes `// a`. **The texts** that
+  are too long are cut in two, unless `BreakStringLiterals` is `false`.
+- **The macros:** with `AlignConsecutiveMacros`, the values of the `#define`s that follow each other are below each other. With
+  `AlignEscapedNewlines`, the `\` too. The code inside a macro stays as it is.
+- **The `#include`s** are put in order only when `SortIncludes` is written in the `.clang-format`: in C, their order can matter.
 - When something isn't finished, such as a parenthesis that is never closed, nothing is changed, and a message says where.
 - `// clang-format off` and `on` work.
 
@@ -149,8 +154,8 @@ Some of the others are on purpose:
 - the lines of a list of values stay where you put them. Only a value that is too long is cut;
 - a comment at the end of a line never cuts the code before it.
 
-These stay as they are, and a message says the settings that are not followed, the first time: the macros, `asm`, the order of the
-`#include`s, and the comments and the texts that are too long.
+These stay as they are: `asm`, the code inside a macro, and the spaces before the value of a `#define` when nothing asks to align them. The
+first time, a message says all the settings of your `.clang-format` that are not followed.
 
 ## What a change touches
 
@@ -272,15 +277,66 @@ missing after this, when `defined(CONFIG_SMP)`".
 | a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
 | a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter` | `unknown-name` |
 | an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
+| the same variable twice in a block, the same function or type twice in a file, the same `case` or label twice | `repeated` |
+| a function that isn't the same as in its header: its result, or its parameters | `different-declaration` |
+| a `goto` to a label that isn't in the function | `unknown-label` |
+| a `break`, a `continue` or a `case` outside of a loop or of a `switch` | `misplaced` |
+
+**What compiles, but is probably a mistake**, is a warning:
+
+| It shows | Its code |
+|---|---|
+| the end of a function that must give a value, without a `return` | `missing-return` |
+| a `return` without a value, or with one that the function doesn't give | `return-value` |
+| a variable that is read before it has a value, whatever the way to arrive there | `no-value` |
+| `if (a = b)`. It can write `==`. With one more pair of parentheses, nothing is said | `assigned-test` |
+| `if (a);`, where the `;` is all that depends on the test | `empty-body` |
+| a line that looks as if it was in the `if` above, that has no braces | `indentation` |
+| `a == b;`, whose value goes nowhere | `does-nothing` |
+| a `switch` without `default` that forgets some values of its `enum`. `<leader>ca` adds them. Nothing is said when it only has a few of them, nor for a value that counts the others, such as `COLOR_MAX` | `missing-case` |
+
+They are looked for on all the sides of the `#if`s, and the message says when: "the end is reached without a `return`, when `!defined(FAST)`". A
+macro that isn't known here could change anything, so nothing is said around it.
 
 **What compiles, but does nothing**, is greyed out:
 
 | It shows | Its code |
 |---|---|
 | an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it. With `// IWYU pragma: keep` after it, or `export`, nothing is said | `useless-include` |
-| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. A parameter is not shown, nor what a macro of the function can use | `unused` |
+| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. Also a variable that only receives values. What a macro of the function can use is not shown | `unused` |
+| a parameter that nothing uses, in a `static` function that is only called: when its address goes somewhere, what calls it decides its parameters | `unused-parameter` |
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
+
+**What the attributes say.** They are also understood behind a macro of the project, such as `__must_check` in Linux:
+
+| It shows | Its code |
+|---|---|
+| the result of a function that must be used, and isn't: `get();`. It is a warning, and `(void)get();` says that it is wanted | `ignored-result` |
+| a name that is `deprecated`, with the text that says what to use instead. It is crossed out, also in the completion, where it comes later. Nothing is said in a file that hides these warnings: a `#pragma` for `-Wdeprecated-declarations`, or a macro such as `OPENSSL_SUPPRESS_DEPRECATED` | `old` |
+
+**To turn some of them off** for everybody who works on the project, write a `letoscope.toml` in its folder:
+
+```toml
+# The style of the files without any .clang-format.
+style = "LLVM"
+
+[warnings]
+unused-parameter = false
+missing-case = false
+
+[[folder]]
+path = "vendor"
+warnings = false
+
+[[folder]]
+path = "vendor/ours"
+warnings = { no-value = true }
+```
+
+The names are the codes of these lists. The smallest folder decides, and a file can be a `path` too. For one line, write a comment at its end,
+or alone on the line before: `// letoscope: ignore missing-return`. Without any name, nothing is said of this line. The file is read again when
+it changes, and a message says when a name in it is wrong. What the configuration of the editor says comes before.
 
 A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, corrects a name, a path or a
 guard, and adds a `;`. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
@@ -361,7 +417,7 @@ All the Neovim of a project, and the coding agents, use one server: on Linux, th
 - Another version of letoscope, or another `IDF_PATH`, has its own server: after an update, the editors that are open keep the old one.
 - The socket is in `$XDG_RUNTIME_DIR/letoscope`, or in `~/.cache/letoscope`, that nobody else can read. What the server writes is in the
   `.log` file beside it.
-- The questions are answered one after the other: a long one, from a coding agent, can make an editor wait.
+- The long questions are answered one after the other. In the meantime, the short ones of the same editor are answered at once.
 
 ## The second start
 
@@ -479,7 +535,8 @@ These are asked by the editor by itself, and each one can be turned off there:
 - **Colors:** Neovim already colors C, and letoscope adds what it can't know: a macro that looks like a function or a constant,
   the values of an enum, the types defined with `typedef`, the parameters, the functions, the global variables and the fields. The groups
   are `@lsp.type.macro.c`, `enumMember`, `type`, `parameter`, `function`, `variable` and `property`. What a name is more is another
-  group: `@lsp.mod.readonly.c` for a `const`, `@lsp.mod.static.c`, and `@lsp.mod.defaultLibrary.c` for what comes with the system. Your
+  group: `@lsp.mod.readonly.c` for a `const`, `@lsp.mod.static.c`, `@lsp.mod.defaultLibrary.c` for what
+  comes with the system, and `@lsp.mod.deprecated.c` for an old name. Your
   colors decide what is shown: many of them only change a few of these groups.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
   Also in a call through a pointer, `ops->run(depth: 1)`, and before the values of a structure: `struct point p = { x: 1, y: 2 }`.
@@ -560,6 +617,19 @@ Select some code, and ask for the actions. They are only offered when the progra
   they change one value that is read after them, the function returns it. With several of them, it gets their addresses. A variable that only
   these lines use goes with them. The `#if`s around the lines, and an attribute such as `__init` in Linux, are kept. It isn't offered when the
   lines have a `return`, a `goto`, or a `break` that leaves them, also inside a macro, nor when there is an `#if` between them.
+
+## Small changes at the cursor
+
+In the same list of actions:
+
+- on a macro, **`` replace `MAX` by its text ``** writes what the macro says, with its arguments. The macros inside stay, so you can go on one step
+  at a time. It isn't offered when several definitions are possible, or in a line that starts with `#`;
+- on `==`, `<`, `+`, `*`, `&`, `|` or `^`, **`` swap the two sides of `==` ``**: `a < b` becomes `b > a`. It isn't offered when both sides call
+  something, as the order would change;
+- on `if` or `else`, **`` invert this `if` ``** swaps the two branches, and says the opposite test;
+- on the first lines of a function, **`` move the code of `size` to `queue.c` ``** leaves only its declaration in the header, without `static
+  inline`. From a `.c` file, the declaration of the header becomes `static inline` with the code. It is only offered when the other file already
+  sees all that the function uses.
 
 ## Move a function to another file
 
@@ -659,6 +729,8 @@ It shows, in a window:
 - the value of a constant, such as `BLUE` or `sizeof(struct point)`. `K` also works on the word `sizeof`;
 - the size of a type or a variable, the place of a field, and for a structure the place of all its fields, with the holes. It is for the
   processor of the selected build, or else for 64 and for 32 bits. "Its size depends on the build" means that an `#if` decides it;
+- what its attributes say, also behind a macro: "Its result must be used", "Old: use `b()`", "It never returns". On a word of
+  `__attribute__((...))` or `[[...]]`, what this attribute does;
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
 - the `#include` of this file that gives it, when it is another header: "Given by `#include "server.h"`";
 - on an `#include`, the names of this file that come from it, and how many times: "Used here: `push` (2 times), `queue`". `gr` lists
@@ -809,6 +881,9 @@ function take 1 to 50 ms, and 2 s for `kfree` in Linux, with its 39,000 calls. A
 Reading Linux takes 30 s, and up to 3.2 GB for this moment. A small application for ESP-IDF is ready in 0.7 s, with the 2,600 headers of
 ESP-IDF, and a letter takes 5 ms.
 
+During a `gr` of 5 s on `NULL` in Linux, with its 216,000 places, `K` and `gd` still take 10 ms, and the completion 0.1 s. A `K` that
+comes after a change of the text waits for the end of the `gr`.
+
 After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less on the others.
 
 ## How it works
@@ -819,7 +894,9 @@ After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less
    after the other: each answer is about the text that the editor had when it asked. A change is taken
    into account after 0.3 s without any message, or when a question comes. The completion doesn't wait for it: it
    only needs the text of the file, which comes with the question. When git has changed something, a third thread
-   looks at the dates of all the files, and prepares the new version of the project if it is needed.
+   looks at the dates of all the files, and prepares the new version of the project if it is needed. A long question, such as `gr`, and
+   the search of the errors are done in another thread too: until their end, the project doesn't change, the short questions are
+   answered, and the others wait.
 3. **`text.rs`** turns the lines and the columns of the editor into offsets in bytes, and back. The
    editor chooses how a column is counted: UTF-8, UTF-16 or UTF-32.
 4. **`memory.rs`** gives the memory back after a reading. Without it, a third of the memory would be holes between what is still used.

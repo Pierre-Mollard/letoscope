@@ -433,15 +433,26 @@ Proposed, and already done, to be reviewed by Pierre:
   changes: only the sure ones, all of them, or nothing. (+) It is refused when the new name is already used where it goes, or when a file
   would not declare and use the same things after the change. (+) In a comment, a word that can be English is not sure. (+) The texts between
   quotes don't change. (+) A coding agent can't pick: the sure ones change, and a message says what is left.
-- The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. Only
-  spaces and line ends change, and this is checked each time. The lines are joined, and cut when they are too long, as `clang-format` does
-  it. (+) Except in a list of values, whose lines stay. (+) The settings that are not followed are said once. Without any `.clang-format`,
+- Small changes are offered at the cursor: a macro is replaced by its text, the two sides of `==`, `<`, `+`... or of an `if` are swapped, and
+  the code of a function goes from its header to its `.c` file, or back. (+) Swapping isn't offered when both sides call something. (+) The
+  code of a function only moves to its partner, the file with the same name, when this one already sees all that it uses.
+- The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. The
+  code stays the same, and this is checked each time. The lines are joined, and cut when they are too long, as `clang-format` does
+  it. (+) Except in a list of values, whose lines stay. The comments and the texts that are too long are
+  cut, the values of the macros are aligned, and the `#include`s are put in order, when the `.clang-format` asks it. (+) The
+  `#include`s need a `SortIncludes` that is written, as their order can matter in C. (+) The code inside a macro stays as it is. All the
+  settings that are not followed are said once. Without any `.clang-format`,
   nothing is formatted.
   (+) A file with a syntax error is left as it is.
 - The hover of a macro shows what it becomes where it is used, for each of its definitions, and its value when it is a constant.
   (+) A macro inside it that has several definitions stays as it is.
 - (+) As with `clangd`: the names of the parameters in the calls, the folding, the selection step by step, the links of the
   `#include`s, and the colors that need the other files. How many times a function is used isn't shown above it.
+- A project has its settings in `letoscope.toml`, in its folder: which warnings are shown, for all of it or for some folders, and the style of
+  the files without any `.clang-format`. A comment turns off the warnings of one line. The same file will have the architecture rules of the
+  map. (+) The file is followed, and a name that doesn't exist gives a message. (+) What the configuration of the editor says comes before.
+- The short questions, such as `K`, `gd` and the completion, are answered while a long one is done. (+) The long ones wait for each other. A
+  question that comes after a change of the text also waits, except the completion and what is asked at each letter.
 - The server works alone, or beside clangd: it then only gives what clangd can't, and the configuration of the editor says it. Alone is
   the default.
 - What was read is kept on the disk, to start quickly the next time: Linux in less than 5 s, and with less than 2 GB. The answers are the
@@ -456,6 +467,20 @@ Proposed, and already done, to be reviewed by Pierre:
   builds. The uses of the other builds stay
   in the list, with a message. (+) Another command says what a line needs to be compiled.
 - (+) An `#include` with `// IWYU pragma: keep` after it, or `export`, is never called useless.
+- The attributes are understood, also behind the macros of the project. An old name is crossed out, in the code and in the
+  completion. A result that must be used and isn't gives a warning.
+  (+) The one of only one `#if` side counts too. (+) Nothing is said in a file whose code or build hides these warnings.
+  (+) The attributes of the headers of the system only count when they do something here: glibc only asks for some results with
+  an option.
+- The errors that need no types are shown too: a function that ends without a `return`, a variable that is read before it has a value, a
+  `break` outside of a loop, a label that isn't there, the same thing twice, a definition unlike its declaration, a `case` that is
+  missing, `if (a = b)`, `if (a);`, an indentation that lies, a calculation for nothing. A variable that only receives values and a
+  parameter that nothing uses are greyed out.
+  Each side of an `#if` is looked at with all the others that can go with it, and the message says when it is wrong.
+  (+) A variable without a value is only shown when no way at all gives it one. (+) A `switch` that has less than half of the values is
+  probably wanted, unless there are 6 values or less. (+) The parameters are only shown for a `static` function that is only called.
+  (+) An `#include` that is nowhere stays without a message when it looks like no other one: in the projects that were tried, all of
+  them came from the build or from another system.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
   `#include` is only useless when no file of the project counts on it. When more than 500 files include the header, nothing is said.

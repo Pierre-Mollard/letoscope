@@ -9,7 +9,6 @@ mod preview;
 mod settle;
 mod tools;
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
@@ -57,6 +56,7 @@ use crate::lens;
 use crate::memory::give_memory_back;
 use crate::own;
 use crate::selected;
+use crate::settings::{self, Settings};
 use crate::signature;
 use crate::symbols;
 use crate::text::{Encoding, Text};
@@ -165,6 +165,8 @@ enum Task {
     Renewal(Box<Renewal>),
     /// What Kbuild says is known.
     Settled,
+    /// What was done beside the other questions is done.
+    Done,
     Join(Box<Editor>),
     Leave,
 }
@@ -275,7 +277,40 @@ impl Wanted {
     }
 }
 
+impl Task {
+    /// It changes nothing.
+    fn is_question(&self) -> bool {
+        matches!(
+            self,
+            Self::Answer(_)
+                | Self::Detail(..)
+                | Self::Changes(_)
+                | Self::Targets(_)
+                | Self::Tool(..)
+                | Self::Count(..)
+                | Self::Search(..)
+        )
+    }
+}
+
 impl Asked {
+    /// The answer comes at once, whatever the project is: only a few files are looked at.
+    fn is_short(&self) -> bool {
+        matches!(
+            self,
+            Self::Definition
+                | Self::Declaration
+                | Self::Type
+                | Self::Hover
+                | Self::Highlights
+                | Self::Renamable
+                | Self::Outline
+                | Self::Partner
+                | Self::Needs
+                | Self::Macro
+        )
+    }
+
     /// The editor asks it by itself, at each letter or each time that a file is opened: a message would be too much.
     pub fn is_quiet(&self) -> bool {
         matches!(
@@ -544,6 +579,9 @@ struct Owner {
     stays: bool,
     reading: Arc<Reading>,
     folder: PathBuf,
+    /// What `letoscope.toml` says, and what it was the last time.
+    settings: Settings,
+    settings_file: Option<Stamp>,
     /// `None` when it can't be read.
     project: Option<Project>,
     /// `None` when it isn't known.
@@ -574,6 +612,31 @@ struct Owner {
     disk: Disk,
     /// To send tasks to itself, from another thread.
     tasks: Sender<Message>,
+    inbox: Inbox,
+}
+
+/// The tasks that come.
+struct Inbox {
+    receiver: Mutex<Receiver<Message>>,
+    /// Those that came while something long was done, and that wait for its end.
+    waiting: Mutex<VecDeque<Message>>,
+}
+
+impl Inbox {
+    fn receive(&self, pause: Duration) -> Result<Message, RecvTimeoutError> {
+        if let Some(first) = self.waiting.lock().expect(NO_CRASH).pop_front() {
+            return Ok(first);
+        }
+        self.receiver.lock().expect(NO_CRASH).recv_timeout(pause)
+    }
+
+    fn keep(&self, message: Message) {
+        self.waiting.lock().expect(NO_CRASH).push_back(message);
+    }
+
+    fn has_waiting(&self) -> bool {
+        !self.waiting.lock().expect(NO_CRASH).is_empty()
+    }
 }
 
 impl Shared {
@@ -589,6 +652,8 @@ impl Shared {
             others: Vec::new(),
             stays,
             reading: reading.clone(),
+            settings: Settings::default(),
+            settings_file: None,
             folder,
             project: None,
             system: None,
@@ -606,9 +671,13 @@ impl Shared {
             last: Instant::now(),
             disk: Disk::default(),
             tasks: tasks.clone(),
+            inbox: Inbox {
+                receiver: Mutex::new(receiver),
+                waiting: Mutex::default(),
+            },
         };
         let thread = thread::Builder::new().stack_size(STACK);
-        let started = thread.spawn(move || owner.run(&receiver));
+        let started = thread.spawn(move || owner.run());
         started.expect("the computer has room for a thread");
         Self {
             tasks,
@@ -694,29 +763,24 @@ impl Worker {
 }
 
 impl Owner {
-    fn run(mut self, tasks: &Receiver<Message>) {
+    fn run(mut self) {
         self.disk.index = index_of(&self.folder);
         // The first editor sees how much is read.
-        let mut first = tasks.recv().ok();
-        if let Some((_, Task::Join(_))) = &first
-            && let Some((_, Task::Join(editor))) = first.take()
-        {
-            self.editor = *editor;
+        let first = self.inbox.receiver.get_mut().expect(NO_CRASH).recv().ok();
+        match first {
+            Some((_, Task::Join(editor))) => self.editor = *editor,
+            Some(other) => self.inbox.keep(other),
+            None => {}
         }
+        self.read_settings();
         self.read();
-        // What came while something long was done.
-        let waiting = RefCell::new(first);
-        let is_waiting = || {
-            let mut waiting = waiting.borrow_mut();
-            if waiting.is_none() {
-                *waiting = tasks.try_recv().ok();
-            }
-            waiting.is_some()
-        };
         loop {
-            let message = waiting.take();
-            let message = message.map_or_else(|| tasks.recv_timeout(self.pause()), Ok);
-            let is_own = matches!(message, Ok((_, Task::Renewal(_) | Task::Settled)));
+            self.read_settings();
+            let message = self.inbox.receive(self.pause());
+            let is_own = matches!(
+                message,
+                Ok((_, Task::Renewal(_) | Task::Settled | Task::Done))
+            );
             let task = message.map(|(number, task)| {
                 if !is_own && !matches!(task, Task::Join(_) | Task::Leave) {
                     self.turn_to(number);
@@ -788,6 +852,8 @@ impl Owner {
                     }
                 }
                 Ok(Task::Renewal(renewal)) => self.renew(*renewal),
+                // It came after the end was seen.
+                Ok(Task::Done) => continue,
                 Ok(Task::Settled) => {
                     // An older reading can end after a new one.
                     if self.late.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -800,7 +866,7 @@ impl Owner {
                         && std::mem::take(&mut self.editor.has_old_counts)
                     {
                         self.editor.client.count_again();
-                    } else if !self.check_one(&is_waiting) && !self.turn_to_another() {
+                    } else if !self.check_one() && !self.turn_to_another() {
                         self.read_old();
                     }
                 }
@@ -825,6 +891,30 @@ impl Owner {
             for editor in self.others.iter_mut().chain([&mut self.editor]) {
                 for task in std::mem::take(editor.later.get_mut().expect(NO_CRASH)) {
                     let _ = self.tasks.send((editor.number, task));
+                }
+            }
+        }
+    }
+
+    /// Follows `letoscope.toml`.
+    fn read_settings(&mut self) {
+        let path = self.folder.join(settings::FILE);
+        let now = Stamp::of(&path);
+        if now == self.settings_file {
+            return;
+        }
+        self.settings_file = now;
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        match Settings::read(&text) {
+            Ok(settings) if settings == self.settings => {}
+            Ok(settings) => {
+                self.settings = settings;
+                self.check_all();
+            }
+            // The last ones stay.
+            Err(error) => {
+                for editor in self.others.iter().chain([&self.editor]) {
+                    editor.client.say(MessageType::Warning, error.clone());
                 }
             }
         }
@@ -946,7 +1036,7 @@ impl Owner {
     }
 
     /// Looks for what is wrong in one of the open files, after a change. `false` when there is nothing to do.
-    fn check_one(&mut self, is_waiting: &dyn Fn() -> bool) -> bool {
+    fn check_one(&mut self) -> bool {
         // Without Kbuild, something right could look wrong.
         let Some(project) = self.project.as_ref().filter(|_| self.late.is_none()) else {
             return false;
@@ -971,17 +1061,22 @@ impl Owner {
             encoding: self.editor.encoding,
         };
         let has_others = self.editor.client.abilities.has_other_places;
-        let mut found = self.wrong_in(project, &path, &opened.text);
-        let useless = match self.is_agent() {
-            true => Some(Vec::new()),
-            false => {
-                let start = Instant::now();
-                let is_late = || !is_long && start.elapsed() > SHORT;
-                self.useless_in(project, &path, &opened.text, &found, &|| {
-                    is_late() || is_waiting()
-                })
-            }
+        let look = || {
+            let found = self.wrong_in(project, &path, &opened.text);
+            let useless = match self.is_agent() {
+                true => Some(Vec::new()),
+                false => {
+                    let start = Instant::now();
+                    let is_late = || !is_long && start.elapsed() > SHORT;
+                    self.useless_in(project, &path, &opened.text, &found, &|| {
+                        is_late() || self.inbox.has_waiting()
+                    })
+                }
+            };
+            let twins = self.forgotten_in(project, &path, &opened.text);
+            (found, useless, twins)
         };
+        let (mut found, useless, twins) = self.beside(look);
         if useless.is_none() {
             self.editor.unchecked_headers.insert(path.clone());
             // The rest is already shown.
@@ -990,7 +1085,8 @@ impl Owner {
             }
         }
         found.extend(useless.iter().flatten().cloned());
-        found.extend(self.forgotten_in(project, &path, &opened.text));
+        found.extend(twins);
+        self.settings.keep(&path, opened.text.bytes(), &mut found);
         let found = found.iter();
         let found = found.filter(|one| match (self.editor.first.is_beside, self.is_agent()) {
             (true, _) => is_only_ours(one.kind),
@@ -1097,9 +1193,10 @@ impl Owner {
             .iter()
             .filter(|(shown, _)| Arc::ptr_eq(shown, text));
         let useless = useless.flat_map(|(_, list)| list.iter().cloned());
+        let mut found: Vec<_> = found.chain(useless).filter(is_there).collect();
+        self.settings.keep(&question.path, text.bytes(), &mut found);
         found
-            .chain(useless)
-            .filter(is_there)
+            .into_iter()
             .filter_map(|one| place.action(&one))
             .collect()
     }
@@ -1135,6 +1232,22 @@ impl Owner {
             edit: Some(edit),
             ..CodeAction::default()
         })
+    }
+
+    /// The small changes of the code at the cursor.
+    fn rewrite(&self, code: &Code, question: &Question) -> Vec<CodeAction> {
+        let (path, text) = (&question.path, question.text.bytes());
+        let found = c_queries::rewrites(code, path, text, question.offset).into_iter();
+        let actions = found.filter_map(|one| {
+            let (edit, _) = self.edit(one.changes).ok()?;
+            Some(CodeAction {
+                title: one.title,
+                kind: Some(CodeActionKind::RefactorRewrite),
+                edit: Some(edit),
+                ..CodeAction::default()
+            })
+        });
+        actions.collect()
     }
 
     /// The time left before reading the files that contain a macro that has changed. `None` when there are none.
@@ -1654,10 +1767,28 @@ impl Owner {
             if !self.changed.is_empty() {
                 continue;
             }
-            let mut reply = self.reply(&question);
-            if question.is_described && !matches!(question.asked, Asked::Callers(_)) {
-                reply = reply.map(|reply| self.described(reply));
-            }
+            let reply = match question.asked.is_short() {
+                true => self.whole_reply(&question),
+                false => {
+                    // With thousands of places, sending them takes a long time too.
+                    let work = || {
+                        let reply = self.whole_reply(&question);
+                        let is_quiet = question.asked.is_quiet();
+                        let has_stale = !self.stale.lock().expect(NO_CRASH).is_empty();
+                        let is_nothing = reply.as_ref().is_ok_and(Reply::is_nothing);
+                        if is_quiet || has_stale || is_nothing {
+                            return Some(reply);
+                        }
+                        let reply = reply.map(|reply| self.with_old(reply, &question, is_complete));
+                        self.send(question.id.clone(), reply);
+                        None
+                    };
+                    match self.beside(work) {
+                        Some(reply) => reply,
+                        None => return,
+                    }
+                }
+            };
             if question.asked.is_quiet() && !self.is_agent() {
                 let reply = reply.unwrap_or_else(|error| {
                     eprintln!("letoscope: {}: {error}", question.path);
@@ -1675,6 +1806,126 @@ impl Owner {
         }
         let message = "the files change while they are read: ask again";
         self.give_up(question, message);
+    }
+
+    fn whole_reply(&self, question: &Question) -> io::Result<Reply> {
+        let reply = self.reply(question);
+        match question.is_described && !matches!(question.asked, Asked::Callers(_)) {
+            true => reply.map(|reply| self.described(reply)),
+            false => reply,
+        }
+    }
+
+    /// Does something long in another thread. In the meantime, the questions that need nothing else are answered, and the others wait for
+    /// the end: nothing changes in the project before.
+    fn beside<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        thread::scope(|scope| {
+            let thread = thread::Builder::new().stack_size(STACK);
+            let worker = thread.spawn_scoped(scope, || {
+                let found = work();
+                let _ = self.tasks.send((self.editor.number, Task::Done));
+                found
+            });
+            let worker = worker.expect("the computer has room for a thread");
+            // A change that waits: the questions after it are about something else.
+            let mut has_change = false;
+            let mut give = |(number, task): Message| {
+                if let Some(task) = self.serve(task, number == self.editor.number, has_change) {
+                    has_change |= !task.is_question();
+                    self.inbox.keep((number, task));
+                }
+            };
+            // Those that waited for the end of something else.
+            let first = std::mem::take(&mut *self.inbox.waiting.lock().expect(NO_CRASH));
+            first.into_iter().for_each(&mut give);
+            while !worker.is_finished() {
+                let receiver = self.inbox.receiver.lock().expect(NO_CRASH);
+                let message = receiver.recv_timeout(TICK);
+                drop(receiver);
+                match message {
+                    Ok((_, Task::Done)) | Err(RecvTimeoutError::Timeout) => {}
+                    Ok(message) => give(message),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            match worker.join() {
+                Ok(found) => found,
+                Err(crash) => std::panic::resume_unwind(crash),
+            }
+        })
+    }
+
+    /// Answers a question while something long is done. Gives it back when it has to wait.
+    fn serve(&self, task: Task, is_ours: bool, has_change: bool) -> Option<Task> {
+        if !is_ours {
+            return Some(task);
+        }
+        match task {
+            // It is already cancelled.
+            Task::Answer(question) if !self.editor.client.is_waiting(&question.id) => None,
+            Task::Answer(question) if is_elsewhere(&question.path) => Some(Task::Answer(question)),
+            // Their text comes with them: this is asked at each letter.
+            Task::Answer(question) => {
+                match question.asked {
+                    Asked::Completion { is_after_character } => {
+                        self.complete(question, is_after_character);
+                    }
+                    Asked::Signature => self.help(question),
+                    Asked::Dimmed => self.dim(question),
+                    Asked::Hints(range) => self.hint(question, range),
+                    Asked::Links => self.link(question),
+                    _ => return self.answer_now(question, has_change).map(Task::Answer),
+                }
+                None
+            }
+            Task::Detail(id, item) if !has_change => {
+                self.detail(id, *item);
+                None
+            }
+            _ => Some(task),
+        }
+    }
+
+    /// Answers a short question, when the project already has all that it needs.
+    fn answer_now(&self, question: Question, has_change: bool) -> Option<Question> {
+        let opened = self.editor.open.get(&question.path);
+        // It is about what Kbuild says.
+        let needs_build = matches!(question.asked, Asked::Needs) || self.editor.selected.is_some();
+        let is_known = !has_change
+            && !(needs_build && self.late.is_some())
+            && self.changed.is_empty()
+            && self.is_renewed()
+            && !self.is_agent()
+            && opened.is_none_or(|opened| opened.half.is_none())
+            && self.project.as_ref().is_some_and(|project| {
+                let text = question.text.bytes();
+                c_queries::needed(project, &question.path, text, question.offset).is_empty()
+            });
+        if !question.asked.is_short() || !is_known {
+            return Some(question);
+        }
+        let reply = self.whole_reply(&question);
+        // A file has changed on the disk, or the answer is in a file that has to be read again.
+        let has_old = || {
+            self.project
+                .iter()
+                .any(|one| one.old_files().next().is_some())
+        };
+        let is_nothing = reply.as_ref().is_ok_and(Reply::is_nothing);
+        if !self.stale.lock().expect(NO_CRASH).is_empty() || is_nothing && has_old() {
+            return Some(question);
+        }
+        if question.asked.is_quiet() {
+            let reply = reply.unwrap_or_else(|error| {
+                eprintln!("letoscope: {}: {error}", question.path);
+                Reply::new(None::<()>)
+            });
+            self.editor.client.answer(question.id, reply.result);
+            return None;
+        }
+        let reply = reply.map(|reply| self.with_old(reply, &question, true));
+        self.send(question.id, reply);
+        None
     }
 
     /// It can wait: see [`crate::client::Abilities`].
@@ -1863,6 +2114,7 @@ impl Owner {
                     found.extend(self.offer_parameters(&code, question));
                     found.extend(self.offer_move(&code, question));
                     found.extend(self.offer_settling(question));
+                    found.extend(self.rewrite(&code, question));
                 }
                 Ok(Reply::new(found))
             }
@@ -2145,7 +2397,10 @@ impl Owner {
             }
         }
         // Nothing says how the project is written: `clang-format` would change nearly all the lines.
-        let named = self.editor.first.style.as_deref().and_then(Style::of_name);
+        let named = self.editor.first.style.as_deref();
+        let named = named
+            .or(self.settings.style.as_deref())
+            .and_then(Style::of_name);
         let style = named.ok_or("not formatted: there is no .clang-format")?;
         Ok((style, Vec::new()))
     }
@@ -2245,7 +2500,7 @@ impl Owner {
         if !self.editor.client.is_waiting(&id) {
             return;
         }
-        let used = without_crash(|| Ok(self.count_uses(&id, &lens)));
+        let used = self.beside(|| without_crash(|| Ok(self.count_uses(&id, &lens))));
         match used {
             Ok(Some(used)) => self.editor.client.answer(id, lens::known(lens, used)),
             // The editor asks for the functions again.
@@ -2818,7 +3073,7 @@ impl Owner {
         if self.is_agent() && !self.is_renewed() {
             return self.wait_with(Task::Search(id, typed.to_owned()));
         }
-        let reply = without_crash(|| self.names_with(&id, typed));
+        let reply = self.beside(|| without_crash(|| self.names_with(&id, typed)));
         self.send(id, reply);
     }
 
@@ -2854,7 +3109,7 @@ impl Owner {
         if self.is_agent() && !self.is_renewed() {
             return self.wait_with(Task::Changes(id));
         }
-        let reply = without_crash(|| self.changes(&id));
+        let reply = self.beside(|| without_crash(|| self.changes(&id)));
         self.send(id, reply);
     }
 

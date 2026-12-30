@@ -14,6 +14,7 @@ mod own;
 mod record;
 mod selected;
 mod server;
+mod settings;
 #[cfg(unix)]
 mod share;
 mod signature;

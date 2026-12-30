@@ -101,6 +101,23 @@ pub struct Style {
     pub cost_of_return_type: usize,
     /// For each character after the limit.
     pub cost_of_excess: usize,
+    /// The values of the `#define`s that follow each other are below each other, even with an empty line or a comment between them.
+    pub aligns_macros: bool,
+    pub aligns_macros_across_lines: bool,
+    pub aligns_macros_across_comments: bool,
+    /// The `\` at the end of the lines of a macro are below each other: after the longest line, or at the limit.
+    pub aligns_escapes: bool,
+    pub escapes_at_the_end: bool,
+    /// A comment that is too long goes on the next line.
+    pub reflows_comments: bool,
+    /// The starts of the comments that stay as they are: `SPDX-License-Identifier:`.
+    pub kept_comments: Vec<String>,
+    /// A text that is too long is cut in two.
+    pub cuts_texts: bool,
+    pub sorts_includes: bool,
+    pub ignores_case: bool,
+    /// The project has its own order for the `#include`s: this one isn't followed.
+    pub has_categories: bool,
 }
 
 /// What can stay on one line, when it was there.
@@ -125,21 +142,138 @@ struct Entry<'t> {
     list: Vec<&'t str>,
 }
 
-/// The settings that matter and that are not followed: the user has to know it.
-const NOT_FOLLOWED: [&str; 12] = [
-    "SortIncludes",
-    "ReflowComments",
-    "AlwaysBreakAfterReturnType",
-    "AlwaysBreakAfterDefinitionReturnType",
-    "BreakAfterReturnType",
-    "AlwaysBreakBeforeMultilineStrings",
-    "BreakBeforeBinaryOperators",
-    "BreakStringLiterals",
-    "AlignEscapedNewlines",
-    "InsertBraces",
-    "RemoveBracesLLVM",
-    "LineEnding",
+/// The settings that are not followed, with the values that ask nothing more than what is done. They are the ones of `clang-format` 22
+/// that change something in C.
+const NOT_FOLLOWED: [(&str, &[&str]); 44] = [
+    ("AlignArrayOfStructures", &["None"]),
+    ("AlignConsecutiveShortCaseStatements", &["false"]),
+    ("AllowBreakBeforeNoexceptSpecifier", &["Never"]),
+    ("AllowShortCaseExpressionOnASingleLine", &["true"]),
+    ("AllowShortCompoundRequirementOnASingleLine", &["true"]),
+    ("AlwaysBreakAfterDefinitionReturnType", &["None"]),
+    ("AlwaysBreakAfterReturnType", &["None", "Automatic"]),
+    ("AlwaysBreakBeforeMultilineStrings", &["false"]),
+    ("AttributeMacros", &["[]", "__capability"]),
+    ("BreakAfterAttributes", &["Leave", "Never"]),
+    ("BreakAfterReturnType", &["None", "Automatic"]),
+    ("BreakAdjacentStringLiterals", &["true"]),
+    ("BreakArrays", &["true"]),
+    ("BreakBeforeBinaryOperators", &["None", "false"]),
+    ("BreakBeforeInlineASMColon", &["OnlyMultiline"]),
+    ("BreakBinaryOperations", &["Never"]),
+    ("BreakFunctionDefinitionParameters", &["false"]),
+    ("BracedInitializerIndentWidth", &["-1"]),
+    ("ExperimentalAutoDetectBinPacking", &["false"]),
+    ("IncludeBlocks", &["Preserve"]),
+    ("IndentAccessModifiers", &["false"]),
+    ("IndentCaseBlocks", &["false"]),
+    (
+        "IndentExternBlock",
+        &["AfterExternBlock", "NoIndent", "false"],
+    ),
+    ("InsertBraces", &["false"]),
+    ("InsertNewlineAtEOF", &["true", "false"]),
+    ("InsertTrailingCommas", &["None"]),
+    ("IntegerLiteralSeparator", &[]),
+    ("KeepEmptyLines", &[]),
+    ("KeepEmptyLinesAtEOF", &["false"]),
+    ("LineEnding", &["DeriveLF", "LF"]),
+    ("Macros", &["[]"]),
+    ("MainIncludeChar", &["Quote"]),
+    ("PPIndentWidth", &["-1"]),
+    ("QualifierAlignment", &["Leave"]),
+    ("RemoveBracesLLVM", &["false"]),
+    ("RemoveParentheses", &["Leave"]),
+    ("RemoveSemicolon", &["false"]),
+    ("SeparateDefinitionBlocks", &["Leave"]),
+    ("SkipMacroDefinitionBody", &["false"]),
+    ("SpaceAroundPointerQualifiers", &["Default"]),
+    ("SpacesInLineCommentPrefix", &[]),
+    ("SpacesInParensOptions", &[]),
+    ("StatementMacros", &["[]"]),
+    ("TypenameMacros", &["[]"]),
 ];
+
+/// Those that say nothing about C, or nothing about how the code is written.
+const FOR_NOTHING: [&str; 53] = [
+    "AccessModifierOffset",
+    "AllowShortLambdasOnASingleLine",
+    "AlwaysBreakTemplateDeclarations",
+    "BreakAfterJavaFieldAnnotations",
+    "BreakBeforeConceptDeclarations",
+    "BreakBeforeInheritanceComma",
+    "BreakBeforeTemplateCloser",
+    "BreakConstructorInitializers",
+    "BreakConstructorInitializersBeforeComma",
+    "BreakInheritanceList",
+    "BreakTemplateDeclarations",
+    "CompactNamespaces",
+    "ConstructorInitializerAllOnOneLineOrOnePerLine",
+    "ConstructorInitializerIndentWidth",
+    "DeriveLineEnding",
+    "EmptyLineAfterAccessModifier",
+    "EmptyLineBeforeAccessModifier",
+    "EnumTrailingComma",
+    "FixNamespaceComments",
+    "IncludeIsMainRegex",
+    "IncludeIsMainSourceRegex",
+    "IndentExportBlock",
+    "IndentRequires",
+    "IndentRequiresClause",
+    "JavaImportGroups",
+    "JavaScriptQuotes",
+    "JavaScriptWrapImports",
+    "LambdaBodyIndentation",
+    "Language",
+    "MacroBlockBegin",
+    "MacroBlockEnd",
+    "NamespaceIndentation",
+    "NamespaceMacros",
+    "NumericLiteralCase",
+    "ObjCBinPackProtocolList",
+    "ObjCBlockIndentWidth",
+    "ObjCBreakBeforeNestedBlockParam",
+    "ObjCPropertyAttributeOrder",
+    "ObjCSpaceAfterMethodDeclarationPrefix",
+    "ObjCSpaceAfterProperty",
+    "ObjCSpaceBeforeProtocolList",
+    "OneLineFormatOffRegex",
+    "PackConstructorInitializers",
+    "PenaltyBreakScopeResolution",
+    "PenaltyBreakTemplateDeclaration",
+    "RawStringFormats",
+    "ReferenceAlignment",
+    "RemoveEmptyLinesInUnwrappedLines",
+    "RequiresClausePosition",
+    "RequiresExpressionIndentation",
+    "ShortNamespaceLines",
+    "SortJavaStaticImport",
+    "SortUsingDeclarations",
+];
+
+/// The other ones that say nothing about C.
+fn is_for_nothing(name: &str) -> bool {
+    const OTHERS: [&str; 11] = [
+        "SpaceAfterOperatorKeyword",
+        "SpaceAfterTemplateKeyword",
+        "SpaceBeforeCpp11BracedList",
+        "SpaceBeforeCtorInitializerColon",
+        "SpaceBeforeInheritanceColon",
+        "SpaceBeforeRangeBasedForLoopColon",
+        "SpaceInEmptyParentheses",
+        "SpacesInAngles",
+        "SpacesInContainerLiterals",
+        "Standard",
+        "WhitespaceSensitiveMacros",
+    ];
+    // What a break costs doesn't matter for a comment or a text: they are only cut when they are too long.
+    FOR_NOTHING.contains(&name)
+        || name.starts_with("Penalty")
+        || matches!(name, "UseCRLF" | "SpaceBeforeJsonColon")
+        || OTHERS.contains(&name)
+        || name.starts_with("VerilogA")
+        || name.starts_with("VerilogB")
+}
 
 impl Default for Style {
     /// LLVM, as `clang-format` does when nothing says it.
@@ -195,6 +329,17 @@ impl Default for Style {
             cost_of_first_shift: 120,
             cost_of_return_type: 60,
             cost_of_excess: 1_000_000,
+            aligns_macros: false,
+            aligns_macros_across_lines: false,
+            aligns_macros_across_comments: false,
+            aligns_escapes: false,
+            escapes_at_the_end: false,
+            reflows_comments: true,
+            kept_comments: vec![" IWYU pragma:".to_owned()],
+            cuts_texts: true,
+            sorts_includes: false,
+            ignores_case: false,
+            has_categories: false,
         }
     }
 }
@@ -206,6 +351,7 @@ impl Style {
         let found = match name.to_ascii_lowercase().as_str() {
             "llvm" => base,
             "google" | "chromium" => Self {
+                aligns_escapes: true,
                 pointers: match name.eq_ignore_ascii_case("google") {
                     true => None,
                     false => Some(Pointers::Left),
@@ -285,9 +431,27 @@ impl Style {
                 }
             } else if one.name == "ColumnLimit" {
                 style.columns = one.value.parse().unwrap_or(style.columns);
-            } else if !style.set(one) && NOT_FOLLOWED.contains(&one.name) && !is_no(one.value) {
-                unknown.push(one.name.to_owned());
+            } else if !style.set(one) && !is_for_nothing(one.name) {
+                let known = NOT_FOLLOWED.iter().find(|(name, _)| *name == one.name);
+                let is_empty = one.value.is_empty() && one.list.is_empty() && one.inside.is_empty();
+                // `Minimum: 1`, `Enabled: false`
+                let is_off = |(name, value): &(&str, &str)| {
+                    is_no(value) || *value == "-1" || (*name, *value) == ("Minimum", "1")
+                };
+                let is_usual = known.is_some_and(|(_, usual)| {
+                    is_empty
+                        || !one.inside.is_empty() && one.inside.iter().all(is_off)
+                        || usual.contains(&one.value)
+                        || !one.list.is_empty() && one.list.iter().all(|one| usual.contains(one))
+                });
+                if !is_usual {
+                    unknown.push(one.name.to_owned());
+                }
             }
+        }
+        if style.sorts_includes && style.has_categories {
+            unknown.push("IncludeCategories".to_owned());
+            style.sorts_includes = false;
         }
         (style, unknown)
     }
@@ -436,6 +600,39 @@ impl Style {
                 let mut inside = one.inside.iter();
                 let is_on = inside.any(|one| *one == ("Enabled", "true"));
                 self.aligns_lines |= is_on || !is_no(one.value) && !one.value.is_empty();
+            }
+            "AlignConsecutiveMacros" => {
+                let has = |name: &str| one.inside.contains(&(name, "true"));
+                self.aligns_macros = has("Enabled") || !is_no(one.value) && !one.value.is_empty();
+                self.aligns_macros_across_lines =
+                    has("AcrossEmptyLines") || one.value.starts_with("AcrossEmptyLines");
+                self.aligns_macros_across_comments =
+                    has("AcrossComments") || one.value.ends_with("Comments");
+            }
+            "AlignEscapedNewlines" | "AlignEscapedNewlinesLeft" => {
+                self.aligns_escapes = !matches!(one.value, "DontAlign");
+                self.escapes_at_the_end = matches!(one.value, "Right" | "false");
+            }
+            "ReflowComments" => self.reflows_comments = matches!(one.value, "true" | "Always"),
+            "CommentPragmas" => {
+                // The start of a comment, most of the time.
+                self.kept_comments = vec![one.value.trim_start_matches('^').to_owned()];
+            }
+            "BreakStringLiterals" => self.cuts_texts = is_yes,
+            "SortIncludes" => {
+                let has = |name: &str| one.inside.contains(&(name, "true"));
+                self.sorts_includes = has("Enabled") || !is_no(one.value) && !one.value.is_empty();
+                self.ignores_case = has("IgnoreCase") || one.value == "CaseInsensitive";
+            }
+            "IncludeCategories" => {
+                // Only the ones of LLVM are followed.
+                let text: Vec<&str> = one
+                    .list
+                    .iter()
+                    .chain(one.inside.iter().map(|(_, value)| value))
+                    .copied()
+                    .collect();
+                self.has_categories = !text.join(" ").contains("llvm") && !text.is_empty();
             }
             "ForEachMacros" => self
                 .loops

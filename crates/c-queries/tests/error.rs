@@ -43,9 +43,12 @@ struct shape { int size; struct shape *next; };
 ";
 
 fn in_function(code: &str) -> Vec<String> {
-    wrong(&format!(
+    let mut found = wrong(&format!(
         "{HEADER}int f(struct shape *s, int a) {{\n    {code}\n}}\n"
-    ))
+    ));
+    // Most of them have no `return`: this is for the tests of `ways.rs`.
+    found.retain(|one| !one.contains("the end is reached"));
+    found
 }
 
 #[test]

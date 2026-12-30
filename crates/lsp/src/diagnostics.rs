@@ -40,7 +40,10 @@ impl Place<'_> {
             code_description: None,
             source: Some("letoscope".into()),
             message: found.message.clone().into(),
-            tags: is_useless(found.kind).then(|| vec![DiagnosticTag::Unnecessary]),
+            tags: match found.kind {
+                DiagnosticKind::Old => Some(vec![DiagnosticTag::Deprecated]),
+                kind => is_useless(kind).then(|| vec![DiagnosticTag::Unnecessary]),
+            },
             related_information: other,
             data: None,
         }
@@ -70,31 +73,60 @@ impl Place<'_> {
 
 fn is_useless(kind: DiagnosticKind) -> bool {
     use DiagnosticKind::*;
-    matches!(kind, UselessInclude | NeverTrue | Unused)
+    matches!(kind, UselessInclude | NeverTrue | Unused | UnusedParameter)
 }
 
 fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
     match found.kind {
         kind if is_useless(kind) => DiagnosticSeverity::Hint,
-        DiagnosticKind::ForgottenTwin => DiagnosticSeverity::Hint,
-        DiagnosticKind::BrokenGuard => DiagnosticSeverity::Warning,
+        DiagnosticKind::ForgottenTwin | DiagnosticKind::Old => DiagnosticSeverity::Hint,
+        kind if !kind.is_error() => DiagnosticSeverity::Warning,
         _ if found.is_always => DiagnosticSeverity::Error,
         _ => DiagnosticSeverity::Warning,
     }
 }
 
-/// To choose what to show in the editor.
-fn name_of(kind: DiagnosticKind) -> &'static str {
-    match kind {
-        DiagnosticKind::Syntax => "syntax",
-        DiagnosticKind::MissingFile => "missing-file",
-        DiagnosticKind::UnknownName => "unknown-name",
-        DiagnosticKind::UnknownField => "unknown-field",
-        DiagnosticKind::Arguments => "arguments",
-        DiagnosticKind::BrokenGuard => "broken-guard",
-        DiagnosticKind::UselessInclude => "useless-include",
-        DiagnosticKind::NeverTrue => "never-true",
-        DiagnosticKind::Unused => "unused",
-        DiagnosticKind::ForgottenTwin => "forgotten-twin",
+/// The code of each kind: to choose what to show, in the editor or in `letoscope.toml`.
+pub const KINDS: [(DiagnosticKind, &str); 25] = [
+    (DiagnosticKind::Syntax, "syntax"),
+    (DiagnosticKind::MissingFile, "missing-file"),
+    (DiagnosticKind::UnknownName, "unknown-name"),
+    (DiagnosticKind::UnknownField, "unknown-field"),
+    (DiagnosticKind::Arguments, "arguments"),
+    (DiagnosticKind::BrokenGuard, "broken-guard"),
+    (DiagnosticKind::UselessInclude, "useless-include"),
+    (DiagnosticKind::NeverTrue, "never-true"),
+    (DiagnosticKind::Unused, "unused"),
+    (DiagnosticKind::UnusedParameter, "unused-parameter"),
+    (DiagnosticKind::ForgottenTwin, "forgotten-twin"),
+    (DiagnosticKind::Old, "old"),
+    (DiagnosticKind::IgnoredResult, "ignored-result"),
+    (DiagnosticKind::Repeated, "repeated"),
+    (DiagnosticKind::UnknownLabel, "unknown-label"),
+    (DiagnosticKind::Misplaced, "misplaced"),
+    (DiagnosticKind::MissingReturn, "missing-return"),
+    (DiagnosticKind::ReturnValue, "return-value"),
+    (DiagnosticKind::NoValue, "no-value"),
+    (DiagnosticKind::AssignedTest, "assigned-test"),
+    (DiagnosticKind::EmptyBody, "empty-body"),
+    (DiagnosticKind::Indentation, "indentation"),
+    (DiagnosticKind::DoesNothing, "does-nothing"),
+    (DiagnosticKind::Different, "different-declaration"),
+    (DiagnosticKind::MissingCase, "missing-case"),
+];
+
+pub fn name_of(kind: DiagnosticKind) -> &'static str {
+    let found = KINDS.iter().find(|(one, _)| *one == kind);
+    found.expect("each kind is there").1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_has_a_name() {
+        let names: std::collections::HashSet<&str> = KINDS.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names.len(), KINDS.len());
     }
 }

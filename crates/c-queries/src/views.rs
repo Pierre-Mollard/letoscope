@@ -9,6 +9,7 @@ use c_linker::{FileId, Kind, NameId, Place, View};
 use c_parser::{DirectiveKind, Directives, Locals, Source, Token, TokenKind, UseKind};
 
 use crate::Code;
+use crate::attributes::{Attribute, Attributes};
 use crate::known::Known;
 use crate::text::Text;
 
@@ -380,6 +381,8 @@ pub struct NameMarks {
     pub is_static: bool,
     /// It comes with the system.
     pub is_system: bool,
+    /// Its attribute says that something else should be used.
+    pub is_old: bool,
 }
 
 /// A name in a file.
@@ -404,6 +407,7 @@ fn name_kind(kind: Kind) -> Option<NameKind> {
 /// Finds what each name of a file is.
 struct Colors<'c, 'p> {
     known: &'c Known<'p>,
+    attributes: Attributes<'c, 'p>,
     file: FileId,
     /// Those that were already looked for.
     places: HashMap<Place, NameMarks>,
@@ -428,6 +432,9 @@ impl Colors<'_, '_> {
             is_static: declared.is_static(),
             is_constant: declared.kind == Kind::Variable && is_constant() == Some(true),
             is_system: false,
+            is_old: self
+                .attributes
+                .is_old(Spot::own(place.file), place, self.file),
         };
         self.places.insert(place, marks);
         marks
@@ -459,11 +466,13 @@ pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<SeenName> {
     let known = Known::new(*code);
     let mut colors = Colors {
         known: &known,
+        attributes: Attributes::new(&known),
         file,
         places: HashMap::new(),
         system: HashMap::new(),
     };
     let mut found = Vec::new();
+    let mut old = HashMap::new();
     for used in view.file().uses() {
         let is_name = matches!(
             used.kind,
@@ -475,6 +484,13 @@ pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<SeenName> {
         let Some(links) = view.links(used) else {
             continue;
         };
+        let is_old = *old.entry((used.name(), used.kind)).or_insert_with(|| {
+            colors
+                .attributes
+                .of_use(&view, used)
+                .iter()
+                .any(Attribute::is_old)
+        });
         // The prototype of a function, when its code isn't in the project.
         let places = match links.list.is_empty() {
             true => links.declared.clone(),
@@ -496,7 +512,7 @@ pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<SeenName> {
         found.extend(kind.map(|kind| SeenName {
             word: used.word(),
             kind,
-            marks,
+            marks: NameMarks { is_old, ..marks },
         }));
     }
     // Where the file declares them.
