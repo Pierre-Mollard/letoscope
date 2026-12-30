@@ -73,9 +73,9 @@ opts = {
   -- `keys = false` for none of them. `{ uses = false }` leaves the one of LazyVim, `{ macro = "gM" }` takes another one.
   keys = { definition = "gd", uses = "gr", declaration = "gD", type = "gy", implementation = "gI", callers = "gC", header = "gH",
     rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp",
-    targets = "<leader>ct",
+    targets = "<leader>ct", format = "<leader>cf",
     search = "<leader>sS", symbols = "<leader>ss" },
-  hints = true,         -- the names of the parameters, and the condition after a far `#endif`
+  hints = true,         -- the names of the parameters, the types of `auto`, and the condition after a far `#endif`
   counts = true,        -- how many times each function is used
   completion = false,   -- `true` without a plugin such as blink.cmp, that does it alone
   filetypes = { "c" },  -- also "kconfig", "make", "dts", "asm" and "ld" for the options and the names of these files
@@ -83,11 +83,23 @@ opts = {
   -- For the server. `lsp/README.md` explains them.
   beside = nil,         -- "clangd" when clangd is there too: the plugin also does what is needed in clangd
   build = nil,          -- "build/sdkconfig"
-  style = nil,          -- "LLVM", without any .clang-format
   index = nil,          -- "none", or a folder
   twins = nil,          -- false: nothing on the other versions of a function
 }
 ```
+
+## The formatting
+
+`<leader>cf` formats the file, or the selected lines. Nothing is formatted when a file is saved, unless the `letoscope.toml` of the project has:
+
+```toml
+[format]
+on_save = true
+```
+
+This is also true for what LazyVim does at each save, and for clangd with `beside = "clangd"`: the C++ files stay as they were. In LazyVim,
+`<leader>uF` still turns its own formatting on for one file. The other settings, and the style that is followed without them, are in
+[lsp/README.md](../../crates/lsp/README.md#formatting).
 
 ## The status line
 

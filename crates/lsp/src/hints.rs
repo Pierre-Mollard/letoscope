@@ -57,6 +57,19 @@ pub fn of_parameters(names: &[ParameterName], text: &Text, encoding: Encoding) -
     hints.collect()
 }
 
+/// `auto a: int = 1;`
+pub fn of_types(types: &[(usize, String)], text: &Text, encoding: Encoding) -> Vec<InlayHint> {
+    let hints = types.iter().map(|(end, kind)| InlayHint {
+        padding_right: Some(false),
+        ..hint(
+            text.position(*end, encoding),
+            format!(": {kind}"),
+            Some(InlayHintKind::Type),
+        )
+    });
+    hints.collect()
+}
+
 pub fn folds(found: &[Fold], text: &Text, encoding: Encoding) -> Vec<FoldingRange> {
     let folds = found.iter().map(|one| {
         let range = text.range(&one.range, encoding);

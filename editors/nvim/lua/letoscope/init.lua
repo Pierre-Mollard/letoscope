@@ -24,6 +24,8 @@ local defaults = {
     versions = "<leader>cv",
     paths = "<leader>cp",
     targets = "<leader>ct",
+    -- The file, or the selected lines.
+    format = "<leader>cf",
     -- Only with snacks.nvim: LazyVim hides the macros and the variables there.
     search = "<leader>sS",
     symbols = "<leader>ss",
@@ -36,9 +38,8 @@ local defaults = {
   completion = false,
   -- "clangd": the two work together, and each question goes to only one of them.
   beside = nil,
-  -- For the server: the build to look at, the style without any .clang-format, the folder of the index, and `twins = false`.
+  -- For the server: the build to look at, the folder of the index, and `twins = false`.
   build = nil,
-  style = nil,
   index = nil,
   twins = nil,
 }
@@ -59,12 +60,15 @@ local titles = {
   versions = "Versions side by side",
   paths = "How the program arrives here",
   targets = "Everything that the project can build",
+  format = "Format the file, or the selected lines",
   search = "Names of the project, with the macros",
   symbols = "Names of this file, with the macros",
 }
 
 -- The selected build of each client.
 local builds = {}
+-- The clients whose project is formatted when a file is saved.
+local on_save = {}
 
 ---@return vim.lsp.Client?
 function M.client(buffer)
@@ -128,6 +132,45 @@ function M.needs()
     local options = { border = "rounded", title = " compiled when ", focus_id = "letoscope.needs", wrap = true, max_width = 100 }
     vim.lsp.util.open_floating_preview(lines, "", options)
   end)
+end
+
+--- Formats the file, or the selected lines, even in a project without any settings.
+function M.format()
+  local buffer = vim.api.nvim_get_current_buf()
+  local client = M.client(buffer)
+  if not client then return vim.notify("letoscope is not there for this file", vim.log.levels.WARN) end
+  local params = vim.lsp.util.make_text_document_params(buffer)
+  local asked = { textDocument = params }
+  if vim.api.nvim_get_mode().mode:match("^[vV\22]") then
+    local first, last = vim.fn.line("v"), vim.fn.line(".")
+    if first > last then first, last = last, first end
+    -- The server takes the whole lines.
+    asked.range = { start = { line = first - 1, character = 0 }, ["end"] = { line = last - 1, character = 0 } }
+    vim.cmd.normal({ vim.keycode("<Esc>"), bang = true })
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(buffer)
+  require("letoscope.wait").request(client, "letoscope/format", asked, buffer, "letoscope", function(failed, edits)
+    if failed then return vim.notify("letoscope: " .. failed.message, vim.log.levels.ERROR) end
+    if not edits or not vim.api.nvim_buf_is_valid(buffer) then return end
+    if vim.api.nvim_buf_get_changedtick(buffer) ~= tick then
+      return vim.notify("letoscope: not formatted, the text has changed since then", vim.log.levels.WARN)
+    end
+    vim.lsp.util.apply_text_edits(edits, buffer, client.offset_encoding)
+  end)
+end
+
+-- The longest time that a file waits before it is saved.
+local MOST = 2000
+
+local function format_before_save(buffer)
+  local client = M.client(buffer)
+  if not client or not on_save[client.id] then return end
+  local asked = { textDocument = vim.lsp.util.make_text_document_params(buffer), isSave = true }
+  local answer, late = client:request_sync("letoscope/format", asked, MOST, buffer)
+  local failed = late or answer and answer.err and answer.err.message
+  if failed then return vim.notify("letoscope: saved without formatting: " .. failed, vim.log.levels.WARN) end
+  local edits = answer and answer.result
+  if edits and edits ~= vim.NIL then vim.lsp.util.apply_text_edits(edits, buffer, client.offset_encoding) end
 end
 
 function M.header()
@@ -301,9 +344,10 @@ local function set_keys(buffer, options)
     if key and is_there then
       local run = function() M[name]() end
       -- `nowait`: Neovim has its own keys that start with `gr`.
-      vim.keymap.set("n", key, run, { buffer = buffer, nowait = true, desc = titles[name] })
+      local mode = name == "format" and { "n", "x" } or "n"
+      vim.keymap.set(mode, key, run, { buffer = buffer, nowait = true, desc = titles[name] })
       if lazy and lazy.keymap then
-        lazy.keymap.set("n", key, run, { lsp = { name = "letoscope" }, nowait = true, desc = titles[name] })
+        lazy.keymap.set(mode, key, run, { lsp = { name = "letoscope" }, nowait = true, desc = titles[name] })
       end
     end
   end
@@ -349,6 +393,34 @@ local function share_with_clangd(client)
   end
 end
 
+-- clangd has the same abilities for all its files: this is only for the C ones. It would format them in the style of LLVM.
+local function keep_c_from_clangd(client, options)
+  if client.letoscope_is_kept then return end
+  client.letoscope_is_kept = true
+  local supports = client.supports_method
+  -- `client:supports_method(...)`, or the older `client.supports_method(...)`.
+  client.supports_method = function(first, ...)
+    local method, buffer = first, (...)
+    if type(first) == "table" then
+      method, buffer = ...
+    end
+    if type(buffer) == "table" then buffer = buffer.bufnr end
+    if buffer == 0 then buffer = vim.api.nvim_get_current_buf() end
+    local is_format = method == "textDocument/formatting" or method == "textDocument/rangeFormatting"
+    if is_format and buffer and vim.api.nvim_buf_is_valid(buffer) and vim.list_contains(options.filetypes, vim.bo[buffer].filetype) then
+      return false
+    end
+    return supports(first, ...)
+  end
+end
+
+-- LazyVim formats each file that is saved, with any server. Only `letoscope.toml` decides it for these ones.
+local function stop_lazyvim(buffer, options)
+  if vim.list_contains(options.filetypes, vim.bo[buffer].filetype) and vim.b[buffer].autoformat == nil then
+    vim.b[buffer].autoformat = false
+  end
+end
+
 ---@param given? letoscope.Options
 function M.setup(given)
   given = given or {}
@@ -364,7 +436,6 @@ function M.setup(given)
       plugin = true,
       beside = options.beside,
       build = options.build,
-      style = options.style,
       index = options.index,
       twins = options.twins,
     },
@@ -379,8 +450,11 @@ function M.setup(given)
         builds[context.client_id] = build.name ~= vim.NIL and build.name or nil
         vim.cmd.redrawstatus({ bang = true })
       end,
+      ["letoscope/formatOnSave"] = function(_, said, context) on_save[context.client_id] = said.isOn end,
     },
-    on_exit = function(_, _, id) builds[id] = nil end,
+    on_exit = function(_, _, id)
+      builds[id], on_save[id] = nil, nil
+    end,
   })
   vim.lsp.commands["letoscope.uses"] = function(one)
     local place = one.arguments[1]
@@ -414,6 +488,13 @@ function M.setup(given)
   end
   local group = vim.api.nvim_create_augroup("letoscope", {})
   require("letoscope.wait").setup(group)
+  vim.api.nvim_create_autocmd("FileType", {
+    group = group,
+    pattern = options.filetypes,
+    callback = function(event) stop_lazyvim(event.buf, options) end,
+  })
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do stop_lazyvim(buffer, options) end
+  vim.api.nvim_create_autocmd("BufWritePre", { group = group, callback = function(event) format_before_save(event.buf) end })
   vim.api.nvim_create_autocmd("LspAttach", {
     group = group,
     callback = function(event)
@@ -429,6 +510,7 @@ function M.setup(given)
         end)
       elseif options.beside == client.name and vim.bo[event.buf].filetype == "c" then
         share_with_clangd(client)
+        keep_c_from_clangd(client, options)
       end
     end,
   })

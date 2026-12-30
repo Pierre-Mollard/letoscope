@@ -208,6 +208,7 @@ impl Restorer<'_, '_, '_> {
         Declarations {
             list: distinct(list),
             problems: self.problems(found.problems),
+            fragments: first.fragments.clone(),
         }
     }
 

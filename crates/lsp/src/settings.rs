@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 
 use c_queries::{Diagnostic, DiagnosticKind};
-use serde::Deserialize;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 
 use crate::diagnostics::{KINDS, name_of};
+use crate::style::Format;
 
 pub const FILE: &str = "letoscope.toml";
 
@@ -15,11 +17,27 @@ const IGNORE: &[u8] = b"letoscope: ignore";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
-    /// The style of the files without any `.clang-format`.
-    pub style: Option<String>,
+    /// `None` when there is no `[format]`.
+    pub format: Option<Format>,
+    /// It was there before `[format]`.
+    #[serde(rename = "style", deserialize_with = "moved")]
+    _style: (),
+    build: Build,
     /// Whether each kind is shown.
     warnings: Warnings,
     folder: Vec<Folder>,
+}
+
+/// What the build files don't say.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Build {
+    /// Folders with headers, outside the usual ones: a path from the project, a whole one, or one that starts with `~/`.
+    include: Vec<String>,
+}
+
+fn moved<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(D::Error::custom("`style` goes in the `[format]` part now"))
 }
 
 /// `warnings = false`, or one line for each kind.
@@ -102,6 +120,10 @@ impl Settings {
         Ok(found)
     }
 
+    pub fn include(&self) -> &[String] {
+        &self.build.include
+    }
+
     /// Whether a kind is shown in a file. What is said for the smallest folder comes first.
     fn shows(&self, path: &str, kind: DiagnosticKind) -> bool {
         let name = name_of(kind);
@@ -109,7 +131,8 @@ impl Settings {
         folders.sort_by_key(|one| std::cmp::Reverse(one.path.len()));
         let mut found = folders.iter().filter_map(|one| one.warnings.shows(name));
         let found = found.next().or_else(|| self.warnings.shows(name));
-        found.unwrap_or(true)
+        // In the projects that were tried, it is there hundreds of times in code that works.
+        found.unwrap_or(kind != DiagnosticKind::SignCompared)
     }
 
     /// Leaves out what the project, or a comment in the file, doesn't want.
@@ -154,11 +177,16 @@ mod tests {
 
     #[test]
     fn what_is_shown() {
-        let text = "style = \"LLVM\"\n[warnings]\nunused = false\nno-value = true\n\n\
+        let text = "[format]\non_save = true\n[warnings]\nunused = false\nno-value = true\n\n\
                     [[folder]]\npath = \"vendor\"\nwarnings = false\n\n\
                     [[folder]]\npath = \"vendor/ours/\"\nwarnings = { unused = true }\n";
         let settings = Settings::read(text).unwrap();
-        assert_eq!(settings.style.as_deref(), Some("LLVM"));
+        assert!(
+            settings
+                .format
+                .as_ref()
+                .is_some_and(|format| format.on_save)
+        );
         for (path, kind, expected) in [
             ("a.c", DiagnosticKind::Unused, false),
             ("a.c", DiagnosticKind::NoValue, true),
@@ -170,6 +198,11 @@ mod tests {
         ] {
             assert_eq!(settings.shows(path, kind), expected, "{path} {kind:?}");
         }
+        // This one only comes when it is asked.
+        let kind = DiagnosticKind::SignCompared;
+        assert!(!settings.shows("a.c", kind));
+        let asked = Settings::read("[warnings]\nsign-compared = true\n").unwrap();
+        assert!(asked.shows("a.c", kind));
     }
 
     #[test]
@@ -183,6 +216,38 @@ mod tests {
         let found = error("[warnings]\nunused = false\n\nstile = \"LLVM\"\n[other]\n");
         assert!(found.starts_with("letoscope.toml, line "), "{found}");
         assert!(error("[warnings\n").starts_with("letoscope.toml, line 1: "));
+        for (text, line, message) in [
+            (
+                "style = \"LLVM\"\n",
+                1,
+                "`style` goes in the `[format]` part now",
+            ),
+            (
+                "[format]\nindnt = 4\n",
+                2,
+                "unknown field `indnt`, expected one of `on_save`",
+            ),
+            (
+                "[format]\n\nindent = 0\n",
+                3,
+                "a number from 1 to 32 is expected",
+            ),
+            ("[format]\nindent = \"4\"\n", 2, "invalid type: string"),
+            (
+                "[format]\non_save = true\nbraces = \"next\"\n",
+                3,
+                "unknown variant `next`, expected one of `same-line`",
+            ),
+            (
+                "[format]\none_line = [\"loop\"]\n",
+                2,
+                "unknown variant `loop`, expected one of `functions`",
+            ),
+        ] {
+            let found = error(text);
+            let expected = format!("letoscope.toml, line {line}: {message}");
+            assert!(found.starts_with(&expected), "{found}");
+        }
     }
 
     #[test]

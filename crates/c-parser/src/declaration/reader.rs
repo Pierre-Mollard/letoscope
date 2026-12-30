@@ -12,7 +12,7 @@ use super::assumptions::Assumptions;
 use super::classify::{Classifier, Found, Verdict};
 use super::flow::{Flow, Fork, Place, Side, Step};
 use super::node::Part;
-use super::{Declaration, DeclarationKind, Declarations};
+use super::{Declaration, DeclarationKind, Declarations, Fragment};
 use crate::code::{Bracket, Code, Shape};
 use crate::condition::Condition;
 use crate::directive::Directives;
@@ -47,6 +47,7 @@ pub(super) fn read(code: Code, directives: &Directives, flow: &Flow) -> Declarat
     };
     reader.read();
     let mut found = reader.found;
+    leave_out_other_paths(&mut found);
     found
         .list
         .sort_by_key(|declaration| (declaration.range.start, declaration.offset()));
@@ -59,6 +60,49 @@ pub(super) fn read(code: Code, directives: &Directives, flow: &Flow) -> Declarat
         .problems
         .dedup_by_key(|problem| (problem.offset, problem.kind));
     found
+}
+
+/// `#ifdef A`, the head of a function, `#endif`, then its code: without `A`, nothing makes sense, and nobody compiles it. Once a
+/// function is understood on one path, what the others see in its code says nothing.
+fn leave_out_other_paths(found: &mut Declarations) {
+    let has_wrong_end = |start: usize| {
+        let mut problems = found.problems.iter();
+        problems.any(|one| one.kind == ProblemKind::BraceNeverClosed && one.offset == start)
+    };
+    let with_code = found.list.iter().filter(|one| {
+        use DeclarationKind::*;
+        matches!(one.kind, Function | MacroUse)
+    });
+    let bodies = with_code.filter_map(|one| one.body.clone());
+    let mut bodies: Vec<Range<usize>> = bodies.filter(|body| !has_wrong_end(body.start)).collect();
+    bodies.sort_by_key(|body| (body.start, body.end));
+    bodies.dedup();
+    // They don't cross each other: the last one that starts before a place is the only one that can contain it.
+    let around = |range: &Range<usize>| {
+        let after = bodies.partition_point(|body| body.start <= range.start);
+        let number = after.checked_sub(1)?;
+        (range.end <= bodies[number].end).then_some(number)
+    };
+    let mut is_shared = vec![false; bodies.len()];
+    found.problems.retain(|problem| {
+        use ProblemKind::*;
+        let is_other = matches!(
+            problem.kind,
+            NotUnderstood | StatementOutsideFunction | UnexpectedClosing
+        );
+        let body = problem.skipped.as_ref().filter(|_| is_other);
+        let body = body.and_then(&around);
+        if let Some(number) = body {
+            is_shared[number] = true;
+        }
+        body.is_none()
+    });
+    if is_shared.contains(&true) {
+        // `int a;` in this code is a variable of the function.
+        found
+            .list
+            .retain(|one| around(&one.range).is_none_or(|number| !is_shared[number]));
+    }
 }
 
 struct Reader<'s, 'a> {
@@ -205,10 +249,57 @@ impl<'s> Reader<'s, '_> {
         last.map_or(0, |index| self.code.tokens[index].end())
     }
 
+    /// `{ ... }`, when nothing is before it in the file: another one includes it after the head of a function, or in the values
+    /// of a table. Gives what is after it, with its comma.
+    fn fragment(&mut self, start: Place, base: &Condition) -> Option<Place> {
+        let Some(Step::Token(open)) = self.flow.step(start) else {
+            return None;
+        };
+        let is_first = self.found.list.is_empty()
+            && self.found.problems.is_empty()
+            && self.code.bracket(open) == Some(Bracket::Open(Shape::Curly));
+        if !is_first {
+            return None;
+        }
+        let mut assumptions = Assumptions::default();
+        assumptions.add(base);
+        let close = self.matching_brace(start, &assumptions)?;
+        if !close.is_sure {
+            return None;
+        }
+        // A statement ends with a semicolon, or has its own braces: `{ if (a) { b; } }`.
+        let mut depth = 0;
+        let inside = self.flow.first_path(start.after());
+        let mut inside = inside.take_while(|&index| index != close.index);
+        let is_code = inside.any(|index| {
+            match self.code.bracket(index) {
+                Some(Bracket::Open(Shape::Round | Shape::Square)) => depth += 1,
+                Some(Bracket::Close(Shape::Round | Shape::Square)) => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && self.code.mark(index) == Mark::Semicolon
+        });
+        let tokens = self.code.tokens;
+        self.found.fragments.push(Fragment {
+            range: tokens[open].start()..tokens[close.index].end(),
+            is_code,
+        });
+        let after = close.after;
+        match self.flow.next(after) {
+            Some((place, Step::Token(next))) if !is_code && self.code.is(next, ",") => {
+                Some(place.after())
+            }
+            _ => Some(after),
+        }
+    }
+
     /// Reads one declaration along every path, and prepares the reading of what follows.
     fn declaration(&mut self, start: Place, extra: Condition) {
         let start_offset = self.offset(start);
         let base = Condition::all([self.directives.condition_at(start_offset), extra]);
+        if let Some(after) = self.fragment(start, &base) {
+            return self.arrive(after, Condition::Always);
+        }
         let mut left = vec![Variant::new(start, &base)];
         let mut endings = Vec::new();
         while let Some(variant) = left.pop() {

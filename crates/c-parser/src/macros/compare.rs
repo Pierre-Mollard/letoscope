@@ -50,7 +50,8 @@ impl Macros {
         let changed = (0..).zip(&numbers).filter(|one| has_other_includes(*one));
         let changed = changed.map(|(id, _)| old_headers.path(id));
         let changed = changed.chain(added.iter().map(|id| new_headers.path(id)));
-        let changed: Vec<&str> = changed.collect();
+        let choices = new_headers.choices().different(old_headers.choices());
+        let changed: Vec<&str> = changed.chain(choices).collect();
         let mut found = Comparison {
             paths: Paths::new(old_headers, new_headers, &changed),
             old,

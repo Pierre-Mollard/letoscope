@@ -2,7 +2,7 @@
 
 use c_queries::{AboutPlace, AddedParameter, MacroSteps, PlaceKind};
 use gen_lsp_types::{
-    Location, Position, TextDocumentIdentifier, TextDocumentPositionParams, WorkspaceEdit,
+    Location, Position, Range, TextDocumentIdentifier, TextDocumentPositionParams, WorkspaceEdit,
 };
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,22 @@ impl From<AddedParameter> for Added {
 
 /// The server says which build is selected.
 pub const BUILD: &str = "letoscope/build";
+
+/// The user asked to format, or saves a file. LSP has the same question for both.
+pub const FORMAT: &str = "letoscope/format";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatParams {
+    pub text_document: TextDocumentIdentifier,
+    /// The selected lines. Without it, all of them.
+    pub range: Option<Range>,
+    #[serde(default)]
+    pub is_save: bool,
+}
+
+/// The server says whether the files are formatted when they are saved.
+pub const FORMAT_ON_SAVE: &str = "letoscope/formatOnSave";
 
 /// A tool of a coding agent. The answer is a text.
 pub const TOOL: &str = "letoscope/tool";

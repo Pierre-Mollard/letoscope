@@ -87,7 +87,7 @@ fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
 }
 
 /// The code of each kind: to choose what to show, in the editor or in `letoscope.toml`.
-pub const KINDS: [(DiagnosticKind, &str); 25] = [
+pub const KINDS: [(DiagnosticKind, &str); 39] = [
     (DiagnosticKind::Syntax, "syntax"),
     (DiagnosticKind::MissingFile, "missing-file"),
     (DiagnosticKind::UnknownName, "unknown-name"),
@@ -113,6 +113,20 @@ pub const KINDS: [(DiagnosticKind, &str); 25] = [
     (DiagnosticKind::DoesNothing, "does-nothing"),
     (DiagnosticKind::Different, "different-declaration"),
     (DiagnosticKind::MissingCase, "missing-case"),
+    (DiagnosticKind::Format, "format"),
+    (DiagnosticKind::WrongType, "wrong-type"),
+    (DiagnosticKind::WrongPointer, "wrong-pointer"),
+    (DiagnosticKind::NotAPointer, "not-a-pointer"),
+    (DiagnosticKind::ConstRemoved, "const-removed"),
+    (DiagnosticKind::ConstWritten, "const-written"),
+    (DiagnosticKind::SignCompared, "sign-compared"),
+    (DiagnosticKind::TooBig, "too-big"),
+    (DiagnosticKind::OutOfArray, "out-of-array"),
+    (DiagnosticKind::DividedByZero, "divided-by-zero"),
+    (DiagnosticKind::LongShift, "long-shift"),
+    (DiagnosticKind::PointerSize, "pointer-size"),
+    (DiagnosticKind::ReturnedLocal, "returned-local"),
+    (DiagnosticKind::UnknownEscape, "unknown-escape"),
 ];
 
 pub fn name_of(kind: DiagnosticKind) -> &'static str {

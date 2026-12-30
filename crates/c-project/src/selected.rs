@@ -396,7 +396,7 @@ fn add_own(given: &mut GivenBuild, all: HashMap<Box<str>, Vec<Values>>) {
 }
 
 /// Without `..`: the file is not always there.
-fn cleaned(path: &Path) -> PathBuf {
+pub fn cleaned(path: &Path) -> PathBuf {
     let mut found = PathBuf::new();
     for part in path.components() {
         match part {

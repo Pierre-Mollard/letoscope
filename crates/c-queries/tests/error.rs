@@ -55,6 +55,8 @@ fn in_function(code: &str) -> Vec<String> {
 fn code_that_is_right() {
     for code in [
         "return run(a, 1);",
+        "outer: for (;;) { while (a) { if (a > 1) break outer; continue outer; } }",
+        "if (int b = run(a, 1); b > 1) a = b; else a = b + 1; switch (int c = a; c) { case 1: stop(); }",
         "int b = a ? 1 : 2, c[2] = { 1, [1] = 2 }; return b * (a) + c[0];",
         "for (int i = 0; i < LIMIT; i++) if (i) stop(); else run(1, 2);",
         "do { a--; } while (a); switch (a) { case 1: default: break; } return (int)a;",
@@ -69,6 +71,21 @@ fn code_that_is_right() {
         "#ifdef _WIN32\n    WaitForSingleObject(a);\n#endif\n    return 0;",
     ] {
         assert_eq!(in_function(code), [] as [&str; 0], "{code}");
+    }
+}
+
+/// Another file includes it in the middle of a function, or of a table: its names are there.
+#[test]
+fn files_that_are_only_a_part() {
+    for code in [
+        "/* a */\n{\n    int b = data[0];\n    if (b > limit) { stop(); }\n    return b;\n}\n",
+        "{\n    \"a\",\n    .size = REG_0,\n},\n{ .size = REG_1 },\n",
+    ] {
+        assert_eq!(
+            wrong(&format!("{HEADER}// file: b.c\n{code}")),
+            [""; 0],
+            "{code}"
+        );
     }
 }
 

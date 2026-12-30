@@ -103,8 +103,12 @@ silently.
 
 - Types of expressions, for data flow and for calls through function pointers
 - Conditions and loops, for control flow
-- C23 is read, except the file that an `#embed` gives. Later, the next version of C: `if (int a = f(); a > 1)`, or
-  `break outer;`
+- C23 is read, except the file that an `#embed` gives. So are two things of the next version of C: `if (int a = f(); a > 1)`, and
+  `break outer;`.
+- When only the head of a function depends on an `#if`, or only its end, the function is read once, on the side that has it. What the other
+  sides would see in its code is not reported.
+- (+) A file that starts with `{`, `.c` or `.h`, is made to be included: it is read as the code of a function, or as the values of a table. In
+  the editor, its names that nothing declares are not shown as unknown, as they are in the file that includes it.
 
 ## Open questions
 

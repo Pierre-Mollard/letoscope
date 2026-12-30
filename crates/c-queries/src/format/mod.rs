@@ -9,7 +9,7 @@
 
 mod layout;
 mod pieces;
-mod style;
+pub mod style;
 mod texts;
 mod wrap;
 

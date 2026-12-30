@@ -7,7 +7,7 @@ use c_linker::types::Spot;
 use c_linker::{Kind, Place};
 use c_parser::{TokenKind, UseKind};
 
-use super::target::Number;
+use super::target::{Number, Word};
 use super::{Answer, FieldAt, Layout, MAYBE, Measurer, Size, Why};
 use crate::expand::{Piece, pieces};
 
@@ -20,6 +20,8 @@ pub(crate) struct Type {
     pub derived: Vec<Derived>,
     /// `__attribute__((aligned(8)))` on a `typedef`.
     pub align: Option<u64>,
+    /// What is `const`: the bit 0 is for the base, the bit 1 for what is made from it, and so on until the name.
+    pub consts: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,10 +46,10 @@ pub(crate) enum Base {
 /// `struct a { ... }`
 #[derive(Debug)]
 pub(crate) struct Body {
-    kind: UseKind,
-    name: Option<String>,
+    pub kind: UseKind,
+    pub name: Option<String>,
     /// What is between the braces.
-    code: Vec<Piece>,
+    pub code: Vec<Piece>,
     marks: Marks,
     /// `#pragma pack(1)`
     pack: Option<u64>,
@@ -62,14 +64,24 @@ pub(crate) struct Marks {
     vector: Option<u64>,
     /// `mode(DI)`
     mode: Option<u64>,
+    /// As the one of a [`Type`].
+    consts: u32,
 }
 
 impl Marks {
-    fn add(&mut self, other: Self) {
+    pub fn of_consts(consts: u32) -> Self {
+        Self {
+            consts,
+            ..Self::default()
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
         self.is_packed |= other.is_packed;
         self.align = self.align.max(other.align);
         self.vector = self.vector.or(other.vector);
         self.mode = self.mode.or(other.mode);
+        self.consts |= other.consts;
     }
 }
 
@@ -143,7 +155,7 @@ impl<'c> Reader<'c> {
 }
 
 impl Piece {
-    pub(super) fn mark(text: &str) -> Self {
+    pub(crate) fn mark(text: &str) -> Self {
         let mut found = pieces(b";").remove(0);
         text.clone_into(&mut found.text);
         found.at = None;
@@ -181,7 +193,16 @@ fn is_qualifier(word: &str) -> bool {
     )
 }
 
-pub(super) fn is_number_word(word: &str) -> bool {
+fn is_const_word(word: &str) -> bool {
+    matches!(word, "const" | "__const" | "__const__" | "constexpr")
+}
+
+/// Of a level of a type. Deeper ones than 31 are never written.
+fn bit(level: usize) -> u32 {
+    1u32.checked_shl(level as u32).unwrap_or(0)
+}
+
+pub(crate) fn is_number_word(word: &str) -> bool {
     matches!(
         word,
         "char"
@@ -202,7 +223,7 @@ pub(super) fn is_number_word(word: &str) -> bool {
     )
 }
 
-pub(super) fn is_typeof(word: &str) -> bool {
+pub(crate) fn is_typeof(word: &str) -> bool {
     matches!(word, "typeof" | "__typeof__" | "__typeof" | "typeof_unqual")
 }
 
@@ -235,6 +256,7 @@ impl Type {
             base: Base::Number(number),
             derived: Vec::new(),
             align: None,
+            consts: 0,
         }
     }
 
@@ -255,7 +277,34 @@ impl Type {
     }
 
     pub fn pointer(mut self) -> Self {
+        self.consts = self.known_consts();
         self.derived.insert(0, Derived::Pointer);
+        self
+    }
+
+    /// Without what was `const` in something that isn't there any more.
+    pub fn known_consts(&self) -> u32 {
+        self.consts & (bit(self.derived.len() + 1).wrapping_sub(1))
+    }
+
+    /// Whether nothing can write in it. An array is as its elements.
+    pub fn is_const(&self) -> bool {
+        let arrays = self.derived.iter();
+        let arrays = arrays.take_while(|one| matches!(one, Derived::Array(_)));
+        let top = self.derived.len();
+        (top - arrays.count()..=top).any(|level| self.consts & bit(level) != 0)
+    }
+
+    /// An array that is `const`, before it becomes a pointer.
+    pub fn with_const_elements(mut self) -> Self {
+        let level = self.derived.len();
+        self.consts = self.known_consts() & !bit(level) | bit(level.saturating_sub(1));
+        self
+    }
+
+    /// The type of a value that is read from it.
+    pub fn without_const(mut self) -> Self {
+        self.consts = self.known_consts() & !bit(self.derived.len());
         self
     }
 }
@@ -285,6 +334,52 @@ pub(crate) struct Signature {
     pub parameters: Option<Vec<Shape>>,
     /// `...`
     pub is_open: bool,
+}
+
+/// The same, without comparing anything.
+pub(crate) struct TypedSignature {
+    pub result: Type,
+    pub parameters: Option<Vec<Type>>,
+    pub is_open: bool,
+}
+
+/// What is before the `{` of a function.
+pub(crate) struct Head {
+    pub result: Type,
+    /// The offset of each name, and its type.
+    pub parameters: Option<Vec<(Option<usize>, Answer<Type>)>>,
+    pub is_open: bool,
+}
+
+/// An array, or a function, that is given to a function is a pointer.
+pub(crate) fn as_parameter(derived: &mut Vec<Derived>) {
+    match derived.first() {
+        Some(Derived::Array(_)) => derived[0] = Derived::Pointer,
+        Some(Derived::Function) => derived.insert(0, Derived::Pointer),
+        _ => {}
+    }
+}
+
+/// What is between the commas that are in no bracket. One empty part when there is nothing.
+pub(crate) fn parts(code: &[Piece]) -> Vec<&[Piece]> {
+    let mut found = Vec::new();
+    let (mut start, mut depth) = (0, 0);
+    for (at, piece) in code.iter().enumerate() {
+        if piece.kind != TokenKind::Symbol {
+            continue;
+        }
+        match &*piece.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 0 => {
+                found.push(&code[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&code[start..]);
+    found
 }
 
 impl Shape {
@@ -329,81 +424,107 @@ impl Measurer<'_, '_> {
 
     /// What a function takes and gives, from the code before its `{`.
     pub fn signature(&self, file: Spot, head: Range<usize>, place: Place) -> Answer<Signature> {
+        let found = self.typed_signature(file, head, place)?;
+        let parameters = found.parameters.map(|list| {
+            let shapes = list.into_iter().map(|kind| {
+                let mut shape = self.shape(kind)?;
+                // The array can be in a `typedef`.
+                as_parameter(&mut shape.derived);
+                Ok(shape)
+            });
+            shapes.collect::<Answer<Vec<Shape>>>()
+        });
+        Ok(Signature {
+            result: self.shape(found.result)?,
+            parameters: parameters.transpose()?,
+            is_open: found.is_open,
+        })
+    }
+
+    /// The same, with the types as they are written.
+    pub fn typed_signature(
+        &self,
+        file: Spot,
+        head: Range<usize>,
+        place: Place,
+    ) -> Answer<TypedSignature> {
         let project = self.known.project_of(file);
         let declared = project.declared(place);
         let code = self.code(file, head, declared.start())?;
         if code.iter().any(|piece| piece.text == MAYBE) {
             return Err(Why::Build);
         }
-        let name = project.name(declared.name());
-        let mut reader = Reader::new(&code);
+        let found = self.signature_of(file, &code, project.name(declared.name()))?;
+        let parameters = found.parameters.map(|list| {
+            let kinds = list.into_iter().map(|(_, kind)| kind);
+            kinds.collect::<Answer<Vec<Type>>>()
+        });
+        Ok(TypedSignature {
+            result: found.result,
+            parameters: parameters.transpose()?,
+            is_open: found.is_open,
+        })
+    }
+
+    /// From the code without its macros. A parameter that isn't understood says nothing of the others.
+    pub fn signature_of(&self, file: Spot, code: &[Piece], name: &str) -> Answer<Head> {
+        let mut reader = Reader::new(code);
         let (base, marks) = self.specifiers(file, &mut reader)?;
-        let (own, mut derived, _) = self.declarator(file, &mut reader)?;
+        let (own, mut derived, own_marks) = self.declarator(file, &mut reader)?;
         if own.is_none_or(|own| own.text != name) || derived.first() != Some(&Derived::Function) {
             return Err(Why::Unknown);
         }
         derived.remove(0);
-        let result = self.shape(self.with(&base, derived, &marks)?)?;
+        let marks = Marks {
+            consts: own_marks.consts,
+            ..marks
+        };
+        let mut found = Head {
+            result: self.with(&base, derived, &marks)?,
+            parameters: None,
+            is_open: false,
+        };
         let at = (0..code.len())
             .find(|&at| {
                 code[at].text == name && code.get(at + 1).is_some_and(|next| next.text == "(")
             })
             .ok_or(Why::Unknown)?;
-        let inside = Reader {
-            code: &code,
-            at: at + 1,
-        }
-        .inside()?;
-        let mut found = Signature {
-            result,
-            parameters: None,
-            is_open: false,
-        };
+        let inside = Reader { code, at: at + 1 }.inside()?;
         let mut parameters = Vec::new();
-        let mut start = 0;
-        let mut depth = 0;
-        for (at, piece) in inside.iter().map(Some).chain([None]).enumerate() {
-            match piece.map(|piece| &*piece.text) {
-                Some("(" | "[" | "{") => depth += 1,
-                Some(")" | "]" | "}") => depth -= 1,
-                Some(",") | None if depth == 0 => {
-                    let one = &inside[start..at];
-                    start = at + 1;
-                    match one {
-                        [] => return Ok(found),
-                        [only] if only.text == "..." => found.is_open = true,
-                        [only] if only.text == "void" => {}
-                        _ => {
-                            let mut kind = self.type_name(file, one)?;
-                            match kind.derived.first() {
-                                Some(Derived::Array(_)) => kind.derived[0] = Derived::Pointer,
-                                Some(Derived::Function) => {
-                                    kind.derived.insert(0, Derived::Pointer);
-                                }
-                                _ => {}
-                            }
-                            let mut shape = self.shape(kind)?;
-                            // The array can be in a `typedef`.
-                            match shape.derived.first() {
-                                Some(Derived::Array(_)) => shape.derived[0] = Derived::Pointer,
-                                Some(Derived::Function) => {
-                                    shape.derived.insert(0, Derived::Pointer);
-                                }
-                                _ => {}
-                            }
-                            parameters.push(shape);
-                        }
-                    }
-                }
-                _ => {}
+        for one in parts(inside) {
+            match one {
+                [] => return Ok(found),
+                [only] if only.text == "..." => found.is_open = true,
+                [only] if only.text == "void" => {}
+                _ => parameters.push(self.parameter(file, one)),
             }
         }
         found.parameters = Some(parameters);
         Ok(found)
     }
 
+    /// The offset of the name of a parameter, and its type.
+    fn parameter(&self, file: Spot, code: &[Piece]) -> (Option<usize>, Answer<Type>) {
+        let mut reader = Reader::new(code);
+        let mut at = None;
+        let mut read = || {
+            let (base, mut marks) = self.specifiers(file, &mut reader)?;
+            let (own, derived, own_marks) = self.declarator(file, &mut reader)?;
+            at = own.and_then(|own| own.at);
+            if !reader.is_end() {
+                return Err(reader.why());
+            }
+            marks.add(own_marks);
+            let mut kind = self.with(&base, derived, &marks)?;
+            as_parameter(&mut kind.derived);
+            Ok(kind)
+        };
+        let kind = read();
+        (at, kind)
+    }
+
     /// Whether a type starts there.
-    pub(super) fn is_type(&self, file: Spot, reader: &Reader) -> bool {
+    pub(crate) fn is_type(&self, file: Spot, reader: &Reader) -> bool {
         let word = reader.text();
         if is_number_word(word) || tag_of(word).is_some() || is_typeof(word) {
             return true;
@@ -493,7 +614,7 @@ impl Measurer<'_, '_> {
     }
 
     /// The type before the names that a declaration gives, and its attributes.
-    pub(super) fn specifiers(&self, file: Spot, reader: &mut Reader) -> Answer<(Type, Marks)> {
+    pub(crate) fn specifiers(&self, file: Spot, reader: &mut Reader) -> Answer<(Type, Marks)> {
         self.step()?;
         let mut marks = Marks::default();
         let mut base: Option<Type> = None;
@@ -503,13 +624,16 @@ impl Measurer<'_, '_> {
             base,
             derived: Vec::new(),
             align: None,
+            consts: 0,
         };
+        let mut is_const = false;
         loop {
             let word = reader.text();
             if self.mark(file, reader, &mut marks)? {
                 continue;
             }
             if is_qualifier(word) {
+                is_const |= is_const_word(word);
                 reader.at += 1;
             } else if word == "_Atomic" {
                 reader.at += 1;
@@ -574,6 +698,9 @@ impl Measurer<'_, '_> {
             let is_unsigned = words.contains(&"unsigned");
             found = Type::number(file, self.target.integer(size, is_unsigned));
         }
+        if is_const {
+            found.consts |= bit(found.derived.len());
+        }
         Ok((found, marks))
     }
 
@@ -596,6 +723,7 @@ impl Measurer<'_, '_> {
             align,
             is_unsigned: false,
             is_float: true,
+            word: Word::Fixed,
         };
         if words.is_empty() {
             return None;
@@ -603,7 +731,7 @@ impl Measurer<'_, '_> {
         Some(Base::Number(if count("void") > 0 {
             return Some(Base::Void);
         } else if count("_Bool") > 0 {
-            Number::new(1, true)
+            Number::new(1, true).written(Word::Bool)
         } else if count("char") > 0 {
             Number::new(1, is_unsigned)
         } else if count("short") > 0 {
@@ -621,15 +749,15 @@ impl Measurer<'_, '_> {
             Number::new(16, is_unsigned || count("__uint128_t") > 0)
         } else {
             match count("long") {
-                0 => Number::new(4, is_unsigned),
-                1 => target.long(is_unsigned),
-                _ => target.integer(8, is_unsigned),
+                0 => Number::new(4, is_unsigned).written(Word::Int),
+                1 => target.long(is_unsigned).written(Word::Long),
+                _ => target.integer(8, is_unsigned).written(Word::LongLong),
             }
         }))
     }
 
     /// `*a[3]`: the name, what it adds to the type, and its attributes.
-    fn declarator<'c>(
+    pub(crate) fn declarator<'c>(
         &self,
         file: Spot,
         reader: &mut Reader<'c>,
@@ -644,6 +772,7 @@ impl Measurer<'_, '_> {
             match reader.text() {
                 "*" => pointers += 1,
                 "^" => return Err(Why::Unknown),
+                word if is_const_word(word) => marks.consts |= bit(pointers),
                 word if is_qualifier(word) || word == "_Atomic" => {}
                 // `void __user *a`, or `__u32 __bitwise __le32`: it only says how to use it.
                 word if is_note(reader)
@@ -655,6 +784,7 @@ impl Measurer<'_, '_> {
         }
         let mut name = None;
         let mut derived = Vec::new();
+        let mut inner = Marks::default();
         let is_group = reader.text() == "("
             && (matches!(reader.after(), "*" | "(" | "__attribute__")
                 || reader.code.get(reader.at + 2).is_some_and(|piece| {
@@ -668,13 +798,14 @@ impl Measurer<'_, '_> {
             if !inside.is_end() {
                 return Err(inside.why());
             }
-            marks.add(own_marks);
+            inner = own_marks;
             name = own;
             derived = first;
         } else if reader.is_word() {
             name = reader.code.get(reader.at);
             reader.at += 1;
         }
+        let inside = derived.len();
         loop {
             match reader.text() {
                 "[" if reader.after() != "[" => {
@@ -697,6 +828,11 @@ impl Measurer<'_, '_> {
             }
         }
         derived.extend((0..pointers).map(|_| Derived::Pointer));
+        inner.consts = inner
+            .consts
+            .checked_shl((derived.len() - inside) as u32)
+            .unwrap_or(0);
+        marks.add(inner);
         loop {
             if self.mark(file, reader, &mut marks)? {
                 continue;
@@ -714,11 +850,14 @@ impl Measurer<'_, '_> {
         Ok((name, derived, marks))
     }
 
-    fn with(&self, base: &Type, derived: Vec<Derived>, marks: &Marks) -> Answer<Type> {
+    pub(crate) fn with(&self, base: &Type, derived: Vec<Derived>, marks: &Marks) -> Answer<Type> {
         let mut found = base.clone();
+        let level = found.derived.len();
+        let own = marks.consts.checked_shl(level as u32).unwrap_or(0);
+        found.consts = found.known_consts() | own;
         found.derived.splice(0..0, derived);
         if let Some(size) = marks.vector {
-            found = Type::number(base.file, Number::new(size, false));
+            found = Type::number(base.file, Number::new(size, false).written(Word::Vector));
         }
         if let Some(size) = marks.mode {
             found = Type::number(base.file, self.target.integer(size, false));
@@ -728,7 +867,7 @@ impl Measurer<'_, '_> {
     }
 
     /// `struct a *`, between the parentheses of a cast or of `sizeof`.
-    pub(super) fn type_name(&self, file: Spot, code: &[Piece]) -> Answer<Type> {
+    pub(crate) fn type_name(&self, file: Spot, code: &[Piece]) -> Answer<Type> {
         let mut reader = Reader::new(code);
         let (base, mut marks) = self.specifiers(file, &mut reader)?;
         let (_, derived, own) = self.declarator(file, &mut reader)?;
@@ -739,7 +878,7 @@ impl Measurer<'_, '_> {
         self.with(&base, derived, &marks)
     }
 
-    pub(super) fn base(&self, file: Spot, code: &[Piece]) -> Answer<(Type, Marks)> {
+    pub(crate) fn base(&self, file: Spot, code: &[Piece]) -> Answer<(Type, Marks)> {
         self.specifiers(file, &mut Reader::new(code))
     }
 
@@ -776,9 +915,18 @@ impl Measurer<'_, '_> {
     }
 
     /// How many elements a list has, or a text.
-    fn count(&self, reader: &mut Reader) -> Answer<u64> {
-        if let Some(size) = reader.code.get(reader.at).and_then(super::value::text_size) {
-            return Ok(size);
+    pub(crate) fn count(&self, reader: &mut Reader) -> Answer<u64> {
+        let texts = reader.code[reader.at..].iter();
+        let texts = texts.take_while(|piece| piece.kind == TokenKind::String);
+        let sizes: Option<Vec<u64>> = texts.map(super::value::text_size).collect();
+        let sizes = sizes.ok_or(Why::Unknown)?;
+        if !sizes.is_empty() {
+            reader.at += sizes.len();
+            // `"%" PRIu64`, when nothing says what it is.
+            if reader.is_word() {
+                return Err(Why::Unknown);
+            }
+            return Ok(sizes.iter().sum::<u64>() - (sizes.len() as u64 - 1));
         }
         if reader.text() != "{" {
             return Err(reader.why());
@@ -805,7 +953,7 @@ impl Measurer<'_, '_> {
         Ok(count)
     }
 
-    pub(super) fn of_declaration(&self, file: Spot, code: &[u8], name: &str) -> Answer<Type> {
+    pub(crate) fn of_declaration(&self, file: Spot, code: &[u8], name: &str) -> Answer<Type> {
         let mut code = pieces(code);
         for piece in &mut code {
             piece.at = None;
@@ -815,7 +963,7 @@ impl Measurer<'_, '_> {
     }
 
     /// The type of a variable or of a `typedef`.
-    pub(super) fn typed(&self, file: Spot, place: Place) -> Answer<Type> {
+    pub(crate) fn typed(&self, file: Spot, place: Place) -> Answer<Type> {
         self.deeper(|| {
             let declared = self.known.project_of(file).declared(place);
             let code = self.code(file, declared.range(), declared.start())?;
@@ -828,7 +976,7 @@ impl Measurer<'_, '_> {
     }
 
     /// The same type without any `typedef`: a number, a structure, or something made from them.
-    pub(super) fn plain(&self, kind: Type) -> Answer<Type> {
+    pub(crate) fn plain(&self, kind: Type) -> Answer<Type> {
         let Base::Name(name) = &kind.base else {
             return Ok(kind);
         };
@@ -837,7 +985,8 @@ impl Measurer<'_, '_> {
             let is_own = found.iter().any(|(file, _)| !file.is_system);
             if !is_own && let Some(number) = self.target.standard(name) {
                 let base = Type::number(kind.file, number);
-                return self.with(&base, kind.derived.clone(), &Marks::default());
+                let marks = Marks::of_consts(kind.known_consts());
+                return self.with(&base, kind.derived.clone(), &marks);
             }
             let [(file, place)] = found[..] else {
                 return Err(if is_own { Why::Build } else { Why::Unknown });
@@ -846,9 +995,19 @@ impl Measurer<'_, '_> {
             let base = self.typed(file, place)?;
             let marks = Marks {
                 align: kind.align,
+                consts: kind.known_consts(),
                 ..Marks::default()
             };
-            self.plain(self.with(&base, kind.derived.clone(), &marks)?)
+            let mut found = self.plain(self.with(&base, kind.derived.clone(), &marks)?)?;
+            // The name can be for something else on another computer.
+            if let Base::Number(number) = &mut found.base {
+                number.word = match number.word {
+                    Word::Long => Word::Pointer,
+                    Word::LongLong => Word::Fixed,
+                    word => word,
+                };
+            }
+            Ok(found)
         })
     }
 
@@ -879,7 +1038,7 @@ impl Measurer<'_, '_> {
         found.ok_or(Why::Unknown)
     }
 
-    pub(super) fn size(&self, kind: &Type) -> Answer<Size> {
+    pub(crate) fn size(&self, kind: &Type) -> Answer<Size> {
         let with = |size: Size| Size {
             align: kind.align.unwrap_or(size.align),
             ..size
@@ -959,7 +1118,7 @@ impl Measurer<'_, '_> {
     }
 
     /// The type of a field, and where it starts, in bits.
-    pub(super) fn field(&self, structure: &Type, name: &str) -> Answer<(Type, Option<u64>)> {
+    pub(crate) fn field(&self, structure: &Type, name: &str) -> Answer<(Type, Option<u64>)> {
         let Base::Body(body) = &structure.base else {
             return Err(Why::Unknown);
         };
@@ -969,7 +1128,7 @@ impl Measurer<'_, '_> {
         Ok((kind, start.map(|field| field.start)))
     }
 
-    fn field_type(&self, file: Spot, code: &[Piece], name: &str) -> Answer<Type> {
+    pub(crate) fn field_type(&self, file: Spot, code: &[Piece], name: &str) -> Answer<Type> {
         let mut reader = Reader::new(code);
         while !reader.is_end() {
             let start = reader.at;
@@ -989,8 +1148,10 @@ impl Measurer<'_, '_> {
             if let Ok(found) = self.declared(file, one, name) {
                 return Ok(found);
             }
-            // In a structure without a name.
-            if let Ok((base, _)) = self.base(file, one)
+            // In a structure without a name, and that isn't a field itself.
+            let mut inside = Reader::new(one);
+            if let Ok((base, _)) = self.specifiers(file, &mut inside)
+                && inside.is_end()
                 && let Base::Body(body) = &base.base
                 && let Ok(found) = self.field_type(file, &body.code, name)
             {
@@ -1009,7 +1170,7 @@ impl Measurer<'_, '_> {
     }
 
     /// The structure that a type is.
-    pub(super) fn structure(&self, kind: Type) -> Answer<Type> {
+    pub(crate) fn structure(&self, kind: Type) -> Answer<Type> {
         let kind = self.plain(kind)?;
         if !kind.derived.is_empty() {
             return Err(Why::Unknown);
@@ -1027,7 +1188,7 @@ impl Measurer<'_, '_> {
         self.body(self.base(file, &code)?.0)
     }
 
-    pub(super) fn layout(&self, kind: &Type) -> Answer<Rc<Layout>> {
+    pub(crate) fn layout(&self, kind: &Type) -> Answer<Rc<Layout>> {
         let Base::Body(body) = &kind.base else {
             return Err(Why::Unknown);
         };
@@ -1294,7 +1455,7 @@ impl Placing {
 pub(super) type Values = Vec<(String, Answer<i128>)>;
 
 impl Measurer<'_, '_> {
-    pub(super) fn enum_values(&self, file: Spot, code: &[Piece]) -> Values {
+    pub(crate) fn enum_values(&self, file: Spot, code: &[Piece]) -> Values {
         let mut found: Values = Vec::new();
         let mut next: Answer<i128> = Ok(0);
         let mut reader = Reader::new(code);
@@ -1331,7 +1492,7 @@ impl Measurer<'_, '_> {
         found
     }
 
-    pub(super) fn enum_value(&self, file: Spot, place: Place) -> Answer<i128> {
+    pub(crate) fn enum_value(&self, file: Spot, place: Place) -> Answer<i128> {
         self.deeper(|| {
             let project = self.known.project_of(file);
             let declared = project.declared(place);
@@ -1345,7 +1506,7 @@ impl Measurer<'_, '_> {
     }
 
     /// `const int a = 1;`
-    pub(super) fn first_value(&self, file: Spot, place: Place) -> Answer<i128> {
+    pub(crate) fn first_value(&self, file: Spot, place: Place) -> Answer<i128> {
         self.deeper(|| {
             let project = self.known.project_of(file);
             let declared = project.declared(place);

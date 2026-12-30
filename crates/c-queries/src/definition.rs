@@ -373,7 +373,7 @@ pub fn of_include(code: &Code, view: &View, text: &[u8], offset: usize) -> Optio
     let before = text.get(..offset)?;
     let start = before.iter().rposition(is_end).map_or(0, |end| end + 1);
     let mut includes = view.file().includes().iter();
-    let include = includes.find(|include| (start..=offset).contains(&include.start))?;
+    let include = includes.find(|one| (start..=offset).contains(&one.start) && !one.is_given)?;
     let (kind, files) = view.include_at(include.start)?;
     let places = files.iter().map(|(file, when)| Place {
         path: code.project.file(*file).path().to_owned(),

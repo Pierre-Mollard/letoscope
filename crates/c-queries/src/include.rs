@@ -368,10 +368,11 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             path: path.into(),
             is_local,
             is_kept: false,
+            is_given: false,
         };
         let from = |file: FileId| Includes {
             path: project.file(file).path().into(),
-            list: Vec::new(),
+            ..Includes::default()
         };
         let own = Includes {
             list: vec![include.clone()],
@@ -405,10 +406,12 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             path: path.into(),
             is_local,
             is_kept: false,
+            is_given: false,
         };
         let file = Includes {
             path: project.file(from).path().into(),
             list: vec![include],
+            ..Includes::default()
         };
         let headers = project.headers();
         let found = headers.possible(&file).remove(0);

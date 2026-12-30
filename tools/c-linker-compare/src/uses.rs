@@ -439,6 +439,7 @@ pub fn seen_from(project: &Project, file: FileId) -> HashSet<FileId> {
     let includes = Includes {
         path: content.path().into(),
         list: content.includes().to_vec(),
+        ..Includes::default()
     };
     let headers = project.headers();
     let seen = headers.seen_from(&includes);

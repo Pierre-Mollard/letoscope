@@ -339,22 +339,31 @@ pub fn includes(code: &Code, path: &str, text: &[u8]) -> Vec<(Range<usize>, Stri
     };
     let view = View::new(code.project, file);
     let includes = view.file().includes().iter();
-    let found = includes.filter_map(|include| {
+    let found = includes.filter(|include| !include.is_given);
+    let found = found.filter_map(|include| {
         let line = &text[include.start..];
         let line = &line[..line
             .iter()
             .position(|byte| *byte == b'\n')
             .unwrap_or(line.len())];
-        let at = line
-            .windows(include.path.len().max(1))
-            .position(|part| part == include.path.as_bytes())?;
+        let find = |path: &[u8]| {
+            let mut parts = line.windows(path.len().max(1));
+            Some((parts.position(|part| part == path)?, path.len()))
+        };
+        // `#include NAME`
+        let name = || {
+            let computed = &view.file().computed_names();
+            let (_, name) = computed.iter().find(|(start, _)| *start == include.start)?;
+            find(name.as_bytes())
+        };
+        let (at, length) = find(include.path.as_bytes()).or_else(name)?;
         let start = include.start + at;
         let target = match &view.include_at(include.start)?.1[..] {
             [(file, _)] => code.project.file(*file).path().to_owned(),
             [] => code.system?.header(&include.path)?.to_owned(),
             _ => return None,
         };
-        Some((start..start + include.path.len(), target))
+        Some((start..start + length, target))
     });
     found.collect()
 }

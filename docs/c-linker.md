@@ -121,7 +121,7 @@ In this order, stopping at the first step that finds something:
   the one of ARM, the next `<asm/...>` are those of ARM too.
 - When a header only includes another one in some builds, the files that include it can read this
   other one before, in the other builds: its definitions are given too.
-- (+) `#include NAME`, where a macro gives the name of the header, is a missing header.
+- `#include NAME`, where a macro gives the name of the header, is this header when only one is possible. (+) Otherwise, it is a missing header.
 - **The build files** (LETO-34). Without them, nothing changes.
   - When the include folders of a file are known, an `#include` is the first header with this name in
     them, as for the compiler.
@@ -131,6 +131,16 @@ In this order, stopping at the first step that finds something:
   - When no folder has a header, but only one header of the project has this path, it is this one, as "can't tell":
     `./configure` can give the folder, as for `"common/common.h"` in x264. (+) Not when several have this path, nor
     when the system has one with this name. Not in Linux and U-Boot, where all the folders are known.
+  - The names that the files use check these headers (LETO-123), decided by Pierre on 2026-12-30:
+    - A header stays "can't tell", even when the file uses what it declares: no build file gives its folder.
+    - When none of the files that include it in this way uses what it declares, it is left out, and is "outside the project". (+) With
+      fewer than 30 files, nothing is decided: in NuttX and SDL, up to 13 files include the right header and use nothing of it. In
+      ESP-IDF, the `sdkconfig.h` of one test was the one of 1,500 other files.
+    - When several headers have this path, it is the only one that declares something that the file uses. When two of them do, or none, it
+      stays outside.
+    - What a header includes counts too. (+) For several headers, only when none of them declares a name itself. (+) A name that the file
+      declares, or that another of its headers gives, doesn't count.
+    - (+) This is decided when the project is read. While the code is being typed, the headers stay the same.
   - In U-Boot, the build makes a link, `asm/arch`, to the folder of the chip. `<asm/arch/clock.h>` is the one of each
     chip that has it, as "can't tell".
   - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
@@ -195,7 +205,7 @@ In this order, stopping at the first step that finds something:
   - (+) In Linux, these folders are not used: most files can be compiled for every architecture, so they settle
     nothing, and reading the project takes twice the time.
   - (+) The macros that Kbuild gives, such as `__KERNEL__`, are used in both, as those of the Makefiles.
-  - Later: the headers of `-include`.
+  - The headers of `-include` are not read yet for Kbuild. For the other tools, they count as the first `#include` of the file.
 - (+) A condition that is always true, `defined(A) || !defined(A)`, is not shown.
 - (+) `#pragma weak` is not read: two files in Redis, ESP-IDF and Linux together have one.
 - (+) In `(push)(1)`, the parentheses prevent a macro `push` from being used. The linker doesn't know

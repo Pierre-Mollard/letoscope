@@ -8,13 +8,16 @@ mod macros;
 mod plain;
 mod reach;
 mod tree;
+mod types;
 mod values;
 mod words;
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use c_linker::system::value as in_system;
 use c_linker::{Declared, FileId, Kind, Project};
 use c_parser::{Condition, Directives, Locals, Source, Token, TokenKind, UseKind, is_header};
 
@@ -36,6 +39,8 @@ struct Report {
     fix: Option<Fix>,
     /// Only when it is wrong in all the builds that have it.
     is_for_all: bool,
+    /// It comes from a header of this computer: another one, with other options, can have something else.
+    is_of_system: bool,
 }
 
 impl Report {
@@ -47,6 +52,7 @@ impl Report {
             other: None,
             fix: None,
             is_for_all: false,
+            is_of_system: false,
         }
     }
 
@@ -625,8 +631,58 @@ pub(crate) fn is_other_language(path: &str, text: &[u8]) -> bool {
         })
 }
 
-/// What is wrong in the functions of a file.
+/// What is wrong in the functions of a file, without their types.
 pub fn mistakes(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic> {
+    let check = |function: &Function, reports: &mut Vec<Report>| {
+        plain::check(function, reports);
+        values::Values::new(function).read_too_early(reports);
+    };
+    in_functions(known, file, text, &check, (0, 1))
+}
+
+/// What is wrong in the types and the values. It takes longer: `part` is which functions to look at, such as `(0, 4)` for one
+/// of four.
+pub fn wrong_types(
+    known: &Known,
+    file: FileId,
+    text: &[u8],
+    part: (usize, usize),
+) -> Vec<Diagnostic> {
+    let types = types::Types::new(known, file, text);
+    let check = |function: &Function, reports: &mut Vec<Report>| {
+        types::check(&types, function, reports);
+    };
+    in_functions(known, file, text, &check, part)
+}
+
+/// The types that `auto` hides: the offset after the name of each variable, and its type. Only when all the builds agree.
+pub fn guessed(known: &Known, file: FileId, text: &[u8]) -> Vec<(usize, String)> {
+    if !text.windows(4).any(|part| part == b"auto") {
+        return Vec::new();
+    }
+    let types = types::Types::new(known, file, text);
+    let found: RefCell<BTreeMap<usize, Option<String>>> = RefCell::default();
+    let check = |function: &Function, _: &mut Vec<Report>| {
+        for (end, kind) in types::guessed(&types, function) {
+            let mut found = found.borrow_mut();
+            let one = found.entry(end).or_insert_with(|| Some(kind.clone()));
+            one.take_if(|one| *one != kind);
+        }
+    };
+    in_functions(known, file, text, &check, (0, 1));
+    let found = found.into_inner().into_iter();
+    found.filter_map(|(end, kind)| Some((end, kind?))).collect()
+}
+
+type Check<'c> = dyn Fn(&Function, &mut Vec<Report>) + 'c;
+
+fn in_functions(
+    known: &Known,
+    file: FileId,
+    text: &[u8],
+    look: &Check,
+    (part, parts): (usize, usize),
+) -> Vec<Diagnostic> {
     let project = known.code.project;
     let path = project.file(file).path();
     if is_other_language(path, text) {
@@ -648,11 +704,12 @@ pub fn mistakes(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic> {
         .map(|(range, when)| (range, when.for_c()))
         .collect();
     let mut found = Vec::new();
-    for place in project.places(file) {
+    let functions = project.places(file).filter(|&place| {
         let declared = project.declared(place);
-        if declared.kind != Kind::Function || !declared.is_defined() {
-            continue;
-        }
+        declared.kind == Kind::Function && declared.is_defined()
+    });
+    for place in functions.skip(part).step_by(parts) {
+        let declared = project.declared(place);
         let range = declared.range();
         let first = tokens.partition_point(|token| token.start() < range.start);
         let last = tokens.partition_point(|token| token.start() < range.end);
@@ -666,6 +723,8 @@ pub fn mistakes(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic> {
             effect: &|name| macros.effect(name),
             names_in: &|name| macros.names_in(name),
             is_only_called: is_only_called(project, file, declared, (text, &tokens)),
+            look,
+            has_types: parts > 1,
         };
         found.extend(checker.check(&zones));
     }
@@ -714,6 +773,8 @@ struct Checker<'c, 't> {
     effect: &'c dyn Fn(&str) -> Effect,
     names_in: &'c dyn Fn(&str) -> Rc<Hidden>,
     is_only_called: bool,
+    look: &'c Check<'c>,
+    has_types: bool,
 }
 
 impl Checker<'_, '_> {
@@ -809,6 +870,11 @@ impl Checker<'_, '_> {
                     when
                 }
             };
+            // `#ifdef __APPLE__`: the headers of this computer are not the ones that it needs.
+            let is_elsewhere = self.has_types && in_system(&when) == Some(false);
+            if is_elsewhere || one.is_of_system && when != Condition::Always {
+                return None;
+            }
             Some(Diagnostic {
                 range: one.range,
                 kind: one.kind,
@@ -861,8 +927,7 @@ impl Checker<'_, '_> {
             is_only_called: self.is_only_called,
         };
         let mut reports = Vec::new();
-        plain::check(&function, &mut reports);
-        values::Values::new(&function).read_too_early(&mut reports);
+        (self.look)(&function, &mut reports);
         Some(reports)
     }
 }

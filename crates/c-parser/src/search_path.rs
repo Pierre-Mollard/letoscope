@@ -73,6 +73,52 @@ pub struct ReadWhen {
     pub files: Vec<BuildWhen>,
 }
 
+/// A file and the path of its `#include`, then the header.
+pub type ChosenHeader = ((Box<str>, Box<str>), Box<str>);
+
+/// What is decided for the headers that are in no known folder, and only have the right path, from the names that the files use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathChoices {
+    /// `#include` of this path, and the header that has it, when none of the files that include it uses what it declares. In
+    /// order.
+    pub rejected: Vec<(Box<str>, Box<str>)>,
+    /// A file, the path of its `#include`, and the only header with this path that declares what it uses. In order.
+    pub chosen: Vec<ChosenHeader>,
+}
+
+impl PathChoices {
+    pub fn is_rejected(&self, path: &str, header: &str) -> bool {
+        let found = self
+            .rejected
+            .binary_search_by(|(one, other)| (&**one, &**other).cmp(&(path, header)));
+        found.is_ok()
+    }
+
+    /// The header for an `#include` of a file.
+    pub fn of(&self, file: &str, path: &str) -> Option<&str> {
+        let found = self
+            .chosen
+            .binary_search_by(|((one, other), _)| (&**one, &**other).cmp(&(file, path)));
+        Some(&*self.chosen[found.ok()?].1)
+    }
+
+    /// The headers that another version doesn't treat in the same way.
+    pub(crate) fn different<'c>(&'c self, other: &'c Self) -> Vec<&'c str> {
+        let of_both = |one: &'c Self, other: &'c Self| {
+            let rejected = one.rejected.iter();
+            let rejected = rejected.filter(|one| other.rejected.binary_search(one).is_err());
+            let chosen = one.chosen.iter();
+            let chosen = chosen.filter(|one| other.chosen.binary_search(one).is_err());
+            let rejected = rejected.map(|(_, header)| &**header);
+            rejected.chain(chosen.map(|(_, header)| &**header))
+        };
+        let all = of_both(self, other).chain(of_both(other, self));
+        all.collect()
+    }
+}
+
+saved_struct!(PathChoices { rejected, chosen });
+
 /// The number of a [`SearchPath`].
 pub(crate) type WayId = u32;
 
@@ -102,6 +148,7 @@ pub(crate) struct Compiled {
     pub files: BTreeMap<Box<str>, CompiledFile>,
     /// See [`SearchPaths::with_links`].
     pub links: Vec<(Box<str>, Box<str>)>,
+    pub choices: PathChoices,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +233,12 @@ saved_struct!(SearchFolder {
     when,
     is_quoted
 });
-saved_struct!(Compiled { ways, files, links });
+saved_struct!(Compiled {
+    ways,
+    files,
+    links,
+    choices
+});
 saved_struct!(CompiledFile { includes, ways });
 saved_enum!(BuildWhen {
     Always = 0,

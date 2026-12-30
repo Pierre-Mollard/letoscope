@@ -32,13 +32,14 @@ pub use condition::Condition;
 pub use cursor::{
     Cursor, CursorKind, Expected, OpenCall, OpenSwitch, Other, Purpose, PurposeKind, VisibleName,
 };
-pub use declaration::{Declaration, DeclarationKind, Declarations};
+pub use declaration::{Declaration, DeclarationKind, Declarations, Fragment};
 pub use directive::{Branch, BranchId, Directive, DirectiveKind, Directives, Include, Macro};
 pub use file::CFile;
 pub use file_info::{FileInfo, LineCounts, Skipped};
 pub use guard::{BrokenGuard, BrokenGuardReason};
 pub use headers::{
-    Always, Candidates, HeaderId, Headers, IncludedFiles, IncludedPath, Includes, Seen,
+    Always, Candidates, FoundByPath, GivenIncludes, HeaderId, Headers, IncludedFiles, IncludedPath,
+    Includes, NamedPath, Seen,
 };
 pub use locals::{LocalName, Locals};
 pub use macros::{Changes, Comparison, Macros};
@@ -52,7 +53,8 @@ pub use mistake::{Mistake, MistakeKind, Mistakes};
 pub use problem::{Problem, ProblemKind};
 pub use saved::Saved;
 pub use search_path::{
-    BuildWhen, InFolder, InWay, ReadWhen, SearchFolder, SearchPath, SearchPaths,
+    BuildWhen, ChosenHeader, InFolder, InWay, PathChoices, ReadWhen, SearchFolder, SearchPath,
+    SearchPaths,
 };
 pub use source::{Position, Source};
 pub use template::{header_name, is_header, is_template};

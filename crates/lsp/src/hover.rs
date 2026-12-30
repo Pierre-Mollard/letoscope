@@ -10,8 +10,12 @@ const MOST_LINES: usize = 20;
 /// The names of an `#include` that are listed.
 const MOST_USED: usize = 20;
 
-/// `line` gives the line of a definition, from 1.
-pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> String {
+/// `line` gives the line of a definition, from 1. `made` gives the path in the project of a header that its build made.
+pub fn to_markdown(
+    found: &Hover,
+    line: impl Fn(&Shown) -> Option<usize>,
+    made: impl Fn(&str) -> Option<String>,
+) -> String {
     let mut parts = Vec::new();
     if found.is_left_out {
         parts.push("Not in the selected build".into());
@@ -59,10 +63,15 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
             let _ = write!(out, "= {value}{hexadecimal}\n\n");
         }
         out += &measures(&one.measured);
+        let made = made(&one.path);
+        let path = made.as_ref().unwrap_or(&one.path);
         out += &quoted(&match line(one).filter(|_| !one.code.is_empty()) {
-            Some(line) => format!("{}:{line}", one.path),
-            None => one.path.clone(),
+            Some(line) => format!("{path}:{line}"),
+            None => path.clone(),
         });
+        if made.is_some() {
+            out += ", made by the build";
+        }
         if let Some(inside) = &one.inside {
             let _ = write!(out, ", in {}", quoted(inside));
         }
@@ -316,7 +325,7 @@ pub fn of_builds(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Optio
         used: Vec::new(),
         ..found.clone()
     };
-    Some(to_markdown(&found, |_| None).replace("\n\n---\n\n", "\n\n"))
+    Some(to_markdown(&found, |_| None, |_| None).replace("\n\n---\n\n", "\n\n"))
 }
 
 /// The first lines of a long text.
@@ -443,7 +452,7 @@ mod tests {
             include: None,
             used: Vec::new(),
         };
-        to_markdown(&found, |_| Some(12))
+        to_markdown(&found, |_| Some(12), |_| None)
     }
 
     #[test]

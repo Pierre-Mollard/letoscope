@@ -253,6 +253,16 @@ fn tests_that_look_wrong() {
         ("if (a = b) return 1; return 2;", &[ASSIGNED]),
         ("while (a = b) stop(); return 2;", &[ASSIGNED]),
         (
+            "if (int c = b; c > a) return 1; if (int c = b) return c; return 2;",
+            &[],
+        ),
+        (
+            "if (a = ({ stop(); b; })) return 1; return 2;",
+            &[
+                "a = ({ stop(); b; }): this gives a value, and doesn't compare. With one more pair of parentheses, it is clear that it is wanted",
+            ],
+        ),
+        (
             "if ((a = b)) return 1; if ((a = b) > 1) return 3; return 2;",
             &[],
         ),

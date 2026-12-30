@@ -7,9 +7,9 @@ use crate::code::Code;
 use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::hash::{HashMap, HashSet};
-use crate::headers::{HeaderId, Headers, Includes};
+use crate::headers::{GivenIncludes, HeaderId, Headers, Includes};
 use crate::saved_struct;
-use crate::search_path::{SearchPath, SearchPaths};
+use crate::search_path::{PathChoices, SearchPath, SearchPaths};
 use crate::source::Source;
 
 /// The files that a change makes different, besides the one that changed.
@@ -90,6 +90,12 @@ impl Macros {
         }
     }
 
+    /// Says what the lines of the files don't say of their `#include`s. Once all the headers are added, and before
+    /// [`Self::set_paths`].
+    pub fn set_given_includes(&mut self, given: GivenIncludes) {
+        self.headers.set_given(given);
+    }
+
     /// Says where the compiler looks for the headers of some files, and what these files include
     /// ([`Includes::find`]). The build files say it. Once all the headers are added, and before the
     /// files are read.
@@ -103,6 +109,11 @@ impl Macros {
     /// The same, when they are already compared with other ones.
     pub fn set_paths(&mut self, paths: SearchPaths) {
         self.headers.set_search_paths(paths);
+    }
+
+    /// Says which of the headers that are in no folder are the right ones. Once [`Self::set_paths`] is done.
+    pub fn set_choices(&mut self, choices: PathChoices) {
+        self.headers.set_choices(choices);
     }
 
     /// Whether they are the ones that it has. What the files that have changed include doesn't count.
@@ -205,10 +216,11 @@ impl Macros {
     ) -> Option<Changes> {
         let id = self.headers.find(path)?;
         let Given {
-            includes,
+            mut includes,
             definitions,
             functions,
         } = Given::read(id, path, header);
+        includes.complete(self.headers.given());
         let mut changed: HashSet<Box<[u8]>> = HashSet::default();
         let replaced = self.headers.replace(id, includes, users);
         for header in replaced.seen {

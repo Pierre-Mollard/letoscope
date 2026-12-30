@@ -80,6 +80,10 @@ impl Kept {
         macros: &Macros,
         files: impl IntoIterator<Item = (&'f str, TextHash)>,
     ) -> Self {
+        // Any file can include something else.
+        if old.headers().given() != macros.headers().given() {
+            return Self::default();
+        }
         let (known, names, conditions) = known;
         let by_path = known.iter().map(|file| (file.path(), file.text));
         let old_texts: HashMap<&str, TextHash> = by_path.collect();
@@ -144,8 +148,10 @@ impl Project {
     /// not a `.h` file starts to be included, or stops.
     pub fn change(&mut self, path: &str, code: &Source) -> Option<Vec<FileId>> {
         let id = self.find_file(path)?;
-        let includes = Includes::read(path, code, &Directives::read(code, &code.tokens()));
-        if self.changes_the_headers(id, &includes) {
+        let mut includes = Includes::read(path, code, &Directives::read(code, &code.tokens()));
+        includes.complete(self.macros.headers().given());
+        let has_same_names = self.file(id).includes.has_same_names(&includes);
+        if !has_same_names || self.changes_the_headers(id, &includes) {
             return None;
         }
         let mut changes = vec![self.macros.replace_file(&includes)];

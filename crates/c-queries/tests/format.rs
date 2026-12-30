@@ -24,6 +24,13 @@ fn check(style: &str, code: &str, expected: &str) {
 }
 
 #[test]
+fn next_version_of_c() {
+    let code = "void f(int n)\n{\nouter:\n  for (;;)\n    break   outer;\n  if (int a=f( n );a>1)\n    n=a;\n}\n";
+    let expected = "void f(int n)\n{\nouter:\n  for (;;)\n    break outer;\n  if (int a = f(n); a > 1)\n    n = a;\n}\n";
+    check("BreakBeforeBraces: Linux\n", code, expected);
+}
+
+#[test]
 fn indentation() {
     check(
         LINUX,

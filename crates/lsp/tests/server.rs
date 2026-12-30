@@ -443,6 +443,86 @@ fn hover() {
     assert_eq!(result.unwrap(), Value::Null);
 }
 
+/// What a build left behind, for a tool that is not read.
+#[test]
+fn headers_of_a_build() {
+    let code = "#include \"config.h\"\n#include <lib.h>\n#include NAME\nint a = MADE + of_lib;\n";
+    let files = [
+        ("meson.build", "project('a', 'c')\n"),
+        ("src/a.c", code),
+        ("src/names.h", "#define NAME \"near.h\"\n"),
+        ("src/near.h", "int near;\n"),
+    ];
+    let files = [
+        &files[..],
+        &[
+            ("build/config.h", ""),
+            ("sdk/lib.h", ""),
+            ("other/lib.h", ""),
+            (".gitignore", "build\nsdk\nother\n"),
+        ],
+    ]
+    .concat();
+    let editor = Editor::new(&files);
+    editor.write("build/config.h", "\n#define MADE 4\n");
+    editor.write("sdk/lib.h", "int of_lib;\n");
+    let text =
+        r#"[{"directory": "ROOT/build", "file": "../src/a.c", "command": "cc -I. -c ../src/a.c"}]"#;
+    let root = editor.folder.canonicalize().unwrap();
+    let text = text.replace("ROOT", root.to_str().unwrap());
+    editor.write("build/compile_commands.json", &text);
+    editor.git(&["init", "--quiet"]);
+    editor.git(&["add", "."]);
+    editor.write("letoscope.toml", "[build]\ninclude = [\"sdk\"]\n");
+    let mut editor = editor.ready_with(&["utf-8"]);
+    editor.open("src/a.c", code);
+    let found = editor.definition("src/a.c", 3, 9);
+    assert!(found[0].ends_with("build/config.h 1:8"), "{found:?}");
+    assert_eq!(
+        editor.message(),
+        "MADE: in build/config.h, made by the build"
+    );
+    let at = editor.at("src/a.c", 3, 9);
+    let hover = editor
+        .ask("textDocument/hover", at)
+        .response_result
+        .unwrap();
+    let hover = hover["contents"]["value"].as_str().unwrap().to_owned();
+    assert!(
+        hover.contains("`build/config.h:2`, made by the build"),
+        "{hover}"
+    );
+    let found = editor.definition("src/a.c", 3, 17);
+    assert!(found[0].ends_with("sdk/lib.h 0:4"), "{found:?}");
+    // The name of the macro is the link.
+    let file = json!({ "textDocument": { "uri": editor.uri("src/a.c") } });
+    let links = editor
+        .ask("textDocument/documentLink", file)
+        .response_result
+        .unwrap();
+    let links = links.as_array().unwrap();
+    let near = links
+        .iter()
+        .find(|link| link["target"] == editor.uri("src/near.h"));
+    let expected = json!({
+        "start": { "line": 2, "character": 9 },
+        "end": { "line": 2, "character": 13 },
+    });
+    assert_eq!(near.unwrap()["range"], expected);
+    // The settings are followed.
+    editor.write("other/lib.h", "\nint of_lib;\n");
+    editor.write("letoscope.toml", "[build]\ninclude = [\"other\"]\n");
+    let start = Instant::now();
+    while !editor
+        .definition("src/a.c", 3, 17)
+        .concat()
+        .ends_with("other/lib.h 1:4")
+    {
+        assert!(start.elapsed() < MOST, "the folder is not read");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn fields() {
     let header = "struct one { int size; };\nstruct two { int size; };\n";
@@ -1298,6 +1378,7 @@ fn formatting() {
         "b/.clang-format",
         "IndentWidth: 8\nUseTab: Always\nBreakBeforeBraces: Linux\nInsertBraces: true\nAllowShortFunctionsOnASingleLine: None\n",
     );
+    editor.write("letoscope.toml", "[format]\non_save = false\n");
     let mut editor = editor.ready_with(&["utf-16"]);
     for (path, text) in files {
         editor.open(path, text);
@@ -1324,7 +1405,10 @@ fn formatting() {
     };
     // Nothing says how the project is written. It is only said once.
     assert_eq!(ask(&mut editor, "a.c", None), [""; 0]);
-    assert_eq!(editor.message(), "not formatted: there is no .clang-format");
+    assert_eq!(
+        editor.message(),
+        "not formatted: neither letoscope.toml nor a .clang-format gives a style"
+    );
     assert_eq!(ask(&mut editor, "a.c", None), [""; 0]);
     let edits = [
         "1:1-2:2 \"\\n\\t\"",
@@ -1339,6 +1423,104 @@ fn formatting() {
     assert_eq!(ask(&mut editor, "b/c.c", None), [""; 0]);
     let said = editor.message();
     assert!(said.starts_with("not formatted, line 2: "), "{said}");
+}
+
+/// What a key, a save and the question of LSP do, for each `letoscope.toml`.
+#[test]
+fn settings_of_the_formatting() {
+    let code = "int f(int a)\n{\n   if (a)\n      g( a );\n}\n";
+    let mut editor = Editor::ready(&[("a.c", code), ("b/b.c", code)], &["utf-8"]);
+    editor.write("b/.clang-format", "IndentWidth: 5\n");
+    editor.open("a.c", code);
+    editor.open("b/b.c", code);
+    let formatted = |editor: &mut Editor, path: &str, cause: &str| {
+        let file = json!({ "uri": editor.uri(path) });
+        let (method, params) = match cause {
+            "lsp" => (
+                "textDocument/formatting",
+                json!({ "textDocument": file, "options": { "tabSize": 4, "insertSpaces": true } }),
+            ),
+            _ => (
+                "letoscope/format",
+                json!({ "textDocument": file, "isSave": cause == "save" }),
+            ),
+        };
+        let edits = editor.ask(method, params).response_result.unwrap();
+        let edits = edits.as_array()?.iter().rev();
+        let mut text: Vec<String> = code.split('\n').map(str::to_owned).collect();
+        for one in edits {
+            let at = |end: &str, what: &str| one["range"][end][what].as_u64().unwrap() as usize;
+            let after = text[at("end", "line")][at("end", "character")..].to_owned();
+            let before = text[at("start", "line")][..at("start", "character")].to_owned();
+            let new = before + one["newText"].as_str().unwrap() + &after;
+            text.splice(at("start", "line")..=at("end", "line"), [new]);
+        }
+        Some(text.join("\n"))
+    };
+    let own = "int f(int a) {\n   if (a)\n      g(a);\n}\n";
+    let clang = "int f(int a) {\n     if (a)\n          g(a);\n}\n";
+    // A project that was just cloned: only the key changes something.
+    for path in ["a.c", "b/b.c"] {
+        for cause in ["save", "lsp"] {
+            assert_eq!(formatted(&mut editor, path, cause), None, "{path} {cause}");
+        }
+    }
+    assert_eq!(formatted(&mut editor, "a.c", "key").as_deref(), Some(own));
+    assert_eq!(
+        formatted(&mut editor, "b/b.c", "key").as_deref(),
+        Some(clang)
+    );
+    let toml = "int f(int a)\n{\n    if (a)\n        g(a);\n}\n";
+    let style = "indent = 4\nbraces = \"next-line\"\n";
+    for (settings, path, causes, expected) in [
+        // It says nothing of the style.
+        (
+            "[format]\non_save = true\n".to_owned(),
+            "b/b.c",
+            &["key", "save", "lsp"][..],
+            clang,
+        ),
+        // The `.clang-format` isn't read any more.
+        (format!("[format]\n{style}"), "b/b.c", &["key", "lsp"], toml),
+        (
+            format!("[format]\non_save = true\n{style}"),
+            "a.c",
+            &["key", "save", "lsp"],
+            toml,
+        ),
+        // What is wrong changes nothing.
+        (
+            "[format]\nindent = 0\n".to_owned(),
+            "a.c",
+            &["key", "save", "lsp"],
+            toml,
+        ),
+    ] {
+        editor.write("letoscope.toml", &settings);
+        for cause in ["key", "save", "lsp"] {
+            let expected = causes.contains(&cause).then_some(expected);
+            let found = formatted(&mut editor, path, cause);
+            assert_eq!(found.as_deref(), expected, "{settings} {cause}");
+        }
+    }
+}
+
+/// Nothing is known of what the user wants: the key doesn't guess it.
+#[test]
+fn wrong_settings_at_the_start() {
+    let code = "int  a;\n";
+    let editor = Editor::new(&[("a.c", code), ("letoscope.toml", "[format]\nindent = 0\n")]);
+    let mut editor = editor.ready_with(&["utf-8"]);
+    let wrong = "letoscope.toml, line 2: a number from 1 to 32 is expected";
+    assert_eq!(editor.message(), wrong);
+    editor.open("a.c", code);
+    let file = json!({ "textDocument": { "uri": editor.uri("a.c") } });
+    let answer = editor.ask("letoscope/format", file.clone());
+    assert_eq!(answer.response_result.unwrap(), Value::Null);
+    assert_eq!(editor.message(), format!("not formatted: {wrong}"));
+    editor.write("letoscope.toml", "[format]\nindent = 4\n");
+    let answer = editor.ask("letoscope/format", file);
+    assert_eq!(answer.response_result.unwrap()[0]["newText"], " ");
 }
 
 /// The messages go through, and each one has its line.
@@ -2792,6 +2974,35 @@ fn questions_during_a_long_one() {
     assert!(text.contains("Adds one."), "{text}");
     assert_eq!(answers[1].1["items"][0]["filterText"], "push");
     assert_eq!(answers[2].1, alone);
+}
+
+#[test]
+fn types_in_the_editor() {
+    let text =
+        "int f(char *a, unsigned b)\n{\n    auto c = a;\n    int d = c;\n    return d < b;\n}\n";
+    let mut editor = Editor::ready(&[("a.c", text)], &["utf-8"]);
+    editor.open("a.c", text);
+    let params = json!({
+        "textDocument": { "uri": editor.uri("a.c") },
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 9, "character": 0 } },
+    });
+    let hints = editor.ask("textDocument/inlayHint", params);
+    let hints = hints.response_result.unwrap();
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    assert_eq!(hints[0]["label"], ": char *");
+    assert_eq!(hints[0]["position"], json!({ "line": 2, "character": 10 }));
+    let expected = ["3: this is a `char *`, and `d` is an `int`"];
+    let start = Instant::now();
+    // The comparison is only shown when the project asks for it.
+    while editor
+        .wrong
+        .get("a.c")
+        .is_none_or(|found| found != &expected)
+    {
+        assert!(start.elapsed() < MOST, "{:?}", editor.wrong);
+        thread::sleep(Duration::from_millis(400));
+        editor.ask("workspace/symbol", json!({ "query": "f" }));
+    }
 }
 
 #[test]

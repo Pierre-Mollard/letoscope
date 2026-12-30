@@ -128,6 +128,15 @@ impl Client {
         }
     }
 
+    /// Says whether the files are formatted when they are saved.
+    pub fn tell_format_on_save(&self, is_on: bool) {
+        if self.abilities.has_plugin {
+            let params = serde_json::json!({ "isOn": is_on });
+            let method = own::FORMAT_ON_SAVE.into();
+            self.send(lsp_server::Notification::new(method, params));
+        }
+    }
+
     /// Replaces all that is shown as wrong in a file.
     pub fn show_diagnostics(&self, uri: Uri, diagnostics: Vec<Diagnostic>) {
         let params = PublishDiagnosticsParams::new(uri, None, diagnostics);

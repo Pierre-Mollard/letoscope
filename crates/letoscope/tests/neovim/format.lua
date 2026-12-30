@@ -1,4 +1,4 @@
--- Formats a file, then a selection.
+-- Formats a file, then a selection, with the question of LSP.
 vim.o.swapfile = false
 
 local function check(condition, message)
@@ -16,6 +16,9 @@ local ok, wrong = pcall(function()
   local file = assert(io.open(".clang-format", "w"))
   file:write("IndentWidth: 4\nBreakBeforeBraces: Linux\n")
   file:close()
+  file = assert(io.open("letoscope.toml", "w"))
+  file:write("[format]\non_save = false\n")
+  file:close()
   vim.cmd.edit("queue.c")
   check(vim.wait(20000, function() return is_ready end, 5), "the project is not read")
   vim.api.nvim_buf_set_lines(0, 0, -1, true, { "void push(int a) {", "  a=1 ;", "  a = 2 ;", "}" })
@@ -26,5 +29,6 @@ local ok, wrong = pcall(function()
   check(is({ "void push(int a)", "{", "  a=1 ;", "    a = 2;", "}" }), "the line is not formatted alone")
 end)
 os.remove(".clang-format")
+os.remove("letoscope.toml")
 if not ok then io.stderr:write(tostring(wrong) .. "\n") end
 vim.cmd(ok and "qa!" or "cquit!")

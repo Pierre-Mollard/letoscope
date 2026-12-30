@@ -22,6 +22,22 @@ pub struct ParameterName {
     pub name: String,
 }
 
+/// The type of each variable of a part that is declared with `auto`, and the offset after its name.
+pub fn types_of_auto(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    part: Range<usize>,
+) -> Vec<(usize, String)> {
+    let file = code.project.find_file(path);
+    let Some(file) = file.filter(|&file| code.project.has_text(file, text)) else {
+        return Vec::new();
+    };
+    let mut found = crate::ways::guessed(&Known::new(*code), file, text);
+    found.retain(|(end, _)| part.contains(end));
+    found
+}
+
 /// The names of the parameters in the calls of a part of a file, and those of the fields in the lists of values:
 /// `struct point p = { 1, 2 }`. A value that says the same thing has none.
 pub fn parameter_names(

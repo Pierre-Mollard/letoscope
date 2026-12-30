@@ -4,12 +4,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use c_linker::View;
+use c_linker::{LinkKind, View};
 
 use crate::ask::Asked;
 use crate::load::files::is_configured;
 use crate::load::{
-    Difference, Found, IndexFile, Modes, Old, Prepared, Reader, difference, in_order,
+    Difference, Found, IndexFile, Modes, Old, Prepared, Reader, System, difference, in_order,
     project_and_build, read_project, read_with_index,
 };
 use crate::name::name;
@@ -448,4 +448,349 @@ fn start_before_the_build_files() {
     write("c.c", "int h(void) { return 1; }\n");
     let found = start();
     assert!(found.late.is_none() && found.project.find_name("h").is_some());
+}
+
+/// A project of a tool that is not read, and what its build left behind.
+fn of_meson(name: &str, others: &[(&str, &str)], options: &str) -> Folder {
+    let code = "#include \"size.h\"\n#include \"config.h\"\nint a = SIZE;\n";
+    let mut files = vec![
+        ("meson.build", "project('a', 'c')\n"),
+        ("src/a.c", code),
+        ("src/b.c", "#include \"size.h\"\nint b;\n"),
+        ("near/size.h", "#define SIZE 1\n"),
+        ("far/inc/size.h", "#define SIZE 2\n"),
+        (".gitignore", "build\nsdk\n"),
+        (
+            "build/config.h",
+            "#include \"more.h\"\n#define FROM_BUILD 1\n",
+        ),
+        ("build/more.h", "int from_more;\n"),
+    ];
+    files.extend(others);
+    let folder = Folder::new(name, &files);
+    folder.git(&["init", "--quiet"]);
+    folder.git(&["add", "."]);
+    let root = fs::canonicalize(&folder.0).unwrap();
+    let root = root.display();
+    let text = format!(
+        r#"[{{"directory": "{root}/build", "file": "../src/a.c", "command": "{options} -c ../src/a.c"}}]"#
+    );
+    let text = text.replace("ROOT", &root.to_string());
+    fs::write(folder.0.join("build/compile_commands.json"), text).unwrap();
+    folder
+}
+
+/// The headers that the first `#include` of a file can be, and whether it is sure.
+fn first_include(found: &Found, path: &str) -> Vec<String> {
+    let file = found.project.find_file(path).unwrap();
+    let (_, headers) = View::new(&found.project, file).include_at(0).unwrap();
+    let headers = headers
+        .iter()
+        .map(|(id, _)| found.project.file(*id).path().to_owned());
+    headers.collect()
+}
+
+fn headers_of_system(found: &Found, folder: &Folder) -> Vec<String> {
+    let system = System::read(&found.project, found.system.clone()).unwrap();
+    let root = fs::canonicalize(&folder.0).unwrap();
+    let files = system.project.files();
+    let files = files.map(|file| system.project.file(file).path().to_owned());
+    let inside = files.filter_map(|path| {
+        let path = std::path::Path::new(&path).strip_prefix(&root).ok()?;
+        path.to_str().map(str::to_owned)
+    });
+    let mut found: Vec<String> = inside.collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn folders_of_the_commands() {
+    let folder = of_meson("commands", &[], "cc -I. -I../far/inc -DSIZE=3");
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let found = read_project(&reader, modes).unwrap();
+    assert_eq!(first_include(&found, "src/a.c"), ["far/inc/size.h"]);
+    // Nothing says it for this one: it is the closest.
+    assert_eq!(first_include(&found, "src/b.c"), ["near/size.h"]);
+    // What the build made is with the headers of the system, and not in the project.
+    assert!(found.project.find_file("build/config.h").is_none());
+    assert_eq!(
+        headers_of_system(&found, &folder),
+        ["build/config.h", "build/more.h"]
+    );
+    let made = fs::canonicalize(&folder.0).unwrap().join("build/config.h");
+    let made = found.system.made(made.to_str().unwrap());
+    assert_eq!(made.as_deref(), Some("build/config.h"));
+    // A build that is done later is seen.
+    let json = folder.0.join("build/compile_commands.json");
+    let text = fs::read_to_string(&json).unwrap();
+    fs::remove_file(&json).unwrap();
+    let found = difference_after(&folder, || fs::write(&json, &text).unwrap());
+    assert_eq!(found, Difference::More);
+}
+
+/// The Makefile says how the file is compiled: the commands, which are only one build, say nothing more.
+#[test]
+fn commands_after_the_build_files() {
+    let makefile = ("Makefile", "a.o: src/a.c\n\tcc -Inear -c src/a.c\n");
+    let folder = of_meson("commands-make", &[makefile], "cc -I. -I../far/inc");
+    fs::remove_file(folder.0.join("meson.build")).unwrap();
+    let found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
+    assert_eq!(first_include(&found, "src/a.c"), ["near/size.h"]);
+}
+
+#[test]
+fn headers_given_by_the_command() {
+    let given = [
+        ("inc/always.h", "#define ALWAYS 1\n"),
+        ("src/c.c", "int c = ALWAYS;\n"),
+    ];
+    let options = "cc -I../inc -include always.h -include config.h";
+    let folder = of_meson("commands-include", &given, options);
+    let found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
+    let project = &found.project;
+    let [user, other, header] =
+        ["src/a.c", "src/b.c", "inc/always.h"].map(|path| project.find_file(path).unwrap());
+    assert!(project.sees(user, header) && !project.sees(other, header));
+    // The lines of the file are still the ones that are written.
+    assert_eq!(first_include(&found, "src/a.c"), ["near/size.h"]);
+    // The same from a Makefile.
+    let files = [
+        (
+            "Makefile",
+            "all: a.o\na.o: a.c\n\tcc -include inc/b.h -c a.c\n",
+        ),
+        ("a.c", "int a = B;\n"),
+        ("inc/b.h", "#define B 1\n"),
+    ];
+    let folder = Folder::new("make-include", &files);
+    let project = read_project(&Reader::new(&folder.0), Modes::default())
+        .unwrap()
+        .project;
+    let [user, header] = ["a.c", "inc/b.h"].map(|path| project.find_file(path).unwrap());
+    assert!(project.sees(user, header));
+}
+
+#[test]
+fn headers_behind_a_macro() {
+    let files = [
+        ("Makefile", "a.o: a.c\n\tcc '-DGIVEN=\"given.h\"' -c a.c\n"),
+        (
+            "names.h",
+            "#define TABLE_H <lib/table.h> /* the table */\n#define TWICE \"a1.h\"\n#define VERSION \"1.2\"\n",
+        ),
+        ("other.h", "#define TWICE \"a2.h\"\n"),
+        (
+            "a.c",
+            "#include TABLE_H\n#include GIVEN\n#include TWICE\n#include VERSION\n#define OWN \"own.h\"\n#  include OWN // here\n",
+        ),
+        ("lib/table.h", ""),
+        ("given.h", ""),
+        ("own.h", ""),
+        ("a1.h", ""),
+        ("a2.h", ""),
+    ];
+    let folder = Folder::new("computed", &files);
+    let place = Folder::new("computed-index", &[]);
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let index = IndexFile::in_folder(&place.0, &folder.0).unwrap();
+    let paths = |found: &Found| {
+        let project = &found.project;
+        let file = project.find_file("a.c").unwrap();
+        let seen = project
+            .headers_of(file)
+            .map(|file| project.file(file).path().to_owned());
+        let mut seen: Vec<String> = seen.collect();
+        seen.sort();
+        seen
+    };
+    let found = read_with_index(&reader, modes, &index).unwrap();
+    let first = paths(&found);
+    assert_eq!(first, ["given.h", "lib/table.h", "own.h"]);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    index
+        .clone()
+        .save(&found.project, found.for_index, move || {
+            sender.send(()).unwrap()
+        });
+    receiver.recv().unwrap();
+    let again = read_with_index(&reader, modes, &index).unwrap();
+    assert_eq!((paths(&again), again.count), (first, 0));
+    // Another file says something else now: those that didn't change are read again too.
+    let text = files[1].1.replace("lib/table.h", "a1.h");
+    fs::write(folder.0.join("names.h"), text).unwrap();
+    let found = read_with_index(&reader, modes, &index).unwrap();
+    assert_eq!(paths(&found), ["a1.h", "given.h", "own.h"]);
+}
+
+#[test]
+fn compilers_and_folders_in_unusual_places() {
+    let compiler = [
+        ("sdk/bin/arm-none-eabi-gcc", ""),
+        ("sdk/lib/gcc/arm-none-eabi/9.1/include/stddef.h", ""),
+        ("sdk/lib/gcc/arm-none-eabi/14.2/include/stddef.h", ""),
+        (
+            "sdk/arm-none-eabi/include/stdio.h",
+            "int own_printf(void);\n",
+        ),
+        ("sdk/lib-z/z.h", "int z;\n"),
+        (
+            "src/c.c",
+            "#include <stdio.h>\n#include <stddef.h>\n#include <z.h>\n",
+        ),
+    ];
+    let folder = of_meson(
+        "compiler",
+        &compiler,
+        "ROOT/sdk/bin/arm-none-eabi-gcc -Wall",
+    );
+    let given = [folder.0.join("sdk/lib-z"), folder.0.join("not-there")];
+    let reader = Reader {
+        include: &given,
+        ..Reader::new(&folder.0)
+    };
+    let found = read_project(&reader, Modes::default()).unwrap();
+    let system = System::read(&found.project, found.system.clone()).unwrap();
+    let of = |name: &str| {
+        let path = &system.headers[name];
+        path[path.find("/sdk/").unwrap_or(0)..].to_owned()
+    };
+    assert_eq!(of("stdio.h"), "/sdk/arm-none-eabi/include/stdio.h");
+    assert_eq!(
+        of("stddef.h"),
+        "/sdk/lib/gcc/arm-none-eabi/14.2/include/stddef.h"
+    );
+    assert_eq!(of("z.h"), "/sdk/lib-z/z.h");
+}
+
+/// A project whose `./configure` gives folders that the Makefile doesn't say.
+fn without_folders(name: &str, files: &[(String, String)]) -> Folder {
+    let code = files
+        .iter()
+        .map(|(path, _)| path)
+        .filter(|path| path.ends_with(".c"));
+    let rules = code.map(|path| {
+        format!(
+            "{0}.o: {0}\n\tcc -I{1} -c {0}\n",
+            path,
+            path.split('/').next().unwrap()
+        )
+    });
+    let makefile = rules.collect::<String>();
+    let files = files.iter().map(|(path, text)| (&**path, &**text));
+    let files: Vec<_> = files.chain([("Makefile", &*makefile)]).collect();
+    Folder::new(name, &files)
+}
+
+fn file(path: &str, text: &str) -> (String, String) {
+    (path.to_owned(), text.to_owned())
+}
+
+/// The only header with this path is for a test: nobody uses what it declares.
+#[test]
+fn header_that_nobody_confirms() {
+    let project = |name: &str, count: usize, last: &str| {
+        let users = (0..count).map(|number| {
+            file(
+                &format!("src/{number}.c"),
+                "#include \"config.h\"\nint f(void) { return SIZE; }\n",
+            )
+        });
+        let mut files: Vec<_> = users.collect();
+        files.push(file(
+            "src/last.c",
+            &format!("#include \"config.h\"\n{last}\n"),
+        ));
+        files.push(file(
+            "test/config.h",
+            "#include \"more.h\"\n#define ONLY_FOR_THE_TEST 1\n",
+        ));
+        files.push(file("test/more.h", "int in_more;\n"));
+        let folder = without_folders(name, &files);
+        let found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
+        first_include(&found, "src/0.c")
+    };
+    assert_eq!(project("nobody", 40, "int a;"), [""; 0]);
+    // One file is enough, also for what this header includes.
+    assert_eq!(
+        project("one", 40, "#ifdef ONLY_FOR_THE_TEST\n#endif"),
+        ["test/config.h"]
+    );
+    assert_eq!(
+        project("one-more", 40, "int a = sizeof(in_more);"),
+        ["test/config.h"]
+    );
+    // Its own name isn't the one of the header.
+    assert_eq!(
+        project(
+            "own",
+            40,
+            "#define ONLY_FOR_THE_TEST 2\nint a = ONLY_FOR_THE_TEST;"
+        ),
+        [""; 0]
+    );
+    // Not using it proves nothing.
+    assert_eq!(project("few", 13, "int a;"), ["test/config.h"]);
+}
+
+#[test]
+fn header_that_declares_what_the_file_uses() {
+    let files = [
+        file(
+            "arm/chip/gpio.h",
+            "#include \"regs.h\"\nvoid arm_gpio(void);\n",
+        ),
+        file("arm/chip/regs.h", "#define ARM_REG 1\n"),
+        file(
+            "avr/chip/gpio.h",
+            "#include \"regs.h\"\nvoid avr_gpio(void);\n#define BOTH 1\n",
+        ),
+        file("avr/chip/regs.h", "#define AVR_REG 1\n"),
+        file("mips/chip/gpio.h", "#define BOTH 2\n"),
+        file(
+            "boards/a.c",
+            "#include \"chip/gpio.h\"\nvoid a(void) { arm_gpio(); }\n",
+        ),
+        file("boards/b.c", "#include \"chip/gpio.h\"\nint b = AVR_REG;\n"),
+        file("boards/both.c", "#include \"chip/gpio.h\"\nint c = BOTH;\n"),
+        file("boards/none.c", "#include \"chip/gpio.h\"\nint d;\n"),
+        // Something else already gives this name.
+        file(
+            "boards/given.c",
+            "#include \"chip/gpio.h\"\n#include \"near.h\"\nvoid e(void) { arm_gpio(); }\n",
+        ),
+        file("boards/near.h", "void arm_gpio(void);\n"),
+    ];
+    let folder = without_folders("several", &files);
+    let place = Folder::new("several-index", &[]);
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let index = IndexFile::in_folder(&place.0, &folder.0).unwrap();
+    let found = read_with_index(&reader, modes, &index).unwrap();
+    let of = |found: &Found, name: &str| first_include(found, &format!("boards/{name}.c"));
+    assert_eq!(of(&found, "a"), ["arm/chip/gpio.h"]);
+    assert_eq!(of(&found, "b"), ["avr/chip/gpio.h"]);
+    for name in ["both", "none", "given"] {
+        assert_eq!(of(&found, name), [""; 0], "{name}");
+    }
+    // It is still a guess.
+    let user = found.project.find_file("boards/a.c").unwrap();
+    let (kind, _) = View::new(&found.project, user).include_at(0).unwrap();
+    assert_eq!(kind, LinkKind::CantTell);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let save = move || sender.send(()).unwrap();
+    index.clone().save(&found.project, found.for_index, save);
+    receiver.recv().unwrap();
+    // The index has it, and a change of the code gives another header.
+    let again = read_with_index(&reader, modes, &index).unwrap();
+    assert_eq!(
+        (again.count, of(&again, "a")),
+        (0, vec!["arm/chip/gpio.h".to_owned()])
+    );
+    fs::write(
+        folder.0.join("boards/a.c"),
+        files[5].1.replace("arm_gpio", "avr_gpio"),
+    )
+    .unwrap();
+    let changed = read_with_index(&reader, modes, &index).unwrap();
+    assert_eq!(of(&changed, "a"), ["avr/chip/gpio.h"]);
 }

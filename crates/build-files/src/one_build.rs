@@ -1,6 +1,7 @@
 //! One build, as a file that it left behind describes it: `.config`, `sdkconfig`, `compile_commands.json`, or the `config.mak`
 //! of `./configure`. It can also be some values that the user gives, such as `BUILD_TLS=yes`.
 
+use crate::FolderKind;
 use crate::conditions::{Condition, Unknown};
 use crate::hash::HashMap;
 use crate::json::Json;
@@ -77,8 +78,18 @@ pub struct Command {
     pub file: String,
     /// In order: the last one for a name is the good one. `None` for `-UNAME`.
     pub macros: Vec<(Box<str>, Option<Box<str>>)>,
+    /// Where it looks for the headers, in the order of the command. After the folder of the command, as the others.
+    pub folders: Vec<(FolderKind, String)>,
+    /// The headers of `-include`, as they are written: they can be in any of its folders.
+    pub included: Vec<String>,
+    /// The folder of the command.
+    pub folder: String,
+    /// `/opt/gcc-arm/bin/arm-none-eabi-gcc`
+    pub compiler: Option<String>,
+    /// `--sysroot`: where the headers of the system are, instead of `/`.
+    pub system: Option<String>,
     /// With `cc`, `gcc` or `clang`, for this computer.
-    is_native: bool,
+    pub is_native: bool,
 }
 
 impl OneBuild {
@@ -289,7 +300,7 @@ impl OneBuild {
     }
 }
 
-/// `compile_commands.json`: only what gives a macro is read in the commands.
+/// `compile_commands.json`: what gives a macro or a header is read in the commands.
 fn commands(text: &str) -> Option<Vec<Command>> {
     let Json::List(all) = Json::read(text)? else {
         return None;
@@ -312,13 +323,75 @@ fn commands(text: &str) -> Option<Vec<Command>> {
             true => file.to_owned(),
             false => format!("{folder}/{file}"),
         };
+        let from_folder = |path: &str| match path.starts_with('/') {
+            true => path.to_owned(),
+            false => format!("{folder}/{path}"),
+        };
+        let given = |option: &str| values(&words, option);
+        let system = ["--sysroot", "-isysroot"].iter();
+        let system = system.flat_map(|option| given(option)).next();
         Some(Command {
             file,
+            folders: folders(&words)
+                .map(|(kind, path)| (kind, from_folder(path)))
+                .collect(),
+            included: given("-include").into_iter().map(str::to_owned).collect(),
+            folder: folder.to_owned(),
+            compiler: compiler(&words).map(str::to_owned),
+            system: system.map(|path| from_folder(path.trim_start_matches('='))),
             is_native: is_native(&words),
             macros: macros(&words),
         })
     });
     commands.collect()
+}
+
+/// The program that a command runs, without `ccache`.
+fn compiler(words: &[String]) -> Option<&str> {
+    const BEFORE: [&str; 5] = ["ccache", "sccache", "distcc", "env", "icecc"];
+    let mut words = words.iter().map(String::as_str);
+    words.find(|word| {
+        let name = word.rsplit('/').next().unwrap_or(word);
+        !BEFORE.contains(&name) && !word.contains('=')
+    })
+}
+
+/// What comes after an option: `-include a.h`, `--sysroot=/a`.
+fn values<'w>(words: &'w [String], option: &str) -> Vec<&'w str> {
+    let mut found = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.strip_prefix(option) {
+            Some("") => found.extend(words.next().map(String::as_str)),
+            Some(rest) => found.extend(rest.strip_prefix('=')),
+            None => {}
+        }
+    }
+    found
+}
+
+/// `-Isrc`, `-I src`, `-isystem /opt/a/include`...
+fn folders(words: &[String]) -> impl Iterator<Item = (FolderKind, &str)> {
+    const OPTIONS: [(&str, FolderKind); 4] = [
+        ("-I", FolderKind::Usual),
+        ("-iquote", FolderKind::Quoted),
+        ("-isystem", FolderKind::System),
+        ("-idirafter", FolderKind::Last),
+    ];
+    let mut words = words.iter();
+    std::iter::from_fn(move || {
+        loop {
+            let word = words.next()?;
+            let found = OPTIONS
+                .iter()
+                .find_map(|(option, kind)| Some((*kind, word.strip_prefix(option)?)));
+            match found {
+                Some((kind, "")) => return Some((kind, words.next()?.as_str())),
+                Some(found) => return Some(found),
+                None => {}
+            }
+        }
+    })
 }
 
 fn is_native(words: &[String]) -> bool {
@@ -435,6 +508,27 @@ mod tests {
         ];
         assert_eq!(macros, expected);
         assert_eq!(commands[1].file, "/a/y.c");
+        let text = r#"[{"directory": "/a/build", "file": "x.c", "command": "ccache /opt/arm/bin/arm-none-eabi-gcc --sysroot=/opt/s -I. -I ../inc -isystem /opt/z -iquote q -include config.h -includes -c x.c"}]"#;
+        let build = OneBuild::read("compile_commands.json", text).unwrap();
+        let one = &build.commands.unwrap()[0];
+        let folders = one
+            .folders
+            .iter()
+            .map(|(kind, path)| (*kind, path.as_str()));
+        let expected = [
+            (FolderKind::Usual, "/a/build/."),
+            (FolderKind::Usual, "/a/build/../inc"),
+            (FolderKind::System, "/opt/z"),
+            (FolderKind::Quoted, "/a/build/q"),
+        ];
+        assert_eq!(folders.collect::<Vec<_>>(), expected);
+        assert_eq!(one.included, ["config.h"]);
+        assert_eq!(one.system.as_deref(), Some("/opt/s"));
+        let compiler = "/opt/arm/bin/arm-none-eabi-gcc";
+        assert_eq!(
+            (one.compiler.as_deref(), one.is_native),
+            (Some(compiler), false)
+        );
         assert!(OneBuild::read("a.json", "[1").is_none());
     }
 

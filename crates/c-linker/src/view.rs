@@ -309,6 +309,13 @@ impl<'p> View<'p> {
         self.find(name, kind, ways, Some(usize::MAX), ConditionId::ALWAYS)
     }
 
+    /// Whether the file defines or removes this name itself: what it is then depends on the place.
+    pub fn changes(&self, name: NameId) -> bool {
+        let mut undefined = self.file.undefined.iter();
+        let mut defined = self.project.declared_as(name).iter();
+        undefined.any(|&(one, _)| one == name) || defined.any(|place| place.file == self.id)
+    }
+
     /// The same for some code at an offset, when the file changes this macro. Otherwise, it is as at the end.
     pub fn links_at(&self, name: NameId, kind: UseKind, offset: usize) -> Links {
         let mut undefined = self.file.undefined.iter();
@@ -325,7 +332,8 @@ impl<'p> View<'p> {
     /// The headers that the `#include` at this offset can be, each with what the build files say of its folder.
     pub fn include_at(&self, offset: usize) -> Option<(LinkKind, Vec<(FileId, Condition)>)> {
         let list = &self.file.includes.list;
-        let number = list.iter().position(|include| include.start == offset)?;
+        let mut lines = list.iter();
+        let number = lines.position(|one| one.start == offset && !one.is_given)?;
         let possible = &self.file.included[number].possible;
         let choice = self.choice(self.id, number);
         let is_inside = !possible.can_be_missing || is_inside(&choice);
@@ -760,6 +768,7 @@ impl<'p> View<'p> {
                 includes: Includes {
                     path: self.file.includes.path.clone(),
                     list: vec![path.clone()],
+                    ..Includes::default()
                 },
                 seen: OnceCell::new(),
             });

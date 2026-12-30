@@ -280,7 +280,11 @@ impl<'p> View<'p> {
         let own = project.header_of(self.id());
         let includes = self.file().includes().iter();
         let included = self.file().included.iter();
-        let lines = includes.zip(included).map(|(include, included)| {
+        // Those of `-include` are not lines.
+        let lines = includes
+            .zip(included)
+            .filter(|(include, _)| !include.is_given);
+        let lines = lines.map(|(include, included)| {
             let is_exact = included.possible.is_exact;
             let headers = self.include_at(include.start);
             let headers = headers.map_or(Vec::new(), |(_, headers)| headers);
@@ -289,6 +293,7 @@ impl<'p> View<'p> {
             let alone = Includes {
                 path: self.file().includes.path.clone(),
                 list: vec![include.clone()],
+                ..Includes::default()
             };
             let headers_of = project.headers();
             let seen = match own {

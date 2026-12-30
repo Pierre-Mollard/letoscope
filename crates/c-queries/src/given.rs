@@ -47,7 +47,9 @@ impl<'p, 'v> Lines<'p, 'v> {
             let system = system?;
             system.project.find_file(system.header(path)?)
         };
-        let lines = view.file().includes().iter().map(|include| {
+        let lines = view.file().includes().iter();
+        let lines = lines.filter(|include| !include.is_given);
+        let lines = lines.map(|include| {
             let files = view.include_at(include.start);
             let files = files.map_or_else(Vec::new, |(_, files)| files);
             let files: Vec<FileId> = files.into_iter().map(|(file, _)| file).collect();

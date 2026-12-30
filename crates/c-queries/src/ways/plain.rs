@@ -225,6 +225,14 @@ impl Checker<'_, '_, '_, '_> {
                 } => (test.clone(), None),
                 _ => return,
             };
+            // `if (int a = f(); a > 1)`, or `if (int a = f())`: only what is after the declaration is a test.
+            let is_new = |at: usize| function.variable(at) == Some(words.place(at).start);
+            let is_end = |&at: &usize| words.is(at, &[";"]) && function.is_first_level(at, &test);
+            let test = match test.clone().find(is_end) {
+                Some(end) => end + 1..test.end,
+                None if test.clone().any(is_new) => return,
+                None => test,
+            };
             let mut at = test.start;
             while at < test.end {
                 if words.is(at, &["(", "[", "{"]) {

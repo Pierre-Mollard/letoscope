@@ -79,11 +79,11 @@ pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics, useless_in_header}
 pub use expand::{MacroSteps, Step, macro_steps};
 pub use extract::{Extracted, extract_function, extract_variable};
 pub use field::fields_of_file;
-pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
+pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file, style};
 pub use forms::Form;
 pub use given::{IncludeUses, uses_of_include};
 pub use highlight::{Access, Highlight, highlights};
-pub use hints::{ParameterName, parameter_names};
+pub use hints::{ParameterName, parameter_names, types_of_auto};
 pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
 pub use kind::type_definition;

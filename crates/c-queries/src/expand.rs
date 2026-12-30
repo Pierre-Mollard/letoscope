@@ -41,6 +41,8 @@ pub(crate) struct Piece {
     pub kind: TokenKind,
     /// Its offset in the text, when it doesn't come from a macro.
     pub at: Option<usize>,
+    /// When it does, the offset of the name of this macro.
+    pub from: Option<usize>,
     has_space: bool,
     /// The macros that it comes from: they are not replaced again.
     hidden: Option<Rc<Hidden>>,
@@ -102,12 +104,37 @@ pub(crate) fn pieces(text: &[u8]) -> Vec<Piece> {
             text: String::from_utf8_lossy(&source.text(token)).into_owned(),
             kind: token.kind,
             at: Some(token.start()),
+            from: None,
             has_space,
             hidden: None,
         });
         has_space = false;
     }
     found
+}
+
+impl Piece {
+    /// A word of the file, at its offset.
+    pub fn written(text: &[u8], kind: TokenKind, at: usize) -> Self {
+        Self {
+            text: String::from_utf8_lossy(text).into_owned(),
+            kind,
+            at: Some(at),
+            from: None,
+            has_space: true,
+            hidden: None,
+        }
+    }
+
+    /// The same word, that is never replaced.
+    pub fn kept(self) -> Self {
+        let name = self.text.clone();
+        hide(self, &name, None)
+    }
+
+    pub fn is(&self, text: &str) -> bool {
+        self.text == text
+    }
 }
 
 fn is_hidden(piece: &Piece) -> bool {
@@ -251,6 +278,7 @@ fn symbol(text: &str) -> Piece {
         text: text.to_owned(),
         kind: TokenKind::Symbol,
         at: None,
+        from: None,
         has_space: false,
         hidden: None,
     }
@@ -284,6 +312,9 @@ fn pasted(left: Option<Piece>, right: Option<Piece>) -> Vec<Piece> {
         (Some(left), Some(right)) => {
             let text = format!("{}{}", left.text, right.text);
             let mut all = pieces(text.as_bytes());
+            for piece in &mut all {
+                piece.at = None;
+            }
             if let Some(first) = all.first_mut() {
                 first.has_space = left.has_space;
                 first.hidden = left.hidden.or(right.hidden);
@@ -327,9 +358,18 @@ impl<'k, 'p> Expander<'k, 'p> {
     }
 
     fn definition(&self, name: &str) -> Option<Rc<Definition>> {
-        let key = (name.to_owned(), self.place.get());
+        /// For the names that are the same in all the file.
+        const ANYWHERE: usize = usize::MAX;
+        let mut key = (name.to_owned(), ANYWHERE);
         if let Some(known) = self.found.borrow().get(&key) {
             return known.clone();
+        }
+        let id = self.view.project().find_name(name);
+        if id.is_some_and(|id| self.view.changes(id)) {
+            key.1 = self.place.get();
+            if let Some(known) = self.found.borrow().get(&key) {
+                return known.clone();
+            }
         }
         let found = self.find(name).map(Rc::new);
         self.found.borrow_mut().insert(key, found.clone());
@@ -466,7 +506,11 @@ impl<'k, 'p> Expander<'k, 'p> {
             if let Some(first) = body.first_mut() {
                 first.has_space = piece.has_space;
             }
-            let body = body.into_iter().rev();
+            let from = piece.at.or(piece.from);
+            let body = body.into_iter().rev().map(|one| Piece {
+                from: one.at.or(one.from).or(from),
+                ..one
+            });
             input.extend(body.map(|one| hide(one, &piece.text, piece.hidden.as_ref())));
         }
         Ok(out)

@@ -58,7 +58,8 @@ fn run(script: &str) {
 }
 
 fn run_with(script: &str, init: &str) {
-    let folder = std::env::temp_dir().join(format!("letoscope-{script}-{}", std::process::id()));
+    let folder =
+        std::env::temp_dir().join(format!("letoscope-{script}-{init}-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     for (path, text) in FILES {
         let path = folder.join(path);
@@ -140,6 +141,20 @@ fn build() {
 #[ignore = "needs Neovim"]
 fn format() {
     run("format.lua");
+}
+
+/// The key and the saves, for each `letoscope.toml`.
+#[test]
+#[ignore = "needs Neovim"]
+fn format_key() {
+    run_with("format_key.lua", "with-plugin.lua");
+}
+
+/// The same, with a clangd that would format each file that is saved.
+#[test]
+#[ignore = "needs Neovim and clangd"]
+fn format_beside_clangd() {
+    run_with("format_key.lua", "with-clangd.lua");
 }
 
 #[test]

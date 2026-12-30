@@ -13,15 +13,42 @@ pub(crate) struct Target {
 }
 
 /// A type of numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Number {
     pub size: u64,
     pub align: u64,
     pub is_unsigned: bool,
     pub is_float: bool,
+    pub word: Word,
 }
 
-pub(crate) const INT: Number = Number::new(4, false);
+/// How a number is written: two types of the same size are not the same for a compiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// Only its size is known: `int64_t` is a `long` on some computers, and a `long long` on others.
+    Fixed,
+    Int,
+    Long,
+    LongLong,
+    /// `size_t`: as large as a pointer.
+    Pointer,
+    /// Everything can go in it: it only asks whether it is zero.
+    Bool,
+    /// Several numbers together, for the processors that work on them at once.
+    Vector,
+}
+
+/// Two numbers that work in the same way are the same, whatever their name.
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        let key = |one: &Self| (one.size, one.align, one.is_unsigned, one.is_float);
+        key(self) == key(other)
+    }
+}
+
+impl Eq for Number {}
+
+pub(crate) const INT: Number = Number::new(4, false).written(Word::Int);
 
 impl Number {
     pub const fn new(size: u64, is_unsigned: bool) -> Self {
@@ -30,7 +57,12 @@ impl Number {
             align: size,
             is_unsigned,
             is_float: false,
+            word: Word::Fixed,
         }
+    }
+
+    pub const fn written(self, word: Word) -> Self {
+        Self { word, ..self }
     }
 }
 
@@ -79,6 +111,7 @@ impl Target {
 
     pub fn long(self, is_unsigned: bool) -> Number {
         self.integer(self.pointer(), is_unsigned)
+            .written(Word::Pointer)
     }
 
     /// The types that the standard gives. The headers of this computer only say their size for its own processor.
@@ -93,7 +126,7 @@ impl Target {
         Some(match name {
             "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t" => self.long(is_unsigned),
             "wchar_t" => INT,
-            "bool" | "_Bool" => Number::new(1, true),
+            "bool" | "_Bool" => Number::new(1, true).written(Word::Bool),
             _ => {
                 let rest = name.strip_prefix('u').unwrap_or(name).strip_prefix("int")?;
                 let rest = rest.strip_prefix("_least").unwrap_or(rest);

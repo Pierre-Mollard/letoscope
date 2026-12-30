@@ -162,10 +162,14 @@ ones.
 - The uses follow the first side of each `#if`. When the `{` is in the `#else` and its `}` is under
   the opposite `#if`, the end of the function is not read well, and "unexpected closing" is
   reported.
+- When the head of a function is under an `#if`, but not all its code, the rest of its code is only read as a part of
+  this function: a variable that would then be outside of it, in the other builds, is not given.
+- A file that starts with `{` is read as the code of a function or as the values of a table, and nothing says what is around it
+  (`Declarations::fragments`). When it starts with something else, such as `[2] = 1,` or `case 1:`, it is skipped.
 - C++ is not read, even in a `.h` file.
 - A template of a header is only known by its name: `config.h.in`, `config.h.cmake` or `config.h.cmake.in`.
-- Old C, C23 and the extensions of GNU are read without any option. The next version of C is not, such as
-  `if (int a = f(); a > 1)` or `break outer;`, nor are the extensions of other compilers, such as IAR, Keil or MSVC.
+- Old C, C23 and the extensions of GNU are read without any option. So are `if (int a = f(); a > 1)` and `break outer;`, of the
+  next version of C. The extensions of other compilers, such as IAR, Keil or MSVC, are not.
 - The file that an `#embed` gives is not known.
 - `int a[] { #include "values.c"`: when the closing brace is in another file, the rest of the file
   can't be read.

@@ -25,9 +25,9 @@ This project is fully vibe coded.
 - Never commit, amend or push. Leave the changes in the working tree.
 - Pierre tests by using the program, not by reading the code: at the end of a task, say what
   changed, how to try it, and what wasn't tested or doesn't work yet.
-- When a ticket is implemented and about to be committed, move it to "Testing" in Jira, never to
-  "Done". Testing means: committed, and waiting for Pierre to try it, then approve it or leave
-  notes. Only Pierre closes tickets.
+- Tickets in Jira: move one to "In Progress" when you start it. When it is finished, Pierre stages it, and you move it to "Review".
+  Pierre commits several tickets together, and moves them to "Testing" himself. Testing means: committed, and waiting for Pierre to try
+  it, then approve it or leave notes. Never move a ticket to "Testing" or "Done": only Pierre does.
 
 ## Constraints already known
 

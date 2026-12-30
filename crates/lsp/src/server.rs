@@ -46,7 +46,7 @@ use crate::selected::{
 use crate::signature;
 use crate::text::{Encoding, Text};
 use crate::uri;
-use crate::worker::{Asked, First, Question, Shared, Wanted, Worker, without_crash};
+use crate::worker::{Asked, Cause, First, Question, Shared, Wanted, Worker, without_crash};
 
 /// A file that is open in the editor.
 struct Document {
@@ -147,7 +147,6 @@ fn talk(
         |name: &str| options.and_then(|options| options.get(name)?.as_bool()) == Some(false);
     let first = First {
         build: text_of("build"),
-        style: text_of("style"),
         index: text_of("index"),
         is_beside: text_of("beside").as_deref() == Some(OTHER),
         is_without_twins: is_off("twins"),
@@ -172,7 +171,7 @@ fn talk(
     };
     let result = InitializeResult {
         capabilities: match first.is_beside {
-            true => beside(capabilities(encoding)),
+            true => beside(capabilities(encoding), abilities.has_plugin),
             false => capabilities(encoding),
         },
         server_info: Some(ServerInfo {
@@ -285,7 +284,8 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
 }
 
 /// Without what the other server does as well: the editor would show it twice, or do it twice.
-fn beside(all: ServerCapabilities) -> ServerCapabilities {
+/// With the plugin, it is clangd that doesn't format the C files.
+fn beside(all: ServerCapabilities, has_plugin: bool) -> ServerCapabilities {
     ServerCapabilities {
         completion_provider: None,
         signature_help_provider: None,
@@ -294,8 +294,10 @@ fn beside(all: ServerCapabilities) -> ServerCapabilities {
         folding_range_provider: None,
         selection_range_provider: None,
         document_link_provider: None,
-        document_formatting_provider: None,
-        document_range_formatting_provider: None,
+        document_formatting_provider: all.document_formatting_provider.filter(|_| has_plugin),
+        document_range_formatting_provider: all
+            .document_range_formatting_provider
+            .filter(|_| has_plugin),
         ..all
     }
 }
@@ -496,13 +498,13 @@ impl Server {
             read(request.params).map(|params: DocumentFormattingParams| {
                 let place =
                     TextDocumentPositionParams::new(params.text_document, Position::default());
-                (Asked::Format(None), place)
+                (Asked::Format(None, Cause::Unknown), place)
             })
         } else if method == DocumentRangeFormattingRequest::METHOD.as_str() {
             read(request.params).map(|params: DocumentRangeFormattingParams| {
                 let place =
                     TextDocumentPositionParams::new(params.text_document, params.range.start);
-                (Asked::Format(Some(params.range)), place)
+                (Asked::Format(Some(params.range), Cause::Unknown), place)
             })
         } else if method == PrepareRenameRequest::METHOD.as_str() {
             read(request.params).map(|params: PrepareRenameParams| {
@@ -576,6 +578,16 @@ impl Server {
                 (Ok(_), None) => self.client.refuse(id, MessageType::Info, NO_FOLDER),
                 (Err(error), _) => self.client.fail(id, ErrorCode::InvalidParams, error),
             };
+        } else if method == own::FORMAT {
+            read(request.params).map(|params: own::FormatParams| {
+                let place =
+                    TextDocumentPositionParams::new(params.text_document, Position::default());
+                let cause = match params.is_save {
+                    true => Cause::Save,
+                    false => Cause::Key,
+                };
+                (Asked::Format(params.range, cause), place)
+            })
         } else if method == own::MACRO {
             read(request.params).map(|place: TextDocumentPositionParams| (Asked::Macro, place))
         } else if method == own::VERSIONS {

@@ -31,6 +31,18 @@ pub struct Declarations {
     /// In the order of the file.
     pub list: Vec<Declaration>,
     pub problems: Vec<Problem>,
+    /// Code that is only a part of something in another file. In order.
+    pub fragments: Vec<Fragment>,
+}
+
+/// The start of a file made to be included in the middle of another one: the code of a function, whose head is in the other
+/// file, or some values of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    /// With its braces.
+    pub range: Range<usize>,
+    /// Statements, and not values.
+    pub is_code: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -123,7 +123,7 @@ impl Sure<'_, '_> {
         };
         let (mut brought, mut others) = (HashSet::new(), HashSet::new());
         for include in view.file().includes() {
-            let found = if include.start == start {
+            let found = if include.start == start && !include.is_given {
                 &mut brought
             } else {
                 &mut others
@@ -182,7 +182,8 @@ impl Sure<'_, '_> {
         let found = asked.filter_map(|(number, include)| {
             let when = self.project.condition_at(self.file, include.start);
             let first = includes[..number].iter().find(|other| {
-                other.path == include.path
+                !other.is_given
+                    && other.path == include.path
                     && other.is_local == include.is_local
                     && self.project.condition_at(self.file, other.start) == when
             })?;

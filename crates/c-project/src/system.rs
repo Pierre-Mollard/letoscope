@@ -12,10 +12,12 @@ use build_files::Compiler;
 use c_linker::{FileContent, FileId, Project};
 use c_parser::{
     Condition, DirectiveKind, Directives, Includes, Macros, SearchFolder, SearchPath, Source,
+    saved_struct,
 };
 
 use super::framework::{Installed, Written};
 use super::in_parallel;
+use super::selected::cleaned;
 
 /// The headers that a project needs from the system.
 pub struct System {
@@ -50,6 +52,14 @@ pub struct SystemFolders {
     of_compiler: Vec<PathBuf>,
     /// They come first.
     framework: Option<Arc<Installed>>,
+    /// The folders that the user gives, then those of the commands of a build, outside the project. They come before the
+    /// compiler.
+    others: Vec<PathBuf>,
+    /// The folders of the project where a build can write headers. They come last, and only for a header that isn't one of the
+    /// project.
+    made: Vec<PathBuf>,
+    /// The folder of the project. Empty when there is no such folder.
+    root: PathBuf,
     /// All their headers, once somebody asks for them.
     headers: Arc<Listed>,
 }
@@ -89,6 +99,22 @@ pub fn tools(own: &Compiler) -> Option<PathBuf> {
     env::var_os(own.variable).map(PathBuf::from).or_else(home)
 }
 
+/// What an index has of the [`SystemFolders`].
+#[derive(Debug, Default)]
+pub struct SavedFolders {
+    of_compiler: Vec<String>,
+    others: Vec<String>,
+    made: Vec<String>,
+    root: String,
+}
+
+saved_struct!(SavedFolders {
+    of_compiler,
+    others,
+    made,
+    root
+});
+
 impl From<Vec<PathBuf>> for SystemFolders {
     fn from(of_compiler: Vec<PathBuf>) -> Self {
         Self {
@@ -122,13 +148,83 @@ impl SystemFolders {
     }
 
     /// Those of an older reading. `None` when one of them is not there any more.
-    pub fn saved(folders: &[String]) -> Option<Self> {
-        let of_compiler: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
-        let are_there = of_compiler.iter().all(|folder| folder.is_dir());
-        are_there.then_some(Self {
-            of_compiler,
+    pub fn saved(folders: &SavedFolders) -> Option<Self> {
+        let list = |folders: &[String]| -> Option<Vec<PathBuf>> {
+            let folders: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+            folders
+                .iter()
+                .all(|folder| folder.is_dir())
+                .then_some(folders)
+        };
+        Some(Self {
+            of_compiler: list(&folders.of_compiler)?,
+            others: list(&folders.others)?,
+            made: list(&folders.made)?,
+            root: PathBuf::from(&folders.root),
             ..Self::default()
         })
+    }
+
+    /// The folders that the user gives come first. Those that are not there are left out.
+    pub fn with_given(mut self, given: &[PathBuf]) -> Self {
+        let given = given.iter().filter(|folder| folder.is_dir());
+        self.others.splice(0..0, given.cloned());
+        self
+    }
+
+    /// See [`SystemFolders`]: the folders of the commands of a build, outside the project and inside it.
+    pub fn with_commands(mut self, outside: &[PathBuf], inside: &[PathBuf], root: &Path) -> Self {
+        self.others.extend_from_slice(outside);
+        self.made = inside.to_vec();
+        self.root = root.to_owned();
+        self
+    }
+
+    /// With the headers of another compiler: `/opt/gcc-arm/bin/arm-none-eabi-gcc`. `system` is its `--sysroot`. Nothing changes
+    /// when its headers are not found.
+    pub fn of_compiler_at(self, compiler: &Path, system: Option<&Path>) -> Self {
+        let name = compiler.file_name().unwrap_or_default().to_string_lossy();
+        let mut folders = Vec::new();
+        // The place of a program that is only a name isn't known.
+        if let Some(root) = compiler.parent().and_then(Path::parent) {
+            // `arm-none-eabi-gcc-14`
+            let of_name = inside(&root.join("lib/gcc")).into_iter().find(|one| {
+                let own = one.file_name().unwrap_or_default().to_string_lossy();
+                name.starts_with(&*own) || matches!(&*name, "gcc" | "cc")
+            });
+            if let Some(own) = of_name {
+                let version = inside(&own).into_iter().next();
+                folders.extend(version.map(|version| version.join("include")));
+                let library = root.join(own.file_name().unwrap_or_default());
+                folders.push(library.join("sys-include"));
+                folders.push(library.join("include"));
+                folders.push(library.join("sysroot/usr/include"));
+            }
+            let clang = inside(&root.join("lib/clang")).into_iter().next();
+            folders.extend(clang.map(|version| version.join("include")));
+        }
+        folders.extend(system.map(|system| system.join("usr/include")));
+        folders.retain(|folder| folder.is_dir());
+        if folders.is_empty() {
+            return self;
+        }
+        // One for this computer uses the same C library.
+        let has_library = |folder: &PathBuf| folder.join("stdio.h").is_file();
+        if !folders.iter().any(has_library) {
+            folders.extend(self.of_compiler);
+        }
+        Self {
+            of_compiler: folders,
+            ..self
+        }
+    }
+
+    /// The path in the project of a header that its build made. `None` for another one.
+    pub fn made(&self, header: &str) -> Option<String> {
+        let header = Path::new(header);
+        let is_made = self.made.iter().any(|folder| header.starts_with(folder));
+        let inside = header.strip_prefix(&self.root).ok().filter(|_| is_made)?;
+        inside.to_str().map(str::to_owned)
     }
 
     /// How to write the `#include` of each header of the compiler and of the C library. Those that are only a part of
@@ -164,11 +260,20 @@ impl SystemFolders {
     }
 
     /// What [`SystemFolders::saved`] needs. `None` when it can't be used.
-    pub fn to_save(&self) -> Option<Vec<String>> {
-        let folders = self.of_compiler.iter().map(|folder| folder.to_str());
-        let folders = folders.map(|folder| folder.map(str::to_owned));
-        let folders: Option<Vec<String>> = folders.collect();
-        folders.filter(|_| self.framework.is_none())
+    pub fn to_save(&self) -> Option<SavedFolders> {
+        let list = |folders: &[PathBuf]| -> Option<Vec<String>> {
+            let folders = folders.iter().map(|folder| folder.to_str());
+            folders.map(|folder| folder.map(str::to_owned)).collect()
+        };
+        if self.framework.is_some() {
+            return None;
+        }
+        Some(SavedFolders {
+            of_compiler: list(&self.of_compiler)?,
+            others: list(&self.others)?,
+            made: list(&self.made)?,
+            root: self.root.to_str()?.to_owned(),
+        })
     }
 
     fn under(root: &Path, processor: &str) -> Self {
@@ -223,9 +328,24 @@ impl SystemFolders {
         found.unwrap_or_default()
     }
 
-    /// The first header with this path.
-    fn find(&self, path: &str) -> Option<PathBuf> {
-        self.find_all(path, None).next()
+    /// The first header with this path. `is_ours` says whether a file is one of the project.
+    fn find(&self, path: &str, is_ours: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        let found = self.find_all(path, None).next();
+        found.or_else(|| self.find_made(path, is_ours))
+    }
+
+    /// One that a build made. `None` when two builds made it differently: nothing says which one is the good one.
+    fn find_made(&self, path: &str, is_ours: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        let files = self.made.iter().map(|folder| cleaned(&folder.join(path)));
+        let mut files = files.filter(|file| file.is_file() && !is_ours(file));
+        let first = files.next()?;
+        let mut others = files.filter(|file| *file != first).peekable();
+        if others.peek().is_some() {
+            let text = fs::read(&first).ok()?;
+            let is_same = |file: PathBuf| fs::read(file).is_ok_and(|other| other == text);
+            return others.all(is_same).then_some(first);
+        }
+        Some(first)
     }
 
     /// Those that a header, `from`, can include with this path. In the folders of the compiler, all of them:
@@ -236,7 +356,8 @@ impl SystemFolders {
         let own = of_framework.iter().position(|one| Some(&**one) == from);
         let first = own.map_or(0, |own| own + 1);
         let of_framework = of_framework.iter().skip(first).take(1);
-        let files = self.of_compiler.iter().map(move |folder| folder.join(path));
+        let files = self.others.iter().chain(&self.of_compiler);
+        let files = files.map(move |folder| folder.join(path));
         let files = files.filter(|file| file.is_file());
         of_framework.cloned().chain(files)
     }
@@ -244,7 +365,8 @@ impl SystemFolders {
     /// All the folders, in order.
     fn all(&self) -> impl Iterator<Item = &PathBuf> {
         let of_framework = self.framework().map_or(&[][..], |one| &one.folders);
-        of_framework.iter().chain(&self.of_compiler)
+        let ours = self.others.iter().chain(&self.of_compiler);
+        of_framework.iter().chain(ours).chain(&self.made)
     }
 }
 
@@ -268,6 +390,16 @@ fn guard(directives: &Directives) -> Option<Box<str>> {
         _ => None,
     });
     branches.find_map(|branch| branch.guard.as_deref().map(Box::from))
+}
+
+/// Whether a file of the disk is one of a project, that is read with it.
+fn is_ours(project: &Project, root: &Path) -> impl Fn(&Path) -> bool {
+    move |file| {
+        let inside = file.strip_prefix(root).ok().and_then(Path::to_str);
+        // Without a folder, each path starts with it.
+        let inside = inside.filter(|_| !root.as_os_str().is_empty());
+        inside.is_some_and(|path| project.find_file(path).is_some())
+    }
 }
 
 impl System {
@@ -295,7 +427,8 @@ impl System {
                 asked.insert(include.path.clone());
             }
         }
-        Self::of_headers(asked, folders)
+        let root = folders.root.clone();
+        Self::of_headers(asked, folders, &is_ours(project, &root))
     }
 
     /// The same after a change.
@@ -318,10 +451,18 @@ impl System {
         let is_known =
             |header: &&str| self.headers.contains_key(*header) || self.asked.contains(*header);
         let mut others = needed.filter(|header| !is_known(header));
-        others.any(|header| self.folders.find(header).is_some())
+        others.any(|header| {
+            self.folders
+                .find(header, &is_ours(project, &self.folders.root))
+                .is_some()
+        })
     }
 
-    fn of_headers(asked: BTreeSet<Box<str>>, folders: SystemFolders) -> io::Result<Self> {
+    fn of_headers(
+        asked: BTreeSet<Box<str>>,
+        folders: SystemFolders,
+        is_ours: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<Self> {
         let mut headers = HashMap::new();
         let mut written = HashMap::new();
         let mut main = String::new();
@@ -332,7 +473,7 @@ impl System {
         let paths = paths.chain(folders.framework().into_iter().flat_map(Installed::paths));
         let paths: BTreeSet<&str> = paths.collect();
         for path in paths {
-            if let Some(file) = folders.find(path) {
+            if let Some(file) = folders.find(path, is_ours) {
                 main += &format!("#include <{path}>\n");
                 let text: Box<str> = file.to_string_lossy().into();
                 if let Some(framework) = folders.framework() {
@@ -354,7 +495,8 @@ impl System {
         // The headers that they include, and so on.
         let mut texts: Vec<(String, Vec<u8>)> = Vec::new();
         while let Some(file) = left.pop() {
-            if !known.insert(file.clone()) {
+            // One that the build made can include those of the project, that are already there.
+            if !known.insert(file.clone()) || is_ours(&file) {
                 continue;
             }
             let Ok(code) = fs::read(&file) else {
@@ -368,8 +510,14 @@ impl System {
             for include in Includes::read(&path, &source, &directives).list {
                 let own = file.parent().map(|folder| folder.join(&*include.path));
                 match own.filter(|own| include.is_local && own.is_file()) {
-                    Some(own) => left.push(own),
-                    None => left.extend(folders.find_all(&include.path, Some(&file))),
+                    Some(own) => left.push(cleaned(&own)),
+                    None => {
+                        let before = left.len();
+                        left.extend(folders.find_all(&include.path, Some(&file)));
+                        if left.len() == before {
+                            left.extend(folders.find_made(&include.path, is_ours));
+                        }
+                    }
                 }
             }
             texts.push((path, code));

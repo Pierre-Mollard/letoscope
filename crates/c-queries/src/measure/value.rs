@@ -4,7 +4,7 @@ use c_linker::types::Spot;
 use c_linker::{Kind, Place};
 use c_parser::{TokenKind, UseKind};
 
-use super::target::{INT, Number};
+use super::target::{INT, Number, Word};
 use super::types::{Base, Derived, Reader, Type};
 use super::{Answer, Measurer, Why};
 use crate::expand::Piece;
@@ -28,11 +28,11 @@ struct Evaluator<'m, 'k, 'p> {
 }
 
 impl Measurer<'_, '_> {
-    pub(super) fn constant(&self, file: Spot, code: &[Piece]) -> Answer<i128> {
+    pub(crate) fn constant(&self, file: Spot, code: &[Piece]) -> Answer<i128> {
         self.with_known(file, &[], code)
     }
 
-    pub(super) fn with_known(
+    pub(crate) fn with_known(
         &self,
         file: Spot,
         known: &[(String, Answer<i128>)],
@@ -52,7 +52,7 @@ impl Measurer<'_, '_> {
     }
 
     /// For `typeof(a)`.
-    pub(super) fn type_of(&self, file: Spot, code: &[Piece]) -> Answer<Type> {
+    pub(crate) fn type_of(&self, file: Spot, code: &[Piece]) -> Answer<Type> {
         let evaluator = Evaluator {
             measurer: self,
             file,
@@ -66,7 +66,28 @@ impl Measurer<'_, '_> {
         Ok(found.kind)
     }
 
-    pub(super) fn converted(&self, kind: Type, value: i128) -> Answer<i128> {
+    /// The type and the value of a number, as it is written: `10UL`.
+    pub(crate) fn literal(&self, file: Spot, text: &str) -> Answer<(Number, Option<i128>)> {
+        let evaluator = Evaluator {
+            measurer: self,
+            file,
+            known: &[],
+        };
+        let found = evaluator.literal(text)?;
+        let Base::Number(number) = found.kind.base else {
+            return Err(Why::Unknown);
+        };
+        let longs = text.bytes().filter(|byte| matches!(byte, b'l' | b'L'));
+        let word = match (longs.count(), number.size) {
+            _ if number.is_float => Word::Fixed,
+            (0, 4) => Word::Int,
+            (0 | 1, _) => Word::Long,
+            _ => Word::LongLong,
+        };
+        Ok((number.written(word), found.value))
+    }
+
+    pub(crate) fn converted(&self, kind: Type, value: i128) -> Answer<i128> {
         let kind = self.plain(kind)?;
         match (&kind.base, &kind.derived[..]) {
             (Base::Number(number), []) if !number.is_float => Ok(wrapped(value, *number)),
@@ -76,7 +97,7 @@ impl Measurer<'_, '_> {
     }
 }
 
-fn wrapped(value: i128, number: Number) -> i128 {
+pub(crate) fn wrapped(value: i128, number: Number) -> i128 {
     let bits = number.size * 8;
     if bits >= 128 {
         return value;
@@ -90,7 +111,7 @@ fn wrapped(value: i128, number: Number) -> i128 {
 }
 
 /// How many bytes a text takes, with its end. `None` for the wide ones.
-pub(super) fn text_size(piece: &Piece) -> Option<u64> {
+pub(crate) fn text_size(piece: &Piece) -> Option<u64> {
     if piece.kind != TokenKind::String {
         return None;
     }
@@ -116,7 +137,7 @@ pub(super) fn text_size(piece: &Piece) -> Option<u64> {
     Some(count)
 }
 
-fn letter(text: &str) -> Option<i128> {
+pub(crate) fn letter(text: &str) -> Option<i128> {
     let inside = text.strip_prefix('\'')?.strip_suffix('\'')?;
     let mut letters = inside.chars();
     let first = letters.next()?;
@@ -143,7 +164,7 @@ fn letter(text: &str) -> Option<i128> {
     Some(i128::from(value as u8 as i8))
 }
 
-fn strength(operator: &str) -> Option<u8> {
+pub(crate) fn strength(operator: &str) -> Option<u8> {
     Some(match operator {
         "||" => 1,
         "&&" => 2,
@@ -522,6 +543,7 @@ impl Evaluator<'_, '_, '_> {
                     base: Base::Void,
                     derived: vec![Derived::Pointer],
                     align: None,
+                    consts: 0,
                 };
                 return Ok(Operand {
                     kind,

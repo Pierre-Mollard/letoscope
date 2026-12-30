@@ -18,7 +18,7 @@ use crate::directive::{self, Directive, DirectiveKind, Directives};
 use crate::hash::{HashMap, HashSet};
 use crate::kept::kept;
 use crate::search_path::{
-    BuildWhen, Compiled, InFolder, InWay, ReadWhen, SearchPath, SearchPaths, WayId,
+    BuildWhen, Compiled, InFolder, InWay, PathChoices, ReadWhen, SearchPath, SearchPaths, WayId,
 };
 use crate::source::Source;
 use crate::system::is_system_header;
@@ -46,8 +46,123 @@ pub struct Seen(Vec<u64>);
 pub struct Includes {
     /// The one of the file, from the folder of the project.
     pub path: Box<str>,
-    /// In the order of the file. Those whose name comes from a macro are left out.
+    /// In the order of the file. Those whose name comes from a macro are only there after [`Includes::complete`], when
+    /// something says what it is. Those of `-include` come first.
     pub list: Vec<IncludedPath>,
+    /// `#include NAME`: the offset of its `#`, and the name.
+    pub computed: Vec<(usize, Box<str>)>,
+    /// `#define NAME "a.h"`
+    pub named: Vec<NamedPath>,
+}
+
+/// A macro that is the path of a header.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NamedPath {
+    pub name: Box<str>,
+    /// Without the quotes.
+    pub path: Box<str>,
+    /// `"path"`, and not `<path>`.
+    pub is_local: bool,
+}
+
+impl NamedPath {
+    /// From the name of a macro and its text. `None` when it is something else than a path.
+    pub fn read(name: &str, text: &str) -> Option<Self> {
+        /// Not a version, nor an address.
+        const ENDS: [&str; 7] = [".h", ".c", ".inc", ".def", ".hpp", ".tbl", ".in"];
+        let text = text.trim();
+        let inside = |open: char, close: char| text.strip_prefix(open)?.strip_suffix(close);
+        let (path, is_local) = match inside('"', '"') {
+            Some(path) => (path, true),
+            None => (inside('<', '>')?, false),
+        };
+        let is_path = !path.is_empty()
+            && ENDS.iter().any(|end| path.ends_with(end))
+            && !path.contains(|one: char| one.is_whitespace() || "\"<>%\\".contains(one));
+        is_path.then(|| Self {
+            name: name.into(),
+            path: path.into(),
+            is_local,
+        })
+    }
+}
+
+/// What the lines of a file don't say of its `#include`s: the paths behind the macros, and the headers of `-include`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GivenIncludes {
+    /// The macros of the code that are a path, in order. The same name can be there several times.
+    of_code: Vec<NamedPath>,
+    /// Those of the commands: `-DNAME='"a.h"'`.
+    of_build: Vec<NamedPath>,
+    /// The headers of `-include` of each file, in the order of the paths.
+    files: Vec<(Box<str>, Vec<Box<str>>)>,
+}
+
+saved_struct!(NamedPath {
+    name,
+    path,
+    is_local
+});
+saved_struct!(GivenIncludes {
+    of_code,
+    of_build,
+    files
+});
+
+impl GivenIncludes {
+    /// From all the files of a project.
+    pub fn new<'i>(files: impl IntoIterator<Item = &'i Includes>) -> Self {
+        let mut of_code: Vec<NamedPath> = Vec::new();
+        for file in files {
+            of_code.extend(file.named.iter().cloned());
+        }
+        of_code.sort();
+        of_code.dedup();
+        Self {
+            of_code,
+            ..Self::default()
+        }
+    }
+
+    /// Adds what the build files say. A header of `-include` is a path from the folder of the project, or a whole one.
+    pub fn with_build(
+        mut self,
+        mut named: Vec<NamedPath>,
+        mut files: Vec<(Box<str>, Vec<Box<str>>)>,
+    ) -> Self {
+        named.sort();
+        named.dedup();
+        files.sort();
+        (self.of_build, self.files) = (named, files);
+        self
+    }
+
+    /// The same, with what the build files said the last time.
+    pub fn with_build_of(self, other: &Self) -> Self {
+        Self {
+            of_build: other.of_build.clone(),
+            files: other.files.clone(),
+            ..self
+        }
+    }
+
+    /// The only path that a name can be in a file. `None` when nothing says which one.
+    fn path_of<'g>(&'g self, name: &str, own: &'g [NamedPath]) -> Option<&'g NamedPath> {
+        let of_name = |list: &'g [NamedPath]| {
+            let start = list.partition_point(|one| *one.name < *name);
+            let all = list[start..].iter();
+            all.take_while(move |one| *one.name == *name)
+        };
+        let own: Vec<_> = own.iter().filter(|one| *one.name == *name).collect();
+        let others = of_name(&self.of_code).take(if own.is_empty() { usize::MAX } else { 0 });
+        let mut all = own
+            .iter()
+            .copied()
+            .chain(others)
+            .chain(of_name(&self.of_build));
+        let first = all.next()?;
+        all.all(|one| one == first).then_some(first)
+    }
 }
 
 /// An `#include` line.
@@ -61,6 +176,8 @@ pub struct IncludedPath {
     pub is_local: bool,
     /// A comment says to keep it, `// IWYU pragma: keep`, even if nothing needs it.
     pub is_kept: bool,
+    /// It isn't written in the file: `-include a.h`. It is before the first line, and its path is the whole one.
+    pub is_given: bool,
 }
 
 /// What an `#include` can be.
@@ -114,6 +231,8 @@ struct OtherFile {
 #[derive(Debug, Default)]
 pub struct Headers {
     files: Vec<Includes>,
+    /// What completes the `#include`s of all the files.
+    given: GivenIncludes,
     /// The files whose folders are known.
     compiled: Compiled,
     links: OnceLock<Links>,
@@ -215,6 +334,10 @@ struct Links {
     seen_in_ways: Vec<(Seen, Option<Seen>)>,
     /// What each path is in all the ways, for `"a.h"` and for `<a.h>`.
     in_ways: Cache<(TargetId, bool), InWays>,
+    choices: PathChoices,
+    /// The same, for the headers.
+    rejected: HashSet<(TargetId, HeaderId)>,
+    chosen: HashMap<(HeaderId, TargetId), HeaderId>,
 }
 
 /// What an `#include` is in each way to compile. Hundreds of ways only give a few different results.
@@ -355,6 +478,35 @@ struct Found {
     can_be_missing: bool,
     /// It is there in all of them.
     is_inside: bool,
+    /// No folder has it: these headers only have the right path.
+    is_by_path: bool,
+    /// The same, when another tool also compiles the file, and can have other folders.
+    is_a_guess: bool,
+}
+
+/// An `#include` whose header is in no known folder. See [`Headers::found_by_path`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundByPath {
+    /// The number of the `#include` in its file.
+    pub number: usize,
+    /// The header that is linked, when there is only one.
+    pub linked: Option<HeaderId>,
+    /// All those that have this path, when none is linked.
+    pub others: Vec<HeaderId>,
+}
+
+impl Found {
+    /// Takes what was decided from the names that the files use, for a header that only has the right path.
+    fn choose(&mut self, chosen: Option<HeaderId>, is_rejected: impl Fn(HeaderId) -> bool) {
+        if self.is_a_guess {
+            let before = self.headers.len();
+            self.headers.retain(|&header| !is_rejected(header));
+            self.can_be_missing |= self.headers.len() < before;
+        }
+        if self.is_by_path && self.headers.is_empty() {
+            self.headers.extend(chosen);
+        }
+    }
 }
 
 /// Several lists in one vector.
@@ -611,7 +763,9 @@ impl Search<'_> {
             // A header that includes one with its own name wants the next one.
             let candidates = links.candidates.get(target);
             let is_usual = !candidates.contains(&id);
-            let found = known.filter(|_| is_usual).unwrap_or_else(|| {
+            let chosen = links.chosen.get(&(id, target)).copied();
+            let is_shared = is_usual && chosen.is_none();
+            let found = known.filter(|_| is_shared).unwrap_or_else(|| {
                 let kind = links.target_kinds[target as usize];
                 let include = Wanted {
                     target: is_usual.then_some(target),
@@ -619,9 +773,10 @@ impl Search<'_> {
                     kind,
                     is_local: written.is_local,
                 };
-                let found = links.found_in(set, &include, Some(id), self.folder);
+                let mut found = links.found_in(set, &include, Some(id), self.folder);
+                found.choose(chosen, |header| links.rejected.contains(&(target, header)));
                 let found = Rc::new(found);
-                if is_usual {
+                if is_shared {
                     self.found.insert(key, found.clone());
                 }
                 found
@@ -866,6 +1021,78 @@ fn included_path(line: &[u8]) -> Option<(&[u8], bool)> {
     Some((&path[..end], close == b'"'))
 }
 
+fn is_word(byte: &u8) -> bool {
+    byte.is_ascii_alphanumeric() || *byte == b'_'
+}
+
+/// `NAME` in `#include NAME`.
+fn computed_name(line: &[u8]) -> Option<Box<str>> {
+    let line = line.trim_ascii_start().strip_prefix(b"#")?;
+    let line = line.trim_ascii_start().strip_prefix(b"include")?;
+    let line = line.strip_prefix(b" ").or(line.strip_prefix(b"\t"))?;
+    let line = line.trim_ascii();
+    let length = line.iter().take_while(|byte| is_word(byte)).count();
+    let rest = line[length..].trim_ascii_start();
+    let is_alone = rest.is_empty() || rest.starts_with(b"/*") || rest.starts_with(b"//");
+    let is_name = length > 0 && !line[0].is_ascii_digit() && is_alone;
+    is_name.then(|| String::from_utf8_lossy(&line[..length]).into())
+}
+
+/// Each line of a file that a directive starts, with its offset.
+fn directive_lines(code: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut start = 0;
+    let lines = code.split_inclusive(|&byte| byte == b'\n');
+    lines.filter_map(move |line| {
+        let own = start;
+        start += line.len();
+        line.trim_ascii_start()
+            .starts_with(b"#")
+            .then_some((own, line))
+    })
+}
+
+fn computed_lines(code: &[u8]) -> Vec<(usize, Box<str>)> {
+    let lines = directive_lines(code);
+    let found = lines.filter_map(|(start, line)| Some((start, computed_name(line)?)));
+    found.collect()
+}
+
+/// The lines such as `#define NAME "a.h"`, in order.
+fn named_paths(code: &[u8]) -> Vec<NamedPath> {
+    let found = directive_lines(code).filter_map(|(_, line)| {
+        // Nearly no `#define` is one.
+        if !line.contains(&b'.') {
+            return None;
+        }
+        let line = line.trim_ascii_start().strip_prefix(b"#")?;
+        let line = line.trim_ascii_start().strip_prefix(b"define")?;
+        let line = line.trim_ascii();
+        let length = line.iter().take_while(|byte| is_word(byte)).count();
+        let (name, text) = line.split_at(length);
+        let close = match text.trim_ascii_start().first()? {
+            b'"' => b'"',
+            b'<' => b'>',
+            _ => return None,
+        };
+        // Without the comment after it.
+        let text = text.trim_ascii_start();
+        let end = text[1..].iter().position(|byte| *byte == close)? + 2;
+        let rest = text[end..].trim_ascii_start();
+        if !(rest.is_empty() || rest.starts_with(b"/*") || rest.starts_with(b"//")) {
+            return None;
+        }
+        let text = |part| String::from_utf8_lossy(part);
+        NamedPath::read(
+            &text(name),
+            &text(&line[length..][..line[length..].len() - rest.len()]),
+        )
+    });
+    let mut found: Vec<_> = found.collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// The names in a path that starts from the folder of a file.
 fn from_folder_of<'p>(file: &'p str, path: &'p str) -> Vec<&'p str> {
     let mut own = names(file);
@@ -905,8 +1132,14 @@ impl Includes {
             let end = code[last.end..].iter().position(|&byte| byte == b'\n');
             kept(&code[..end.map_or(code.len(), |end| last.end + end)])
         });
+        let mut computed = Vec::new();
         let includes = directives.list.iter().filter_map(|directive| {
             let (token, is_local) = match &directive.kind {
+                DirectiveKind::Include(directive::Include::Computed(_)) => {
+                    let line = source.bytes().get(directive.start..directive.end)?;
+                    computed.extend(computed_name(line).map(|name| (directive.start, name)));
+                    return None;
+                }
                 DirectiveKind::Include(directive::Include::System(token)) => (token, false),
                 DirectiveKind::Include(directive::Include::Local(token)) => (token, true),
                 _ => return None,
@@ -919,11 +1152,14 @@ impl Includes {
                 path: text.into(),
                 is_local,
                 is_kept: kept.iter().any(|part| part.contains(&directive.start)),
+                is_given: false,
             })
         });
         Self {
             list: includes.collect(),
             path: path.into(),
+            computed,
+            named: named_paths(source.bytes()),
         }
     }
 
@@ -938,6 +1174,7 @@ impl Includes {
                     path: String::from_utf8_lossy(path).into(),
                     is_local,
                     is_kept: false,
+                    is_given: false,
                 });
             }
             start += line.len();
@@ -945,7 +1182,49 @@ impl Includes {
         Self {
             path: path.into(),
             list,
+            computed: computed_lines(code),
+            named: named_paths(code),
         }
+    }
+
+    /// Adds the `#include`s that the lines of the file don't say alone.
+    pub fn complete(&mut self, given: &GivenIncludes) {
+        for (start, name) in &self.computed {
+            let Some(found) = given.path_of(name, &self.named) else {
+                continue;
+            };
+            let at = self.list.partition_point(|one| one.start < *start);
+            if self.list.get(at).is_some_and(|one| one.start == *start) {
+                continue;
+            }
+            let one = IncludedPath {
+                start: *start,
+                path: found.path.clone(),
+                is_local: found.is_local,
+                is_kept: true,
+                is_given: false,
+            };
+            self.list.insert(at, one);
+        }
+        if self.list.first().is_some_and(|one| one.is_given) {
+            return;
+        }
+        let files = &given.files;
+        let own = files.binary_search_by(|(path, _)| path.cmp(&self.path));
+        let own = own.map_or(&[][..], |at| &files[at].1);
+        let own = own.iter().map(|path| IncludedPath {
+            start: 0,
+            path: path.clone(),
+            is_local: true,
+            is_kept: true,
+            is_given: true,
+        });
+        self.list.splice(0..0, own);
+    }
+
+    /// Whether another version of the file changes what some macros mean in an `#include`.
+    pub fn has_same_names(&self, other: &Self) -> bool {
+        self.named == other.named
     }
 }
 
@@ -970,6 +1249,18 @@ impl Headers {
     pub(crate) fn push(&mut self, file: Includes) {
         self.files.push(file);
         self.forget();
+    }
+
+    /// Completes what the headers include. Before anything else is asked.
+    pub(crate) fn set_given(&mut self, given: GivenIncludes) {
+        self.files.iter_mut().for_each(|file| file.complete(&given));
+        self.given = given;
+        self.forget();
+    }
+
+    /// What the files that are read later have to be completed with.
+    pub fn given(&self) -> &GivenIncludes {
+        &self.given
     }
 
     pub(crate) fn join(&mut self, other: Self) {
@@ -1071,6 +1362,59 @@ impl Headers {
     pub(crate) fn set_search_paths(&mut self, paths: SearchPaths) {
         self.compiled = paths.0;
         self.forget();
+    }
+
+    pub(crate) fn set_choices(&mut self, choices: PathChoices) {
+        self.compiled.choices = choices;
+        self.forget();
+    }
+
+    pub fn choices(&self) -> &PathChoices {
+        &self.compiled.choices
+    }
+
+    /// The headers, and the files whose folders are known, with what they include.
+    pub fn all_includes(&self) -> impl Iterator<Item = &Includes> {
+        let compiled = self.compiled.files.values().map(|file| &file.includes);
+        // A `.c` file that another one includes is in both.
+        let is_header = |file: &&Includes| self.links().find(&file.path).is_none();
+        self.files.iter().chain(compiled.filter(is_header))
+    }
+
+    /// The `#include`s of a file whose header is in no known folder, and only has the right path, without what
+    /// [`Self::choices`] says. Nothing when no folder is known: the closest header is then the usual answer.
+    pub fn found_by_path(&self, file: &Includes) -> Vec<FoundByPath> {
+        let links = self.links();
+        let (around, _) = links.around_file(&file.path);
+        let Some(set) = around.set else {
+            return Vec::new();
+        };
+        let from = links.find(&file.path);
+        let lines = file.list.iter().enumerate();
+        let found = lines.filter_map(|(number, include)| {
+            if include.is_given || links.exact(include, file).is_some() {
+                return None;
+            }
+            let candidates = links.with_path(&include.path);
+            let found =
+                links.found_in(set, &links.wanted(include, &candidates, from), from, around);
+            let (linked, others) = match found.headers[..] {
+                _ if !found.is_by_path => return None,
+                [only] => (Some(only), Vec::new()),
+                [] => {
+                    let others = candidates.iter().filter(|&&id| Some(id) != from);
+                    (None, others.copied().collect())
+                }
+                _ => return None,
+            };
+            let is_useful = linked.is_some() || others.len() > 1;
+            is_useful.then_some(FoundByPath {
+                number,
+                linked,
+                others,
+            })
+        });
+        found.collect()
     }
 
     /// Whether the build files say where the headers of this file are.
@@ -1446,6 +1790,17 @@ impl Links {
             let included: Vec<_> = included.collect();
             links.included.push(included);
         }
+        links.choices.clone_from(&compiled.choices);
+        for (path, header) in &compiled.choices.rejected {
+            let target = links.targets.get(path).copied();
+            let found = target.zip(links.find(header));
+            links.rejected.extend(found);
+        }
+        for ((file, path), header) in &compiled.choices.chosen {
+            let found = links.find(file).zip(links.targets.get(path).copied());
+            let found = found.zip(links.find(header));
+            links.chosen.extend(found);
+        }
         links.add_ways(compiled, old);
         links.hub = links.hub();
         links
@@ -1685,11 +2040,13 @@ impl Links {
         // Without build files, the closest header is the good one, except for some.
         let is_usual = |id: &HeaderId| !kind.is_from_system && !self.is_far_test(*id, kind, around);
         let (mut is_always_sure, mut is_never_there) = (true, true);
+        let mut is_never_inside = true;
         found.is_inside = true;
         for way in self.in_set(set, include, from).results {
             let inside = &way.inside;
             let mut is_there = !inside.is_empty();
             found.is_inside &= is_there;
+            is_never_inside &= !is_there;
             for &(id, _) in inside {
                 if !found.headers.contains(&id) {
                     found.headers.push(id);
@@ -1731,6 +2088,13 @@ impl Links {
             }
         }
         found.headers.sort();
+        let is_unknown = |&way: &WayId| self.ways[way as usize].is_unknown;
+        found.is_a_guess = is_never_inside && !kind.is_from_system;
+        found.is_by_path = is_never_inside
+            && !kind.is_from_system
+            && !self.sets[set as usize]
+                .iter()
+                .any(|way| is_complete(way) || is_unknown(way));
         found
     }
 
@@ -1835,7 +2199,19 @@ impl Links {
     fn known(&self, include: &IncludedPath, file: &Includes, set: SetId, around: Around) -> Found {
         let from = self.find(&file.path);
         let candidates = self.with_path(&include.path);
-        self.found_in(set, &self.wanted(include, &candidates, from), from, around)
+        let wanted = self.wanted(include, &candidates, from);
+        let mut found = self.found_in(set, &wanted, from, around);
+        let choices = &self.choices;
+        if found.is_a_guess && *choices != PathChoices::default() {
+            let chosen = choices.of(&file.path, &include.path);
+            let rejected = choices.rejected.iter();
+            let rejected = rejected.filter(|(path, _)| *path == include.path);
+            let rejected: Vec<_> = rejected.filter_map(|(_, one)| self.find(one)).collect();
+            found.choose(chosen.and_then(|chosen| self.find(chosen)), |header| {
+                rejected.contains(&header)
+            });
+        }
+        found
     }
 
     fn wanted<'l>(
@@ -2206,6 +2582,9 @@ impl Links {
 
     /// The header at this place from the folder of the file.
     fn exact(&self, include: &IncludedPath, file: &Includes) -> Option<HeaderId> {
+        if include.is_given {
+            return self.find(&include.path);
+        }
         if !include.is_local {
             return None;
         }
@@ -2331,12 +2710,18 @@ saved_struct!(Candidates {
     can_be_missing,
     is_in_folders
 });
-saved_struct!(Includes { path, list });
+saved_struct!(Includes {
+    path,
+    list,
+    computed,
+    named
+});
 saved_struct!(IncludedPath {
     start,
     path,
     is_local,
-    is_kept
+    is_kept,
+    is_given
 });
 
 impl Headers {
@@ -2352,12 +2737,14 @@ impl Headers {
 impl Saved for Headers {
     fn save(&self, out: &mut Vec<u8>) {
         self.files.save(out);
+        self.given.save(out);
         self.compiled.save(out);
     }
 
     fn load(from: &mut &[u8]) -> Option<Self> {
         Some(Self {
             files: Vec::load(from)?,
+            given: GivenIncludes::load(from)?,
             compiled: Compiled::load(from)?,
             ..Self::default()
         })

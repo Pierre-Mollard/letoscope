@@ -157,6 +157,29 @@ fn types_and_functions_inside_a_function() {
     check_nothing("void f(void) { extern int [[a]]; int [[g]](void); «a» = «g»(); }");
 }
 
+/// The next version of C.
+#[test]
+fn declared_in_a_condition() {
+    check("void f(int b) { if (int [[a]] = g(b); «a» > 1) h(«a»); else { h(«a»); } }");
+    check("void f(int b) { if (foo_t *[[a]] = g(b)) h(«a»); else if (b) h(«a»); }");
+    check("void f(int b) { switch (struct s *[[a]] = g(); «a»->b) { case 1: h(«a»); } }");
+    // It goes away with the statement.
+    check_nothing("void f(int b) { if (int a = g(b); a) h(a); else h(a); h(«a»); }");
+    check_nothing("void f(int b) { for (;;) if (int a = g(b)) h(a); h(«a»); }");
+    // The usual ones declare nothing.
+    check_nothing("void f(int b) { if ((«a» = b) == 1) b = 2; if («a» * b) b = 3; }");
+    check("void f(int [[b]]) { if ((«b» = ({ int a = 1; a; }))) h(«b»); }");
+}
+
+#[test]
+fn labels_of_loops() {
+    check(
+        "void f(int b) { [[outer]]: for (;;) { while (b) { break «outer»; continue «outer»; } } }",
+    );
+    // A macro without its semicolon.
+    check_nothing("void f(int b) { for (;;) { if (b) break; else continue; «END» } }");
+}
+
 #[test]
 fn labels() {
     check("void f(void) { goto «out»; g(); goto «out»; [[out]]: h(); }");

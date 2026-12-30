@@ -4,6 +4,7 @@
 
 mod attributes;
 mod declared;
+mod escapes;
 mod names;
 mod similar;
 mod sure;
@@ -89,6 +90,31 @@ pub enum DiagnosticKind {
     Different,
     /// A `switch` that forgets some values of its `enum`.
     MissingCase,
+    /// The arguments of `printf` or of `scanf` aren't the ones that its text wants.
+    Format,
+    /// A structure for something else.
+    WrongType,
+    /// A pointer for a number, a number for a pointer, or a pointer to something else.
+    WrongPointer,
+    /// `a->b` on a structure, `a.b` on a pointer, `*a` on a number.
+    NotAPointer,
+    /// A pointer to something `const` that becomes one that can change it.
+    ConstRemoved,
+    ConstWritten,
+    /// `a < b`, where only one of them has a sign.
+    SignCompared,
+    /// `unsigned char a = 300;`
+    TooBig,
+    /// An index after the end of an array.
+    OutOfArray,
+    DividedByZero,
+    LongShift,
+    /// `memset(a, 0, sizeof(a))`, where `a` is a pointer.
+    PointerSize,
+    /// The address of a local variable.
+    ReturnedLocal,
+    /// `"\q"`
+    UnknownEscape,
 }
 
 impl DiagnosticKind {
@@ -103,7 +129,10 @@ impl DiagnosticKind {
             | Self::Repeated
             | Self::UnknownLabel
             | Self::Misplaced
-            | Self::Different => true,
+            | Self::Different
+            | Self::WrongType
+            | Self::NotAPointer
+            | Self::ConstWritten => true,
             Self::BrokenGuard
             | Self::UselessInclude
             | Self::NeverTrue
@@ -119,7 +148,18 @@ impl DiagnosticKind {
             | Self::EmptyBody
             | Self::Indentation
             | Self::DoesNothing
-            | Self::MissingCase => false,
+            | Self::MissingCase
+            | Self::Format
+            | Self::WrongPointer
+            | Self::ConstRemoved
+            | Self::SignCompared
+            | Self::TooBig
+            | Self::OutOfArray
+            | Self::DividedByZero
+            | Self::LongShift
+            | Self::PointerSize
+            | Self::ReturnedLocal
+            | Self::UnknownEscape => false,
         }
     }
 }
@@ -198,6 +238,7 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             text,
             directives: &directives,
         };
+        let project_when = &|at: usize| code.project.condition_at(file, at);
         let repeated = sure.repeated_includes();
         let includes = || {
             // They can take a long time in a header: `useless_in_header`.
@@ -219,6 +260,11 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             &|| unused::unused_locals(&known, file, text),
             &|| attributes::ignored(&known, file, text),
             &|| crate::ways::mistakes(&known, file, text),
+            &|| crate::ways::wrong_types(&known, file, text, (0, 4)),
+            &|| crate::ways::wrong_types(&known, file, text, (1, 4)),
+            &|| crate::ways::wrong_types(&known, file, text, (2, 4)),
+            &|| crate::ways::wrong_types(&known, file, text, (3, 4)),
+            &|| escapes::unknown(project_when, text, &source, &directives),
             &|| declared::twice(&known, file, text),
             &|| declared::different(&known, file),
             &|| declared::missing_cases(&known, file, text),

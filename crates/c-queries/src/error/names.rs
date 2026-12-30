@@ -51,7 +51,7 @@ impl<'p> Names<'_, 'p, '_> {
         let missing = includes.filter(|include| !self.leads_somewhere(&view, include));
         let found = missing.filter_map(|include| {
             // A header that the build makes, or the one of a library that isn't there, looks like no other one.
-            if !include.is_local {
+            if !include.is_local || include.is_given {
                 return None;
             }
             let similar = self.similar_path(&include.path)?;
@@ -81,7 +81,10 @@ impl<'p> Names<'_, 'p, '_> {
     }
 
     fn leads_somewhere(&self, view: &View, include: &IncludedPath) -> bool {
-        let found = view.include_at(include.start);
+        if include.is_given && self.project().headers().find(&include.path).is_some() {
+            return true;
+        }
+        let found = view.include_at(include.start).filter(|_| !include.is_given);
         let system = self.known.code.system;
         found.is_some_and(|(_, files)| !files.is_empty())
             || system.is_some_and(|system| system.header(&include.path).is_some())
@@ -129,7 +132,23 @@ impl<'p> Names<'_, 'p, '_> {
         let mut includers = included.with_name(path).flat_map(|one| &one.files);
         // `onelua.c` includes all the files of Lua, but the build compiles each one, and not `onelua.c`.
         path.ends_with(".c")
+            && !self.is_fragment()
             && includers.all(|&file| is_compiled(path) && !is_compiled(project.file(file).path()))
+    }
+
+    /// `{ ... }`, with nothing before it: another file includes it in the middle of a function or of a table, even when nothing
+    /// says which one.
+    fn is_fragment(&self) -> bool {
+        let source = Source::new(self.text);
+        let tokens = source.tokens();
+        let directives = Directives::read(&source, &tokens);
+        let mut lines = directives.list.iter().peekable();
+        let first = tokens.iter().find(|token| {
+            while lines.next_if(|line| line.end <= token.start()).is_some() {}
+            let is_directive = lines.peek().is_some_and(|line| line.start <= token.start());
+            token.kind.is_significant() && !is_directive
+        });
+        first.is_some_and(|first| self.text[first.start()] == b'{')
     }
 
     /// The names that nothing declares, or whose header isn't included.

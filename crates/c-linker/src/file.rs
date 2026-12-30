@@ -331,6 +331,11 @@ impl File {
         computed.map(|(start, text)| (*start as usize, &**text))
     }
 
+    /// `#include NAME`: the offset of each `#`, and the name of its macro.
+    pub fn computed_names(&self) -> &[(usize, Box<str>)] {
+        &self.includes.computed
+    }
+
     /// Whether one of its headers can be the wrong one.
     pub(crate) fn has_doubt(&self) -> bool {
         let mut possible = self.included.iter().map(|included| &included.possible);
@@ -782,6 +787,11 @@ impl Reader<'_, '_> {
         let mut found = Vec::new();
         for directive in &self.found.directives.list {
             if let DirectiveKind::Include(Include::Computed(tokens)) = &directive.kind {
+                // A macro of the project says what it is.
+                let mut list = self.found.includes.list.iter();
+                if list.any(|one| one.start == directive.start && !one.is_given) {
+                    continue;
+                }
                 let mut text = String::new();
                 for token in &self.found.tokens[tokens.clone()] {
                     text += &String::from_utf8_lossy(&self.source.text(token));

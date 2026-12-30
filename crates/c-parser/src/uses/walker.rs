@@ -38,6 +38,11 @@ pub(super) fn read(code: Code, flow: &Flow, declarations: &Declarations, asked: 
         recorder: Recorder::new(asked >= Asked::Locals),
         checker: (asked == Asked::Mistakes).then(Checker::default),
     };
+    let fragments = declarations.fragments.iter();
+    let code_alone = fragments.filter(|fragment| fragment.is_code);
+    walker
+        .bodies
+        .extend(code_alone.map(|fragment| fragment.range.start));
     for declaration in &declarations.list {
         if has_code(declaration)
             && let Some(body) = &declaration.body
@@ -76,7 +81,12 @@ pub(super) struct Region {
 }
 
 fn regions(declarations: &Declarations) -> Vec<Region> {
-    let mut regions: Vec<Region> = Vec::new();
+    // They are before all the declarations.
+    let fragments = declarations.fragments.iter().map(|fragment| Region {
+        range: fragment.range.clone(),
+        has_code: fragment.is_code,
+    });
+    let mut regions: Vec<Region> = fragments.collect();
     for declaration in &declarations.list {
         let range = declaration.range.clone();
         let has_code = has_code(declaration);
@@ -819,11 +829,11 @@ impl<'s, 'a> Walker<'s, 'a> {
                 }
                 state.after_value = true;
             }
-            Word::Statement => self.statement(state, index),
+            Word::Statement => self.statement(state, place, index),
         }
     }
 
-    fn statement(&mut self, state: &mut State, index: usize) {
+    fn statement(&mut self, state: &mut State, place: Place, index: usize) {
         let text = self.code.text(index);
         // `asm goto (...)`
         if state.expected == Expected::Parentheses(Kind::Assembly) {
@@ -837,6 +847,14 @@ impl<'s, 'a> Walker<'s, 'a> {
                 state.set_mode(Mode::Start);
                 state.start_in_scope(UnfinishedKind::Do);
             }
+            // They are there until the end of the statement, with its `else`.
+            b"if" | b"switch" if self.declares_in_condition(place) => {
+                state.expected = Expected::Parentheses(Kind::ForHead);
+                state.start_scope();
+                if self.code.is(index, "if") {
+                    state.start_in_scope(UnfinishedKind::If);
+                }
+            }
             b"if" => {
                 state.expected = Expected::Parentheses(Kind::Condition);
                 state.start_in_scope(UnfinishedKind::If);
@@ -849,8 +867,60 @@ impl<'s, 'a> Walker<'s, 'a> {
                 state.start_scope();
             }
             b"goto" => state.expected = Expected::Label,
+            // `break outer;`
+            b"break" | b"continue" if self.next(place).is_some_and(|next| self.is_label(next)) => {
+                state.expected = Expected::Label;
+            }
             _ => {}
         }
+    }
+
+    fn is_label(&self, index: usize) -> bool {
+        let next = self
+            .code
+            .significant(index + 1..self.code.tokens.len())
+            .next();
+        self.code.is_word(index)
+            && self.word(index) == Word::Name
+            && next.is_some_and(|next| self.code.is(next, ";"))
+    }
+
+    /// `if (int a = f(); a > 1)`, or `if (int a = f())`, of the next version of C. `place` is the one of the `if`.
+    fn declares_in_condition(&self, place: Place) -> bool {
+        /// A longer condition has no declaration.
+        const FAR: usize = 300;
+        let mut depth = 0;
+        // Before the first `=`: only a type and a name.
+        let mut before = Vec::new();
+        let mut is_before = true;
+        for index in self.flow.first_path(place.after()).take(FAR) {
+            match self.code.bracket(index) {
+                Some(Bracket::Open(_)) => depth += 1,
+                Some(Bracket::Close(_)) if depth == 1 => return false,
+                Some(Bracket::Close(_)) => depth -= 1,
+                None if depth == 0 => return false,
+                None => {}
+            }
+            if depth == 1 && self.code.mark(index) == Mark::Semicolon {
+                return true;
+            }
+            if depth == 1 && is_before && self.code.is(index, "=") {
+                is_before = false;
+                if let [_, first, .., last] = before[..]
+                    && self.code.is_word(first)
+                    && self.code.is_word(last)
+                    && before[1..]
+                        .iter()
+                        .all(|&index| self.code.is_word(index) || self.code.is(index, "*"))
+                {
+                    return true;
+                }
+            }
+            if is_before {
+                before.push(index);
+            }
+        }
+        false
     }
 
     fn end_statement(&self, state: &mut State, place: Place) {

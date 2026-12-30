@@ -12,6 +12,7 @@ use c_parser::{Saved, saved_struct};
 
 use super::disk::{BuildFile, Summary};
 use super::in_parallel;
+use super::system::SavedFolders;
 
 /// The start of each file.
 const START: &[u8] = b"index of letoscope\n";
@@ -30,13 +31,16 @@ pub struct SavedBuild {
     /// The paths of all the files of the project: the build files can look for some of them.
     pub paths: TextHash,
     /// The folders of the headers of the system.
-    pub folders: Vec<String>,
+    pub folders: SavedFolders,
+    /// Those that the user gave.
+    pub given: Vec<String>,
 }
 
 saved_struct!(SavedBuild {
     files,
     paths,
-    folders
+    folders,
+    given
 });
 
 /// What an index has besides the project.

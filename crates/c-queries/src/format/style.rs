@@ -1,4 +1,4 @@
-//! How the code of a project is written, from its `.clang-format`.
+//! How the code of a project is written, from its `.clang-format`, or from one of its files.
 
 use std::collections::BTreeSet;
 
@@ -411,9 +411,66 @@ impl Style {
         Some(found)
     }
 
-    /// The one with this name, for the files without any `.clang-format`: `LLVM`. `None` for any other name, such as `none`.
+    /// The one with this name: `LLVM`, `Google`... `None` when it isn't known.
     pub fn of_name(name: &str) -> Option<Self> {
         Self::named(name)
+    }
+
+    /// The indentation that a file already has, and LLVM for the rest.
+    pub fn of_file(text: &[u8]) -> Self {
+        let mut style = Self::default();
+        let wide = Self::default().tab;
+        // How much further the first line of each block is, and how many of them start with a tab.
+        let mut steps = [0_usize; 17];
+        let mut tabs = 0;
+        // The column of the line that opens a block, just before.
+        let mut open = None;
+        let mut is_comment = false;
+        for line in text.split(|byte| *byte == b'\n') {
+            let code = line.trim_ascii();
+            if is_comment {
+                is_comment = !code.windows(2).any(|two| two == b"*/");
+                continue;
+            }
+            if code.is_empty() || code.starts_with(b"#") || code.starts_with(b"//") {
+                continue;
+            }
+            if code.starts_with(b"/*") {
+                is_comment = !code.windows(2).any(|two| two == b"*/");
+                continue;
+            }
+            let spaces = &line[..line.len() - line.trim_ascii_start().len()];
+            let column = super::pieces::column_after(spaces, 0, wide);
+            let step = open.and_then(|open| column.checked_sub(open));
+            if let Some(count) = step
+                .filter(|step| *step > 0)
+                .and_then(|step| steps.get_mut(step))
+            {
+                *count += 1;
+                tabs += usize::from(spaces.starts_with(b"\t"));
+            }
+            open = code.ends_with(b"{").then_some(column);
+        }
+        let all: usize = steps.iter().sum();
+        // With as many of each, the smallest one.
+        let usual = steps
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|(_, count)| **count);
+        let Some((step, _)) = usual.filter(|_| all > 0) else {
+            return style;
+        };
+        style.indent = step;
+        if tabs * 2 > all {
+            // With a step of 4, a line starts with spaces, then the next one with a tab.
+            style.tabs = if step == wide {
+                Tabs::Indentation
+            } else {
+                Tabs::Always
+            };
+        }
+        style
     }
 
     /// From the text of a `.clang-format`. The settings that matter and that are not followed are given apart.
@@ -647,7 +704,8 @@ impl Style {
 }
 
 impl Braces {
-    fn named(name: &str) -> Self {
+    /// `Allman`, `Linux`... The ones of LLVM for any other name.
+    pub fn named(name: &str) -> Self {
         let function = Self {
             after_function: true,
             ..Self::default()
@@ -772,6 +830,31 @@ mod tests {
         assert!(style.loops.contains("list_for_each") && style.loops.contains("hash_for"));
         assert_eq!(style.before_parens, BeforeParens::ControlExceptMacros);
         assert_eq!(unknown, [""; 0]);
+    }
+
+    #[test]
+    fn of_a_file() {
+        let found = |text: &str| {
+            let style = Style::of_file(text.as_bytes());
+            (style.indent, style.tabs)
+        };
+        assert_eq!(found(""), (2, Tabs::Never));
+        assert_eq!(found("int a;\n    int b;\n"), (2, Tabs::Never));
+        let four =
+            "/* {\n * a\n */\nint f(int a,\n      int b) {\n    if (a) {\n        b();\n    }\n}\n";
+        assert_eq!(found(four), (4, Tabs::Never));
+        assert_eq!(
+            found("void f(void)\r\n{\r\n   a();\r\n}\r\n"),
+            (3, Tabs::Never)
+        );
+        assert_eq!(
+            found("void f(void)\n{\n\tif (a) {\n\t\tb();\n\t}\n}\n"),
+            (8, Tabs::Indentation)
+        );
+        // One line that isn't as the others.
+        let most =
+            "struct a {\n  int b;\n};\nstruct c {\n    int d;\n};\nstruct e {\n    int f;\n};\n";
+        assert_eq!(found(most), (4, Tabs::Never));
     }
 
     #[test]

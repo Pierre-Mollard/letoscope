@@ -18,6 +18,7 @@ mod settings;
 #[cfg(unix)]
 mod share;
 mod signature;
+mod style;
 mod symbols;
 mod text;
 mod uri;

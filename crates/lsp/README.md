@@ -88,7 +88,8 @@ question has to go to only one of them:
 | | Who answers |
 |---|---|
 | definition, declaration, type, uses, callers, outline, search, renaming | `letoscope`: it sees all the builds |
-| completion, signature, formatting, colors, hints, folding | clangd: it knows the types of one build |
+| completion, signature, colors, hints, folding | clangd: it knows the types of one build |
+| formatting of the C files | `letoscope` with the plugin. With only the lines below, clangd |
 | `K` | both. `letoscope` only says what clangd can't: the other builds and their conditions |
 | what is wrong | both. `letoscope` only shows the broken guards, and the sides of the `#if`s that no build has |
 
@@ -118,7 +119,17 @@ Neovim, `:lua vim.cmd.edit(vim.lsp.log.get_filename())`.
 ## Formatting
 
 `:lua vim.lsp.buf.format()`, or `<leader>cf` in LazyVim, formats the file, or the lines that are selected. No other program is
-needed: letoscope reads the `.clang-format` of the project, and formats by itself.
+needed: letoscope reads the style of the project, and formats by itself.
+
+**In a project without a `letoscope.toml`, nothing changes by itself**, even with a `.clang-format`: only the key of the
+[plugin](../../editors/nvim/README.md) formats. The style is the first one of these that exists:
+
+1. the `[format]` part of `letoscope.toml`, below. The `.clang-format` isn't read then;
+2. the `.clang-format`, also when `[format]` only has `on_save`;
+3. with the key only: the indentation that the file already has, and LLVM for the rest. The lines that are longer than 80 columns are cut.
+
+Without the plugin, the server can't tell a save from a key. So `vim.lsp.buf.format()` only works in a project with a `[format]`, and the
+editor decides if it is done at each save.
 
 - **The code stays the same.** The result is read again, and nothing is changed if one word or one symbol is not the same.
 - All the `#if` sides are formatted.
@@ -128,16 +139,48 @@ needed: letoscope reads the `.clang-format` of the project, and formats by itsel
   are too long are cut in two, unless `BreakStringLiterals` is `false`.
 - **The macros:** with `AlignConsecutiveMacros`, the values of the `#define`s that follow each other are below each other. With
   `AlignEscapedNewlines`, the `\` too. The code inside a macro stays as it is.
-- **The `#include`s** are put in order only when `SortIncludes` is written in the `.clang-format`: in C, their order can matter.
+- **The `#include`s** are put in order only with `sort_includes = true`, or when `SortIncludes` is written in the `.clang-format`: in C, their order can matter.
 - When something isn't finished, such as a parenthesis that is never closed, nothing is changed, and a message says where.
 - `// clang-format off` and `on` work.
 
-**Without any `.clang-format`, nothing is formatted**: most projects without this file follow no style exactly, and nearly all their lines
-would change. To choose one for them, `LLVM`, `Google`, `Mozilla`, `WebKit`, `Microsoft` or `GNU`:
+**The settings**, in the `letoscope.toml` of the folder of the project. All of them can be left out:
 
-```lua
-vim.lsp.config("letoscope", { init_options = { style = "LLVM" } })
+```toml
+[format]
+on_save = true
+indent = 4
+braces = "next-line"
+line_length = 100
 ```
+
+| Setting | Values | Default, with `style = "LLVM"` |
+| --- | --- | --- |
+| `on_save` | `true`, `false` | `false` |
+| `style` | `"LLVM"`, `"Google"`, `"Chromium"`, `"Mozilla"`, `"WebKit"`, `"Microsoft"`, `"GNU"`: the values of all the settings below that are not written | `"LLVM"` |
+| `indent` | a number of columns, 1 or more | `2` |
+| `tabs` | `"never"`, `"indent"`: for the indentation, and spaces to align, `"always"` | `"never"` |
+| `tab_width` | a number of columns, 1 or more | `8` |
+| `continuation` | how far the rest of a cut line goes, when it isn't aligned | `4` |
+| `line_length` | a number of columns, `0` for no limit | `80` |
+| `braces` | `"same-line"`, `"next-line"`, `"next-line-functions"`: only the ones of the functions | `"same-line"` |
+| `indent_case` | whether `case` is one step further than `switch` | `false` |
+| `indent_labels` | whether the labels of `goto` follow the indentation | `true` |
+| `indent_directives` | whether what is inside an `#if` is further, for the lines with a `#` | `false` |
+| `pointer` | where the `*` goes: `"name"` for `int *a`, `"type"` for `int* a`, `"middle"` for `int * a`, `"file"` for what the file does most | `"name"` |
+| `align_arguments` | whether the next lines start below what follows the `(` | `true` |
+| `align_macros` | whether the values of the `#define`s that follow each other are below each other | `false` |
+| `one_line` | what is put on one line when it fits, or what stays there without a `line_length`: a list of `"functions"`, `"empty-functions"`, `"conditions"`, `"loops"`, `"cases"`, `"blocks"`, `"enums"` | `["functions", "empty-functions", "enums"]` |
+| `empty_lines` | the most empty lines that stay together | `1` |
+| `space_after_cast` | `(int) a` | `false` |
+| `space_before_parens` | `"control"`: after `if`, `for`, `while`..., `"always"`, `"never"` | `"control"` |
+| `space_before_comment` | how many spaces are before a comment at the end of a line | `1` |
+| `cut_comments` | whether a comment that is too long goes on the next line | `true` |
+| `cut_texts` | whether a text that is too long is cut in two | `true` |
+| `sort_includes` | whether the `#include`s that follow each other are put in order | `false` |
+| `loop_macros` | the macros that are written like `for`: `["list_for_each"]` | `[]` |
+| `condition_macros` | the macros that are written like `if` | `[]` |
+
+The file is followed. When something in it is wrong, a message says the line and what can be written, and the last correct settings stay.
 
 How many lines of code are the same as with clang-format 18, comments and macros excepted:
 
@@ -295,7 +338,30 @@ missing after this, when `defined(CONFIG_SMP)`".
 | `a == b;`, whose value goes nowhere | `does-nothing` |
 | a `switch` without `default` that forgets some values of its `enum`. `<leader>ca` adds them. Nothing is said when it only has a few of them, nor for a value that counts the others, such as `COLOR_MAX` | `missing-case` |
 
-They are looked for on all the sides of the `#if`s, and the message says when: "the end is reached without a `return`, when `!defined(FAST)`". A
+**The types and the values.** Each expression of a function gets a type, once its macros are replaced:
+
+| It shows | Its code |
+|---|---|
+| the arguments of `printf`, of `scanf` and of the functions with the attribute `format`: one that is missing, one too many, or one of another type: "`%d` wants an `int`, and this is a `long`" | `format` |
+| a pointer for a number, a number for a pointer, or a pointer to something else | `wrong-pointer` |
+| a structure for something else. It is an error | `wrong-type` |
+| `->` on a structure, `.` on a pointer, `*` or `[ ]` on a number. It is an error | `not-a-pointer` |
+| a pointer to something `const` that goes in one that could change it | `const-removed` |
+| a change of something `const`. It is an error | `const-written` |
+| a constant that is too big for where it goes: `unsigned char a = 300;`. Nothing is said for `-1` in a type without a sign, nor for `0xff` in a `char` | `too-big` |
+| an index before the start of an array, or after its end. `&a[3]` can be written for an array of 3 | `out-of-array` |
+| a division by zero | `divided-by-zero` |
+| a shift by more bits than the value has | `long-shift` |
+| `memset(a, 0, sizeof(a))`, where `a` is a pointer. Also `memcpy`, `memmove`, `memcmp`, `strncpy` and `strncmp` | `pointer-size` |
+| the address of a local variable that the function returns | `returned-local` |
+| a letter that means nothing after a `\`: `"\q"` | `unknown-escape` |
+| `a < b`, where only one of them can be less than 0. **It is off**: write `sign-compared = true` under `[warnings]` to have it | `sign-compared` |
+
+As soon as a type isn't sure, for example because a header is missing or because it depends on an `#if`, nothing is said. Without a
+selected build, the sizes are those of 64 bits, and in a project of a framework such as ESP-IDF, those of small processors are accepted
+too. Only the code of the functions is looked at, and what a macro does wrong by itself isn't shown.
+
+All of them are looked for on all the sides of the `#if`s, and the message says when: "the end is reached without a `return`, when `!defined(FAST)`". A
 macro that isn't known here could change anything, so nothing is said around it.
 
 **What compiles, but does nothing**, is greyed out:
@@ -318,8 +384,9 @@ macro that isn't known here could change anything, so nothing is said around it.
 **To turn some of them off** for everybody who works on the project, write a `letoscope.toml` in its folder:
 
 ```toml
-# The style of the files without any .clang-format.
-style = "LLVM"
+[format]
+on_save = true
+indent = 4
 
 [warnings]
 unused-parameter = false
@@ -334,7 +401,7 @@ path = "vendor/ours"
 warnings = { no-value = true }
 ```
 
-The names are the codes of these lists. The smallest folder decides, and a file can be a `path` too. For one line, write a comment at its end,
+`[format]` is explained in [Formatting](#formatting). The names of the warnings are the codes of these lists. The smallest folder decides, and a file can be a `path` too. For one line, write a comment at its end,
 or alone on the line before: `// letoscope: ignore missing-return`. Without any name, nothing is said of this line. The file is read again when
 it changes, and a message says when a name in it is wrong. What the configuration of the editor says comes before.
 
@@ -357,7 +424,8 @@ It goes away once the other one is changed in the same way, or with the commit. 
 13 of the 2,391 that change some C code. In 3 of these 13, somebody repaired the other version later, from 4 to 370 commits after. To turn
 it off: `init_options = { twins = false }`.
 
-**What it doesn't show.** The mistakes on types, such as a pointer given to an `int`: the compiler says them. And what can come
+**What it doesn't show.** Some mistakes on types: the arguments of a call through a pointer, the first values of a global variable or of a
+structure, too many values for an array, `a == "b"`, a test that is always true. And what can come
 from something that the project doesn't know, such as a library that isn't installed or a header that the build makes: a name
 that another file also uses is never shown as unknown.
 
@@ -448,6 +516,22 @@ To put it somewhere else, or to have none:
 ```lua
 vim.lsp.config("letoscope", { init_options = { index = "none" } })  -- or the path of a folder
 ```
+
+## Where the headers are
+
+The Makefiles, Kbuild and CMake say it. For any other tool, such as Meson, Bazel or SCons, build the project once so that it writes a
+`compile_commands.json`, in its folder or up to 4 folders deep: letoscope reads the folders of the headers in it, and those that the build
+made, such as `build/config.h`. `K` and `gd` then say "made by the build". Nothing has to be selected, and all the `#if` sides stay there.
+
+For a library in an unusual place, add its folder to `letoscope.toml`: a whole path, one from the folder of the project, or one that starts
+with `~/`. The project is read again when the file changes.
+
+```toml
+[build]
+include = ["/opt/sdk/include"]
+```
+
+`#include NAME` leads to the header when `NAME` can only be one, and Neovim shows it as a link.
 
 ## Looking at one build
 
@@ -540,6 +624,7 @@ These are asked by the editor by itself, and each one can be turned off there:
   colors decide what is shown: many of them only change a few of these groups.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
   Also in a call through a pointer, `ops->run(depth: 1)`, and before the values of a structure: `struct point p = { x: 1, y: 2 }`.
+  After a variable that is declared with `auto`, its type: `auto a: struct item * = find(1)`.
   `:lua vim.lsp.inlay_hint.enable(false)` turns them off. LazyVim has `<leader>uh`, and shows them from the start.
 - **How many times each function is used**, above it: `12 uses`, on all the `#if` sides, without its declarations. It is
   `used in about 7171 files` when there are more than 500, as counting would take too long. Neovim 0.12 only shows it when it is asked:

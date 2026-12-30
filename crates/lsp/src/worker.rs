@@ -190,6 +190,16 @@ pub struct Question {
     pub is_described: bool,
 }
 
+/// Why the code is formatted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// The user asked for it.
+    Key,
+    Save,
+    /// One or the other: LSP doesn't say it.
+    Unknown,
+}
+
 pub enum Asked {
     Definition,
     /// Where it is announced.
@@ -227,7 +237,7 @@ pub enum Asked {
     /// What the line needs to be compiled.
     Needs,
     /// The spaces to change in these lines, or in all of them.
-    Format(Option<lsp::Range>),
+    Format(Option<lsp::Range>, Cause),
     /// What the file declares.
     Outline,
     /// The file that goes with this one: a header and its source file.
@@ -475,8 +485,6 @@ enum Found {
 pub struct First {
     /// The build to select once the project is read.
     pub build: Option<String>,
-    /// The style of the files without any `.clang-format`.
-    pub style: Option<String>,
     /// The folder of the index, or `none`.
     pub index: Option<String>,
     /// Another server answers for the same files: only what it can't say is shown.
@@ -582,6 +590,9 @@ struct Owner {
     /// What `letoscope.toml` says, and what it was the last time.
     settings: Settings,
     settings_file: Option<Stamp>,
+    /// What is wrong in it since the start: there are no other settings to follow.
+    wrong_settings: Option<String>,
+    has_read_settings: bool,
     /// `None` when it can't be read.
     project: Option<Project>,
     /// `None` when it isn't known.
@@ -654,6 +665,8 @@ impl Shared {
             reading: reading.clone(),
             settings: Settings::default(),
             settings_file: None,
+            wrong_settings: None,
+            has_read_settings: false,
             folder,
             project: None,
             system: None,
@@ -820,7 +833,7 @@ impl Owner {
                     Asked::Hints(range) => self.hint(question, range),
                     Asked::Links => self.link(question),
                     Asked::Functions => self.list_functions(question),
-                    Asked::Format(range) => self.format(question, range),
+                    Asked::Format(range, cause) => self.format(question, range, cause),
                     _ => self.answer(question),
                 },
                 Ok(Task::Detail(id, item)) => self.detail(id, *item),
@@ -900,15 +913,28 @@ impl Owner {
     fn read_settings(&mut self) {
         let path = self.folder.join(settings::FILE);
         let now = Stamp::of(&path);
+        let is_first = !std::mem::replace(&mut self.has_read_settings, true);
         if now == self.settings_file {
             return;
         }
         self.settings_file = now;
         let text = fs::read_to_string(&path).unwrap_or_default();
         match Settings::read(&text) {
-            Ok(settings) if settings == self.settings => {}
             Ok(settings) => {
+                self.wrong_settings = None;
+                if settings == self.settings {
+                    return;
+                }
+                let has_same_folders = settings.include() == self.settings.include();
                 self.settings = settings;
+                // The first time, nothing is read yet.
+                if !is_first && !has_same_folders {
+                    self.disk.is_build_new = true;
+                    self.look();
+                }
+                for editor in self.others.iter().chain([&self.editor]) {
+                    editor.client.tell_format_on_save(self.formats_on_save());
+                }
                 self.check_all();
             }
             // The last ones stay.
@@ -916,12 +942,43 @@ impl Owner {
                 for editor in self.others.iter().chain([&self.editor]) {
                     editor.client.say(MessageType::Warning, error.clone());
                 }
+                if is_first || self.wrong_settings.is_some() {
+                    self.wrong_settings = Some(error);
+                }
             }
         }
     }
 
+    /// The folders of headers that the project gives in its settings.
+    fn include(&self) -> Vec<PathBuf> {
+        let folders = self.settings.include().iter();
+        let folders = folders.map(|folder| match folder.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+            // A whole path stays as it is.
+            None => self.folder.join(folder),
+        });
+        folders.collect()
+    }
+
+    /// The path in the project of a header that its build made.
+    fn made(&self, path: &str) -> Option<String> {
+        let Headers(system) = self.system.as_ref()?;
+        system.folders.made(path)
+    }
+
+    fn formats_on_save(&self) -> bool {
+        self.settings
+            .format
+            .as_ref()
+            .is_some_and(|format| format.on_save)
+    }
+
     /// One more editor.
     fn join(&mut self, mut editor: Editor) {
+        editor.client.tell_format_on_save(self.formats_on_save());
+        if let Some(error) = &self.wrong_settings {
+            editor.client.say(MessageType::Warning, error);
+        }
         if let Some(project) = &self.project {
             // It waits for this.
             let progress = editor.client.start("reading the project");
@@ -1319,8 +1376,10 @@ impl Owner {
         self.disk.is_looking = false;
         (self.disk.is_behind, self.disk.is_build_new) = (false, false);
         let open = self.texts();
+        let include = self.include();
         let reader = Reader {
             added: &self.disk.added,
+            include: &include,
             folder: &self.folder,
             open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
             progress: &|percentage| {
@@ -1511,6 +1570,7 @@ impl Owner {
         let (mut build, known) = (self.disk.build.clone(), self.known.clone());
         let (client, tasks) = (self.editor.client.clone(), self.tasks.clone());
         let needs_all = self.disk.is_behind || self.disk.is_build_new;
+        let include = self.include();
         let work = move || {
             // Its text is already in the project.
             let is_known = |path: &str| {
@@ -1530,6 +1590,7 @@ impl Owner {
             let progress = client.start("reading what has changed");
             let reader = Reader {
                 added: &added,
+                include: &include,
                 open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
                 ..Reader::new(&folder)
             };
@@ -2123,7 +2184,7 @@ impl Owner {
             | Asked::Hints(_)
             | Asked::Links
             | Asked::Functions
-            | Asked::Format(_) => Ok(Reply::new(None::<()>)),
+            | Asked::Format(..) => Ok(Reply::new(None::<()>)),
             Asked::Outline => Ok(self.outline(&code, question)),
             Asked::Declaration => Ok(self.declare(&code, question)),
             Asked::Type => Ok(self.define_type(&code, question)),
@@ -2313,16 +2374,28 @@ impl Owner {
     }
 
     /// The text of the editor is formatted, even when it isn't in the project yet.
-    fn format(&mut self, question: Question, range: Option<lsp::Range>) {
+    fn format(&mut self, question: Question, range: Option<lsp::Range>, cause: Cause) {
+        // They can have changed just before the question.
+        self.read_settings();
         let id = question.id.clone();
-        let (style, unknown) = match self.style_of(&question.path) {
+        let is_wanted = match cause {
+            Cause::Key => true,
+            Cause::Save => self.formats_on_save(),
+            Cause::Unknown => self.settings.format.is_some(),
+        };
+        let style = match &self.wrong_settings {
+            Some(error) => Err(format!("not formatted: {error}")),
+            None if is_wanted => self.style_of(&question, cause),
+            None => Err("not formatted: there is no [format] in letoscope.toml".to_owned()),
+        };
+        let (style, unknown) = match style {
             Ok(found) => found,
             // Many editors ask it each time that a file is saved.
-            Err(_) if self.editor.has_said_no_style => {
+            Err(_) if self.editor.has_said_no_style && cause != Cause::Key => {
                 return self.editor.client.answer(id, None::<()>);
             }
             Err(error) => {
-                self.editor.has_said_no_style = true;
+                self.editor.has_said_no_style |= cause != Cause::Key;
                 return self.editor.client.refuse(id, MessageType::Info, error);
             }
         };
@@ -2387,8 +2460,12 @@ impl Owner {
     }
 
     /// The style of a file, and the settings that are not followed. `Err` says why there is none.
-    fn style_of(&self, path: &str) -> Result<(Style, Vec<String>), String> {
-        let path = self.folder.join(path);
+    fn style_of(&self, question: &Question, cause: Cause) -> Result<(Style, Vec<String>), String> {
+        let own = self.settings.format.as_ref();
+        if let Some(style) = own.and_then(|format| format.style()) {
+            return Ok((style, Vec::new()));
+        }
+        let path = self.folder.join(&question.path);
         for folder in path.ancestors().skip(1) {
             for name in c_queries::STYLE_FILES {
                 if let Ok(text) = std::fs::read_to_string(folder.join(name)) {
@@ -2396,13 +2473,15 @@ impl Owner {
                 }
             }
         }
-        // Nothing says how the project is written: `clang-format` would change nearly all the lines.
-        let named = self.editor.first.style.as_deref();
-        let named = named
-            .or(self.settings.style.as_deref())
-            .and_then(Style::of_name);
-        let style = named.ok_or("not formatted: there is no .clang-format")?;
-        Ok((style, Vec::new()))
+        // Nothing says how the project is written: nearly all the lines could change, so the user has to ask for it.
+        match cause {
+            Cause::Key => Ok((Style::of_file(question.text.bytes()), Vec::new())),
+            Cause::Save | Cause::Unknown => {
+                let message =
+                    "not formatted: neither letoscope.toml nor a .clang-format gives a style";
+                Err(message.to_owned())
+            }
+        }
     }
 
     /// The text of the file of a question, as the project knows it: the last change can be too new, or not finished.
@@ -2440,10 +2519,19 @@ impl Owner {
         );
         let known = self.known_text(&question);
         let moved = Moved::new(known.bytes(), text.bytes());
-        let names = self.with_code(&question, |code| {
+        let (names, types) = self.with_code(&question, |code| {
             let part = moved.around(start..end);
-            c_queries::parameter_names(code, &question.path, known.bytes(), part)
+            let (path, bytes) = (&question.path, known.bytes());
+            (
+                c_queries::parameter_names(code, path, bytes, part.clone()),
+                c_queries::types_of_auto(code, path, bytes, part),
+            )
         });
+        let types = types.into_iter().filter_map(|(end, kind)| {
+            let end = moved.range(end..end)?.start;
+            Some((end, kind))
+        });
+        let types: Vec<_> = types.collect();
         let names = names.into_iter().filter_map(|one| {
             let start = moved.range(one.start..one.start)?.start;
             Some(ParameterName { start, ..one })
@@ -2451,6 +2539,7 @@ impl Owner {
         let names: Vec<_> = names.collect();
         let mut hints = hints::of_branches(&question.path, text, start..end, self.editor.encoding);
         hints.extend(hints::of_parameters(&names, text, self.editor.encoding));
+        hints.extend(hints::of_types(&types, text, self.editor.encoding));
         self.editor.client.answer(question.id, hints);
     }
 
@@ -2633,7 +2722,11 @@ impl Owner {
                     ))
                 });
                 let found = found.ok().flatten()?;
-                Some(hover::to_markdown(&found, |shown| self.line(shown)))
+                Some(hover::to_markdown(
+                    &found,
+                    |shown| self.line(shown),
+                    |path| self.made(path),
+                ))
             });
             if found.is_some() {
                 // The same code would be there twice.
@@ -2701,7 +2794,16 @@ impl Owner {
             Definition::LocationList(places.collect())
         });
         let locations: Option<DefinitionResponse> = locations.map(Into::into);
-        Reply::new(locations).with(found.and_then(doubt))
+        // The build can write it again: a change there is lost.
+        let made = |found: &Definitions| match &found.places[..] {
+            [place] => {
+                let path = self.made(&place.path)?;
+                Some(format!("{}: in {path}, made by the build", found.name))
+            }
+            _ => None,
+        };
+        let message = found.and_then(|found| made(found).or_else(|| doubt(found)));
+        Reply::new(locations).with(message)
     }
 
     fn rename(&self, code: &Code, question: &Question, name: &str) -> io::Result<Reply> {
@@ -3276,7 +3378,7 @@ impl Owner {
             let line = |shown: &Shown| self.line(shown);
             let value = match self.editor.first.is_beside {
                 true => hover::of_builds(&found, line)?,
-                false => hover::to_markdown(&found, line),
+                false => hover::to_markdown(&found, line, |path| self.made(path)),
             };
             let summary = self.is_agent().then(|| self.summary(code, question));
             let value = match summary.flatten() {

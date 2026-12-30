@@ -7,7 +7,7 @@ mod target;
 mod types;
 mod value;
 
-pub(crate) use target::Target;
+pub(crate) use target::{INT, Number, Target, Word};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -21,8 +21,10 @@ use c_parser::{Condition, Source, TokenKind, UseKind};
 use crate::expand::{Expander, Piece, is_given, pieces};
 use crate::known::Known;
 use crate::text::Text;
-pub(crate) use types::Signature;
-use types::Type;
+pub(crate) use types::{
+    Base, Derived, Marks, Reader, Signature, Type, TypedSignature, as_parameter, parts,
+};
+pub(crate) use value::{letter, strength, text_size, wrapped};
 
 /// Why there is no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +80,7 @@ const DEEPEST: usize = 40;
 type Unfolded = Rc<[Piece]>;
 
 /// What a name can be.
-type Places = Rc<[(Spot, Place)]>;
+pub(crate) type Places = Rc<[(Spot, Place)]>;
 
 /// What was already found.
 pub(crate) type Kept<K, V> = RefCell<HashMap<K, V>>;
@@ -147,7 +149,13 @@ impl<'k, 'p> Measurer<'k, 'p> {
         found
     }
 
-    fn expander(&self, file: Spot) -> Rc<Expander<'k, 'p>> {
+    /// Another question starts: it can have as many steps as the first one.
+    pub fn start_again(&self) {
+        self.steps.set(0);
+        self.depth.set(0);
+    }
+
+    pub(crate) fn expander(&self, file: Spot) -> Rc<Expander<'k, 'p>> {
         let mut all = self.expanders.borrow_mut();
         let new = || Rc::new(Expander::for_target(self.known, file, self.target));
         all.entry(file).or_insert_with(new).clone()
@@ -239,7 +247,7 @@ impl<'k, 'p> Measurer<'k, 'p> {
     }
 
     /// What a name can be, from what a file sees.
-    fn find(&self, file: Spot, name: &str, kind: UseKind) -> Answer<Places> {
+    pub(crate) fn find(&self, file: Spot, name: &str, kind: UseKind) -> Answer<Places> {
         let key = (file, name.to_owned(), kind);
         if let Some(known) = self.names.borrow().get(&key) {
             return known.clone();

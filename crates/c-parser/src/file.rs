@@ -64,7 +64,8 @@ pub(crate) fn read_file(
         definitions: None,
         asked,
     };
-    let includes = Includes::read(path, source, directives);
+    let mut includes = Includes::read(path, source, directives);
+    includes.complete(macros.headers().given());
     let (declarations, uses, definitions) = macros::read(first, &includes, macros);
     Found {
         declarations,

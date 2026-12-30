@@ -118,10 +118,10 @@ fn random_edits() {
         let mut new = String::new();
         for _ in 0..random.below(3) {
             match random.below(3) {
-                0 => new += random.pick(&known),
-                _ => new += random.pick(&WORDS),
+                0 => new += random.pick(&known).as_str(),
+                _ => new += *random.pick(&WORDS),
             }
-            new += random.pick(&["", " "]);
+            new += *random.pick(&["", " "]);
         }
         let range = json!({ "start": position(text, start), "end": position(text, end) });
         let file = json!({ "uri": server.uri(path), "version": version + 2 });

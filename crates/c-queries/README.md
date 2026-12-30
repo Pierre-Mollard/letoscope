@@ -50,9 +50,9 @@ assert_eq!(found.places[0].word, 5..9);
 | `uses` | a `Search` of the places where this name is used. It is cut into files: `Search::in_file` can be called by several threads, and be stopped before the end |
 | `diagnostics` | what is wrong in a file, with the message, when it is wrong, and sometimes how to repair it |
 | `left_out`, `needs` | with a selected build: the parts of a file that it doesn't compile, and what a line needs to be compiled |
-| `parameter_names`, `kinds`, `includes` | what is shown around the code: the names of the parameters before the arguments, the names to color, and the files of the `#include`s |
+| `parameter_names`, `types_of_auto`, `kinds`, `includes` | what is shown around the code: the names of the parameters before the arguments, the types that `auto` hides, the names to color, and the files of the `#include`s |
 | `folds`, `around` | what can be folded, and what can be selected step by step. They only need the text |
-| `format_file` | the spaces and the line ends to change so that the code follows a `Style`, from the text of a `.clang-format`. Never anything else: the result is checked. `format` does it without a project |
+| `format_file` | the spaces and the line ends to change so that the code follows a `Style`: from the text of a `.clang-format`, or `Style::of_file` with the indentation of the file itself. Never anything else: the result is checked. `format` does it without a project |
 | `far_branches` | the `#else` and the `#endif` that are far from their `#if`, with their condition. It only needs the text |
 | `highlights` | the places of the same name in the same file, for the one under the cursor, and whether a variable is written or read there. For a keyword such as `break`, those that go with it |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |

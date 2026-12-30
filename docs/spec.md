@@ -73,6 +73,8 @@ Decided:
 
 - All the paths stay the default, and the user can always come back to them.
 - What a build left behind never changes the view of all the paths. It is only used to describe the build that the user selects.
+  One exception (LETO-115): the folders of the headers in `compile_commands.json`, for the C files that no Makefile, Kbuild or CMake file
+  explains. See [Any other build tool](#any-other-build-tool).
 - On the map, the files and the links outside of the selected build are greyed out, not hidden.
 - The linker gives the answers. The map and the editor only display them.
 
@@ -189,6 +191,32 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) The `config.mak` or `config.mk` that `./configure` writes describes a build, that can be selected. What it doesn't give is not given.
   Without git, it is not read with the Makefiles: it is only one of the builds.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
+
+### Any other build tool
+
+Decided by Pierre on 2026-12-30 (LETO-115), for Meson, Bazel, SCons and the others, that are not read. What has a (+) was proposed by
+Claude.
+
+- `compile_commands.json` says where the headers are, but only for the C files that nothing else explains. Its `-D` are only for the build
+  that the user selects: every side of the `#if`s stays there.
+- (+) It is only one build: a header that isn't in its folders is still the closest one, as before. With several `compile_commands.json`,
+  all of them count. (+) The headers of its `-include` count too. (+) They are searched as the builds that can be selected.
+- A header that the build made, such as `build/config.h`, is only read for an `#include` that no file of the project answers, from these
+  folders. `K` and `gd` say that the build made it. Its values never decide which sides of the `#if`s are shown. (+) When two builds made it
+  differently, it isn't read.
+- Libraries in unusual folders come from these commands, or from the settings of the project:
+
+  ```toml
+  [build]
+  include = ["/opt/sdk/include", "~/libs/include", "third_party/include"]
+  ```
+
+  They come before the folders of the system. (+) One that isn't there is left out.
+- (+) The headers of a compiler in an unusual folder, or of `--sysroot`, replace those of this computer, when all the commands use the same
+  one. No program is run.
+- `#include NAME` leads to the header when the macro can only be one: `#define NAME "a.h"` in the file, or else in the project, and
+  `-DNAME='"a.h"'` in the build files. With two different ones, nothing is said, as before. The editor has the link on `NAME`.
+- `-include a.h` in a Makefile or in CMake counts as the first `#include` of the file, when this is always there.
 
 Kbuild and Kconfig are written (LETO-35). The precisions added while writing it, to be reviewed:
 
@@ -436,20 +464,17 @@ Proposed, and already done, to be reviewed by Pierre:
 - Small changes are offered at the cursor: a macro is replaced by its text, the two sides of `==`, `<`, `+`... or of an `if` are swapped, and
   the code of a function goes from its header to its `.c` file, or back. (+) Swapping isn't offered when both sides call something. (+) The
   code of a function only moves to its partner, the file with the same name, when this one already sees all that it uses.
-- The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. The
-  code stays the same, and this is checked each time. The lines are joined, and cut when they are too long, as `clang-format` does
-  it. (+) Except in a list of values, whose lines stay. The comments and the texts that are too long are
-  cut, the values of the macros are aligned, and the `#include`s are put in order, when the `.clang-format` asks it. (+) The
-  `#include`s need a `SortIncludes` that is written, as their order can matter in C. (+) The code inside a macro stays as it is. All the
-  settings that are not followed are said once. Without any `.clang-format`,
-  nothing is formatted.
-  (+) A file with a syntax error is left as it is.
+- The code can be formatted, a file or some lines, without any other program. The code stays the same, and this is checked each time.
+  The style comes from the settings of the project: see [The formatting](#the-formatting). The lines are joined, and cut when they are
+  too long, as `clang-format` does it. (+) Except in a list of values, whose lines stay. The comments and the texts that are too long are
+  cut, and the `#include`s are put in order when the settings ask it, as their order can matter in C. (+) The code inside a macro stays as
+  it is. (+) A file with a syntax error is left as it is.
 - The hover of a macro shows what it becomes where it is used, for each of its definitions, and its value when it is a constant.
   (+) A macro inside it that has several definitions stays as it is.
 - (+) As with `clangd`: the names of the parameters in the calls, the folding, the selection step by step, the links of the
   `#include`s, and the colors that need the other files. How many times a function is used isn't shown above it.
-- A project has its settings in `letoscope.toml`, in its folder: which warnings are shown, for all of it or for some folders, and the style of
-  the files without any `.clang-format`. A comment turns off the warnings of one line. The same file will have the architecture rules of the
+- A project has its settings in `letoscope.toml`, in its folder: which warnings are shown, for all of it or for some folders, and how the
+  code is formatted. A comment turns off the warnings of one line. The same file will have the architecture rules of the
   map. (+) The file is followed, and a name that doesn't exist gives a message. (+) What the configuration of the editor says comes before.
 - The short questions, such as `K`, `gd` and the completion, are answered while a long one is done. (+) The long ones wait for each other. A
   question that comes after a change of the text also waits, except the completion and what is asked at each letter.
@@ -481,6 +506,13 @@ Proposed, and already done, to be reviewed by Pierre:
   probably wanted, unless there are 6 values or less. (+) The parameters are only shown for a `static` function that is only called.
   (+) An `#include` that is nowhere stays without a message when it looks like no other one: in the projects that were tried, all of
   them came from the build or from another system.
+- The errors on types and values are shown too (LETO-114): the arguments of `printf`, a pointer for a number or for another pointer, `->` on
+  a structure, a `const` that changes, an index after the end of an array, a division by zero, a shift that is too long, `sizeof` of a
+  pointer in `memset`, the address of a local variable that is returned, an unknown `\q` in a text. When a type isn't sure, nothing is said.
+  (+) A pointer that only differs by the sign, such as `unsigned char *` for `char *`, isn't shown: many projects do it on purpose.
+  (+) The comparison of a signed number with an unsigned one is off, unless `letoscope.toml` has `sign-compared = true`: 101 of them in
+  226 files of git, that work. (+) Without a selected build, the sizes are those of 64 bits.
+  The type that `auto` hides is shown in grey.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
   `#include` is only useless when no file of the project counts on it. When more than 500 files include the header, nothing is said.
@@ -551,6 +583,75 @@ Proposed, for the next steps:
 
 Not all the errors of a compiler: finding all of them means writing a compiler. The others are seen
 when compiling.
+
+### The formatting
+
+Decided by Pierre on 2026-12-30 (LETO-124). What has a (+) was proposed by Claude, and approved with the rest.
+
+**When the code is formatted**
+
+- Without a `letoscope.toml`, such as in a project that was just cloned, nothing changes by itself: not when a file is opened, not when it is
+  saved, with or without a `.clang-format`, alone or beside clangd. Only the key formats.
+- With a key, `<leader>cf` in the Neovim plugin: the file, or the selected lines. It can be changed or removed in `keys`, as the others.
+  It isn't in the list of `<leader>ca`.
+- When a file is saved, only with `on_save = true` in the `letoscope.toml` of the project. Without it, saving changes nothing, even with a
+  `.clang-format`.
+- Beside clangd, letoscope formats the C files, and clangd doesn't any more. clangd keeps the C++ files.
+- (+) The server can't tell a save from a key, so the key of the plugin has its own question. The usual question of LSP, the one of the
+  editors without the plugin, changes nothing in a project without a `[format]` in its `letoscope.toml`. With a `[format]`, it formats, and
+  it is the editor that decides if it asks at each save.
+- (+) In an editor without the plugin, clangd is not stopped: its own formatting is turned off in the editor.
+
+**Which style is followed**, the first one that exists:
+
+1. The `[format]` part of `letoscope.toml`. What it doesn't say comes from its `style`. (+) The `.clang-format` is then not read at all: the
+   two are never mixed. (+) A `[format]` with only `on_save` says nothing of the style, so the next line applies.
+2. The `.clang-format` of the project, as today. The settings that are not followed are said once.
+3. With the key only: the indentation that the file already has, and LLVM for the rest. (+) That is the number of spaces that is the most
+   used in the file, or tabs. (+) A file without any indentation takes the one of LLVM. (+) For a selection, the whole file is looked at.
+
+**The settings**
+
+```toml
+[format]
+on_save = true
+indent = 4
+braces = "next-line"
+line_length = 100
+```
+
+| Setting | Values | Default, with `style = "LLVM"` |
+| --- | --- | --- |
+| `on_save` | `true`, `false` | `false` |
+| `style` | `"LLVM"`, `"Google"`, `"Chromium"`, `"Mozilla"`, `"WebKit"`, `"Microsoft"`, `"GNU"`: the values of all the settings below that are not written | `"LLVM"` |
+| `indent` | a number of columns, 1 or more | `2` |
+| `tabs` | `"never"`, `"indent"`: for the indentation, and spaces to align, `"always"` | `"never"` |
+| `tab_width` | a number of columns, 1 or more | `8` |
+| `continuation` | how far the rest of a cut line goes, when it isn't aligned | `4` |
+| `line_length` | a number of columns, `0` for no limit | `80` |
+| `braces` | `"same-line"`, `"next-line"`, `"next-line-functions"`: only the ones of the functions | `"same-line"` |
+| `indent_case` | whether `case` is one step further than `switch` | `false` |
+| `indent_labels` | whether the labels of `goto` follow the indentation | `true` |
+| `indent_directives` | whether what is inside an `#if` is further, for the lines with a `#` | `false` |
+| `pointer` | where the `*` goes: `"name"` for `int *a`, `"type"` for `int* a`, `"middle"` for `int * a`, `"file"` for what the file does most | `"name"` |
+| `align_arguments` | whether the next lines start below what follows the `(` | `true` |
+| `align_macros` | whether the values of the `#define`s that follow each other are below each other | `false` |
+| `one_line` | what is put on one line when it fits, or what stays there without a `line_length`: a list of `"functions"`, `"empty-functions"`, `"conditions"`, `"loops"`, `"cases"`, `"blocks"`, `"enums"` | `["functions", "empty-functions", "enums"]` |
+| `empty_lines` | the most empty lines that stay together | `1` |
+| `space_after_cast` | `(int) a` | `false` |
+| `space_before_parens` | `"control"`: after `if`, `for`, `while`..., `"always"`, `"never"` | `"control"` |
+| `space_before_comment` | how many spaces are before a comment at the end of a line | `1` |
+| `cut_comments` | whether a comment that is too long goes on the next line | `true` |
+| `cut_texts` | whether a text that is too long is cut in two | `true` |
+| `sort_includes` | whether the `#include`s that follow each other are put in order | `false` |
+| `loop_macros` | the macros that are written like `for`: `["list_for_each"]` | `[]` |
+| `condition_macros` | the macros that are written like `if` | `[]` |
+
+- (+) The other settings of `clang-format` have no name here. A project that needs them keeps its `.clang-format`.
+- (+) A name or a value that is wrong gives a message, with the line and what can be written. The last correct settings stay. When there
+  are none, such as at the start, nothing is formatted, even with the key.
+- The `style` setting of the plugin and of the server is removed. The `style` at the top of `letoscope.toml` goes in `[format]`. (+) At its
+  old place, a message says where it goes now.
 
 ## Public and private APIs
 

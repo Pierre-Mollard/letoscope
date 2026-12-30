@@ -1,6 +1,10 @@
 //! Reads a project from the disk, on all the processor cores, and gives the linker what the build files say.
 //! The commands and the LSP server both use it.
 
+#[path = "by_path.rs"]
+mod by_path;
+#[path = "commands.rs"]
+mod commands;
 #[path = "disk.rs"]
 mod disk;
 #[path = "../../build-files/src/bin/build-files/files.rs"]
@@ -23,6 +27,7 @@ mod system;
 mod together;
 
 pub use build_files::VARIABLES;
+use commands::Commands;
 use disk::Summary;
 pub use disk::{
     BuildFiles, BuildTexts, Difference, Stamp, Stamps, changed_files, committed, difference,
@@ -43,7 +48,7 @@ use together::Reading;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -58,8 +63,8 @@ use c_linker::{
     TextHash,
 };
 use c_parser::{
-    BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, SearchPaths, Source,
-    is_template,
+    BuildWhen, GivenIncludes, IncludedFiles, Includes, Macros, SearchFolder, SearchPath,
+    SearchPaths, Source, is_template,
 };
 
 /// Files in other languages that can include a C header.
@@ -75,6 +80,8 @@ pub struct Reader<'a> {
     pub open: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
     /// The files to read that git doesn't track, from the folder of the project.
     pub added: &'a [String],
+    /// Folders with headers, that the user gives: they come before those of the system.
+    pub include: &'a [PathBuf],
     /// Called when one more hundredth of the C files is read, with their number out of 100.
     pub progress: &'a (dyn Fn(usize) + Sync),
 }
@@ -86,6 +93,7 @@ impl<'a> Reader<'a> {
             folder,
             open: &|_| None,
             added: &[],
+            include: &[],
             progress: &|_| {},
         }
     }
@@ -152,6 +160,7 @@ pub enum Late {
         paths: Vec<String>,
         files: Vec<String>,
         modes: Modes,
+        include: Vec<PathBuf>,
     },
 }
 
@@ -194,13 +203,16 @@ impl Late {
                 paths,
                 files,
                 modes,
+                include,
             } => {
-                let started = StartedBuild::read(&texts, &paths, modes);
+                let mut started = StartedBuild::read(&texts, &paths, modes);
                 let mut conditions = FolderConditions::new(&started.build);
                 // It gives their numbers to the conditions, that the project already has.
                 search_paths(&started.build, &paths, &mut conditions);
+                let framework = started.framework.take();
+                let folders = (&started.commands, &*include);
                 let mut others =
-                    FromBuild::new(&started.build, started.framework, conditions, &files);
+                    FromBuild::new(&started.build, framework, conditions, &files, folders);
                 Settled {
                     built: started.reading.and_then(Reading::end),
                     files: texts.files(),
@@ -232,6 +244,8 @@ struct StartedBuild {
     build: Build,
     framework: Option<Installed>,
     reading: Option<Reading>,
+    /// Those of the files that nothing else explains.
+    commands: Commands,
 }
 
 impl StartedBuild {
@@ -239,9 +253,11 @@ impl StartedBuild {
         // Without them, nothing is known of the build.
         let made: &[String] = if modes.build_files { paths } else { &[] };
         let build = read_build(texts, made);
+        let reading = Built::start(texts.clone(), made, &build);
         Self {
             framework: framework::of_build(texts, &build, made),
-            reading: Built::start(texts.clone(), made, &build),
+            commands: Commands::read(texts, made, &build, reading.is_some()),
+            reading,
             build,
         }
     }
@@ -266,6 +282,7 @@ impl FromBuild {
         framework: Option<Installed>,
         mut conditions: FolderConditions<'b>,
         paths: &[String],
+        (commands, include): (&Commands, &[PathBuf]),
     ) -> Self {
         let given = given_macros(build, paths).into_iter();
         let given = given.map(|(path, macros)| (path.to_owned(), macros));
@@ -280,7 +297,9 @@ impl FromBuild {
             unknown: unknown.cloned().collect(),
             ways: Arc::new(Ways::new(build, &has_other_tool)),
             missing: build.framework.filter(|_| framework.is_none()),
-            system: SystemFolders::new(build.compiler).with(framework),
+            system: commands
+                .folders(SystemFolders::new(build.compiler).with(framework))
+                .with_given(include),
         }
     }
 
@@ -419,7 +438,10 @@ impl Prepared {
         let texts_of_build = BuildTexts::new(folder);
         let listed = TextHash::new(paths.join("\n").as_bytes());
         // When nothing has changed there, the build files can wait: the index has what they say of the headers.
-        let same = known.build.as_ref().filter(|build| build.paths == listed);
+        let given = |build: &&SavedBuild| {
+            build.paths == listed && build.given.iter().map(Path::new).eq(reader.include)
+        };
+        let same = known.build.as_ref().filter(given);
         let same = same.filter(|_| can_continue).and_then(|build| {
             let mut files: BuildFiles = build.files.iter().cloned().collect();
             let system = SystemFolders::saved(&build.folders)?;
@@ -469,11 +491,29 @@ impl Prepared {
         let in_c = code.iter().filter(|path| !is_other(path));
         let in_c = in_c.filter_map(|path| Some(&summaries.get(path.as_str())?.includes));
         let in_c: Vec<&Includes> = in_c.collect();
+        // What the macros of the code say of the `#include`s, then what the build files say.
+        let named = GivenIncludes::new(in_c.iter().copied());
+        let with_build = |named: &GivenIncludes, build: &StartedBuild, paths: &[String]| {
+            let mut included = commands::always_included(&build.build, paths);
+            included.extend(build.commands.included.iter().cloned());
+            let named = named.clone();
+            named.with_build(commands::named_paths(&build.build), included)
+        };
+        let mut given = match &build {
+            Some(build) => with_build(&named, build, &paths),
+            None => named.clone(),
+        };
+        let completed = |one: &Includes, given: &GivenIncludes| {
+            let mut one = one.clone();
+            one.complete(given);
+            one
+        };
         const SHARE: usize = 2000;
         let shares: Vec<_> = in_c.chunks(SHARE).collect();
         let found = in_parallel(&shares, |share| {
             let mut included = IncludedFiles::default();
-            share.iter().for_each(|one| included.add_found(one));
+            let all = share.iter().map(|one| completed(one, &given));
+            all.for_each(|one| included.add_found(&one));
             Ok(included)
         })?;
         let mut included = IncludedFiles::default();
@@ -497,7 +537,19 @@ impl Prepared {
             let macros = saved.macros();
             let old = (0..macros.headers().len()).map(|id| macros.headers().path(id));
             let has_same_headers = old.eq(headers.iter().map(String::as_str));
-            changed_since(saved, &paths, &texts).filter(|_| has_same_headers)
+            // Any file can include something else.
+            let is_same =
+                macros.headers().given() == &named.clone().with_build_of(macros.headers().given());
+            let changed = changed_since(saved, &paths, &texts);
+            let changed = changed.filter(|_| has_same_headers && is_same)?;
+            let names = by_path::Reading::new(macros.headers(), &read);
+            let is_right = |path: &String| {
+                let one = summaries.get(path.as_str());
+                one.is_none_or(|one| {
+                    names.are_right_for(&completed(&one.includes, macros.headers().given()))
+                })
+            };
+            changed.iter().all(is_right).then_some(changed)
         });
         let other_files = other_files.into_iter().flatten().collect();
         let unused_templates = included.unused_templates(&headers);
@@ -507,7 +559,9 @@ impl Prepared {
                 .iter()
                 .filter(|path| is_other(path) && !is_compiled(path));
             let others = others.filter_map(|path| summaries.get(path.as_str()));
-            others.map(|one| one.includes.clone()).collect::<Vec<_>>()
+            others
+                .map(|one| one.includes.clone())
+                .collect::<Vec<Includes>>()
         };
         let (saved, changed) = match (saved, changed, same) {
             (Some(saved), Some(changed), Some((files, system))) => {
@@ -517,6 +571,7 @@ impl Prepared {
                     files: paths.clone(),
                     paths: all,
                     modes,
+                    include: reader.include.to_vec(),
                 };
                 return Ok(Self {
                     stamps,
@@ -538,16 +593,22 @@ impl Prepared {
             }
             (saved, changed, _) => (saved, changed),
         };
-        let started = build.unwrap_or_else(|| StartedBuild::read(&texts_of_build, &all, modes));
+        let mut started = build.unwrap_or_else(|| {
+            let started = StartedBuild::read(&texts_of_build, &all, modes);
+            given = with_build(&named, &started, &all);
+            started
+        });
         let mut conditions = FolderConditions::new(&started.build);
         let mut searched = search_paths(&started.build, &all, &mut conditions);
+        add_commands(&mut searched, &started.commands, &all);
         if let Some(reading) = &started.reading {
             add_kbuild(&mut searched, &reading.searches(), &all);
         }
         // What a compiled file includes says who sees each header.
         let compiled = all.iter().filter_map(|path| {
             let one = summaries.get(path.as_str())?;
-            Some((one.includes.clone(), searched.remove(path.as_str())?))
+            let ways = searched.remove(path.as_str())?;
+            Some((completed(&one.includes, &given), ways))
         });
         let compiled: Vec<_> = compiled.collect();
         let known: HashSet<&str> = compiled.iter().map(|(one, _)| &*one.path).collect();
@@ -558,7 +619,8 @@ impl Prepared {
         });
         let changed = changed.zip(saved.as_ref()).and_then(|(changed, saved)| {
             let has_changed = |path: &str| changed.iter().any(|one| one == path);
-            let is_same = saved.macros().has_search_paths(&search, has_changed);
+            let is_same = saved.macros().has_search_paths(&search, has_changed)
+                && *saved.macros().headers().given() == given;
             is_same.then_some(changed)
         });
         let base = match (saved, changed) {
@@ -573,12 +635,20 @@ impl Prepared {
                 for found in found {
                     macros.join(found);
                 }
+                macros.set_given_includes(given);
                 macros.set_paths(search);
+                // Kbuild gives all the folders.
+                if started.reading.is_none() {
+                    let choices = by_path::Reading::new(macros.headers(), &read).choices()?;
+                    macros.set_choices(choices);
+                }
                 macros.headers().prepare();
                 Base::Macros(Box::new(macros), saved.map(Box::new))
             }
         };
-        let from = FromBuild::new(&started.build, started.framework, conditions, &paths);
+        let framework = started.framework.take();
+        let folders = (&started.commands, reader.include);
+        let from = FromBuild::new(&started.build, framework, conditions, &paths, folders);
         Ok(Self {
             stamps,
             listed,
@@ -700,6 +770,11 @@ impl Prepared {
                 files: files.collect(),
                 paths: self.listed,
                 folders,
+                given: reader
+                    .include
+                    .iter()
+                    .map(|one| one.to_string_lossy().into())
+                    .collect(),
             }
         });
         let for_index = ForIndex {
@@ -977,6 +1052,30 @@ fn add_kbuild<'b>(
         };
         let known = searched.entry(&paths[at]).or_default();
         known.extend(numbers.iter().map(|&number| ways[number].clone()));
+    }
+}
+
+/// Adds where the headers of the files that no build file explains are, from the commands of a build. Once some of them are known,
+/// the closest headers are still taken for the others.
+fn add_commands<'f>(
+    searched: &mut HashMap<&'f str, Vec<SearchPath>>,
+    commands: &Commands,
+    paths: &'f [String],
+) {
+    if commands.ways.is_empty() {
+        return;
+    }
+    for path in paths.iter().filter(|path| path.ends_with(".c")) {
+        if let Some(ways) = commands.ways.get(path) {
+            searched.insert(path, ways.clone());
+        } else {
+            searched.entry(path).or_insert_with(|| {
+                vec![SearchPath {
+                    is_unknown: true,
+                    ..SearchPath::default()
+                }]
+            });
+        }
     }
 }
 

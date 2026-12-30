@@ -171,6 +171,10 @@ impl BuildTexts {
         }
     }
 
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     /// The text of a file, from the folder of the project.
     pub fn read(&self, path: &str) -> Option<String> {
         let (file, bytes) = BuildFile::read(&self.folder.join(path));

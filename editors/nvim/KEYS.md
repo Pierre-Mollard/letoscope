@@ -33,6 +33,7 @@ All of them are only in the C files. `<leader>` is the space in LazyVim. To chan
 |---|---|
 | `<leader>cr` | rename, everywhere and on all the `#if` sides. When some places are not sure, you pick |
 | `<leader>ca` | the actions for the place of the cursor, or for the selected code |
+| `<leader>cf` | formats the file, or the selected lines. Without any style in the project, the file keeps its indentation |
 
 `<leader>ca` is the one of LazyVim. letoscope offers there:
 
@@ -93,7 +94,6 @@ Without snacks.nvim, the places go to the quickfix list of Neovim, with the cond
 | `]]`, `[[` | the next place of the name under the cursor in the file, the one before |
 | `]d`, `[d`, `]e`, `[e` | the next error or warning, the one before |
 | `gai`, `gao` | who calls the function, and what it calls: the lists of LazyVim, without the conditions |
-| `<leader>cf` | formats the file, or the selected lines. It needs a `.clang-format`, or `style` in the settings |
 | `<leader>uh` | hides the names of the parameters, and shows them again |
 | `<leader>cl` | the servers of this file |
 
@@ -106,7 +106,7 @@ While you type, blink.cmp gets the names from letoscope: after `a->`, in `#inclu
 With `beside = "clangd"`, each question goes to only one of the two:
 
 - **letoscope**: all the keys of the first table, `<leader>cr`, and in `<leader>ca` its own actions;
-- **clangd**: the completion, the parameters of a call, the formatting, the errors, `]]`, and `gy`;
+- **clangd**: the completion, the parameters of a call, the formatting of the C++ files, the errors, `]]`, and `gy`;
 - **both**: `K`. letoscope only adds what clangd can't know, for a name with several versions.
 
 ## When nothing happens
