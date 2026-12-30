@@ -172,3 +172,47 @@ fn field_after_a_condition() {
     assert_eq!(with("sec^ond"), "int second");
     assert_eq!(with("thi^rd"), "int third");
 }
+
+/// The comment of a structure or of a function says what its parts are.
+#[test]
+fn documentation_of_a_part() {
+    let files = "
+// file: a.h
+/**
+ * struct job - some work
+ * @size: How much.
+ * @run: What does it.
+ */
+struct job {
+	int size;
+	int (*run)(int size);
+	int other; /**< Something else. */
+	int last; ///< At the end,
+	          ///< always.
+};
+/** @param[in] job The work.
+ *  @param size How much. */
+void start(struct job *job, int size);
+enum mode { SLOW, /**< One at a time. */ FAST };
+// file: a.c
+#include \"a.h\"
+void start(struct job *job, int size)
+{
+	int count = job->size + size;
+	job->last = SLOW;
+}
+";
+    let comment = |from: &str, to: &str| {
+        let found = ask(&files.replacen(from, to, 1)).unwrap();
+        found.shown[0].comment.clone()
+    };
+    let is = |found: Option<String>, text: &str| assert_eq!(found.as_deref(), Some(text));
+    is(comment("job->size", "job->s^ize"), "@brief How much.");
+    is(comment("(*run)", "(*r^un)"), "@brief What does it.");
+    is(comment("int other", "int o^ther"), "Something else.");
+    is(comment("job->last", "job->l^ast"), "At the end,\nalways.");
+    // Only its declaration says it.
+    is(comment("+ size", "+ s^ize"), "@brief How much.");
+    is(comment("= SLOW", "= S^LOW"), "One at a time.");
+    assert_eq!(comment("int count", "int c^ount"), None);
+}

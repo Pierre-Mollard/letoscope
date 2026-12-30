@@ -41,7 +41,7 @@ use crate::hints;
 use crate::lens;
 use crate::own;
 use crate::selected::{
-    CHANGES, DELETE, KINDS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
+    CHANGES, DELETE, KINDS, MARKS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
 };
 use crate::signature;
 use crate::text::{Encoding, Text};
@@ -125,6 +125,7 @@ fn talk(
     let has_progress = window.and_then(|window| window.work_done_progress);
     let text = params.capabilities.text_document.as_ref();
     let help = text.and_then(|text| text.signature_help.as_ref()?.signature_information.as_ref());
+    let completion = text.and_then(|text| text.completion.as_ref());
     let parameters = help.and_then(|help| help.parameter_information.as_ref());
     let options = params.initialization_options.as_ref();
     let is_agent = options.and_then(|options| options.get("agent")?.as_bool());
@@ -165,6 +166,8 @@ fn talk(
         can_dim: can_dim == Some(true),
         can_hint: can_hint == Some(true),
         can_count: can_count == Some(true),
+        has_snippets: completion.and_then(|one| one.completion_item.as_ref()?.snippet_support)
+            == Some(true),
         has_plugin: options.and_then(|options| options.get("plugin")?.as_bool()) == Some(true),
     };
     let result = InitializeResult {
@@ -245,7 +248,10 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         }),
         semantic_tokens_provider: Some(
             SemanticTokensOptions {
-                legend: SemanticTokensLegend::new(KINDS.map(str::to_owned).to_vec(), Vec::new()),
+                legend: SemanticTokensLegend::new(
+                    KINDS.map(str::to_owned).to_vec(),
+                    MARKS.map(str::to_owned).to_vec(),
+                ),
                 full: Some(true.into()),
                 range: None,
                 work_done_progress_options: WorkDoneProgressOptions::default(),

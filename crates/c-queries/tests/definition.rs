@@ -231,3 +231,31 @@ fn places_that_dont_exist() {
         assert_eq!(definition(code, "a.c", b"", 4).unwrap().name, "a");
     });
 }
+
+/// In a comment, in a text, or in some code that is never compiled, it is only a guess.
+#[test]
+fn a_name_without_the_linker() {
+    let files = "// file: a.h\nvoid push_all(int a);\nvoid list(void);\n// file: a.c\n#include \"a.h\"\n\
+                 void [[push_all]](int a) { }\n// file: b.c\nvoid far_away(void) { }\nvoid list(void) { }\n\
+                 // file: c.c\nstatic void twice_there(void) { }\n// file: d.c\nstatic void twice_there(void) { }\n\
+                 // file: main.c\n#include \"a.h\"\n";
+    let nothing = |text: &str| {
+        let files = read(&format!("{files}{text}"));
+        assert!(ask(&files).is_none(), "{text}");
+    };
+    check(Sure::CantTell, &format!("{files}/* see pu^sh_all */"));
+    check(Sure::CantTell, &format!("{files}char *a = \"pu^sh_all\";"));
+    check(
+        Sure::CantTell,
+        &format!("{files}#if 0\nvoid f(void) {{ pu^sh_all(1); }}\n#endif"),
+    );
+    let far = files
+        .replace("[[push_all]]", "push_all")
+        .replace("far_away", "[[far_away]]");
+    check(Sure::CantTell, &format!("{far}// far_^away()"));
+    // Two things have this name, and one is only a word.
+    nothing("// twice^_there()");
+    nothing("// nowhere_^at_all()");
+    let word = files.replace("void list(void);\n", "");
+    assert!(ask(&read(&format!("{word}// the li^st of all"))).is_none());
+}

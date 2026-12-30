@@ -2,20 +2,23 @@
 
 use std::ops::Range;
 
-use c_linker::{Kind, OtherPlace, Place, Project, View};
-use c_parser::Condition;
+use c_linker::{Kind, OtherPlace, Place, View};
+use c_parser::{Condition, Cursor};
 
 use crate::Code;
 use crate::at::At;
 use crate::definition::{Found, Links, Sure, of_include, of_links, shown_condition, what_is_at};
+use crate::doc::Doc;
 use crate::expand::becomes;
 use crate::field::FieldAt;
 use crate::given::{declaring, include_of, uses_of_include};
 use crate::known::Known;
 use crate::local::Local;
+use crate::measure::{Measured, Measurer, Why, measured};
 use crate::text::Text;
 use c_linker::system::InSystem;
 use c_linker::types::Spot;
+use c_linker::words::word_around;
 
 /// With more definitions than this, only the first ones are shown.
 const MOST_SHOWN: usize = 4;
@@ -59,6 +62,8 @@ pub struct Shown {
     pub becomes: Option<String>,
     /// Its value, when it is a constant.
     pub value: Option<i64>,
+    /// Its size, its place in a structure, or its value when it needs the sizes. Twice when 32 and 64 bits aren't the same.
+    pub measured: Vec<Measured>,
 }
 
 /// What the name at this offset of a file is. `code` is the text of the file, as the project knows it.
@@ -71,12 +76,19 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
     let (code, project) = (around.code, around.code.project);
     let view = View::new(project, around.file);
     let known = Known::new(code);
-    match what_is_at(&view, text, offset, &known)? {
+    let Some(found) = what_is_at(&view, text, offset, &known) else {
+        let file = Spot {
+            is_system: around.is_system,
+            file: around.file,
+        };
+        return of_size(&known, file, path, text, offset);
+    };
+    match found {
         Found::Name(at) => {
             let mut found = of_name(&known, &view, &at, text, around.is_system)?;
             let system = known.at_in_system(&around, &view, &at);
             if let Some(system) = &system {
-                add_system(&code, &mut found, system);
+                add_system(&known, &mut found, system);
             }
             let links = at.uses.iter().filter_map(|used| view.links(used));
             let mut places: Vec<Place> = at.declared.clone();
@@ -102,6 +114,7 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
                 inside: None,
                 becomes: None,
                 value: None,
+                measured: Vec::new(),
             });
             Some(Hover {
                 word: offset..offset,
@@ -117,23 +130,66 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
                     .unwrap_or_default(),
             })
         }
-        Found::Local(local) => Some(of_local(project, &view, text, &local)),
+        Found::Local(local) => Some(of_local(&known, &view, text, &local)),
         Found::Field(field) => Some(of_field(&known, &field)),
     }
 }
 
-fn of_local(project: &Project, view: &View, code: &[u8], local: &Local) -> Hover {
+/// What the header says of a parameter of the function that is defined at this offset.
+fn of_announced(known: &Known, view: &View, name: &str, at: usize) -> Option<String> {
+    let project = known.code.project;
+    let mut around = project.places(view.id()).filter(|&place| {
+        let declared = project.declared(place);
+        declared.kind == Kind::Function && declared.is_defined() && declared.range().contains(&at)
+    });
+    let declared = project.declared(around.next()?);
+    let code = known.text(Spot::own(view.id()))?;
+    // Not a variable in its code.
+    let head = code.get(declared.start()..at)?;
+    if head.contains(&b'{') {
+        return None;
+    }
+    view.links_of(declared).declared.iter().find_map(|&place| {
+        let bytes = known.text(Spot::own(place.file))?;
+        let text = Text::new(project.file(place.file).path(), &bytes);
+        let comment = text.comment(&project.declared(place).range())?;
+        let doc = Doc::read(&comment)?;
+        Some(format!("@brief {}", doc.parameter(name)?))
+    })
+}
+
+fn of_local(known: &Known, view: &View, code: &[u8], local: &Local) -> Hover {
+    let project = known.code.project;
     let path = view.file().path();
     let text = Text::new(path, code);
+    let of_parameter = |word: &Range<usize>| {
+        let own = text.comment_of_part(&local.name, word.start);
+        own.or_else(|| of_announced(known, view, &local.name, word.start))
+    };
+    let of_text = |word: &Range<usize>| {
+        // In a function that is being written, the end can be far.
+        const LONGEST: usize = 2000;
+        let range = text.around(word.start);
+        let declaration = code.get(range).filter(|one| one.len() < LONGEST);
+        let Some(declaration) = declaration else {
+            return Vec::new();
+        };
+        let file = Spot::own(view.id());
+        measured(known, |measurer| {
+            let size = measurer.of_text(file, declaration, &local.name);
+            Measured::of_size(size)
+        })
+    };
     let shown = local.declared.iter().map(|word| Shown {
         path: path.to_owned(),
         start: word.start,
         code: text.of_local(word.start),
-        comment: None,
+        comment: of_parameter(word),
         when: shown_condition(project.condition_at(view.id(), word.start)),
         inside: None,
         becomes: None,
         value: None,
+        measured: of_text(word),
     });
     let is_alone = local.declared.len() < 2;
     Hover {
@@ -167,11 +223,23 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
                 path: path.to_owned(),
                 start: place.at,
                 code: text.of_local(place.at),
-                comment: text.comment(&text.around(place.at)),
+                comment: text
+                    .comment(&text.around(place.at))
+                    .or_else(|| text.comment_of_part(&field.name, place.at)),
                 when: known.condition_at(place),
                 inside: types.and_then(|types| types.structure_of(place.at)),
                 becomes: None,
                 value: None,
+                measured: measured(known, |measurer| {
+                    let layout = measurer.layout_around(place.file, place.at);
+                    let found = layout.as_ref().and_then(|layout| layout.at(place.at));
+                    let hole = found.zip(layout.as_ref());
+                    Measured {
+                        field: found.cloned(),
+                        hole: hole.map_or(0, |(field, layout)| layout.hole_after(field)),
+                        ..Measured::default()
+                    }
+                }),
             })
         });
     let sure = field.places.iter().map(|(_, sure)| *sure).max();
@@ -188,7 +256,141 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
     }
 }
 
-fn add_system(code: &Code, found: &mut Hover, system: &InSystem) {
+/// The size and the value of what a place declares.
+fn of_place(known: &Known, is_system: bool, place: Place) -> Vec<Measured> {
+    let file = Spot {
+        is_system,
+        file: place.file,
+    };
+    let kind = known.project_of(file).declared(place).kind;
+    if matches!(kind, Kind::Function | Kind::Macro) {
+        return Vec::new();
+    }
+    measured(known, |measurer| {
+        let value = measurer.value_of(file, place);
+        let depends_on_build = (value == Err(Why::Build)).then_some("value");
+        let value = value.ok();
+        if kind == Kind::EnumValue {
+            return Measured {
+                value,
+                depends_on_build,
+                ..Measured::default()
+            };
+        }
+        let (size, layout) = measurer.of_place(file, place);
+        Measured {
+            value,
+            layout: layout.map(|layout| (*layout).clone()),
+            ..Measured::of_size(size)
+        }
+    })
+}
+
+/// The local names that some code uses.
+struct Locals<'t> {
+    path: &'t str,
+    text: &'t [u8],
+    offset: usize,
+}
+
+impl Locals<'_> {
+    fn add(&self, measurer: &mut Measurer, known: &Known, file: Spot, code: &str) {
+        let is_letter = |one: char| one.is_alphanumeric() || one == '_';
+        let words: Vec<&str> = code.split(|one| !is_letter(one)).collect();
+        let macros = known.project_of(file).macros();
+        let Some(cursor) = Cursor::read(self.text, self.offset, self.path, macros) else {
+            return;
+        };
+        let text = Text::new(self.path, self.text);
+        for local in cursor
+            .locals
+            .iter()
+            .filter(|one| words.contains(&&*one.name))
+        {
+            for &at in &local.declared {
+                if let Some(code) = self.text.get(text.around(at)) {
+                    measurer.set_local(&local.name, file, code);
+                }
+            }
+        }
+    }
+}
+
+/// `sizeof(struct a)`, `_Alignof(int)` or `offsetof(struct a, b)`, from its first word.
+fn of_size(known: &Known, file: Spot, path: &str, text: &[u8], offset: usize) -> Option<Hover> {
+    let word = word_around(text, offset)?;
+    let name = String::from_utf8_lossy(&text[word.clone()]).into_owned();
+    let is_right = [
+        "sizeof",
+        "_Alignof",
+        "alignof",
+        "__alignof__",
+        "offsetof",
+        "__builtin_offsetof",
+    ];
+    if !is_right.contains(&&*name) {
+        return None;
+    }
+    let rest = &text[word.end..];
+    let open = rest.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let mut depth = 0;
+    let close = rest.iter().skip(open).position(|byte| {
+        depth += i32::from(*byte == b'(') - i32::from(*byte == b')');
+        depth == 0
+    })?;
+    if rest[open] != b'(' {
+        return None;
+    }
+    let code = String::from_utf8_lossy(&text[word.start..word.end + open + close + 1]).into_owned();
+    let locals = Locals { path, text, offset };
+    let measured = measured(known, |measurer| {
+        locals.add(measurer, known, file, &code);
+        let value = measurer.value(file, code.as_bytes());
+        Measured {
+            value: value.ok(),
+            ..Measured::default()
+        }
+    });
+    (!measured.is_empty()).then(|| Hover {
+        word: word.clone(),
+        name,
+        sure: Sure::Certain,
+        shown: vec![Shown {
+            path: path.to_owned(),
+            start: word.start,
+            code,
+            comment: None,
+            when: None,
+            inside: None,
+            becomes: None,
+            value: None,
+            measured,
+        }],
+        count: 1,
+        others: 0,
+        is_left_out: false,
+        include: None,
+        used: Vec::new(),
+    })
+}
+
+/// The value of a macro that needs the sizes, the types or the `enum`s: `sizeof(struct a) * 2`.
+fn of_macro(known: &Known, file: Spot, code: &str, locals: &Locals) -> Vec<Measured> {
+    let is_plain = |value: i128| value.to_string() == code;
+    measured(known, |measurer| {
+        locals.add(measurer, known, file, code);
+        Measured {
+            value: measurer
+                .value(file, code.as_bytes())
+                .ok()
+                .filter(|value| !is_plain(*value)),
+            ..Measured::default()
+        }
+    })
+}
+
+fn add_system(known: &Known, found: &mut Hover, system: &InSystem) {
+    let code = &known.code;
     let Some(project) = code.system.map(|system| system.project) else {
         return;
     };
@@ -224,6 +426,7 @@ fn add_system(code: &Code, found: &mut Hover, system: &InSystem) {
             inside: None,
             becomes: None,
             value: None,
+            measured: of_place(known, true, *place),
         })
     });
     let left = MOST_SHOWN.saturating_sub(found.shown.len());
@@ -318,7 +521,12 @@ fn of_name(
         let path = project.file(place.file).path();
         let bytes = read(path)?;
         let text = Text::new(path, &bytes);
-        let own = text.comment(&project.declared(*place).range());
+        let declared = project.declared(*place);
+        let own = text.comment(&declared.range()).or_else(|| {
+            let is_value = declared.kind == Kind::EnumValue;
+            let name = project.name(declared.name());
+            is_value.then(|| text.comment_of_part(name, declared.start()))?
+        });
         let of_announced = || {
             announced.iter().find_map(|other| {
                 let path = project.file(other.file).path();
@@ -326,7 +534,6 @@ fn of_name(
                 Text::new(path, &bytes).comment(&project.declared(*other).range())
             })
         };
-        let declared = project.declared(*place);
         let becomes = (declared.kind == Kind::Macro).then(|| {
             let definition = bytes.get(declared.start()..declared.range().end)?;
             let word = at.word(project);
@@ -342,6 +549,25 @@ fn of_name(
             )
         });
         let becomes = becomes.flatten();
+        let file = Spot {
+            is_system,
+            file: view.id(),
+        };
+        let locals = Locals {
+            path: view.file().path(),
+            text: code_text,
+            offset: at.word(project).start,
+        };
+        let measured = if declared.kind == Kind::Macro {
+            let definition = bytes.get(declared.word().end..declared.range().end);
+            let definition = definition.map(String::from_utf8_lossy).unwrap_or_default();
+            // `#define A(b)` needs its arguments.
+            let own = (!definition.starts_with('(')).then(|| definition.trim());
+            let text = becomes.as_ref().map(|one| &*one.text).or(own);
+            text.map_or(Vec::new(), |text| of_macro(types, file, text, &locals))
+        } else {
+            of_place(types, is_system, *place)
+        };
         Some(Shown {
             path: path.to_owned(),
             start: project.declared(*place).start(),
@@ -349,8 +575,13 @@ fn of_name(
             comment: own.or_else(of_announced),
             when: shown_condition(when),
             inside: None,
-            value: becomes.as_ref().and_then(|one| one.value),
+            // The one of the preprocessor has no type: `~0u` is -1 there.
+            value: becomes
+                .as_ref()
+                .and_then(|one| one.value)
+                .filter(|_| measured.is_empty()),
             becomes: becomes.map(|one| one.text),
+            measured,
         })
     };
     elsewhere.sort();
@@ -372,6 +603,7 @@ fn of_name(
             when: None,
             inside: None,
             value: None,
+            measured: Vec::new(),
             becomes: None,
         })
     };

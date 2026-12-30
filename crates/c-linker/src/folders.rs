@@ -212,6 +212,10 @@ impl Folders {
                 add_case(known, condition)?;
             }
         }
+        // No folder has it: it was only found by its path.
+        if cases.is_empty() {
+            return None;
+        }
         // Two ways to compile can take two headers in the same build: nothing then says which one it is. In only
         // one way, the first folder wins.
         let compared = if question.ways.len() > 1 {

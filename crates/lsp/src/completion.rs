@@ -2,17 +2,17 @@
 
 use std::path::Path;
 
-use c_queries::{Proposal, ProposalKind, Proposals};
+use c_queries::{Form, Proposal, ProposalKind, Proposals};
 use gen_lsp_types::{
     CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionItemTextEdit,
-    CompletionList, CompletionOptions, Position, Range, TextEdit,
+    CompletionList, CompletionOptions, InsertTextFormat, Position, Range, TextEdit,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::hover::{MOST_SHOWN, shortened};
 
 /// After each of them, the editor asks without any letter: `a->`, `#include <sys/`.
-const TRIGGERS: [&str; 5] = [".", ">", "<", "\"", "/"];
+const TRIGGERS: [&str; 6] = [".", ">", "<", "\"", "/", "#"];
 
 pub fn options() -> CompletionOptions {
     CompletionOptions {
@@ -34,7 +34,12 @@ pub struct Data {
 /// Whether a list is worth being shown. `a > ` also ends with one of the characters that ask for it.
 pub fn is_useful(found: &Proposals, is_after_character: bool) -> bool {
     let mut list = found.list.iter();
-    let is_expected = |one: &Proposal| matches!(one.kind, ProposalKind::Field | ProposalKind::File);
+    let is_expected = |one: &Proposal| {
+        matches!(
+            one.kind,
+            ProposalKind::Field | ProposalKind::File | ProposalKind::Directive
+        )
+    };
     !is_after_character || !found.word.is_empty() || list.next().is_some_and(is_expected)
 }
 
@@ -42,9 +47,16 @@ pub fn is_useful(found: &Proposals, is_after_character: bool) -> bool {
 pub fn to_list(
     found: Proposals,
     range: Range,
+    has_forms: bool,
     position: &dyn Fn(usize) -> Position,
 ) -> CompletionList {
-    let items = found.list.into_iter().enumerate();
+    // An editor that can't fill the places of a form only gets the names.
+    let is_right = |one: &Proposal| has_forms || one.kind != ProposalKind::Statement;
+    let items = found.list.into_iter().filter(is_right).map(|one| Proposal {
+        form: one.form.filter(|_| has_forms),
+        ..one
+    });
+    let items = items.enumerate();
     CompletionList {
         is_incomplete: !found.is_complete,
         items: items
@@ -78,6 +90,12 @@ fn to_item(
         .as_ref()
         .map(|when| format!("when {}", shortened(when, MOST_SHOWN)));
     let description = missing().or(when);
+    let form = one.form.as_ref();
+    // `while (...)` is not the word alone.
+    let label = match form {
+        Some(form) if one.kind == ProposalKind::Statement => form.shown(),
+        _ => one.name.clone(),
+    };
     CompletionItem {
         kind: Some(kind_of(one.kind)),
         // An editor that sorts the names in its own way starts from this order.
@@ -85,8 +103,9 @@ fn to_item(
         filter_text: Some(one.name.clone()),
         text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit {
             range,
-            new_text: one.name.clone(),
+            new_text: form.map_or_else(|| one.name.clone(), snippet),
         })),
+        insert_text_format: form.map(|_| InsertTextFormat::Snippet),
         // The editor does it with the name, when this one is accepted.
         additional_text_edits: one.include.map(|added| {
             let at = position(added.at);
@@ -109,9 +128,32 @@ fn to_item(
             };
             serde_json::to_value(data).expect("it is plain data")
         }),
-        label: one.name,
+        label,
         ..CompletionItem::default()
     }
+}
+
+/// `push($0)`
+fn snippet(form: &Form) -> String {
+    let mut text = String::new();
+    for (number, part) in form.0.iter().enumerate() {
+        if number > 0 {
+            // The last place is where the user continues.
+            let number = if number + 1 == form.0.len() {
+                0
+            } else {
+                number
+            };
+            text += &format!("${number}");
+        }
+        for letter in part.chars() {
+            if matches!(letter, '$' | '}' | '\\') {
+                text.push('\\');
+            }
+            text.push(letter);
+        }
+    }
+    text
 }
 
 /// `struct { int a; } *b` is often written on several lines.
@@ -136,7 +178,72 @@ fn kind_of(kind: ProposalKind) -> CompletionItemKind {
         ProposalKind::Struct => CompletionItemKind::Struct,
         ProposalKind::Enum => CompletionItemKind::Enum,
         ProposalKind::EnumValue => CompletionItemKind::EnumMember,
-        ProposalKind::Keyword => CompletionItemKind::Keyword,
+        ProposalKind::Keyword | ProposalKind::Directive | ProposalKind::Attribute => {
+            CompletionItemKind::Keyword
+        }
+        ProposalKind::Statement => CompletionItemKind::Snippet,
         ProposalKind::File => CompletionItemKind::File,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_to_fill() {
+        let form = |parts: &[&str]| Form(parts.iter().map(|part| (*part).to_owned()).collect());
+        assert_eq!(snippet(&form(&["push(", ")"])), "push($0)");
+        assert_eq!(
+            snippet(&form(&["if (", ") {\n\t", "\n}"])),
+            "if ($1) {\n\t$0\n\\}"
+        );
+    }
+
+    #[test]
+    fn an_editor_without_forms() {
+        let found = || Proposals {
+            word: 0..2,
+            list: vec![
+                Proposal {
+                    name: "push".into(),
+                    kind: ProposalKind::Function,
+                    code: None,
+                    when: None,
+                    place: None,
+                    is_missing: false,
+                    include: None,
+                    form: Some(Form(vec!["push(".into(), ")".into()])),
+                },
+                Proposal {
+                    name: "while".into(),
+                    kind: ProposalKind::Statement,
+                    code: None,
+                    when: None,
+                    place: None,
+                    is_missing: false,
+                    include: None,
+                    form: Some(Form(vec!["while (".into(), ") { }".into()])),
+                },
+            ],
+            is_complete: true,
+        };
+        let range = Range::default();
+        let shown = |has_forms: bool| {
+            let list = to_list(found(), range, has_forms, &|_| Position::default());
+            let items = list.items.into_iter().map(|one| {
+                let Some(CompletionItemTextEdit::TextEdit(edit)) = one.text_edit else {
+                    panic!("there is always one");
+                };
+                (one.label, edit.new_text, one.insert_text_format.is_some())
+            });
+            items.collect::<Vec<_>>()
+        };
+        assert_eq!(shown(false), [("push".into(), "push".into(), false)]);
+        let expected = [
+            ("push".into(), "push($0)".into(), true),
+            ("while () { }".into(), "while ($0) { \\}".into(), true),
+        ];
+        assert_eq!(shown(true), expected);
     }
 }

@@ -177,18 +177,15 @@ impl<'p> Names<'_, 'p, '_> {
                 }
                 None => format!("`{name}` is not declared anywhere"),
             };
-            let similar = match unknown.header {
-                None => self.similar_name(name, used.kind, used.start()),
-                Some(_) => None,
-            };
             // `gchar` can come from a header that isn't there, but `conter` is `counter` when this one is just above.
+            let can_be_similar = unknown.is_sure
+                || self.count_words(name) == 1 && !self.is_in_macro_call(used.start());
+            let similar = match unknown.header {
+                None if can_be_similar => self.similar_name(name, used.kind, used.start()),
+                _ => None,
+            };
             let similar = similar.filter(|(other, is_local)| {
-                let is_alone = || self.count_words(name) == 1;
-                unknown.is_sure
-                    || *is_local
-                        && !other.eq_ignore_ascii_case(name)
-                        && is_alone()
-                        && !self.is_in_macro_call(used.start())
+                unknown.is_sure || *is_local && !other.eq_ignore_ascii_case(name)
             });
             let similar = similar.map(|(name, _)| name);
             let message = match &similar {

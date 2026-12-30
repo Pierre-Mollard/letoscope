@@ -163,8 +163,7 @@ ones.
   the opposite `#if`, the end of the function is not read well, and "unexpected closing" is
   reported.
 - C++ is not read, even in a `.h` file.
-- The only templates that are read are those of `./configure`, `config.h.in`. The `#cmakedefine` of
-  CMake is an unknown directive.
+- A template of a header is only known by its name: `config.h.in`, `config.h.cmake` or `config.h.cmake.in`.
 - Old C, C23 and the extensions of GNU are read without any option. The next version of C is not, such as
   `if (int a = f(); a > 1)` or `break outer;`, nor are the extensions of other compilers, such as IAR, Keil or MSVC.
 - The file that an `#embed` gives is not known.

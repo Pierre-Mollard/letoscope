@@ -232,6 +232,17 @@ impl Expected {
         self.shape.depth > 0 || self.shape.is_function
     }
 
+    /// Whether it is a pointer to a function.
+    pub fn is_function(&self) -> bool {
+        self.shape.is_function
+    }
+
+    /// The name of the type, when it isn't a pointer nor a number.
+    pub fn type_name(&self) -> Option<&str> {
+        let is_name = self.shape.depth == 0 && !self.shape.is_number();
+        is_name.then_some(&*self.shape.base)
+    }
+
     /// What it is worth to have this type.
     pub fn worth(&self, own: Option<&Shape>) -> f32 {
         let Some(own) = own else {

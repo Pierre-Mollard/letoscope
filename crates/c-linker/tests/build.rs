@@ -313,6 +313,30 @@ fn include(project: &Project, path: &str) -> String {
     format!("{kind:?}: {}", list.join(", "))
 }
 
+/// The build files don't say everything: `./configure` can give the folder.
+#[test]
+fn a_header_out_of_the_folders() {
+    let files = [
+        ("a.c", "#include \"common/a.h\"\nint a = SIZE;"),
+        ("b.c", "#include \"b.h\""),
+        ("c.c", "#include <string.h>"),
+        ("lib/common/a.h", "#define SIZE 1"),
+        ("one/b.h", ""),
+        ("two/b.h", ""),
+        ("compat/string.h", ""),
+    ];
+    let compiled = ["a.c", "b.c", "c.c"].map(|path| (path, "", &["include"][..]));
+    let project = project_with(&files, &compiled);
+    assert_eq!(include(&project, "a.c"), "CantTell: lib/common/a.h");
+    assert_eq!(
+        link(&project, &files, "a.c", "SIZE"),
+        "can't tell lib/common/a.h"
+    );
+    // Nothing says which one it is, and the system has its own.
+    assert_eq!(include(&project, "b.c"), "Outside: ");
+    assert_eq!(include(&project, "c.c"), "Outside: ");
+}
+
 #[test]
 fn folders_with_a_condition() {
     let files = [

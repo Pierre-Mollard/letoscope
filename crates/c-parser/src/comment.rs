@@ -177,8 +177,20 @@ fn is_email(line: &str) -> bool {
 pub fn comment_of(source: &Source, tokens: &[Token], code: &Range<usize>) -> Option<String> {
     let first = tokens.partition_point(|token| token.start() < code.start);
     let last = tokens.partition_point(|token| token.start() < code.end);
-    let found = before(tokens, first).or_else(|| after(source, tokens, last))?;
-    let text = source.bytes().get(found)?;
+    // `int a; /**< b */`: this one is about what comes before it.
+    let is_about_next = |found: &Range<usize>| {
+        source
+            .bytes()
+            .get(found.clone())
+            .is_some_and(|text| !is_after(text))
+    };
+    let found = before(tokens, first).filter(is_about_next);
+    let found = found.or_else(|| after(source, tokens, last))?;
+    comment_text(source.bytes().get(found)?)
+}
+
+/// The text of a comment without its frame, but with its lines.
+pub fn comment_text(text: &[u8]) -> Option<String> {
     let lines = String::from_utf8_lossy(text);
     let lines: Vec<_> = lines.lines().map(without_frame).collect();
     let is_text = |line: &&str| !line.is_empty();
@@ -229,15 +241,38 @@ fn before(tokens: &[Token], first: usize) -> Option<Range<usize>> {
     found
 }
 
-/// The comment after some code, on the same line: `int a; /* b */`.
+/// Whether Doxygen gives a comment to the code before it.
+fn is_after(comment: &[u8]) -> bool {
+    let marks: [&[u8]; 4] = [b"/**<", b"/*!<", b"///<", b"//!<"];
+    marks.iter().any(|mark| comment.starts_with(mark))
+}
+
+/// The comment after some code, on the same line: `int a; /* b */`. The next lines too when they say that they go with it.
 fn after(source: &Source, tokens: &[Token], last: usize) -> Option<Range<usize>> {
+    let is_marked = |token: &Token| is_comment(token) && is_after(source.raw_text(token));
     let mut rest = tokens[last..].iter();
     let found = rest.find(|token| {
         let is_end = [b",", b";"].contains(&&[source.raw_text(token)[0]]);
         !(token.kind == TokenKind::Space || is_end)
     });
-    let found = found.filter(|token| is_comment(token))?;
-    Some(found.start()..found.end())
+    let found = found?;
+    let mut range = found.start()..found.end();
+    if !is_comment(found) {
+        // `int a;`, then `/**< b */` on the next line.
+        let mut others = rest.filter(|token| token.kind != TokenKind::Space);
+        let next = others.next().filter(|_| found.kind == TokenKind::Newline)?;
+        return is_marked(next).then(|| next.start()..next.end());
+    }
+    if found.kind == TokenKind::LineComment && is_marked(found) {
+        let mut others = rest.filter(|token| token.kind != TokenKind::Space);
+        while let (Some(end), Some(next)) = (others.next(), others.next()) {
+            if end.kind != TokenKind::Newline || !is_marked(next) {
+                break;
+            }
+            range.end = next.end();
+        }
+    }
+    Some(range)
 }
 
 /// A line of a comment without `/*`, `//`, `*/`, nor the star at its start. A drawn line becomes empty.

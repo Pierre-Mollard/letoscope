@@ -17,6 +17,12 @@ use crate::{Around, Code};
 /// When a call through a pointer can reach more functions than this, it is only counted.
 const MOST_REACHED: usize = 20;
 
+/// What can be called.
+const CALLED: [Kind; 2] = [Kind::Function, Kind::Macro];
+
+/// With what functions only use.
+const ALL: [Kind; 4] = [Kind::Function, Kind::Macro, Kind::Variable, Kind::EnumValue];
+
 /// A function, or a macro. Outside any of them, what contains the call: a variable, or the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Callable {
@@ -48,7 +54,11 @@ pub struct Call {
 }
 
 /// The search of the calls to a function, in all the project. It is cut into files, as [`Search`].
-pub struct CallerSearch<'p>(Search<'p>);
+pub struct CallerSearch<'p> {
+    search: Search<'p>,
+    /// It is a variable or a value of an `enum`: each use counts, and not only the calls.
+    is_data: bool,
+}
 
 /// How a function is given or stored somewhere.
 pub type Address = (FileId, Reference);
@@ -71,7 +81,8 @@ pub struct Calls {
     pub unknown: Vec<String>,
 }
 
-/// The functions and the macros that the name at a place can be, the best one first. Nothing when it is something else.
+/// The functions and the macros that the name at a place can be, the best one first, or the variables and the values of an
+/// `enum`: the functions that use them make a tree too. Nothing when it is something else.
 pub fn callables(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Vec<Callable>> {
     let found = definition::definition(code, path, text, offset)?;
     // From the definition itself, the answer is where it is announced.
@@ -80,13 +91,13 @@ pub fn callables(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
     }
     let places = found.places.iter();
     let found =
-        places.filter_map(|place| callable_at(code, &place.path, place.word.start, |_| true));
+        places.filter_map(|place| callable_at(code, &ALL, &place.path, place.word.start, |_| true));
     let found: Vec<_> = found.collect();
     (!found.is_empty()).then_some(found)
 }
 
 fn own_definition(code: &Code, path: &str, offset: usize) -> Option<Callable> {
-    let is_there = |start: usize| callable_at(code, path, start, |is_defined| is_defined);
+    let is_there = |start: usize| callable_at(code, &ALL, path, start, |is_defined| is_defined);
     let around = code.around(path)?;
     let view = View::new(around.code.project, around.file);
     let at = At::find(around.code.project, &view, offset)?;
@@ -96,6 +107,7 @@ fn own_definition(code: &Code, path: &str, offset: usize) -> Option<Callable> {
 /// The function or the macro whose name is at this offset.
 fn callable_at(
     code: &Code,
+    kinds: &[Kind],
     path: &str,
     start: usize,
     is_right: impl Fn(bool) -> bool,
@@ -105,7 +117,7 @@ fn callable_at(
     let mut places = project.places(file);
     let place = places.find(|&place| {
         let declared = project.declared(place);
-        let is_callable = matches!(declared.kind, Kind::Function | Kind::Macro);
+        let is_callable = kinds.contains(&declared.kind);
         is_callable && declared.word().start == start && is_right(declared.is_defined())
     })?;
     Some(callable(&code, place))
@@ -151,7 +163,13 @@ pub fn callers<'p>(
     text: &[u8],
     offset: usize,
 ) -> Option<CallerSearch<'p>> {
-    callables(code, path, text, offset)?;
+    let found = callables(code, path, text, offset)?;
+    let is_called = found
+        .iter()
+        .any(|one| matches!(one.kind, Some(SymbolKind::Function | SymbolKind::Macro)));
+    if !is_called {
+        return None;
+    }
     let mut search = uses(code, path, text, offset)?;
     let project = code.project;
     let Subject::Name { targets, .. } = &mut search.subject else {
@@ -169,30 +187,54 @@ pub fn callers<'p>(
         search.files.dedup();
         targets.push(others);
     }
-    Some(CallerSearch(search))
+    Some(CallerSearch {
+        search,
+        is_data: false,
+    })
+}
+
+/// The same for a variable or a value of an `enum`: the functions that use it. `None` for anything else.
+pub fn users<'p>(
+    code: &Code<'p>,
+    path: &str,
+    text: &[u8],
+    offset: usize,
+) -> Option<CallerSearch<'p>> {
+    let found = callables(code, path, text, offset)?;
+    let is_data =
+        |one: &Callable| matches!(one.kind, Some(SymbolKind::Variable | SymbolKind::EnumValue));
+    let search = found
+        .iter()
+        .any(is_data)
+        .then(|| uses(code, path, text, offset))??;
+    let is_right = matches!(search.subject, Subject::Name { .. });
+    is_right.then_some(CallerSearch {
+        search,
+        is_data: true,
+    })
 }
 
 impl<'p> CallerSearch<'p> {
     /// The calls through the pointers that can have this function, from all its addresses.
     pub fn through_pointers(&self, addresses: &[Address]) -> PointerSearch<'p> {
-        let spread = c_linker::pointers::spread_of(&self.0.known, addresses);
-        PointerSearch::new(&self.0.known.code, spread)
+        let spread = c_linker::pointers::spread_of(&self.search.known, addresses);
+        PointerSearch::new(&self.search.known.code, spread)
     }
 
     pub fn name(&self) -> &str {
-        &self.0.name
+        &self.search.name
     }
 
     /// The number of files where a call can be: [`Self::in_file`] has to look at each one.
     pub fn count(&self) -> usize {
-        self.0.count()
+        self.search.count()
     }
 
     /// The calls of one of these files, in order.
     pub fn in_file(&self, number: usize) -> FileCalls {
-        let code = self.0.known.code;
-        let Some(&file) = self.0.files.get(number) else {
-            let (path, uses) = &self.0.elsewhere[number - self.0.files.len()];
+        let code = self.search.known.code;
+        let Some(&file) = self.search.files.get(number) else {
+            let (path, uses) = &self.search.elsewhere[number - self.search.files.len()];
             let calls = elsewhere::calls_in(code.project, path, uses);
             return FileCalls {
                 calls,
@@ -201,7 +243,7 @@ impl<'p> CallerSearch<'p> {
         };
         let Subject::Name {
             targets, others, ..
-        } = &self.0.subject
+        } = &self.search.subject
         else {
             return FileCalls::default();
         };
@@ -219,7 +261,10 @@ impl<'p> CallerSearch<'p> {
             let kind = one.to.map(|place| code.project.declared(place).kind);
             let is_function = kind.is_none_or(|kind| kind == Kind::Function) || through.is_some();
             // `#define s_malloc zmalloc` only gives it another name.
-            one.used.kind == UseKind::Value && is_function && !one.used.is_whole_value()
+            !self.is_data
+                && one.used.kind == UseKind::Value
+                && is_function
+                && !one.used.is_whole_value()
         };
         let mut found = FileCalls {
             addresses: uses
@@ -230,7 +275,7 @@ impl<'p> CallerSearch<'p> {
             calls: Vec::new(),
         };
         let mut known = Vec::new();
-        for (one, through) in uses.iter().filter(|(one, _)| one.is_call()) {
+        for (one, through) in uses.iter().filter(|(one, _)| self.is_data || one.is_call()) {
             let sure = one.kind;
             let key = (one.inside, *through);
             if let Some(at) = known.iter().position(|other| *other == key) {
@@ -292,7 +337,9 @@ pub fn calls(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Call
         let others = definition::definition(code, path, text, used.start());
         let mut numbers = Vec::new();
         for place in others.iter().flat_map(|others| &others.places) {
-            let Some(mut other) = callable_at(code, &place.path, place.word.start, |_| true) else {
+            let Some(mut other) =
+                callable_at(code, &CALLED, &place.path, place.word.start, |_| true)
+            else {
                 continue;
             };
             other.when = place.when.clone();

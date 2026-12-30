@@ -198,7 +198,7 @@ impl Walker<'_, '_> {
         None
     }
 
-    /// Whether two words follow each other between parentheses, or a `*` ends them. `last` is the one that closes them.
+    /// Whether two words follow each other between parentheses, or a `*` is before a `)`. `last` is the one that closes them.
     fn looks_like_type(&self, last: usize) -> bool {
         let Some(open) = self.open_before(last) else {
             return false;
@@ -206,9 +206,13 @@ impl Walker<'_, '_> {
         let inside: Vec<usize> = self.code.significant(open + 1..last).collect();
         let is_word = |index: usize| self.code.is_word(index);
         let is_known = |index: usize| is_word(index) && self.word(index) != Word::Name;
-        inside
-            .windows(2)
-            .any(|two| is_word(two[0]) && is_word(two[1]))
+        let mut pairs = inside.windows(2);
+        // `(foo_t *(*)(int))f`: nothing can follow a `*` in a value.
+        let is_pair = |two: &[usize]| {
+            is_word(two[0]) && is_word(two[1])
+                || self.code.is(two[0], "*") && self.code.is(two[1], ")")
+        };
+        pairs.any(is_pair)
             || inside.last().is_some_and(|&last| self.code.is(last, "*"))
             || matches!(inside[..], [only] if is_known(only))
     }

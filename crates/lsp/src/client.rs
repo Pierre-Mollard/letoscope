@@ -39,6 +39,8 @@ pub struct Abilities {
     pub can_hint: bool,
     /// The same, for what is above the functions.
     pub can_count: bool,
+    /// It can fill the places of a text: the inside of `push()`.
+    pub has_snippets: bool,
     /// It has our plugin, that knows [`own`](crate::own).
     pub has_plugin: bool,
 }

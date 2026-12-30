@@ -229,7 +229,7 @@ impl<'p> View<'p> {
         }
     }
 
-    pub(crate) fn project(&self) -> &'p Project {
+    pub fn project(&self) -> &'p Project {
         self.project
     }
 
@@ -307,6 +307,19 @@ impl<'p> View<'p> {
     pub fn links_to(&self, name: NameId, kind: UseKind) -> Links {
         let ways = &[Accept::Usual, Accept::Anything];
         self.find(name, kind, ways, Some(usize::MAX), ConditionId::ALWAYS)
+    }
+
+    /// The same for some code at an offset, when the file changes this macro. Otherwise, it is as at the end.
+    pub fn links_at(&self, name: NameId, kind: UseKind, offset: usize) -> Links {
+        let mut undefined = self.file.undefined.iter();
+        let mut defined = self.project.declared_as(name).iter();
+        let is_later =
+            |place: &Place| place.file == self.id && self.project.declared(*place).start() > offset;
+        if !undefined.any(|&(one, _)| one == name) && !defined.any(is_later) {
+            return self.links_to(name, kind);
+        }
+        let ways = &[Accept::Usual, Accept::Anything];
+        self.find(name, kind, ways, Some(offset), ConditionId::ALWAYS)
     }
 
     /// The headers that the `#include` at this offset can be, each with what the build files say of its folder.

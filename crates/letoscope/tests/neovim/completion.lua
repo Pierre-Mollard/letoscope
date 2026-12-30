@@ -48,7 +48,10 @@ local ok, wrong = pcall(function()
     ]])
   end
   wait(function() return details():find("void push(int a)", 1, true) ~= nil end, "push has no details")
-  type("<C-y>(1); }<Esc>")
+  -- The cursor is between the parentheses.
+  type("<C-y>")
+  vim.wait(500)
+  type("1<Right>; }<Esc>")
   local expected = "struct node *after(struct node *a) { return a->previous; push(1); }"
   wait(function() return lua([[return vim.fn.getline(".")]]) == expected end, "the line is not the right one")
   -- The header of this one isn't included: it is added with the name, and the cursor stays with its line.
@@ -60,7 +63,8 @@ local ok, wrong = pcall(function()
   local function top() return lua([[return vim.fn.getline(1, 3)]]) end
   local with_header = { '#include "queue.h"', '#include "stack.h"', "#include <stdio.h>" }
   wait(function() return vim.deep_equal(top(), with_header) end, "the header is not added")
-  type("(2); stack_p")
+  -- `<C-g>U`: moving would start another step for `u`.
+  type("2<C-g>U<Right>; stack_p")
   vim.wait(500)
   type("<Esc>")
   expected = "void more(void) { stack_push(2); stack_p"

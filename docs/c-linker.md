@@ -77,7 +77,9 @@ In this order, stopping at the first step that finds something:
   - Only the templates whose header is included by something are read.
   - (+) Two projects can have their own `./configure`, which decides the same name. They are two
     options, and the condition says which one it is: `defined(SIZE in a/config.h.in)`.
-  - Later: the `#cmakedefine` of CMake. And the readers of build files will be able to say what
+  - The templates of CMake are read too: `#cmakedefine NAME` is its `#undef NAME`, and they can also be named
+    `X.h.cmake` or `X.h.cmake.in`. (+) `X-cmake.h.in`, as in curl, is not found.
+  - Later: the readers of build files will be able to say what
     `./configure` decided, since each unknown has a name.
 - (+) When the missing header comes with the system, such as `<stdio.h>`, a name that nothing in the
   project declares for this file is "outside the project". A project often has its own `<stdint.h>`
@@ -126,6 +128,11 @@ In this order, stopping at the first step that finds something:
   - (+) A header gets the folders of all the files that include it, since each one can give it other
     headers. For the files that only another tool compiles, such as Meson, the closest header is still
     taken, as well.
+  - When no folder has a header, but only one header of the project has this path, it is this one, as "can't tell":
+    `./configure` can give the folder, as for `"common/common.h"` in x264. (+) Not when several have this path, nor
+    when the system has one with this name. Not in Linux and U-Boot, where all the folders are known.
+  - In U-Boot, the build makes a link, `asm/arch`, to the folder of the chip. `<asm/arch/clock.h>` is the one of each
+    chip that has it, as "can't tell".
   - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
     compiles a file without its headers. `<a.h>` can also be the one of the system: jemalloc in Redis.
   - (+) When the condition of each folder is known, it says which header an `#include` is: it "depends on the

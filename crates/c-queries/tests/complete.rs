@@ -457,3 +457,125 @@ fn text_that_is_newer_than_the_project() {
         .replace("return 0", "return al^");
     assert_eq!(ask(&without), [""; 0]);
 }
+
+/// `push(|)` for a name that is accepted, or `-` for the name alone.
+fn form(marked: &str, name: &str) -> String {
+    let form = one(marked, name).form;
+    form.map_or("-".to_owned(), |form| form.0.join("|"))
+}
+
+#[test]
+fn parentheses_of_a_call() {
+    let ask = |code: &str| {
+        let head = "// file: a.h\nvoid push(int a);\nint now(void);\n#define MAX(a, b) ((a) > (b))\n#define SIZE (4)\n\
+                    typedef void (*handler_t)(int a);\nvoid on_event(int kind, handler_t run);\nvoid sort(int (*compare)(int a));\n\
+                    struct ops { void (*run)(int a); };\n// file: a.c\n#include \"a.h\"\n";
+        let name = code.split('^').next().unwrap();
+        let start = name
+            .rfind(|one: char| !one.is_alphanumeric())
+            .map_or(0, |at| at + 1);
+        let full = match &name[start..] {
+            "pu" => "push",
+            "no" => "now",
+            "MA" => "MAX",
+            _ => "SIZE",
+        };
+        form(&format!("{head}{code}\n"), full)
+    };
+    assert_eq!(ask("void f(void) { pu^ }"), "push(|)");
+    assert_eq!(ask("void f(void) { int a = 1 + no^; }"), "now()|");
+    assert_eq!(ask("void f(void) { if (MA^) { } }"), "MAX(|)");
+    assert_eq!(
+        ask("void f(int a) { while (a) { a = a & no^; } }"),
+        "now()|"
+    );
+    // Not a call.
+    assert_eq!(ask("void f(void) { int a = SI^; }"), "-");
+    assert_eq!(ask("void f(void) { pu^(1); }"), "-");
+    assert_eq!(ask("void f(void) { void *a = &pu^; }"), "-");
+    assert_eq!(ask("void f(void) { on_event(1, pu^); }"), "-");
+    assert_eq!(ask("void f(void) { sort(pu^); }"), "-");
+    assert_eq!(ask("struct ops all = { .run = pu^ };"), "-");
+    assert_eq!(ask("void f(void) { struct ops one = { pu^ }; }"), "-");
+    // But the size of an event is one.
+    assert_eq!(ask("void f(void) { on_event(no^, 0); }"), "now()|");
+}
+
+#[test]
+fn statements_with_their_form() {
+    let shown = |code: &str| {
+        let found = ask(&in_function(code)).unwrap().list.into_iter();
+        let found = found.filter(|one| one.kind == ProposalKind::Statement);
+        found
+            .map(|one| one.form.unwrap().shown())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown("whi^"), ["while () { }"]);
+    assert_eq!(shown("if (pulse) fo^"), ["for (; ; ) { }"]);
+    assert_eq!(shown("switc^"), ["switch () { case : break; }"]);
+    // The word alone is there too, and comes first.
+    let list = names(&in_function("whi^"));
+    assert_eq!(list[..2], ["while", "while"]);
+    // Not in a value.
+    assert_eq!(shown("pulse = whi^"), [""; 0]);
+}
+
+#[test]
+fn directives() {
+    let list = |code: &str| names(&format!("// file: a.c\n{code}\n"));
+    assert_eq!(list("#^")[..2], ["include", "define"]);
+    assert_eq!(list("  # inc^"), ["include"]);
+    assert_eq!(list("#ifdef A\n#e^")[..2], ["endif", "else"]);
+    assert_eq!(list("#ifdef A\n#endif\n#e^"), ["error"]);
+    assert_eq!(list("#if^")[0], "if");
+    assert!(list("#pra^").contains(&"pragma once".to_owned()));
+    // `#` in a macro is something else.
+    assert!(ask("// file: a.c\n#define A(b) #^b\n").is_none_or(|found| {
+        let mut list = found.list.iter();
+        list.all(|one| one.kind != ProposalKind::Directive)
+    }));
+}
+
+#[test]
+fn attributes() {
+    let list = |code: &str| names(&format!("// file: a.c\n{code}\n"));
+    assert_eq!(list("static int a __attribute__((unu^")[0], "unused");
+    let two = "struct a { int b; } __attribute__((packed, alig^))";
+    assert_eq!(
+        form(&format!("// file: a.c\n{two};\n"), "aligned"),
+        "aligned(|)"
+    );
+    assert_eq!(list("[ [nodis^] ] int f(void);"), ["nodiscard"]);
+    // Inside an attribute, it is a value.
+    let value =
+        ask("// file: a.c\n#define ALIGNMENT 4\nint a __attribute__((aligned(ALI^)));\n").unwrap();
+    assert_eq!(value.list[0].name, "ALIGNMENT");
+}
+
+/// The C library, when no file of the project includes the header.
+#[test]
+fn names_of_the_c_library() {
+    let files = read(
+        "// file: /usr/include/stdio.h\nint puts(const char *a);\n// file: a.c\n#include <stdio.h>\n\nint main(void)\n{\n\treturn EXIT_F^;\n}\n",
+    );
+    let (file, offset) = cursor(&files);
+    let mut world = World::new(&files);
+    world.installed = vec!["stdlib.h".into()];
+    let ask = |text: &str, offset: usize| {
+        let found = world.ask(|code| complete(code, &file.path, text.as_bytes(), offset));
+        found.unwrap().list
+    };
+    let found = ask(&file.code, offset);
+    assert_eq!(found[0].name, "EXIT_FAILURE");
+    assert_eq!(
+        found[0].include.as_ref().unwrap().text,
+        "#include <stdlib.h>\n"
+    );
+    let text = file.code.replace("EXIT_F", "mallo_");
+    let text = text.replace("mallo_", "malloc");
+    let found = ask(&text, offset);
+    assert_eq!(found[0].form.as_ref().unwrap().0, ["malloc(", ")"]);
+    // It is not installed.
+    let text = text.replace("malloc", "sigact");
+    assert!(ask(&text, offset).iter().all(|one| one.include.is_none()));
+}

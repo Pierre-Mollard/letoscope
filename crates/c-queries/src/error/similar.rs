@@ -30,6 +30,17 @@ fn mistakes(written: &str, name: &str) -> Option<usize> {
     if written == name || written.len().abs_diff(name.len()) > most {
         return None;
     }
+    // Most names are far from it: they don't have the same letters, and this is much faster to see.
+    let mut counts = [0i32; 256];
+    for (letters, step) in [(written, 1), (name, -1)] {
+        for letter in letters.bytes() {
+            counts[usize::from(letter.to_ascii_lowercase())] += step;
+        }
+    }
+    let others: i32 = counts.iter().map(|count| count.abs()).sum();
+    if others > 2 * most as i32 {
+        return None;
+    }
     // `uart1` and `uart2` are two different things.
     let letters = |name: &str| name.replace(|one: char| one.is_ascii_digit(), "");
     if letters(written) == letters(name) {

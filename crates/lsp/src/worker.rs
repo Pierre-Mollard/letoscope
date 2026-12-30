@@ -2048,7 +2048,10 @@ impl Owner {
         });
         let moved = Moved::new(known.bytes(), bytes);
         let names = names.into_iter();
-        let names = names.filter_map(|(word, kind)| Some((moved.range(word)?, kind)));
+        let names = names.filter_map(|one| {
+            let word = moved.range(one.word)?;
+            Some(c_queries::SeenName { word, ..one })
+        });
         let names: Vec<_> = names.collect();
         let tokens = SemanticTokens {
             result_id: None,
@@ -2321,7 +2324,12 @@ impl Owner {
         let found = found.filter(|found| completion::is_useful(found, is_after_character))?;
         let range = text.range(&found.word, self.editor.encoding);
         let position = |offset| text.position(offset, self.editor.encoding);
-        Some(completion::to_list(found, range, &position))
+        Some(completion::to_list(
+            found,
+            range,
+            self.editor.client.abilities.has_snippets,
+            &position,
+        ))
     }
 
     /// The parameters of the call around the cursor, as quickly as [`Self::complete`].
@@ -3385,7 +3393,8 @@ impl Owner {
             return Ok(Reply::nothing(MessageType::Info, CHANGED));
         }
         let search = c_queries::callers(code, &question.path, text, question.offset);
-        let Some(search) = search else {
+        let of_data = || c_queries::users(code, &question.path, text, question.offset);
+        let Some(search) = search.or_else(of_data) else {
             return Ok(Reply::new(None::<()>));
         };
         let files: Vec<usize> = (0..search.count()).collect();

@@ -4,12 +4,13 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ops::Range;
 
-use c_linker::{Kind, Project};
+use c_linker::{Declared, Kind, Project};
 use c_parser::{Base, Condition, Structure};
 
 use crate::Code;
 use crate::definition::shown_condition;
 use crate::known::Known;
+use crate::text::Text;
 use c_linker::types::{FileTypes, Spot};
 use c_linker::words::word_at;
 
@@ -34,6 +35,8 @@ pub struct Symbol {
     /// The offsets of the name, then of the whole declaration, in bytes.
     pub word: Range<usize>,
     pub range: Range<usize>,
+    /// Its type, as it is written: `int (int a)`. The parameters of a macro, and the value of an `enum`.
+    pub detail: Option<String>,
     /// It is defined somewhere else, as for a prototype.
     pub is_declaration: bool,
     /// When it is compiled, if what is around it doesn't already say it.
@@ -72,6 +75,7 @@ pub fn outline(code: &Code, path: &str) -> Option<Vec<Symbol>> {
     let types = known.file(spot);
     let text = known.text(spot);
     let types = types.as_deref().zip(text.as_deref());
+    let code = text.as_deref().map(|text| Text::new(path, text));
     let mut seen = HashSet::new();
     let all = project.places(file).filter_map(|place| {
         let declared = project.declared(place);
@@ -84,6 +88,7 @@ pub fn outline(code: &Code, path: &str) -> Option<Vec<Symbol>> {
             name: name.to_owned(),
             kind: declared.kind.into(),
             range: range.start.min(word.start)..range.end.max(word.end),
+            detail: code.as_ref().and_then(|code| detail(code, declared)),
             is_declaration: !declared.is_defined(),
             when: shown_condition(&when),
             inside: Vec::new(),
@@ -93,18 +98,46 @@ pub fn outline(code: &Code, path: &str) -> Option<Vec<Symbol>> {
     });
     let mut all: Vec<Open> = all.collect();
     all.sort_by_key(|one| (one.symbol.range.start, Reverse(one.symbol.range.end)));
-    if let Some((types, text)) = types {
+    if let Some(((types, text), code)) = types.zip(code.as_ref()) {
         for one in &mut all {
             let fields = Fields {
                 project,
                 file: spot,
                 types,
                 text,
+                code,
             };
             fields.add(one);
         }
     }
     Some(nested(all))
+}
+
+fn detail(code: &Text, declared: &Declared) -> Option<String> {
+    let word = declared.word();
+    let range = declared.range();
+    match declared.kind {
+        Kind::Function | Kind::Variable | Kind::Typedef => code.type_of(range, word.start),
+        Kind::Macro => {
+            let bytes = code.source.bytes();
+            let after = bytes.get(word.end..range.end)?;
+            let end = after.iter().position(|byte| *byte == b')')?;
+            let list = after.starts_with(b"(").then(|| &after[..=end])?;
+            Some(
+                String::from_utf8_lossy(list)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }
+        Kind::EnumValue => {
+            let end = code.next_of(word.end, &[","])?.start();
+            let value = code.string(word.end..end).trim().to_owned();
+            let is_short = value.starts_with('=') && !value.contains('\n') && value.len() < 40;
+            is_short.then_some(value)
+        }
+        Kind::Struct | Kind::Union | Kind::Enum => None,
+    }
 }
 
 /// Puts each symbol in the one that contains it.
@@ -153,6 +186,7 @@ struct Fields<'a> {
     file: Spot,
     types: &'a FileTypes,
     text: &'a [u8],
+    code: &'a Text<'a>,
 }
 
 impl Fields<'_> {
@@ -198,6 +232,7 @@ impl Fields<'_> {
                 kind: SymbolKind::Field,
                 range: word.clone(),
                 word,
+                detail: self.code.type_of(self.code.around(field.at), field.at),
                 is_declaration: false,
                 when: shown_condition(when).filter(|_| when != around),
                 inside: inner.map_or_else(Vec::new, |inner| self.of(inner, when)),

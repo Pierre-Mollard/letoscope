@@ -27,7 +27,7 @@ mod token;
 mod types;
 mod uses;
 
-pub use comment::{comment_before, comment_of};
+pub use comment::{comment_before, comment_of, comment_text};
 pub use condition::Condition;
 pub use cursor::{
     Cursor, CursorKind, Expected, OpenCall, OpenSwitch, Other, Purpose, PurposeKind, VisibleName,
@@ -55,7 +55,7 @@ pub use search_path::{
     BuildWhen, InFolder, InWay, ReadWhen, SearchFolder, SearchPath, SearchPaths,
 };
 pub use source::{Position, Source};
-pub use template::{is_header, is_template};
+pub use template::{header_name, is_header, is_template};
 pub use token::{Token, TokenKind};
 pub use types::{
     Argument, Base, Block, Derived, Expression, Field, FieldOf, FieldUse, MacroValue, Placed,

@@ -42,6 +42,8 @@ pub struct GivenBuild {
     pub has_commands: bool,
     /// The folders that this build never reads: those of the other processors.
     pub outside: Vec<Box<str>>,
+    /// Those of the processor: 32 or 64. `None` when nothing says it.
+    pub bits: Option<u8>,
 }
 
 /// The project, as one build sees it.

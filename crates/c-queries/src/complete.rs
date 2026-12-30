@@ -15,6 +15,9 @@ use c_parser::{
 use crate::Code;
 use crate::definition::{Sure, shown_condition};
 use crate::expected::{Expected as Wanted, Shape};
+use crate::forms::{
+    self, ATTRIBUTES, DIRECTIVES, DIRECTIVES_INSIDE, Form, STANDARD_ATTRIBUTES, Waiting,
+};
 use crate::include::{AddedInclude, Includer, is_for_here};
 use crate::known::Known;
 use crate::matching::Typed;
@@ -57,6 +60,8 @@ pub struct Proposal {
     pub is_missing: bool,
     /// The line to add then, when it is clear.
     pub include: Option<AddedInclude>,
+    /// What to write instead of the name alone, with the places to fill: the parentheses of a call.
+    pub form: Option<Form>,
 }
 
 /// Where a name is declared: [`hover`](crate::hover()) there says the rest.
@@ -82,15 +87,19 @@ pub enum ProposalKind {
     Enum,
     EnumValue,
     Keyword,
+    /// `while (...) {...}`
+    Statement,
+    Directive,
+    Attribute,
     File,
 }
 
 /// Those that start a type or a statement.
-const KEYWORDS: [&str; 34] = [
+const KEYWORDS: [&str; 35] = [
     "auto", "bool", "break", "case", "char", "const", "continue", "default", "do", "double",
     "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
     "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
-    "union", "unsigned", "void", "volatile",
+    "union", "unsigned", "void", "volatile", "while",
 ];
 
 /// The folders where the compiler looks for the headers of this file, and what each one is worth. For a header, they are
@@ -146,6 +155,12 @@ enum What {
 /// when nothing can be there, such as in a comment.
 pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<Proposals> {
     let around = code.around(path).filter(|around| !around.is_system)?;
+    let start = c_linker::words::word_start(text, offset);
+    if let Some(waiting) = Waiting::find(text, start) {
+        let mut completer = Completer::new(code, around.file, text, &(start..offset));
+        completer.words(&waiting);
+        return Some(completer.end(start..offset));
+    }
     let cursor = Cursor::read(text, offset, path, code.project.macros())?;
     let mut completer = Completer::new(code, around.file, text, &cursor.word);
     completer.is_condition = matches!(cursor.kind, CursorKind::Condition);
@@ -165,6 +180,8 @@ pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<P
         }
         CursorKind::Name => {
             completer.cases(path, offset);
+            completer.statements(word.start);
+            completer.set_called(&word);
             completer.expect(offset);
             completer.names(&locals, expected);
         }
@@ -174,6 +191,7 @@ pub fn complete(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<P
             // In a call, it is a value for most of the functions.
             if completer.found.is_empty() && matches!(of, FieldOf::Argument(..)) {
                 completer.expect(offset);
+                completer.set_called(&word);
                 completer.names(&locals, expected);
             }
         }
@@ -238,6 +256,8 @@ struct Completer<'c, 'p, 't> {
     /// The type of the value that is being written.
     wanted: Option<Wanted>,
     is_condition: bool,
+    /// A function that is accepted there is called.
+    is_called: bool,
 }
 
 /// The values of the enum of the `switch` around a `case` that is just before an offset, and whether each one is already there.
@@ -268,6 +288,7 @@ impl<'c, 'p, 't> Completer<'c, 'p, 't> {
             hidden: HashSet::new(),
             wanted: None,
             is_condition: false,
+            is_called: false,
         }
     }
 }
@@ -313,6 +334,7 @@ impl Completer<'_, '_, '_> {
             place: None,
             is_missing: false,
             include: None,
+            form: None,
         };
         self.propose(score, proposal);
     }
@@ -384,6 +406,74 @@ impl Completer<'_, '_, '_> {
         if let Some(quality) = quality {
             self.propose_word(quality * worth, path, ProposalKind::File);
         }
+    }
+
+    /// The directives, or the attributes.
+    fn words(&mut self, waiting: &Waiting) {
+        let typed = self.typed.text().to_owned();
+        let typed = typed.as_bytes();
+        let mut add = |name: &str, form: Option<Form>, kind: ProposalKind, number: usize| {
+            if let Some(quality) = self.typed.quality(name) {
+                // `if` is not `ifdef`.
+                let whole = if name.as_bytes() == typed { 10.0 } else { 1.0 };
+                let score = whole * quality / (1.0 + 0.05 * number as f32);
+                self.propose_form(score, name, kind, form);
+            }
+        };
+        match waiting {
+            Waiting::Directive { is_inside } => {
+                let inside = DIRECTIVES_INSIDE.iter().filter(|_| *is_inside);
+                for (number, name) in inside.chain(&DIRECTIVES).enumerate() {
+                    add(name, None, ProposalKind::Directive, number);
+                }
+            }
+            Waiting::Attribute { is_standard } => {
+                let all = match is_standard {
+                    true => &STANDARD_ATTRIBUTES[..],
+                    false => &ATTRIBUTES,
+                };
+                for (number, text) in all.iter().enumerate() {
+                    let (name, form) = forms::attribute(text);
+                    add(name, form, ProposalKind::Attribute, number);
+                }
+            }
+        }
+    }
+
+    fn propose_form(&mut self, score: f32, name: &str, kind: ProposalKind, form: Option<Form>) {
+        self.propose_word(score, name, kind);
+        if let Some(Scored { what, .. }) = self.found.last_mut()
+            && let What::Ready(proposal) = what
+        {
+            proposal.form = form;
+        }
+    }
+
+    /// `while (...) {...}`, where a statement can start.
+    fn statements(&mut self, start: usize) {
+        /// Just after the word alone.
+        const WORTH: f32 = 1.4;
+        let before = self.text[..start].trim_ascii_end();
+        let is_start = matches!(before.last(), Some(b';' | b'{' | b'}' | b')' | b':'))
+            || before.ends_with(b"else");
+        if self.typed.is_empty() || !is_start {
+            return;
+        }
+        for word in ["do", "for", "if", "switch", "while"] {
+            let form = forms::of_statement(word);
+            if let Some(quality) = self.typed.quality(word) {
+                self.propose_form(WORTH * quality, word, ProposalKind::Statement, form);
+            }
+        }
+    }
+
+    /// Looks if a function that is written there is called.
+    fn set_called(&mut self, word: &Range<usize>) {
+        let own = Spot::own(self.file);
+        let text = Text::new(self.known.path(own), self.text);
+        let is_wanted = |wanted: &Wanted| forms::is_function_wanted(&self.known, own, wanted);
+        self.is_called = forms::is_called(&text, word.start, word.end)
+            && !self.wanted.as_ref().is_some_and(is_wanted);
     }
 
     /// Finds the type that is expected. When it is an enum, its values come first.
@@ -524,6 +614,7 @@ impl Completer<'_, '_, '_> {
             }),
             is_missing: false,
             include: None,
+            form: None,
         };
         if place.is_typed {
             let text = Text::new(path, self.text);
@@ -650,6 +741,7 @@ impl Completer<'_, '_, '_> {
                 }),
                 is_missing: false,
                 include: None,
+                form: None,
             };
             (score, proposal)
         });
@@ -682,6 +774,7 @@ impl Completer<'_, '_, '_> {
                 }),
                 is_missing: false,
                 include: None,
+                form: None,
             };
             self.propose(score * 4.0, proposal);
         }
@@ -777,6 +870,38 @@ impl Completer<'_, '_, '_> {
         let Some(system) = self.code.system else {
             return;
         };
+        // Those of the headers that no file includes yet.
+        let is_new = |header: &str| {
+            let mut installed = system.installed.iter();
+            system.header(header).is_none() && installed.any(|one| **one == *header)
+        };
+        let new: HashSet<&str> = forms::headers().filter(|one| is_new(one)).collect();
+        for one in forms::library().filter(|one| new.contains(one.header)) {
+            let kind = match one.call {
+                Some(_) => Kind::Function,
+                None => Kind::Macro,
+            };
+            let is_known = [project, system.project].iter().any(|project| {
+                let id = project.find_name(one.name);
+                id.is_some_and(|id| !project.declared_as(id).is_empty())
+            });
+            if is_known || !self.typed.is_start_of(one.name) || !self.is_wanted(one.name) {
+                continue;
+            }
+            let quality = self.typed.quality(one.name).unwrap_or_default();
+            let score = quality * self.weight_in_system(one.name) * worth(kind) * FAR;
+            if score <= 0.0 {
+                continue;
+            }
+            let form = one.call.filter(|_| self.is_called);
+            let form = form.map(|takes| forms::of_call(one.name, takes));
+            self.propose_form(score, one.name, kind_of(kind), form);
+            if let Some(Scored { what, .. }) = self.found.last_mut()
+                && let What::Ready(proposal) = what
+            {
+                proposal.is_missing = true;
+            }
+        }
         for (id, name) in system.project.names_from(0) {
             let is_wanted = self.typed.is_start_of(name) && self.is_wanted(name);
             if !is_wanted || in_project.contains(name) {
@@ -867,6 +992,8 @@ impl Completer<'_, '_, '_> {
             .iter()
             .map(|one| (one.score, self.name_of(&one.what), &one.what))
             .collect();
+        let is_form =
+            |what: &What| matches!(what, What::Ready(one) if one.kind == ProposalKind::Statement);
         // With the same score, the shortest name, then the order of the letters: always the same list. What the project
         // has is before what the system has.
         let order = |one: &(f32, &str, &What), other: &(f32, &str, &What)| {
@@ -889,7 +1016,7 @@ impl Completer<'_, '_, '_> {
         }
         found.sort_by(order);
         let mut known = HashSet::new();
-        found.retain(|(_, name, _)| known.insert(*name));
+        found.retain(|(_, name, what)| known.insert((*name, is_form(what))));
         if count <= some {
             count = found.len();
         }
@@ -918,7 +1045,14 @@ impl Completer<'_, '_, '_> {
 
     fn ready(&self, what: &What, includer: &Includer) -> Proposal {
         let (project, place) = match what {
-            What::Ready(proposal) => return Proposal::clone(proposal),
+            What::Ready(proposal) => {
+                let mut proposal = Proposal::clone(proposal);
+                if proposal.is_missing {
+                    let one = forms::library().find(|one| one.name == proposal.name);
+                    proposal.include = one.and_then(|one| includer.for_installed(one.header));
+                }
+                return proposal;
+            }
             What::Project(place) => (self.code.project, *place),
             What::System(place) => {
                 let system = self.code.system.expect("it has the place");
@@ -952,6 +1086,13 @@ impl Completer<'_, '_, '_> {
             .as_ref()
             .is_some_and(|include| includer.has(include));
         let is_missing = is_missing && !is_written;
+        let file = Spot {
+            is_system: matches!(what, What::System(_)),
+            file: place.file,
+        };
+        let form = Some(()).filter(|()| self.is_called);
+        let form = form.and_then(|()| forms::takes_something(&self.known, file, place));
+        let form = form.map(|takes| forms::of_call(project.name_of(place), takes));
         Proposal {
             name: project.name_of(place).to_owned(),
             kind: kind_of(declared.kind),
@@ -967,6 +1108,7 @@ impl Completer<'_, '_, '_> {
             }),
             is_missing,
             include: include.filter(|_| is_missing),
+            form,
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use c_queries::{NameKind, Needs};
+use c_queries::{NameKind, NameMarks, Needs, SeenName};
 use gen_lsp_types::SemanticToken;
 
 use crate::hover::{MOST_SHOWN, shortened};
@@ -39,7 +39,25 @@ pub const MOVE: &str = "letoscope.move";
 pub const NAME: &str = "letoscope.name";
 
 /// The kinds of code that the editor can show in another way: the parts that are left out look like comments, as with clangd.
-pub const KINDS: [&str; 5] = ["comment", "macro", "enumMember", "type", "parameter"];
+pub const KINDS: [&str; 8] = [
+    "comment",
+    "macro",
+    "enumMember",
+    "type",
+    "parameter",
+    "function",
+    "variable",
+    "property",
+];
+
+/// What else the editor can show of a name. Each one is a bit.
+pub const MARKS: [&str; 3] = ["readonly", "static", "defaultLibrary"];
+
+fn bits_of(marks: NameMarks) -> u32 {
+    let all = [marks.is_constant, marks.is_static, marks.is_system];
+    let bits = all.iter().zip(0..).filter(|(is_there, _)| **is_there);
+    bits.map(|(_, number)| 1 << number).sum()
+}
 
 fn number_of(kind: NameKind) -> u32 {
     match kind {
@@ -47,6 +65,9 @@ fn number_of(kind: NameKind) -> u32 {
         NameKind::EnumValue => 2,
         NameKind::Type => 3,
         NameKind::Parameter => 4,
+        NameKind::Function => 5,
+        NameKind::Variable => 6,
+        NameKind::Field => 7,
     }
 }
 
@@ -54,7 +75,7 @@ fn number_of(kind: NameKind) -> u32 {
 /// each name that is not in them.
 pub fn colors(
     parts: &[Range<usize>],
-    names: &[(Range<usize>, NameKind)],
+    names: &[SeenName],
     text: &Text,
     encoding: Encoding,
 ) -> Vec<SemanticToken> {
@@ -69,7 +90,7 @@ pub fn colors(
             if inside.is_empty() {
                 continue;
             }
-            words.push((word, 0));
+            words.push((word, 0, 0));
         }
     }
     let is_out = |word: &Range<usize>| {
@@ -78,28 +99,30 @@ pub fn colors(
             .checked_sub(1)
             .is_some_and(|at| word.start < parts[at].end)
     };
-    let names = names.iter().filter(|(word, _)| !is_out(word));
-    words.extend(names.map(|(word, kind)| (word.clone(), number_of(*kind))));
-    words.sort_by_key(|(word, _)| word.start);
+    let names = names.iter().filter(|one| !is_out(&one.word));
+    words.extend(names.map(|one| (one.word.clone(), number_of(one.kind), bits_of(one.marks))));
+    words.sort_by_key(|(word, ..)| word.start);
     let (mut last_line, mut last_start) = (0, 0);
-    let found = words.into_iter().filter_map(|(word, token_type)| {
-        let range = text.range(&word, encoding);
-        // A backslash cuts the word.
-        if range.start.line != range.end.line {
-            return None;
-        }
-        let line = range.start.line;
-        let after = if line == last_line { last_start } else { 0 };
-        let token = SemanticToken {
-            delta_line: line - last_line,
-            delta_start: range.start.character - after,
-            length: range.end.character - range.start.character,
-            token_type,
-            token_modifiers_bitset: 0,
-        };
-        (last_line, last_start) = (line, range.start.character);
-        Some(token)
-    });
+    let found = words
+        .into_iter()
+        .filter_map(|(word, token_type, token_modifiers_bitset)| {
+            let range = text.range(&word, encoding);
+            // A backslash cuts the word.
+            if range.start.line != range.end.line {
+                return None;
+            }
+            let line = range.start.line;
+            let after = if line == last_line { last_start } else { 0 };
+            let token = SemanticToken {
+                delta_line: line - last_line,
+                delta_start: range.start.character - after,
+                length: range.end.character - range.start.character,
+                token_type,
+                token_modifiers_bitset,
+            };
+            (last_line, last_start) = (line, range.start.character);
+            Some(token)
+        });
     found.collect()
 }
 

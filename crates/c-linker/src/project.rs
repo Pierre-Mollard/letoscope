@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 
-use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, Seen};
+use c_parser::{Condition, HeaderId, Headers, IncludedPath, Includes, Macros, Seen, header_name};
 
 use crate::apart::Apart;
 use crate::condition::{ConditionId, Conditions};
@@ -414,7 +414,7 @@ impl Project {
     pub fn add_unused_templates(&mut self, paths: impl IntoIterator<Item = String>) {
         let names = paths.into_iter().filter_map(|path| {
             let name = path.rsplit('/').next()?;
-            Some(name.trim_end_matches(".in").into())
+            Some(header_name(name).into())
         });
         self.unused_templates.extend(names);
     }

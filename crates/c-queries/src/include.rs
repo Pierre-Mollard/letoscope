@@ -172,6 +172,15 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
         (is_there && is_free).then(|| self.top().add(self.text, path, false))?
     }
 
+    /// For a header that no file of the project needs yet.
+    pub fn for_installed(&self, path: &str) -> Option<AddedInclude> {
+        let system = self.known.code.system?;
+        let mut installed = system.installed.iter();
+        let is_there = system.header(path).is_some() || installed.any(|one| **one == *path);
+        let is_free = self.leads_to(self.file, path, false).is_empty();
+        (is_there && is_free).then(|| self.top().add(self.text, path, false))?
+    }
+
     /// Whether a header is the one of the file: `include/queue.h` for `queue.c`.
     fn is_own(&self, header: FileId) -> bool {
         let project = self.known.code.project;

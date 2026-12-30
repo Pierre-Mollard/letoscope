@@ -27,6 +27,8 @@ pub struct SearchPath {
     /// Nothing is known: another tool also compiles the file, and its build files are not read. The
     /// headers are the closest ones, as for a file that is not given.
     pub is_unknown: bool,
+    /// Every folder is known for sure. A header that is in none of them isn't in the project, even if one has its path.
+    pub is_complete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,6 +84,13 @@ impl SearchPaths {
     pub fn new(files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>) -> Self {
         Self(Compiled::new(files))
     }
+
+    /// Adds the folders that the build only makes as links: `asm/arch` can be `asm/arch-mx6`, or the folder of another
+    /// chip. Each link comes with one of the folders that it can be.
+    pub fn with_links(mut self, links: Vec<(Box<str>, Box<str>)>) -> Self {
+        self.0.links = links;
+        self
+    }
 }
 
 /// The files whose folders are known.
@@ -91,6 +100,8 @@ pub(crate) struct Compiled {
     pub ways: Vec<SearchPath>,
     /// In order.
     pub files: BTreeMap<Box<str>, CompiledFile>,
+    /// See [`SearchPaths::with_links`].
+    pub links: Vec<(Box<str>, Box<str>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,8 +128,17 @@ impl Compiled {
                 let list = (way.folders.as_ptr() as usize, way.folders.len());
                 let same = same.entry(list).or_default();
                 let is_like = |one: &SearchPath| {
-                    (one.is_open, one.has_unknown_folder, one.is_unknown)
-                        == (way.is_open, way.has_unknown_folder, way.is_unknown)
+                    let flags = |way: &SearchPath| {
+                        let SearchPath {
+                            is_open,
+                            has_unknown_folder,
+                            is_unknown,
+                            is_complete,
+                            ..
+                        } = *way;
+                        [is_open, has_unknown_folder, is_unknown, is_complete]
+                    };
+                    flags(one) == flags(&way)
                 };
                 let mut known = same.iter();
                 if let Some(&known) = known.find(|&&known| is_like(&found.ways[known as usize])) {
@@ -158,14 +178,15 @@ saved_struct!(SearchPath {
     when,
     is_open,
     has_unknown_folder,
-    is_unknown
+    is_unknown,
+    is_complete
 });
 saved_struct!(SearchFolder {
     path,
     when,
     is_quoted
 });
-saved_struct!(Compiled { ways, files });
+saved_struct!(Compiled { ways, files, links });
 saved_struct!(CompiledFile { includes, ways });
 saved_enum!(BuildWhen {
     Always = 0,

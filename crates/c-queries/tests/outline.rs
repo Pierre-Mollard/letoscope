@@ -167,7 +167,11 @@ fn found(files: &[(&str, &str)], typed: &str) -> Vec<String> {
     let code = Code {
         project: &project,
         system: None,
-        read: &|_| None,
+        read: &|path| {
+            let mut files = files.iter();
+            let (_, code) = files.find(|(own, _)| *own == path)?;
+            Some(code.as_bytes().into())
+        },
         build: None,
         cache: None,
     };
@@ -177,7 +181,10 @@ fn found(files: &[(&str, &str)], typed: &str) -> Vec<String> {
         let when = one
             .when
             .map_or_else(String::new, |when| format!(" when {when}"));
-        format!("{} {}{when}", one.name, one.path)
+        let inside = one
+            .inside
+            .map_or_else(String::new, |inside| format!(" in {inside}"));
+        format!("{} {}{inside}{when}", one.name, one.path)
     });
     found.collect()
 }
@@ -215,4 +222,64 @@ fn search_of_a_name() {
         found(&files[..1], "mutex_lock"),
         ["mutex_lock a.h", "mutex_lock_io a.h"]
     );
+}
+
+/// Those that share a name with something else come after it.
+#[test]
+fn search_of_a_field() {
+    let files = [
+        (
+            "a.h",
+            "struct queue {\n\tint high_mark;\n#ifdef SMP\n\tint owner;\n#endif\n};\nvoid owner(void);\n",
+        ),
+        ("b.h", "typedef struct { int low_mark; } level;\n"),
+    ];
+    assert_eq!(found(&files, "high_m"), ["high_mark a.h in struct queue"]);
+    assert_eq!(found(&files, "low_mark"), ["low_mark b.h in level"]);
+    let owners = ["owner a.h", "owner a.h in struct queue when defined(SMP)"];
+    assert_eq!(found(&files, "owner"), owners);
+}
+
+#[test]
+fn types_in_the_outline() {
+    let text = "static inline const char *name(struct a *one, int two) { return one->b; }\n\
+                int first = 1, *second, third[4];\nstatic void (*run)(int);\n\
+                typedef unsigned long word_t;\ntypedef struct { int b : 3; char c[2]; } a_t;\n\
+                #define MAX(a, b) ((a) > (b))\n#define SIZE 4\nenum e { RED = 4, BLUE };\n\
+                int packed __attribute__((aligned(8))) = 3;\n";
+    let project = project(&[("a.h", text)]);
+    let code = Code {
+        project: &project,
+        system: None,
+        read: &|_| Some(text.as_bytes().into()),
+        build: None,
+        cache: None,
+    };
+    fn add(all: &[Symbol], found: &mut Vec<String>) {
+        for one in all {
+            let detail = one.detail.as_deref().unwrap_or("-");
+            found.push(format!("{}: {detail}", one.name));
+            add(&one.inside, found);
+        }
+    }
+    let mut found = Vec::new();
+    add(&outline(&code, "a.h").unwrap(), &mut found);
+    let expected = [
+        "name: const char *(struct a *one, int two)",
+        "first: int",
+        "second: int *",
+        "third: int [4]",
+        "run: void (*)(int)",
+        "word_t: unsigned long",
+        "a_t: struct {...}",
+        "b: int",
+        "c: char [2]",
+        "MAX: (a, b)",
+        "SIZE: -",
+        "e: -",
+        "RED: = 4",
+        "BLUE: -",
+        "packed: int",
+    ];
+    assert_eq!(found, expected);
 }

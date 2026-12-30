@@ -12,6 +12,7 @@ mod cases;
 mod changed;
 mod complete;
 mod definition;
+mod doc;
 mod elsewhere;
 mod error;
 mod expand;
@@ -19,6 +20,7 @@ mod expected;
 mod extract;
 mod field;
 mod format;
+mod forms;
 mod given;
 mod highlight;
 mod hints;
@@ -29,6 +31,7 @@ mod known;
 mod lens;
 mod local;
 mod matching;
+mod measure;
 mod moving;
 mod named;
 mod names;
@@ -51,13 +54,14 @@ mod unused;
 mod uses;
 mod versions;
 mod views;
+mod written;
 
 pub use about::{AboutPlace, PlaceKind, about_place};
 pub use branch::{FarBranch, far_branches};
 pub use c_linker::pointers::{StoredFunction, StoredFunctions, StoredIn, StoredSearch};
 pub use cache::Cache;
 pub use calls::{
-    Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls,
+    Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls, users,
 };
 pub use cases::{AddedCases, missing_cases};
 pub use changed::{
@@ -65,12 +69,14 @@ pub use changed::{
 };
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
 pub use definition::{Definitions, Place, Sure, declaration, definition};
+pub use doc::{Described, Doc};
 pub use elsewhere::{declaration_of, definition_from, uses_from};
 pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics, useless_in_header};
 pub use expand::{MacroSteps, Step, macro_steps};
 pub use extract::{Extracted, extract_function, extract_variable};
 pub use field::fields_of_file;
 pub use format::{NotFormatted, STYLE_FILES, Style, apply, format, format_file};
+pub use forms::Form;
 pub use given::{IncludeUses, uses_of_include};
 pub use highlight::{Access, Highlight, highlights};
 pub use hints::{ParameterName, parameter_names};
@@ -78,6 +84,7 @@ pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
 pub use kind::type_definition;
 pub use lens::{Defined, functions};
+pub use measure::{FieldAt, Layout, Measured, Size, Why};
 pub use moving::{Changes, Meanings, Moved, differences, meanings, movable, move_function};
 pub use named::{
     FileLinks, Named, NamedField, SharedNames, fields_named, file_links, files_with_field, named,
@@ -100,7 +107,7 @@ pub use typing::{HalfWritten, Written, written};
 pub use unused::{Deleted, Unused, delete, unused_without};
 pub use uses::{FileUses, Search, Use, uses, uses_of_name};
 pub use versions::{OneVersion, Versions, versions};
-pub use views::{Fold, FoldKind, NameKind, around, folds, includes, kinds};
+pub use views::{Fold, FoldKind, NameKind, NameMarks, SeenName, around, folds, includes, kinds};
 
 use std::sync::Arc;
 

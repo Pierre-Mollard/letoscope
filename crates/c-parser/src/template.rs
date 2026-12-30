@@ -3,17 +3,17 @@
 //! What it decides is not known here, so it is kept with its name:
 //!
 //! - `@NAME@` is replaced by some text. It is a word, with what touches it: `@prefix@malloc`.
-//! - `#undef NAME` becomes `#define NAME`, with some value, or nothing.
+//! - `#undef NAME` becomes `#define NAME`, with some value, or nothing. CMake writes it `#cmakedefine NAME`.
 
 use crate::source::Source;
 use crate::token::{Token, TokenKind};
 
-const END: &str = ".in";
+/// Those of `./configure`, then those of CMake: `init.h.cmake.in`, `config.h.cmake`.
+const ENDS: [&str; 4] = [".in", ".cmake.in", ".cmake", ".cmakein"];
 
 /// Whether a file is a template of a header, from its path.
 pub fn is_template(path: &str) -> bool {
-    path.strip_suffix(END)
-        .is_some_and(|path| path.ends_with(".h"))
+    header_name(path).len() < path.len()
 }
 
 /// Whether it is a header, or the template of one.
@@ -22,12 +22,10 @@ pub fn is_header(path: &str) -> bool {
 }
 
 /// `config.h` for `config.h.in`: what the `#include`s contain.
-pub(crate) fn header_name(path: &str) -> &str {
-    if is_template(path) {
-        &path[..path.len() - END.len()]
-    } else {
-        path
-    }
+pub fn header_name(path: &str) -> &str {
+    let mut without = ENDS.iter().filter_map(|end| path.strip_suffix(end));
+    let header = without.find(|path| path.ends_with(".h"));
+    header.unwrap_or(path)
 }
 
 /// Whether a text contains `@NAME@`.

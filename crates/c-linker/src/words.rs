@@ -13,6 +13,12 @@ pub fn word_at(code: &[u8], start: usize) -> Range<usize> {
     start..start + length
 }
 
+/// Where the word that ends at an offset starts.
+pub fn word_start(code: &[u8], end: usize) -> usize {
+    let before = code.get(..end).unwrap_or_default().iter().rev();
+    end - before.take_while(|&&byte| is_letter(byte)).count()
+}
+
 /// The word at an offset, or just before it.
 pub fn word_around(code: &[u8], offset: usize) -> Option<Range<usize>> {
     let is_word = |at: &usize| code.get(*at).is_some_and(|&byte| is_letter(byte));
