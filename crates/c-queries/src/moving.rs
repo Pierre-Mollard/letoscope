@@ -639,7 +639,7 @@ fn with_marks(text: &[u8], name: &str, mut lines: Range<usize>) -> Range<usize> 
 }
 
 /// `static int` becomes `int`.
-fn without_words(text: &str, gone: &[&str]) -> String {
+pub(crate) fn without_words(text: &str, gone: &[&str]) -> String {
     let source = Source::new(text.as_bytes());
     let mut out = String::new();
     let mut is_after = false;

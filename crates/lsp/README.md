@@ -120,10 +120,15 @@ Neovim, `:lua vim.cmd.edit(vim.lsp.log.get_filename())`.
 `:lua vim.lsp.buf.format()`, or `<leader>cf` in LazyVim, formats the file, or the lines that are selected. No other program is
 needed: letoscope reads the `.clang-format` of the project, and formats by itself.
 
-- **Only spaces and line ends change.** The result is read again, and nothing is changed if one word or one symbol is not the same.
+- **The code stays the same.** The result is read again, and nothing is changed if one word or one symbol is not the same.
 - All the `#if` sides are formatted.
 - It does the indentation, the spaces inside the lines, the empty lines and the braces. With a `ColumnLimit`, each statement is put on one
   line, and cut again if it is too long, with the same costs as clang-format.
+- **The comments** that are too long go on the next line, unless `ReflowComments` is `false`, and `//a` becomes `// a`. **The texts** that
+  are too long are cut in two, unless `BreakStringLiterals` is `false`.
+- **The macros:** with `AlignConsecutiveMacros`, the values of the `#define`s that follow each other are below each other. With
+  `AlignEscapedNewlines`, the `\` too. The code inside a macro stays as it is.
+- **The `#include`s** are put in order only when `SortIncludes` is written in the `.clang-format`: in C, their order can matter.
 - When something isn't finished, such as a parenthesis that is never closed, nothing is changed, and a message says where.
 - `// clang-format off` and `on` work.
 
@@ -149,8 +154,8 @@ Some of the others are on purpose:
 - the lines of a list of values stay where you put them. Only a value that is too long is cut;
 - a comment at the end of a line never cuts the code before it.
 
-These stay as they are, and a message says the settings that are not followed, the first time: the macros, `asm`, the order of the
-`#include`s, and the comments and the texts that are too long.
+These stay as they are: `asm`, the code inside a macro, and the spaces before the value of a `#define` when nothing asks to align them. The
+first time, a message says all the settings of your `.clang-format` that are not followed.
 
 ## What a change touches
 
@@ -588,6 +593,19 @@ Select some code, and ask for the actions. They are only offered when the progra
   they change one value that is read after them, the function returns it. With several of them, it gets their addresses. A variable that only
   these lines use goes with them. The `#if`s around the lines, and an attribute such as `__init` in Linux, are kept. It isn't offered when the
   lines have a `return`, a `goto`, or a `break` that leaves them, also inside a macro, nor when there is an `#if` between them.
+
+## Small changes at the cursor
+
+In the same list of actions:
+
+- on a macro, **`` replace `MAX` by its text ``** writes what the macro says, with its arguments. The macros inside stay, so you can go on one step
+  at a time. It isn't offered when several definitions are possible, or in a line that starts with `#`;
+- on `==`, `<`, `+`, `*`, `&`, `|` or `^`, **`` swap the two sides of `==` ``**: `a < b` becomes `b > a`. It isn't offered when both sides call
+  something, as the order would change;
+- on `if` or `else`, **`` invert this `if` ``** swaps the two branches, and says the opposite test;
+- on the first lines of a function, **`` move the code of `size` to `queue.c` ``** leaves only its declaration in the header, without `static
+  inline`. From a `.c` file, the declaration of the header becomes `static inline` with the code. It is only offered when the other file already
+  sees all that the function uses.
 
 ## Move a function to another file
 

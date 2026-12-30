@@ -730,6 +730,40 @@ pub fn macro_steps(
     (!all.is_empty()).then_some((found.name, all))
 }
 
+/// The text of the macro at an offset, with its arguments: what the preprocessor writes first. `None` when it has several definitions.
+/// Also the number of its arguments, with their parentheses.
+pub(crate) fn macro_text(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    offset: usize,
+) -> Option<(usize, String)> {
+    let project = code.project;
+    let file = project
+        .find_file(path)
+        .filter(|&file| project.has_text(file, text))?;
+    let found = definition(code, path, text, offset)?;
+    let word = word_around(text, offset)?;
+    let known = Known::new(*code);
+    let expander = Expander::new(&known, Spot::own(file));
+    let one = expander.definition(&found.name)?;
+    let is_right = found.sure == Sure::Certain || found.places.len() == 1;
+    if !is_right {
+        return None;
+    }
+    let (mut given, mut length) = (Vec::new(), 0);
+    if one.parameters.is_some() {
+        let end = text.len().min(word.end + LONGEST);
+        let (all, count) = arguments(&pieces(&text[word.end..end]))?;
+        (given, length) = (one.fit(all)?, count);
+    }
+    let call = pieces(text.get(word)?).pop()?;
+    let body = expander
+        .substitute(&one, &given, Given::AsWritten(&call), &mut 0)
+        .ok()?;
+    Some((length, shown(&body)))
+}
+
 /// What a macro becomes, and its value when it is a constant. `None` when it says nothing more than its definition.
 pub(crate) struct Becomes {
     pub text: String,

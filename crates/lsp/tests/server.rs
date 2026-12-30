@@ -1296,7 +1296,7 @@ fn formatting() {
     let editor = Editor::new(&files);
     editor.write(
         "b/.clang-format",
-        "IndentWidth: 8\nUseTab: Always\nBreakBeforeBraces: Linux\nSortIncludes: true\nAllowShortFunctionsOnASingleLine: None\n",
+        "IndentWidth: 8\nUseTab: Always\nBreakBeforeBraces: Linux\nInsertBraces: true\nAllowShortFunctionsOnASingleLine: None\n",
     );
     let mut editor = editor.ready_with(&["utf-16"]);
     for (path, text) in files {
@@ -1334,7 +1334,7 @@ fn formatting() {
         "3:4-3:5 \"\"",
     ];
     assert_eq!(ask(&mut editor, "b/b.c", None), edits);
-    assert!(editor.message().ends_with("not followed: SortIncludes"));
+    assert!(editor.message().ends_with("not followed: InsertBraces"));
     assert_eq!(ask(&mut editor, "b/b.c", Some((3, 3))), edits[3..]);
     assert_eq!(ask(&mut editor, "b/c.c", None), [""; 0]);
     let said = editor.message();

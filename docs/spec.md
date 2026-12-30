@@ -433,9 +433,15 @@ Proposed, and already done, to be reviewed by Pierre:
   changes: only the sure ones, all of them, or nothing. (+) It is refused when the new name is already used where it goes, or when a file
   would not declare and use the same things after the change. (+) In a comment, a word that can be English is not sure. (+) The texts between
   quotes don't change. (+) A coding agent can't pick: the sure ones change, and a message says what is left.
-- The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. Only
-  spaces and line ends change, and this is checked each time. The lines are joined, and cut when they are too long, as `clang-format` does
-  it. (+) Except in a list of values, whose lines stay. (+) The settings that are not followed are said once. Without any `.clang-format`,
+- Small changes are offered at the cursor: a macro is replaced by its text, the two sides of `==`, `<`, `+`... or of an `if` are swapped, and
+  the code of a function goes from its header to its `.c` file, or back. (+) Swapping isn't offered when both sides call something. (+) The
+  code of a function only moves to its partner, the file with the same name, when this one already sees all that it uses.
+- The code can be formatted, a file or some lines, from the `.clang-format` of the project and without any other program. The
+  code stays the same, and this is checked each time. The lines are joined, and cut when they are too long, as `clang-format` does
+  it. (+) Except in a list of values, whose lines stay. The comments and the texts that are too long are
+  cut, the values of the macros are aligned, and the `#include`s are put in order, when the `.clang-format` asks it. (+) The
+  `#include`s need a `SortIncludes` that is written, as their order can matter in C. (+) The code inside a macro stays as it is. All the
+  settings that are not followed are said once. Without any `.clang-format`,
   nothing is formatted.
   (+) A file with a syntax error is left as it is.
 - The hover of a macro shows what it becomes where it is used, for each of its definitions, and its value when it is a constant.

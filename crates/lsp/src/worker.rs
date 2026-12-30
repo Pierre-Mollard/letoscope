@@ -1137,6 +1137,22 @@ impl Owner {
         })
     }
 
+    /// The small changes of the code at the cursor.
+    fn rewrite(&self, code: &Code, question: &Question) -> Vec<CodeAction> {
+        let (path, text) = (&question.path, question.text.bytes());
+        let found = c_queries::rewrites(code, path, text, question.offset).into_iter();
+        let actions = found.filter_map(|one| {
+            let (edit, _) = self.edit(one.changes).ok()?;
+            Some(CodeAction {
+                title: one.title,
+                kind: Some(CodeActionKind::RefactorRewrite),
+                edit: Some(edit),
+                ..CodeAction::default()
+            })
+        });
+        actions.collect()
+    }
+
     /// The time left before reading the files that contain a macro that has changed. `None` when there are none.
     fn pause_of_old(&self) -> Option<Duration> {
         let project = self.project.as_ref().filter(|_| !self.disk.is_behind)?;
@@ -1863,6 +1879,7 @@ impl Owner {
                     found.extend(self.offer_parameters(&code, question));
                     found.extend(self.offer_move(&code, question));
                     found.extend(self.offer_settling(question));
+                    found.extend(self.rewrite(&code, question));
                 }
                 Ok(Reply::new(found))
             }

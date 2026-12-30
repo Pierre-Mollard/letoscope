@@ -395,3 +395,118 @@ fn short_functions() {
         "int f(void) {\n  return 1;\n}\nvoid g(void) {\n}\nint h(void) {\n  a();\n  return 1;\n}\n";
     check(none, code, expected);
 }
+
+#[test]
+fn values_of_the_macros() {
+    const ALIGNED: &str = "AlignConsecutiveMacros: Consecutive\nAlignEscapedNewlines: Left\n";
+    let code = "\
+#define A 1
+#define LONGER    2
+#define SUM(a, b) ((a) + (b))
+
+#define B   3
+#define LAST 4
+int a;
+";
+    check(
+        ALIGNED,
+        code,
+        "\
+#define A         1
+#define LONGER    2
+#define SUM(a, b) ((a) + (b))
+
+#define B    3
+#define LAST 4
+int a;
+",
+    );
+    // Nothing asks it.
+    check("IndentWidth: 4\n", code, code);
+    check(
+        ALIGNED,
+        "#define RUN(a) \\\n    do {  \\\n        a();     \\\n    } while (0)\n",
+        "#define RUN(a) \\\n    do {       \\\n        a();   \\\n    } while (0)\n",
+    );
+    check(
+        "AlignEscapedNewlines: Right\nColumnLimit: 20\n",
+        "#define RUN(a) \\\n    a()\n",
+        "#define RUN(a)     \\\n    a()\n",
+    );
+}
+
+#[test]
+fn long_comments() {
+    const SHORT: &str = "ColumnLimit: 30\nIndentWidth: 4\n";
+    check(
+        SHORT,
+        "// One two three four five six seven\n// eight nine.\nint a;\n",
+        "// One two three four five six\n// seven eight nine.\nint a;\n",
+    );
+    check(
+        SHORT,
+        "/* One two three four five six seven eight. */\nint a;\n",
+        "/* One two three four five six\n * seven eight. */\nint a;\n",
+    );
+    check(
+        SHORT,
+        "/*\n * One two three four five six seven\n * - a list\n */\nint a;\n",
+        "/*\n * One two three four five six\n * seven\n * - a list\n */\nint a;\n",
+    );
+    check(SHORT, "//one\nint a;\n", "// one\nint a;\n");
+    for (style, code) in [
+        (
+            SHORT,
+            "// https://example.com/a/very/long/address\nint a;\n",
+        ),
+        (SHORT, "// clang-format off: one two three four\nint a;\n"),
+        (
+            "ColumnLimit: 30\nReflowComments: false\n",
+            "// One two three four five six seven\nint a;\n",
+        ),
+        (
+            "ColumnLimit: 30\nCommentPragmas: '^ SPDX'\n",
+            "// SPDX one two three four five six\nint a;\n",
+        ),
+        (
+            "ColumnLimit: 0\n",
+            "// One two three four five six seven\nint a;\n",
+        ),
+    ] {
+        check(style, code, code);
+    }
+}
+
+#[test]
+fn long_texts() {
+    let code = "const char *a =\n    \"one two three four five six\";\n";
+    let expected = "const char *a =\n    \"one two three \"\n    \"four five six\";\n";
+    check("ColumnLimit: 24\n", code, expected);
+    check("ColumnLimit: 24\nBreakStringLiterals: false\n", code, code);
+}
+
+#[test]
+fn order_of_the_includes() {
+    let code = "#include <zlib.h>\n#include \"b.h\"\n#include <stdio.h>\n#include \"a.h\"\n#include \"B.h\"\n\n#include \"d.h\"\n#include \"c.h\"\n";
+    // The header of the file itself is the first one.
+    check(
+        "SortIncludes: CaseSensitive\n",
+        code,
+        "#include \"a.h\"\n#include \"B.h\"\n#include \"b.h\"\n#include <stdio.h>\n#include <zlib.h>\n\n#include \"c.h\"\n#include \"d.h\"\n",
+    );
+    check("SortIncludes: Never\n", code, code);
+    // In C, the order can matter: it has to be asked.
+    check("IndentWidth: 4\n", code, code);
+}
+
+#[test]
+fn settings_that_are_not_followed() {
+    let unknown = |text: &str| Style::read(text).1;
+    let text = "IndentWidth: 4\nInsertBraces: true\nBreakBeforeBinaryOperators: None\nAlwaysBreakAfterReturnType: All\nSpacesInAngles: Never\nNewerThanUs: 1\n";
+    assert_eq!(
+        unknown(text),
+        ["InsertBraces", "AlwaysBreakAfterReturnType", "NewerThanUs"]
+    );
+    let order = "SortIncludes: true\nIncludeCategories:\n  - Regex: '^<sys/'\n    Priority: 1\n";
+    assert_eq!(unknown(order), ["IncludeCategories"]);
+}

@@ -10,8 +10,10 @@
 mod layout;
 mod pieces;
 mod style;
+mod texts;
 mod wrap;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use c_linker::Kind;
@@ -23,6 +25,9 @@ use crate::error::DiagnosticKind;
 use layout::{Gap, Layout, indentation};
 use pieces::Pieces;
 pub use style::Style;
+
+/// What to replace, and with what.
+pub(crate) type Changes = Vec<(Range<usize>, String)>;
 
 /// The changes that format a file, or only what is in `part`: what to replace, and with what. In order. `is_type` says
 /// whether a name is a type. `Err` when the code would not be the same any more, which is a mistake here.
@@ -37,10 +42,40 @@ pub fn format(
         return Ok(Vec::new());
     }
     let pieces = Pieces::read(path, text, style.tab, is_type);
-    let gaps = Layout::new(&pieces, style).run();
+    // When the comments and the texts can't be cut without a doubt, only the spaces change.
+    let found = changes(path, text, &pieces, style, true);
+    let mut found = match are_same(path, text, &apply(text, &found)) {
+        true => found,
+        false => changes(path, text, &pieces, style, false),
+    };
+    let is_inside = |range: &Range<usize>| {
+        range.end > part.start && range.start < part.end || part == (0..text.len())
+    };
+    found.retain(|(range, _)| is_inside(range));
+    if !are_same(path, text, &apply(text, &found)) {
+        return Err(format!("{path}: the code would change"));
+    }
+    Ok(found)
+}
+
+/// All the changes, in order. `has_texts` says whether the comments, the texts and the lines of the preprocessor change too.
+fn changes(path: &str, text: &[u8], pieces: &Pieces, style: &Style, has_texts: bool) -> Changes {
+    let gaps = Layout::new(pieces, style).run();
+    let columns = columns_of(pieces, &gaps, style);
+    let mut inside: HashMap<usize, Changes> = HashMap::new();
+    if has_texts {
+        inside.extend(texts::comments(pieces, &columns, style));
+        inside.extend(texts::texts(pieces, &columns, style));
+    }
     let mut found = Vec::new();
     let mut last = 0;
-    for (piece, gap) in pieces.list.iter().zip(gaps) {
+    // The end of the comments that are written again.
+    let mut done = 0;
+    for (at, (piece, gap)) in pieces.list.iter().zip(gaps).enumerate() {
+        if piece.range.end <= done {
+            last = piece.range.end;
+            continue;
+        }
         let before = last..piece.range.start;
         last = piece.range.end;
         let new = match gap {
@@ -52,6 +87,11 @@ pub fn format(
         };
         if text[before.clone()] != *new.as_bytes() {
             found.push((before, new));
+        }
+        if let Some(changes) = inside.remove(&at) {
+            done = changes.last().map_or(0, |(range, _)| range.end);
+            found.extend(changes);
+            continue;
         }
         if let Gap::Line(_, column, _) = gap
             && piece.kind == pieces::Kind::Comment
@@ -66,15 +106,32 @@ pub fn format(
     if last > 0 && text[end..] != *b"\n" && text[last..end].is_empty() {
         found.push((end..text.len(), "\n".to_owned()));
     }
-    let is_inside = |range: &Range<usize>| {
-        range.end > part.start && range.start < part.end || part == (0..text.len())
-    };
-    found.retain(|(range, _)| is_inside(range));
-    let new = apply(text, &found);
-    if !are_same(path, text, &new) {
-        return Err(format!("{path}: the code would change"));
+    if has_texts {
+        found.extend(texts::macros(pieces, style));
+        found.extend(texts::includes(path, pieces, style));
     }
-    Ok(found)
+    found.retain(|(range, new)| text[range.clone()] != *new.as_bytes());
+    found.sort_by_key(|(range, _)| (range.start, range.end));
+    found
+}
+
+/// Where each piece starts, once the code is formatted.
+fn columns_of(pieces: &Pieces, gaps: &[Gap], style: &Style) -> Vec<usize> {
+    let mut found = Vec::with_capacity(gaps.len());
+    // The end of the last piece, now and in the file.
+    let (mut end, mut old) = (0, 0);
+    for (at, (piece, gap)) in pieces.list.iter().zip(gaps).enumerate() {
+        let column = match *gap {
+            Gap::Keep if piece.breaks > 0 => piece.column,
+            Gap::Keep => end + piece.column.saturating_sub(old),
+            Gap::Spaces(count) => end + count,
+            Gap::Line(_, column, _) => column,
+        };
+        found.push(column);
+        end = pieces::column_after(pieces.get(at), column, style.tab);
+        old = pieces::column_after(pieces.get(at), piece.column, style.tab);
+    }
+    found
 }
 
 /// The files that say how the code is written, in the folder of a file or in those around it.
@@ -163,31 +220,54 @@ pub fn apply(text: &[u8], changes: &[(Range<usize>, String)]) -> Vec<u8> {
     out
 }
 
-/// Whether two texts have the same code and the same comments.
+/// Whether two texts have the same code and the same comments. The comments can be cut between two words, the texts can be cut in two, and
+/// the `#include`s can be in another order.
 fn are_same(path: &str, one: &[u8], other: &[u8]) -> bool {
     let read = |text: &[u8]| {
         let source = Source::of_file(path, text);
         let tokens = source.tokens();
-        let tokens = tokens
-            .iter()
-            .filter(|token| !matches!(token.kind, TokenKind::Space | TokenKind::Newline));
-        let tokens = tokens.map(|token| {
-            let text = &text[token.start()..token.end()];
-            let is_comment = token.kind == TokenKind::BlockComment;
-            // Only the start of its lines can move.
-            let lines = text.split(|byte| *byte == b'\n');
-            let kept: Vec<&[u8]> = lines
-                .map(|line| {
-                    if is_comment {
-                        line.trim_ascii_start()
-                    } else {
-                        line
+        let mut includes = Vec::new();
+        let mut found: Vec<(TokenKind, Vec<u8>)> = Vec::new();
+        for token in &tokens {
+            let own = &text[token.start()..token.end()];
+            match token.kind {
+                TokenKind::Space | TokenKind::Newline => {}
+                TokenKind::HeaderName => includes.push(own.to_vec()),
+                TokenKind::LineComment | TokenKind::BlockComment => {
+                    // Only the words: the marks at the start of the lines move with them.
+                    let is_mark = |byte: &u8| matches!(byte, b'/' | b'*');
+                    let words = own.split(|byte| byte.is_ascii_whitespace() || is_mark(byte));
+                    let words: Vec<Vec<u8>> = words
+                        .filter(|word| !word.is_empty())
+                        .map(<[u8]>::to_vec)
+                        .collect();
+                    let words = words.join(&b' ');
+                    match found.last_mut() {
+                        Some((kind, last))
+                            if *kind == TokenKind::LineComment && token.kind == *kind =>
+                        {
+                            last.push(b' ');
+                            last.extend(words);
+                            *last = last.trim_ascii().to_vec();
+                        }
+                        _ => found.push((token.kind, words)),
                     }
-                })
-                .collect();
-            (token.kind, kept.join(&b'\n'))
-        });
-        tokens.collect::<Vec<_>>()
+                }
+                TokenKind::String => match found.last_mut() {
+                    // `"a " "b"`
+                    Some((TokenKind::String, last))
+                        if last.ends_with(b"\"") && own.starts_with(b"\"") =>
+                    {
+                        last.pop();
+                        last.extend_from_slice(&own[1..]);
+                    }
+                    _ => found.push((token.kind, own.to_vec())),
+                },
+                _ => found.push((token.kind, own.to_vec())),
+            }
+        }
+        includes.sort();
+        (found, includes)
     };
     read(one) == read(other)
 }
