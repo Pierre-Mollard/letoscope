@@ -32,6 +32,7 @@ pub use elsewhere::{OtherFile, OtherKind, OtherName, OtherPlace};
 pub use file::{Declared, File, FileContent, Kind, TextHash, Used};
 pub use given::GivenMacro;
 pub use includes::{IncludeUse, Usefulness};
+pub use logic::can_be_true;
 pub use names::NameId;
 pub use programs::{Part, Program};
 pub use project::{AllFiles, FileId, Kept, Place, Project};

@@ -3,6 +3,7 @@
 //! Not all that a compiler says: only what is wrong on every computer, on all the `#if` sides.
 
 mod attributes;
+mod declared;
 mod names;
 mod similar;
 mod sure;
@@ -60,6 +61,30 @@ pub enum DiagnosticKind {
     Old,
     /// The result of a function that must be used, and isn't.
     IgnoredResult,
+    /// The same variable, label or `case` twice.
+    Repeated,
+    /// A `goto` that leads nowhere.
+    UnknownLabel,
+    /// A `break` outside of a loop, a `case` outside of a `switch`.
+    Misplaced,
+    /// The end of a function that must give a value.
+    MissingReturn,
+    /// A `return` without the value, or with one that nobody wants.
+    ReturnValue,
+    /// A variable that is read before it has a value.
+    NoValue,
+    /// `if (a = b)`
+    AssignedTest,
+    /// `if (a);`
+    EmptyBody,
+    /// A statement that looks as if it was in the `if` above.
+    Indentation,
+    /// `a == b;`
+    DoesNothing,
+    /// A function that isn't the same as its declaration.
+    Different,
+    /// A `switch` that forgets some values of its `enum`.
+    MissingCase,
 }
 
 impl DiagnosticKind {
@@ -70,14 +95,26 @@ impl DiagnosticKind {
             | Self::MissingFile
             | Self::UnknownName
             | Self::UnknownField
-            | Self::Arguments => true,
+            | Self::Arguments
+            | Self::Repeated
+            | Self::UnknownLabel
+            | Self::Misplaced
+            | Self::Different => true,
             Self::BrokenGuard
             | Self::UselessInclude
             | Self::NeverTrue
             | Self::Unused
             | Self::ForgottenTwin
             | Self::Old
-            | Self::IgnoredResult => false,
+            | Self::IgnoredResult
+            | Self::MissingReturn
+            | Self::ReturnValue
+            | Self::NoValue
+            | Self::AssignedTest
+            | Self::EmptyBody
+            | Self::Indentation
+            | Self::DoesNothing
+            | Self::MissingCase => false,
         }
     }
 }
@@ -175,6 +212,10 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             sure.unused(),
             unused::unused_locals(&known, file, text),
             attributes::ignored(&known, file, text),
+            crate::ways::mistakes(&known, file, text),
+            declared::twice(&known, file, text),
+            declared::different(&known, file),
+            declared::missing_cases(&known, file, text),
         ];
         [all.concat(), useless.concat()].concat()
     } else {
@@ -457,7 +498,7 @@ impl Checker<'_> {
 }
 
 /// Says when it is wrong, if it isn't always.
-fn with_condition(message: String, when: &Condition) -> String {
+pub(crate) fn with_condition(message: String, when: &Condition) -> String {
     match shown_condition(when) {
         Some(when) => format!("{message}, when {when}"),
         None => message,

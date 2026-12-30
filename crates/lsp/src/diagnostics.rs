@@ -80,7 +80,7 @@ fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
     match found.kind {
         kind if is_useless(kind) => DiagnosticSeverity::Hint,
         DiagnosticKind::ForgottenTwin | DiagnosticKind::Old => DiagnosticSeverity::Hint,
-        DiagnosticKind::BrokenGuard | DiagnosticKind::IgnoredResult => DiagnosticSeverity::Warning,
+        kind if !kind.is_error() => DiagnosticSeverity::Warning,
         _ if found.is_always => DiagnosticSeverity::Error,
         _ => DiagnosticSeverity::Warning,
     }
@@ -101,5 +101,17 @@ fn name_of(kind: DiagnosticKind) -> &'static str {
         DiagnosticKind::ForgottenTwin => "forgotten-twin",
         DiagnosticKind::Old => "old",
         DiagnosticKind::IgnoredResult => "ignored-result",
+        DiagnosticKind::Repeated => "repeated",
+        DiagnosticKind::UnknownLabel => "unknown-label",
+        DiagnosticKind::Misplaced => "misplaced",
+        DiagnosticKind::MissingReturn => "missing-return",
+        DiagnosticKind::ReturnValue => "return-value",
+        DiagnosticKind::NoValue => "no-value",
+        DiagnosticKind::AssignedTest => "assigned-test",
+        DiagnosticKind::EmptyBody => "empty-body",
+        DiagnosticKind::Indentation => "indentation",
+        DiagnosticKind::DoesNothing => "does-nothing",
+        DiagnosticKind::Different => "different-declaration",
+        DiagnosticKind::MissingCase => "missing-case",
     }
 }

@@ -461,6 +461,15 @@ Proposed, and already done, to be reviewed by Pierre:
   (+) The one of only one `#if` side counts too. (+) Nothing is said in a file whose code or build hides these warnings.
   (+) The attributes of the headers of the system only count when they do something here: glibc only asks for some results with
   an option.
+- The errors that need no types are shown too: a function that ends without a `return`, a variable that is read before it has a value, a
+  `break` outside of a loop, a label that isn't there, the same thing twice, a definition unlike its declaration, a `case` that is
+  missing, `if (a = b)`, `if (a);`, an indentation that lies, a calculation for nothing. A variable that only receives values and a
+  parameter that nothing uses are greyed out.
+  Each side of an `#if` is looked at with all the others that can go with it, and the message says when it is wrong.
+  (+) A variable without a value is only shown when no way at all gives it one. (+) A `switch` that has less than half of the values is
+  probably wanted, unless there are 6 values or less. (+) The parameters are only shown for a `static` function that is only called.
+  (+) An `#include` that is nowhere stays without a message when it looks like no other one: in the projects that were tried, all of
+  them came from the build or from another system.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
   `#include` is only useless when no file of the project counts on it. When more than 500 files include the header, nothing is said.

@@ -55,6 +55,7 @@ mod unused;
 mod uses;
 mod versions;
 mod views;
+mod ways;
 mod written;
 
 pub use about::{AboutPlace, PlaceKind, about_place};

@@ -21,6 +21,7 @@ use c_parser::{Condition, Source, TokenKind, UseKind};
 use crate::expand::{Expander, Piece, is_given, pieces};
 use crate::known::Known;
 use crate::text::Text;
+pub(crate) use types::Signature;
 use types::Type;
 
 /// Why there is no answer.

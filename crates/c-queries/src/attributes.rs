@@ -151,7 +151,7 @@ impl<'c, 'p> Attributes<'c, 'p> {
         }
     }
 
-    fn text(&self, file: Spot) -> Option<Arc<[u8]>> {
+    pub(crate) fn text(&self, file: Spot) -> Option<Arc<[u8]>> {
         let mut texts = self.texts.borrow_mut();
         let found = texts.entry(file).or_insert_with(|| self.known.text(file));
         found.clone()

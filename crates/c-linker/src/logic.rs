@@ -78,7 +78,7 @@ struct Search<'c> {
 }
 
 /// Whether all these conditions can be true together, and all the `others` false.
-pub(crate) fn can_be_true(conditions: &[&Condition], others: &[&Condition]) -> bool {
+pub fn can_be_true(conditions: &[&Condition], others: &[&Condition]) -> bool {
     // Most of the time, the tests are not needed, or there is only one.
     let mut have_tests = false;
     for (conditions, expected) in [(conditions, true), (others, false)] {

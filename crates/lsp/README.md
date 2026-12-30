@@ -272,13 +272,33 @@ missing after this, when `defined(CONFIG_SMP)`".
 | a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
 | a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter` | `unknown-name` |
 | an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
+| the same variable twice in a block, the same function or type twice in a file, the same `case` or label twice | `repeated` |
+| a function that isn't the same as in its header: its result, or its parameters | `different-declaration` |
+| a `goto` to a label that isn't in the function | `unknown-label` |
+| a `break`, a `continue` or a `case` outside of a loop or of a `switch` | `misplaced` |
+
+**What compiles, but is probably a mistake**, is a warning:
+
+| It shows | Its code |
+|---|---|
+| the end of a function that must give a value, without a `return` | `missing-return` |
+| a `return` without a value, or with one that the function doesn't give | `return-value` |
+| a variable that is read before it has a value, whatever the way to arrive there | `no-value` |
+| `if (a = b)`. It can write `==`. With one more pair of parentheses, nothing is said | `assigned-test` |
+| `if (a);`, where the `;` is all that depends on the test | `empty-body` |
+| a line that looks as if it was in the `if` above, that has no braces | `indentation` |
+| `a == b;`, whose value goes nowhere | `does-nothing` |
+| a `switch` without `default` that forgets some values of its `enum`. `<leader>ca` adds them. Nothing is said when it only has a few of them, nor for a value that counts the others, such as `COLOR_MAX` | `missing-case` |
+
+They are looked for on all the sides of the `#if`s, and the message says when: "the end is reached without a `return`, when `!defined(FAST)`". A
+macro that isn't known here could change anything, so nothing is said around it.
 
 **What compiles, but does nothing**, is greyed out:
 
 | It shows | Its code |
 |---|---|
 | an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it. With `// IWYU pragma: keep` after it, or `export`, nothing is said | `useless-include` |
-| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. A parameter is not shown, nor what a macro of the function can use | `unused` |
+| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. Also a variable that only receives values, and the parameter of a `static` function that is only called: when its address goes somewhere, what calls it decides its parameters. What a macro of the function can use is not shown | `unused` |
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
 
