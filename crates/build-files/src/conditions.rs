@@ -1169,7 +1169,8 @@ impl<'c> Conditions<'c> {
     }
 
     /// How many tests a condition has once it is written: the same one is there each time that something needs it.
-    fn length(&self, when: When) -> usize {
+    /// How many tests a condition has, once it is written.
+    pub fn length(&self, when: When) -> usize {
         if matches!(when, When::ALWAYS | When::NEVER) {
             return 0;
         }

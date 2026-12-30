@@ -519,7 +519,7 @@ vim.lsp.config("letoscope", { init_options = { index = "none" } })  -- or the pa
 
 ## Where the headers are
 
-The Makefiles, Kbuild and CMake say it. For any other tool, such as Meson, Bazel or SCons, build the project once so that it writes a
+The Makefiles, Automake, Kbuild, CMake and Meson say it. For any other tool, such as Bazel or SCons, build the project once so that it writes a
 `compile_commands.json`, in its folder or up to 4 folders deep: letoscope reads the folders of the headers in it, and those that the build
 made, such as `build/config.h`. `K` and `gd` then say "made by the build". Nothing has to be selected, and all the `#if` sides stay there.
 

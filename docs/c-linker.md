@@ -126,7 +126,7 @@ In this order, stopping at the first step that finds something:
   - When the include folders of a file are known, an `#include` is the first header with this name in
     them, as for the compiler.
   - (+) A header gets the folders of all the files that include it, since each one can give it other
-    headers. For the files that only another tool compiles, such as Meson, the closest header is still
+    headers. For the files that only another tool compiles, such as Bazel, the closest header is still
     taken, as well.
   - When no folder has a header, but only one header of the project has this path, it is this one, as "can't tell":
     `./configure` can give the folder, as for `"common/common.h"` in x264. (+) Not when several have this path, nor

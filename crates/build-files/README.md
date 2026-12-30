@@ -6,7 +6,7 @@ compiled, with which folders and macros, and which programs and libraries they g
 A build only shows one configuration. Here, all of them are read at once, and each answer has its
 condition: `tls.c` is in `prog` when `BUILD_TLS = yes`.
 
-Plain Makefiles are read, CMake, and Kbuild with its Kconfig files, which Linux and U-Boot use. It never reads the disk itself, and has no dependency. The specification is the part "Build files"
+Plain Makefiles are read, Automake, CMake, Meson, and Kbuild with its Kconfig files, which Linux and U-Boot use. It never reads the disk itself, and has no dependency. The specification is the part "Build files"
 of `docs/spec.md`.
 
 ```rust
@@ -156,6 +156,17 @@ several threads can each read one with `Build::read_part`, and `Build::join` put
 files, but only finishes its own libraries. The result is the same as with `Build::read`: the tests check it for each
 project. The crate itself starts no thread.
 
+### Meson
+
+Its language has no function to define and no loop without an end, so `meson/` simply runs its files, with both sides of each `if`.
+
+1. **Statements** (`syntax.rs`): cuts the files. A line that is not understood is reported, and the rest is read.
+2. **Values** (`value.rs`): they have a type. One that depends on the configuration has several cases, but a list has only one: each of its
+   elements has its own condition. The same for what is true or false.
+3. **Evaluator** (`evaluator.rs`, `functions.rs`, `methods.rs`): runs the statements. What nobody knows before the build is an unknown: an
+   option, a library, what the compiler answers, a file that the build writes.
+4. **Targets** (`targets.rs`): how each file is compiled, and what the programs contain.
+
 ### Kbuild
 
 `Kbuild::read` gives the files, the products, and what is not read. In each folder of Linux, a Makefile
@@ -231,7 +242,13 @@ For both:
 - A condition with more than 1000 tests only says how many options it depends on, and the names of the first ones.
 - A new file is not seen before `git add`.
 
-For the targets: the custom ones of CMake (`add_custom_target`) and the names of Kbuild (`menuconfig`) are not listed. A rule that gives
+For Meson:
+
+- Two questions about the same text are independent: nothing says that `target is like %-softmmu` and `target is like %-user` are never both true.
+- The options of the compiler that it doesn't know are kept: only the folders and the macros matter.
+- A string that depends on more than 64 configurations is not known.
+
+For the targets: those of Meson, the custom ones of CMake (`add_custom_target`) and the names of Kbuild (`menuconfig`) are not listed. A rule that gives
 `$@` to a script can write a file or not: its target is then said to be a file, as the tests of FFmpeg.
 
 For Makefiles:

@@ -50,8 +50,8 @@ fn tool(path: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     let end = lower.rsplit_once('.').map_or("", |(_, end)| end);
     Some(match (&*lower, end) {
-        ("cmakelists.txt" | "kbuild" | "kbuild.src", _) | (_, "cmake" | "mk" | "mak" | "am") => "",
-        ("meson.build", _) => "Meson",
+        ("cmakelists.txt" | "kbuild" | "kbuild.src" | "meson.build", _)
+        | (_, "cmake" | "mk" | "mak" | "am") => "",
         ("build" | "build.bazel" | "workspace", _) | (_, "bzl" | "bazel") => "Bazel",
         ("sconstruct" | "sconscript", _) => "SCons",
         ("build.gn", _) | (_, "gni" | "gn") => "GN",

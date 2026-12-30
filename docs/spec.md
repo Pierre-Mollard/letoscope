@@ -207,9 +207,73 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
   together take about 2 GB, the rest isn't read, and it is reported (LETO-95). HAProxy, with its 80 options, is read in 1 s. RIOT stops there.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
+### Meson
+
+Approved by Pierre on 2026-12-30, and written (LETO-125). The precisions added while writing it, with a (+), are to be reviewed.
+
+- Decided: the `meson.build` files are read by us, and never run. `compile_commands.json` stays for what no build file explains.
+
+What is given, as for CMake: each C file with its condition, its folders and its macros, the programs, the libraries and the modules with their
+files, and what can't be read, with the reason. The project is read as if it was built in its folder `build`.
+
+The language:
+
+- Its own evaluator, in `build-files/src/meson/`, with no dependency. Meson has no function to define and no `while`, so everything ends. But its
+  values have a type: texts, numbers, booleans, lists, dictionaries and objects, such as a library.
+- Both sides of each `if` are read, each with its condition. In a `foreach`, each element keeps its own condition. A `break` or a `continue`
+  under a condition only counts for this condition.
+- `subdir('src')` reads `src/meson.build` with the same variables, as Meson does. `subdir_done()` ends the file.
+- `error()` and `assert()` refuse a configuration, as `$(error)` of Make.
+- Only what can change what is compiled is followed: not `summary`, `test`, `install_data`, the messages, the translations or the documentation.
+
+What nobody knows before the build is an unknown with a name:
+
+| In the file | The condition |
+|---|---|
+| `get_option('selinux')` | `selinux = enabled`. The values that an option can have come from `meson_options.txt` or `meson.options` |
+| `dependency('zlib').found()` | `the library zlib is there` |
+| `find_program('gperf').found()` | `the program gperf is there` |
+| `host_machine.system()`, `cpu_family()` | `the system = linux`, `the processor = x86_64` |
+| `cc.has_function('memfd_create')`, and the other questions to the compiler | `the compiler has memfd_create` |
+| `run_command(...)` | what the command prints, as `$(shell)` of Make |
+
+- An option that is `auto`: its library decides. So `dependency('zlib', required: get_option('zlib'))` is not there when `zlib = disabled`, and the
+  configuration where it is `enabled` without the library is refused.
+- A library of the project that `dependency()` can also give, with `fallback` or a subproject, is this one only when its folder is in the project.
+  A `.wrap` file that downloads it says nothing: it is then a library outside of the project. Nothing is ever downloaded.
+- What `configure_file` writes is a header made by the build, as `config.h`. Its folder is given. What it contains is not used: it could say when
+  `HAVE_ZLIB` is there, but this would be another ticket. It is only read when the project tests it itself, `conf.get('HAVE_ZLIB')`.
+- `custom_target` and `generator` make files: a C file made like this is in "contains what isn't in the project", as for Make.
+- The modules of Meson: `fs`, `keyval` and `sourceset` are read. The others, such as `gnome`, `pkgconfig` or `i18n`, compile nothing from the project.
+- `static_library`, `shared_library`, `both_libraries` and `library`: the last one can be static or shared, each with its condition
+  `default_library = static`, as in CMake.
+- `objects: lib.extract_objects('a.c')` gives the file to the program, and doesn't compile it twice.
+
+When a project has several build tools, as PostgreSQL with Make and Meson, all of them are read, as today with Make and CMake.
+
+Nothing is written for one project only. QEMU is the hardest one: its `./configure` writes the list of its 69 targets, and a script writes the options of
+each one. These general rules are enough for it:
+
+- A file that the build writes, and that `keyval.load` reads, is a dictionary where nothing is known: `'CONFIG_USB'` in it is `CONFIG_USB = y`.
+- A `foreach` on a list that is not known is read once, with an element that is not known: `target`.
+- A path with one unknown part is each file of the project that it can be, with its condition: `'configs/targets' / target + '.mak'` gives
+  `target = x86_64-softmmu`. This is already done for `include $(ARCH)/Makefile`.
+- So a file that is compiled for many targets is given once, with the condition of all of them.
+- (+) A variable with one unknown part in its name, `get_variable('tests_' + target)`, is each variable that it can be, with its condition.
+- (+) When `keyval.load` finds some files for a name that is not known, the other names are left out: Meson would stop there.
+
+What these rules can't cover is reported. A rule for one project only is never added without asking first.
+
+- (+) `error()` and `assert()` are only used to make the conditions shorter, and the ones that are long to say are left out.
+- (+) A condition of more than 200 tests is not made shorter: only the names of its options are shown anyway.
+- (+) The macros that Meson adds by itself, `_FILE_OFFSET_BITS` and `NDEBUG`, are not given.
+
+Compared by hand with a real `meson setup`: all the C files that it compiles are covered, with the same folders, in dav1d (64), PipeWire (364), GLib (808),
+systemd (1,337) and QEMU (2,677, without what it downloads).
+
 ### Any other build tool
 
-Decided by Pierre on 2026-12-30 (LETO-115), for Bazel, SCons and the others, that are not read. Meson will be read: LETO-125. What has a (+) was proposed by
+Decided by Pierre on 2026-12-30 (LETO-115), for Bazel, SCons and the others, that are not read. What has a (+) was proposed by
 Claude.
 
 - `compile_commands.json` says where the headers are, but only for the C files that nothing else explains. Its `-D` are only for the build

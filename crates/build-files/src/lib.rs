@@ -9,6 +9,7 @@ mod json;
 mod kbuild;
 mod kconfig;
 mod make;
+mod meson;
 mod one_build;
 mod options;
 mod targets;
@@ -303,6 +304,9 @@ impl Build {
             found = make::Found::default();
         }
         found.join(cmake::read(&mut conditions, &files, part));
+        if part.number == 0 {
+            found.join(meson::read(&mut conditions, &files));
+        }
         let ways = found.compiled.iter();
         let mut shown = Shown::new(&conditions);
         let compiled = ways.map(|one| compiled(&mut shown, one)).collect();

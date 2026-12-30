@@ -298,11 +298,7 @@ fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator
     }
     let _ = writeln!(out, "`build-files left` gives the reason of each one.");
     // What can compile them, and is not read.
-    let others = [
-        ("meson.build", "of Meson"),
-        ("SConstruct", "of SCons"),
-        ("BUILD.bazel", "of Bazel"),
-    ];
+    let others = [("SConstruct", "of SCons"), ("BUILD.bazel", "of Bazel")];
     let mut found = Vec::new();
     for (name, tool) in others {
         let is_named = |path: &&String| path.rsplit('/').next() == Some(name);
