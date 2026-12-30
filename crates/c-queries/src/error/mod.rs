@@ -10,6 +10,8 @@ mod sure;
 mod unused;
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use c_linker::{FileId, Kind, Place, Project, View};
 use c_parser::{
@@ -188,12 +190,6 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
     };
     // A line that isn't finished is not in the project.
     let others = if code.project.has_text(file, text) {
-        let all = [
-            names.includes(),
-            names.names(),
-            names.arguments(),
-            names.fields(),
-        ];
         let directives = Directives::read(&source, &source.tokens());
         let sure = Sure {
             project: code.project,
@@ -203,24 +199,30 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             directives: &directives,
         };
         let repeated = sure.repeated_includes();
-        // They can take a long time in a header: `useless_in_header`.
-        let includes = (!is_header(path)).then(|| sure.includes(&|| false));
-        let mut includes = includes.flatten().unwrap_or_default();
-        includes.retain(|one| !is_same_place(one, &repeated));
-        let useless = [
-            includes,
-            repeated,
-            sure.guard().into_iter().collect(),
-            sure.never_true(),
-            sure.unused(),
-            unused::unused_locals(&known, file, text),
-            attributes::ignored(&known, file, text),
-            crate::ways::mistakes(&known, file, text),
-            declared::twice(&known, file, text),
-            declared::different(&known, file),
-            declared::missing_cases(&known, file, text),
-        ];
-        [all.concat(), useless.concat()].concat()
+        let includes = || {
+            // They can take a long time in a header: `useless_in_header`.
+            let found = (!is_header(path)).then(|| sure.includes(&|| false));
+            let mut found = found.flatten().unwrap_or_default();
+            found.retain(|one| !is_same_place(one, &repeated));
+            found
+        };
+        together(&[
+            &|| names.includes(),
+            &|| names.names(),
+            &|| names.arguments(),
+            &|| names.fields(),
+            &includes,
+            &|| repeated.clone(),
+            &|| sure.guard().into_iter().collect(),
+            &|| sure.never_true(),
+            &|| sure.unused(),
+            &|| unused::unused_locals(&known, file, text),
+            &|| attributes::ignored(&known, file, text),
+            &|| crate::ways::mistakes(&known, file, text),
+            &|| declared::twice(&known, file, text),
+            &|| declared::different(&known, file),
+            &|| declared::missing_cases(&known, file, text),
+        ])
     } else {
         Vec::new()
     };
@@ -228,6 +230,43 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
     list.extend(others.filter(|one| end.is_none_or(|end| one.range.start < end)));
     list.sort_by_key(|one| (one.range.start, one.range.end));
     list
+}
+
+/// The code can be deep.
+const STACK: usize = 8 << 20;
+
+/// Does all the searches, with all the cores. What they find stays in order.
+fn together(searches: &[&(dyn Fn() -> Vec<Diagnostic> + Sync)]) -> Vec<Diagnostic> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut found = Vec::new();
+        loop {
+            let number = next.fetch_add(1, Ordering::Relaxed);
+            let Some(search) = searches.get(number) else {
+                return found;
+            };
+            found.push((number, search()));
+        }
+    };
+    let threads = thread::available_parallelism().map_or(1, |count| count.get());
+    let mut all = thread::scope(|scope| {
+        let others = (1..threads.min(searches.len())).filter_map(|_| {
+            let builder = thread::Builder::new().stack_size(STACK);
+            // Without room for a thread, the others do its work.
+            builder.spawn_scoped(scope, work).ok()
+        });
+        let others: Vec<_> = others.collect();
+        let mut all = work();
+        for other in others {
+            match other.join() {
+                Ok(found) => all.extend(found),
+                Err(crash) => std::panic::resume_unwind(crash),
+            }
+        }
+        all
+    });
+    all.sort_by_key(|(number, _)| *number);
+    all.into_iter().flat_map(|(_, found)| found).collect()
 }
 
 /// Whether one of the others is at the same place.

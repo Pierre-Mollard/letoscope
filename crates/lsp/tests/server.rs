@@ -2806,13 +2806,9 @@ fn settings_of_the_project() {
     let mut editor = editor.ready_with(&["utf-8"]);
     editor.open("a.c", text);
     editor.open("vendor/b.c", text);
-    let wait = |editor: &mut Editor, expected: &[&str]| {
+    let wait = |editor: &mut Editor, path: &str, expected: &[&str]| {
         let start = Instant::now();
-        while editor
-            .wrong
-            .get("a.c")
-            .is_none_or(|found| found != expected)
-        {
+        while editor.wrong.get(path).is_none_or(|found| found != expected) {
             assert!(start.elapsed() < MOST, "{:?}", editor.wrong);
             // As above.
             thread::sleep(Duration::from_millis(400));
@@ -2823,14 +2819,14 @@ fn settings_of_the_project() {
         "2: nothing uses `b`",
         "5: the end is reached without a `return`",
     );
-    wait(&mut editor, &[unused, missing]);
-    assert!(editor.wrong["vendor/b.c"].is_empty());
+    wait(&mut editor, "a.c", &[unused, missing]);
+    wait(&mut editor, "vendor/b.c", &[]);
     // The file is followed.
     editor.write("letoscope.toml", "[warnings]\nunused = false\n");
-    wait(&mut editor, &[missing]);
+    wait(&mut editor, "a.c", &[missing]);
     // A comment is for one line.
     editor.change("a.c", 5, (1, 1), " // letoscope: ignore missing-return");
-    wait(&mut editor, &[]);
+    wait(&mut editor, "a.c", &[]);
     editor.write("letoscope.toml", "[warnings]\nunusde = false\n");
     let message = editor.message();
     assert!(

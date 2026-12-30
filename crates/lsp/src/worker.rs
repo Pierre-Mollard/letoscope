@@ -1889,7 +1889,10 @@ impl Owner {
     /// Answers a short question, when the project already has all that it needs.
     fn answer_now(&self, question: Question, has_change: bool) -> Option<Question> {
         let opened = self.editor.open.get(&question.path);
+        // It is about what Kbuild says.
+        let needs_build = matches!(question.asked, Asked::Needs) || self.editor.selected.is_some();
         let is_known = !has_change
+            && !(needs_build && self.late.is_some())
             && self.changed.is_empty()
             && self.is_renewed()
             && !self.is_agent()
@@ -1902,8 +1905,14 @@ impl Owner {
             return Some(question);
         }
         let reply = self.whole_reply(&question);
-        // A file has changed on the disk.
-        if !self.stale.lock().expect(NO_CRASH).is_empty() {
+        // A file has changed on the disk, or the answer is in a file that has to be read again.
+        let has_old = || {
+            self.project
+                .iter()
+                .any(|one| one.old_files().next().is_some())
+        };
+        let is_nothing = reply.as_ref().is_ok_and(Reply::is_nothing);
+        if !self.stale.lock().expect(NO_CRASH).is_empty() || is_nothing && has_old() {
             return Some(question);
         }
         if question.asked.is_quiet() {

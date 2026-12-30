@@ -200,6 +200,13 @@ fn words_at_the_wrong_place() {
         ),
         ("goto end; end: return 1;", &[]),
     ]);
+    // A label that has the name of a macro.
+    let label = "int f(int a)\n{\n    if (a) goto done;\n    stop();\ndone:\n    return 1;\n}\n";
+    let value = "#define done ({ int b; switch (1) { case 1: b = 1; } b; })\n";
+    assert_eq!(wrong(&format!("{label}{value}")), [""; 0]);
+    let case = "#define SPACES case ' ': case '\\t'\nint f(int a) { SPACES: return a; }";
+    let expected = ["SPACES: this `SPACES` is outside of a `switch`"];
+    assert_eq!(wrong(case), expected);
 }
 
 #[test]

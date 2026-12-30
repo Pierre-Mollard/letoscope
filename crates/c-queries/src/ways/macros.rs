@@ -28,7 +28,7 @@ pub struct Effect {
     pub is_choice: bool,
     /// It has a `for` or a `while`.
     pub is_loop: bool,
-    /// `case 1: case 2`
+    /// It starts with a `case`: `case 1: case 2`.
     pub is_case: bool,
     /// It can contain anything that is not a value: a declaration, or some statements.
     pub has_statements: bool,
@@ -320,7 +320,7 @@ impl<'c, 'p> Macros<'c, 'p> {
                     found.has_statements = true;
                 }
                 b"case" => {
-                    found.is_case = true;
+                    found.is_case |= at == first;
                     found.has_statements = true;
                 }
                 b";" | b"{" | b"=" => found.has_statements = true,
@@ -341,7 +341,7 @@ impl<'c, 'p> Macros<'c, 'p> {
                     let inner = self.effect_at(&name, deepest - 1);
                     found.can_leave |= inner.can_leave || inner.never_returns;
                     found.has_statements |= inner.has_statements;
-                    found.is_case |= inner.is_case;
+                    found.is_case |= at == first && inner.is_case;
                 }
                 _ => {}
             }
