@@ -40,7 +40,10 @@ impl Place<'_> {
             code_description: None,
             source: Some("letoscope".into()),
             message: found.message.clone().into(),
-            tags: is_useless(found.kind).then(|| vec![DiagnosticTag::Unnecessary]),
+            tags: match found.kind {
+                DiagnosticKind::Old => Some(vec![DiagnosticTag::Deprecated]),
+                kind => is_useless(kind).then(|| vec![DiagnosticTag::Unnecessary]),
+            },
             related_information: other,
             data: None,
         }
@@ -76,8 +79,8 @@ fn is_useless(kind: DiagnosticKind) -> bool {
 fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
     match found.kind {
         kind if is_useless(kind) => DiagnosticSeverity::Hint,
-        DiagnosticKind::ForgottenTwin => DiagnosticSeverity::Hint,
-        DiagnosticKind::BrokenGuard => DiagnosticSeverity::Warning,
+        DiagnosticKind::ForgottenTwin | DiagnosticKind::Old => DiagnosticSeverity::Hint,
+        DiagnosticKind::BrokenGuard | DiagnosticKind::IgnoredResult => DiagnosticSeverity::Warning,
         _ if found.is_always => DiagnosticSeverity::Error,
         _ => DiagnosticSeverity::Warning,
     }
@@ -96,5 +99,7 @@ fn name_of(kind: DiagnosticKind) -> &'static str {
         DiagnosticKind::NeverTrue => "never-true",
         DiagnosticKind::Unused => "unused",
         DiagnosticKind::ForgottenTwin => "forgotten-twin",
+        DiagnosticKind::Old => "old",
+        DiagnosticKind::IgnoredResult => "ignored-result",
     }
 }

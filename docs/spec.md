@@ -456,6 +456,11 @@ Proposed, and already done, to be reviewed by Pierre:
   builds. The uses of the other builds stay
   in the list, with a message. (+) Another command says what a line needs to be compiled.
 - (+) An `#include` with `// IWYU pragma: keep` after it, or `export`, is never called useless.
+- The attributes are understood, also behind the macros of the project. An old name is crossed out, in the code and in the
+  completion. A result that must be used and isn't gives a warning.
+  (+) The one of only one `#if` side counts too. (+) Nothing is said in a file whose code or build hides these warnings.
+  (+) The attributes of the headers of the system only count when they do something here: glibc only asks for some results with
+  an option.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an
   `#include` is only useless when no file of the project counts on it. When more than 500 files include the header, nothing is said.

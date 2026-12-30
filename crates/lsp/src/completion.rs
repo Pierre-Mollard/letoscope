@@ -4,8 +4,9 @@ use std::path::Path;
 
 use c_queries::{Form, Proposal, ProposalKind, Proposals};
 use gen_lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionItemTextEdit,
-    CompletionList, CompletionOptions, InsertTextFormat, Position, Range, TextEdit,
+    CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionItemTag,
+    CompletionItemTextEdit, CompletionList, CompletionOptions, InsertTextFormat, Position, Range,
+    TextEdit,
 };
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +129,7 @@ fn to_item(
             };
             serde_json::to_value(data).expect("it is plain data")
         }),
+        tags: one.is_old.then(|| vec![CompletionItemTag::Deprecated]),
         label,
         ..CompletionItem::default()
     }
@@ -212,6 +214,7 @@ mod tests {
                     when: None,
                     place: None,
                     is_missing: false,
+                    is_old: false,
                     include: None,
                     form: Some(Form(vec!["push(".into(), ")".into()])),
                 },
@@ -222,6 +225,7 @@ mod tests {
                     when: None,
                     place: None,
                     is_missing: false,
+                    is_old: false,
                     include: None,
                     form: Some(Form(vec!["while (".into(), ") { }".into()])),
                 },

@@ -143,6 +143,7 @@ impl<'p> Names<'_, 'p, '_> {
         }
         let is_complete = Cell::new(None);
         let inside = OnceCell::new();
+        let (mut searched, mut is_lost) = (0, false);
         for used in view.file().uses() {
             if used.is_local() || used.is_test() || used.is_in_macro() || !is_name(used.kind) {
                 continue;
@@ -180,8 +181,17 @@ impl<'p> Names<'_, 'p, '_> {
             // `gchar` can come from a header that isn't there, but `conter` is `counter` when this one is just above.
             let can_be_similar = unknown.is_sure
                 || self.count_words(name) == 1 && !self.is_in_macro_call(used.start());
+            // With so many of them, it is the project that isn't understood, and each one takes some time.
+            const MOST_SEARCHED: usize = 12;
             let similar = match unknown.header {
-                None if can_be_similar => self.similar_name(name, used.kind, used.start()),
+                None if can_be_similar && searched >= MOST_SEARCHED => {
+                    is_lost = true;
+                    None
+                }
+                None if can_be_similar => {
+                    searched += 1;
+                    self.similar_name(name, used.kind, used.start())
+                }
                 _ => None,
             };
             let similar = similar.filter(|(other, is_local)| {
@@ -209,7 +219,9 @@ impl<'p> Names<'_, 'p, '_> {
         let (mut found, others): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|one| !one.message.contains("not declared anywhere"));
-        found.extend(only_some(others, self.text));
+        if !is_lost {
+            found.extend(only_some(others, self.text));
+        }
         found
     }
 

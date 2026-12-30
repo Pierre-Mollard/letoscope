@@ -51,10 +51,15 @@ pub const KINDS: [&str; 8] = [
 ];
 
 /// What else the editor can show of a name. Each one is a bit.
-pub const MARKS: [&str; 3] = ["readonly", "static", "defaultLibrary"];
+pub const MARKS: [&str; 4] = ["readonly", "static", "defaultLibrary", "deprecated"];
 
 fn bits_of(marks: NameMarks) -> u32 {
-    let all = [marks.is_constant, marks.is_static, marks.is_system];
+    let all = [
+        marks.is_constant,
+        marks.is_static,
+        marks.is_system,
+        marks.is_old,
+    ];
     let bits = all.iter().zip(0..).filter(|(is_there, _)| **is_there);
     bits.map(|(_, number)| 1 << number).sum()
 }

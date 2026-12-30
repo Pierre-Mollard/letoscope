@@ -629,7 +629,7 @@ impl Project {
     }
 
     /// Whether the build gives a macro to a file, or to one that includes it.
-    pub(crate) fn is_given(&self, name: NameId, file: FileId) -> bool {
+    pub fn is_given(&self, name: NameId, file: FileId) -> bool {
         let files = self.given.files(self.name(name));
         files.binary_search(&file).is_ok()
             || self.header_of(file).is_some_and(|header| {

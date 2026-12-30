@@ -282,6 +282,13 @@ missing after this, when `defined(CONFIG_SMP)`".
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
 
+**What the attributes say.** They are also understood behind a macro of the project, such as `__must_check` in Linux:
+
+| It shows | Its code |
+|---|---|
+| the result of a function that must be used, and isn't: `get();`. It is a warning, and `(void)get();` says that it is wanted | `ignored-result` |
+| a name that is `deprecated`, with the text that says what to use instead. It is crossed out, also in the completion, where it comes later. Nothing is said in a file that hides these warnings: a `#pragma` for `-Wdeprecated-declarations`, or a macro such as `OPENSSL_SUPPRESS_DEPRECATED` | `old` |
+
 A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, corrects a name, a path or a
 guard, and adds a `;`. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
 local variable is close enough to be sure, and the other names that nothing declares are not shown.
@@ -479,7 +486,8 @@ These are asked by the editor by itself, and each one can be turned off there:
 - **Colors:** Neovim already colors C, and letoscope adds what it can't know: a macro that looks like a function or a constant,
   the values of an enum, the types defined with `typedef`, the parameters, the functions, the global variables and the fields. The groups
   are `@lsp.type.macro.c`, `enumMember`, `type`, `parameter`, `function`, `variable` and `property`. What a name is more is another
-  group: `@lsp.mod.readonly.c` for a `const`, `@lsp.mod.static.c`, and `@lsp.mod.defaultLibrary.c` for what comes with the system. Your
+  group: `@lsp.mod.readonly.c` for a `const`, `@lsp.mod.static.c`, `@lsp.mod.defaultLibrary.c` for what
+  comes with the system, and `@lsp.mod.deprecated.c` for an old name. Your
   colors decide what is shown: many of them only change a few of these groups.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
   Also in a call through a pointer, `ops->run(depth: 1)`, and before the values of a structure: `struct point p = { x: 1, y: 2 }`.
@@ -659,6 +667,8 @@ It shows, in a window:
 - the value of a constant, such as `BLUE` or `sizeof(struct point)`. `K` also works on the word `sizeof`;
 - the size of a type or a variable, the place of a field, and for a structure the place of all its fields, with the holes. It is for the
   processor of the selected build, or else for 64 and for 32 bits. "Its size depends on the build" means that an `#if` decides it;
+- what its attributes say, also behind a macro: "Its result must be used", "Old: use `b()`", "It never returns". On a word of
+  `__attribute__((...))` or `[[...]]`, what this attribute does;
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
 - the `#include` of this file that gives it, when it is another header: "Given by `#include "server.h"`";
 - on an `#include`, the names of this file that come from it, and how many times: "Used here: `push` (2 times), `queue`". `gr` lists

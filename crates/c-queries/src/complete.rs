@@ -13,6 +13,7 @@ use c_parser::{
 };
 
 use crate::Code;
+use crate::attributes::Attributes;
 use crate::definition::{Sure, shown_condition};
 use crate::expected::{Expected as Wanted, Shape};
 use crate::forms::{
@@ -62,6 +63,8 @@ pub struct Proposal {
     pub include: Option<AddedInclude>,
     /// What to write instead of the name alone, with the places to fill: the parentheses of a call.
     pub form: Option<Form>,
+    /// Its attribute says that something else should be used.
+    pub is_old: bool,
 }
 
 /// Where a name is declared: [`hover`](crate::hover()) there says the rest.
@@ -335,6 +338,7 @@ impl Completer<'_, '_, '_> {
             is_missing: false,
             include: None,
             form: None,
+            is_old: false,
         };
         self.propose(score, proposal);
     }
@@ -446,6 +450,9 @@ impl Completer<'_, '_, '_> {
             && let What::Ready(proposal) = what
         {
             proposal.form = form;
+            if kind == ProposalKind::Attribute {
+                proposal.code = forms::about_attribute(name).map(str::to_owned);
+            }
         }
     }
 
@@ -615,6 +622,7 @@ impl Completer<'_, '_, '_> {
             is_missing: false,
             include: None,
             form: None,
+            is_old: false,
         };
         if place.is_typed {
             let text = Text::new(path, self.text);
@@ -742,6 +750,7 @@ impl Completer<'_, '_, '_> {
                 is_missing: false,
                 include: None,
                 form: None,
+                is_old: false,
             };
             (score, proposal)
         });
@@ -775,6 +784,7 @@ impl Completer<'_, '_, '_> {
                 is_missing: false,
                 include: None,
                 form: None,
+                is_old: false,
             };
             self.propose(score * 4.0, proposal);
         }
@@ -1021,10 +1031,20 @@ impl Completer<'_, '_, '_> {
             count = found.len();
         }
         found.truncate(MOST);
+        // An old name comes after the others.
+        const OLD: f32 = 0.3;
+        let attributes = Attributes::new(&self.known);
+        let found = found.into_iter().map(|(score, _, what)| {
+            let is_old = self.is_old(&attributes, what);
+            (if is_old { OLD * score } else { score }, is_old, what)
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by(|one, other| other.0.total_cmp(&one.0));
         let includer = Includer::new(&self.known, self.file, self.text, word.start);
-        let list = found
-            .into_iter()
-            .map(|(_, _, what)| self.ready(what, &includer));
+        let list = found.into_iter().map(|(_, is_old, what)| Proposal {
+            is_old,
+            ..self.ready(what, &includer)
+        });
         Proposals {
             word,
             list: list.collect(),
@@ -1041,6 +1061,33 @@ impl Completer<'_, '_, '_> {
                 system.project.name_of(*place)
             }
         }
+    }
+
+    /// Whether the attribute of a name says that something else should be used.
+    fn is_old(&self, attributes: &Attributes, what: &What) -> bool {
+        let (place, is_system) = match what {
+            What::Ready(_) => return false,
+            What::Project(place) => (*place, false),
+            What::System(place) => (*place, true),
+        };
+        let file = Spot {
+            is_system,
+            file: place.file,
+        };
+        let project = self.known.project_of(file);
+        let declared = project.declared(place);
+        // The header can say it, and not the definition.
+        let same = project.declared_as(declared.name()).iter();
+        let same = same
+            .filter(|other| other.file == place.file || project.sees(place.file, other.file))
+            .take(4);
+        same.copied().chain([place]).any(|place| {
+            let file = Spot {
+                file: place.file,
+                ..file
+            };
+            attributes.is_old(file, place, self.file)
+        })
     }
 
     fn ready(&self, what: &What, includer: &Includer) -> Proposal {
@@ -1094,6 +1141,7 @@ impl Completer<'_, '_, '_> {
         let form = form.and_then(|()| forms::takes_something(&self.known, file, place));
         let form = form.map(|takes| forms::of_call(project.name_of(place), takes));
         Proposal {
+            is_old: false,
             name: project.name_of(place).to_owned(),
             kind: kind_of(declared.kind),
             code: None,

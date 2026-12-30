@@ -1,16 +1,19 @@
 //! What a name is: its code, its comment, and when it is there.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use c_linker::{Kind, OtherPlace, Place, View};
 use c_parser::{Condition, Cursor};
 
 use crate::Code;
 use crate::at::At;
+use crate::attributes::{Attributes, plain};
 use crate::definition::{Found, Links, Sure, of_include, of_links, shown_condition, what_is_at};
 use crate::doc::Doc;
 use crate::expand::becomes;
 use crate::field::FieldAt;
+use crate::forms::{self, Waiting};
 use crate::given::{declaring, include_of, uses_of_include};
 use crate::known::Known;
 use crate::local::Local;
@@ -64,6 +67,8 @@ pub struct Shown {
     pub value: Option<i64>,
     /// Its size, its place in a structure, or its value when it needs the sizes. Twice when 32 and 64 bits aren't the same.
     pub measured: Vec<Measured>,
+    /// What its attributes say, a sentence for each one.
+    pub notes: Vec<String>,
 }
 
 /// What the name at this offset of a file is. `code` is the text of the file, as the project knows it.
@@ -76,6 +81,9 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
     let (code, project) = (around.code, around.code.project);
     let view = View::new(project, around.file);
     let known = Known::new(code);
+    if let Some(found) = of_attribute(path, text, offset) {
+        return Some(found);
+    }
     let Some(found) = what_is_at(&view, text, offset, &known) else {
         let file = Spot {
             is_system: around.is_system,
@@ -115,6 +123,7 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
                 becomes: None,
                 value: None,
                 measured: Vec::new(),
+                notes: Vec::new(),
             });
             Some(Hover {
                 word: offset..offset,
@@ -190,6 +199,7 @@ fn of_local(known: &Known, view: &View, code: &[u8], local: &Local) -> Hover {
         becomes: None,
         value: None,
         measured: of_text(word),
+        notes: Vec::new(),
     });
     let is_alone = local.declared.len() < 2;
     Hover {
@@ -240,6 +250,7 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
                         ..Measured::default()
                     }
                 }),
+                notes: Vec::new(),
             })
         });
     let sure = field.places.iter().map(|(_, sure)| *sure).max();
@@ -283,6 +294,62 @@ fn of_place(known: &Known, is_system: bool, place: Place) -> Vec<Measured> {
             layout: layout.map(|layout| (*layout).clone()),
             ..Measured::of_size(size)
         }
+    })
+}
+
+/// What the attributes of some declarations of the same name say.
+fn notes_of(known: &Known, is_system: bool, places: &[Place]) -> Vec<String> {
+    let attributes = Attributes::new(known);
+    let mut found: Vec<String> = Vec::new();
+    for &place in places {
+        let file = Spot {
+            is_system,
+            file: place.file,
+        };
+        let project = known.project_of(file);
+        let all = match project.declared(place).kind {
+            Kind::Macro => Rc::new(attributes.of_macro(file, project.name_of(place))),
+            _ => attributes.of(file, place),
+        };
+        for note in all.iter().filter_map(|one| one.meaning.shown()) {
+            if !found.contains(&note) {
+                found.push(note);
+            }
+        }
+    }
+    found
+}
+
+/// The word of an attribute: `packed` in `__attribute__((packed))`.
+fn of_attribute(path: &str, text: &[u8], offset: usize) -> Option<Hover> {
+    let word = word_around(text, offset)?;
+    let name = String::from_utf8_lossy(&text[word.clone()]).into_owned();
+    let is_there = matches!(
+        Waiting::find(text, word.start),
+        Some(Waiting::Attribute { .. })
+    );
+    let about = forms::about_attribute(plain(&name)).filter(|_| is_there)?;
+    Some(Hover {
+        word: word.clone(),
+        name: name.clone(),
+        sure: Sure::Certain,
+        shown: vec![Shown {
+            path: path.to_owned(),
+            start: word.start,
+            code: name,
+            comment: None,
+            when: None,
+            inside: None,
+            becomes: None,
+            value: None,
+            measured: Vec::new(),
+            notes: vec![about.to_owned()],
+        }],
+        count: 1,
+        others: 0,
+        is_left_out: false,
+        include: None,
+        used: Vec::new(),
     })
 }
 
@@ -365,6 +432,7 @@ fn of_size(known: &Known, file: Spot, path: &str, text: &[u8], offset: usize) ->
             becomes: None,
             value: None,
             measured,
+            notes: Vec::new(),
         }],
         count: 1,
         others: 0,
@@ -427,6 +495,7 @@ fn add_system(known: &Known, found: &mut Hover, system: &InSystem) {
             becomes: None,
             value: None,
             measured: of_place(known, true, *place),
+            notes: notes_of(known, true, &[*place]),
         })
     });
     let left = MOST_SHOWN.saturating_sub(found.shown.len());
@@ -582,6 +651,11 @@ fn of_name(
                 .filter(|_| measured.is_empty()),
             becomes: becomes.map(|one| one.text),
             measured,
+            notes: {
+                let others = announced.iter().filter(|_| declared.kind != Kind::Macro);
+                let all: Vec<Place> = others.copied().chain([*place]).collect();
+                notes_of(types, is_system, &all)
+            },
         })
     };
     elsewhere.sort();
@@ -604,6 +678,7 @@ fn of_name(
             inside: None,
             value: None,
             measured: Vec::new(),
+            notes: Vec::new(),
             becomes: None,
         })
     };

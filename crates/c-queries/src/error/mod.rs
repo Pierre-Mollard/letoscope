@@ -2,6 +2,7 @@
 //!
 //! Not all that a compiler says: only what is wrong on every computer, on all the `#if` sides.
 
+mod attributes;
 mod names;
 mod similar;
 mod sure;
@@ -55,6 +56,10 @@ pub enum DiagnosticKind {
     Unused,
     /// It changed, and another version of it still has the old code.
     ForgottenTwin,
+    /// Its attribute says that something else should be used.
+    Old,
+    /// The result of a function that must be used, and isn't.
+    IgnoredResult,
 }
 
 impl DiagnosticKind {
@@ -70,7 +75,9 @@ impl DiagnosticKind {
             | Self::UselessInclude
             | Self::NeverTrue
             | Self::Unused
-            | Self::ForgottenTwin => false,
+            | Self::ForgottenTwin
+            | Self::Old
+            | Self::IgnoredResult => false,
         }
     }
 }
@@ -167,6 +174,7 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
             sure.never_true(),
             sure.unused(),
             unused::unused_locals(&known, file, text),
+            attributes::ignored(&known, file, text),
         ];
         [all.concat(), useless.concat()].concat()
     } else {

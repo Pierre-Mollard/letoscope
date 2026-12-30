@@ -23,6 +23,9 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
         if !one.code.is_empty() {
             block(&mut out, "c", &one.code);
         }
+        for note in &one.notes {
+            let _ = write!(out, "{note}\n\n");
+        }
         // The definitions of several builds often share the comment of their declaration.
         let mut before = found.shown[..number].iter();
         let is_known = before.any(|other| other.comment == one.comment);
@@ -423,6 +426,7 @@ mod tests {
             becomes: None,
             value: None,
             measured: Vec::new(),
+            notes: Vec::new(),
         }
     }
 

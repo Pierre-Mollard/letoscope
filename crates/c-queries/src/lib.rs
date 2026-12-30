@@ -5,6 +5,7 @@ pub mod options;
 
 mod about;
 mod at;
+mod attributes;
 mod branch;
 mod cache;
 mod calls;
@@ -57,6 +58,7 @@ mod views;
 mod written;
 
 pub use about::{AboutPlace, PlaceKind, about_place};
+pub use attributes::Meaning;
 pub use branch::{FarBranch, far_branches};
 pub use c_linker::pointers::{StoredFunction, StoredFunctions, StoredIn, StoredSearch};
 pub use cache::Cache;
