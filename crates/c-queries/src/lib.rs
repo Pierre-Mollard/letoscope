@@ -53,13 +53,14 @@ mod unused;
 mod uses;
 mod versions;
 mod views;
+mod written;
 
 pub use about::{AboutPlace, PlaceKind, about_place};
 pub use branch::{FarBranch, far_branches};
 pub use c_linker::pointers::{StoredFunction, StoredFunctions, StoredIn, StoredSearch};
 pub use cache::Cache;
 pub use calls::{
-    Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls,
+    Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls, users,
 };
 pub use cases::{AddedCases, missing_cases};
 pub use changed::{
@@ -104,7 +105,7 @@ pub use typing::{HalfWritten, Written, written};
 pub use unused::{Deleted, Unused, delete, unused_without};
 pub use uses::{FileUses, Search, Use, uses, uses_of_name};
 pub use versions::{OneVersion, Versions, versions};
-pub use views::{Fold, FoldKind, NameKind, around, folds, includes, kinds};
+pub use views::{Fold, FoldKind, NameKind, NameMarks, SeenName, around, folds, includes, kinds};
 
 use std::sync::Arc;
 

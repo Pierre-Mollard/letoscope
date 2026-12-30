@@ -12,8 +12,8 @@ const MOST_LINES: usize = 24;
 
 /// A file, and its tokens.
 pub struct Text<'c> {
-    source: Source<'c>,
-    tokens: Vec<Token>,
+    pub(crate) source: Source<'c>,
+    pub(crate) tokens: Vec<Token>,
 }
 
 impl<'c> Text<'c> {
@@ -23,13 +23,13 @@ impl<'c> Text<'c> {
         Self { source, tokens }
     }
 
-    fn is(&self, index: usize, texts: &[&str]) -> bool {
+    pub(crate) fn is(&self, index: usize, texts: &[&str]) -> bool {
         let text = self.source.text(&self.tokens[index]);
         texts.iter().any(|one| *one.as_bytes() == *text)
     }
 
     /// The tokens that are not spaces nor comments, from an offset.
-    fn from(&self, offset: usize) -> impl Iterator<Item = usize> {
+    pub(crate) fn from(&self, offset: usize) -> impl Iterator<Item = usize> {
         let first = self.tokens.partition_point(|token| token.start() < offset);
         let is_significant = |index: &usize| self.tokens[*index].kind.is_significant();
         (first..self.tokens.len()).filter(is_significant)
@@ -43,7 +43,7 @@ impl<'c> Text<'c> {
     }
 
     /// The first token outside brackets, from an offset, that is one of these, or that closes a bracket opened before.
-    fn next_of(&self, offset: usize, texts: &[&str]) -> Option<&Token> {
+    pub(crate) fn next_of(&self, offset: usize, texts: &[&str]) -> Option<&Token> {
         let mut depth = 0;
         let found = self.from(offset).find(|&index| {
             let is_end = depth == 0 && (self.is(index, texts) || self.is(index, CLOSE));
@@ -57,7 +57,7 @@ impl<'c> Text<'c> {
         found.map(|index| &self.tokens[index])
     }
 
-    fn string(&self, range: Range<usize>) -> String {
+    pub(crate) fn string(&self, range: Range<usize>) -> String {
         let bytes = self.source.bytes();
         let end = range.end.min(bytes.len());
         String::from_utf8_lossy(&bytes[range.start.min(end)..end]).into_owned()

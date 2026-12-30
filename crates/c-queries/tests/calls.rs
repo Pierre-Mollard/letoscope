@@ -202,3 +202,32 @@ static void hidden(void) { hidden(); }
     // Without any, the definition.
     assert_eq!(at("{ hidden", "{ hid^den"), ["c.c:88"]);
 }
+
+/// The functions that use a variable, or a value of an `enum`, make a tree too.
+#[test]
+fn users_of_a_variable() {
+    let files = "// file: a.h\nextern int count;\nenum { RED, BLUE };\n// file: a.c\n#include \"a.h\"\n\
+                 int co^unt = RED;\nvoid add(void) { count++; count += BLUE; }\n\
+                 // file: b.c\n#include \"a.h\"\nint read(void) { return count; }\nint *where = &count;\n";
+    let users = |marked: &str| {
+        let files = read(marked);
+        let (file, offset) = cursor(&files);
+        let world = World::new(&files);
+        world.ask(|code| {
+            let search = c_queries::users(code, &file.path, file.code.as_bytes(), offset)?;
+            let found = (0..search.count()).flat_map(|number| search.in_file(number).calls);
+            Some(found.map(|call| show(&call)).collect::<Vec<_>>())
+        })
+    };
+    assert_eq!(
+        users(files).unwrap(),
+        ["add a.c x2", "read b.c", "where b.c"]
+    );
+    let plain = files.replace('^', "");
+    assert_eq!(
+        users(&plain.replace("+= BLUE", "+= BL^UE")).unwrap(),
+        ["add a.c"]
+    );
+    // A function has its callers.
+    assert!(users(&plain.replace("int read", "int re^ad")).is_none());
+}

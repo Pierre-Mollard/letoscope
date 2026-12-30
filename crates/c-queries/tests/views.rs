@@ -146,9 +146,10 @@ fn links_and_colors() {
             ]
         );
         let found = kinds(asked, "a.c", text).into_iter();
-        let found: Vec<_> = found.map(|(range, kind)| (&code[range], kind)).collect();
+        let found: Vec<_> = found.map(|one| (&code[one.word], one.kind)).collect();
         let expected = [
             ("number_t", NameKind::Type),
+            ("f", NameKind::Function),
             ("a", NameKind::Parameter),
             ("max", NameKind::Macro),
             ("a", NameKind::Parameter),
@@ -156,4 +157,50 @@ fn links_and_colors() {
         ];
         assert_eq!(found, expected);
     });
+}
+
+/// `constant static system`
+#[test]
+fn marks_of_the_names() {
+    let code = "#include \"a.h\"\n#include <stdio.h>\nstatic const char *name;\nstatic int run(const int a, struct s *b)\n\
+                {\n\tname = *table + b->size + limit + a;\n\tputs(name);\n\treturn run(1, b);\n}\n";
+    let text = format!(
+        "// file: /usr/include/stdio.h\nint puts(const char *a);\n\
+         // file: a.h\nextern char *const table[4];\nextern const int limit;\nstruct s {{ int size; }};\n// file: a.c\n{code}"
+    );
+    World::new(&read(&text)).ask(|asked| {
+        let text = code.trim_end().as_bytes();
+        let shown = kinds(asked, "a.c", text).into_iter().map(|one| {
+            let marks = [
+                (one.marks.is_constant, " constant"),
+                (one.marks.is_static, " static"),
+                (one.marks.is_system, " system"),
+            ];
+            let marks = marks.iter().filter(|(is_there, _)| *is_there);
+            let marks: String = marks.map(|(_, text)| *text).collect();
+            format!("{} {:?}{marks}", &code[one.word], one.kind)
+        });
+        let mut shown: Vec<String> = shown.collect();
+        shown.sort();
+        shown.dedup();
+        let expected = [
+            "a Parameter constant",
+            "b Parameter",
+            "limit Variable constant",
+            "name Variable static",
+            "puts Function system",
+            "run Function static",
+            "size Field",
+            "table Variable constant",
+        ];
+        assert_eq!(shown, expected);
+    });
+}
+
+#[test]
+fn regions() {
+    let code = "#pragma region One\nint a;\n#  pragma region Two\nint b;\n#pragma endregion\n#pragma endregion One\n";
+    let found = folds("a.c", code.as_bytes()).into_iter();
+    let found: Vec<_> = found.map(|one| code[one.range].lines().count()).collect();
+    assert_eq!(found, [6, 3]);
 }

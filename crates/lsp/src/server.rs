@@ -41,7 +41,7 @@ use crate::hints;
 use crate::lens;
 use crate::own;
 use crate::selected::{
-    CHANGES, DELETE, KINDS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
+    CHANGES, DELETE, KINDS, MARKS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
 };
 use crate::signature;
 use crate::text::{Encoding, Text};
@@ -245,7 +245,10 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         }),
         semantic_tokens_provider: Some(
             SemanticTokensOptions {
-                legend: SemanticTokensLegend::new(KINDS.map(str::to_owned).to_vec(), Vec::new()),
+                legend: SemanticTokensLegend::new(
+                    KINDS.map(str::to_owned).to_vec(),
+                    MARKS.map(str::to_owned).to_vec(),
+                ),
                 full: Some(true.into()),
                 range: None,
                 work_done_progress_options: WorkDoneProgressOptions::default(),

@@ -12,9 +12,11 @@ use crate::elsewhere;
 use crate::field::{FieldAt, is_after_access};
 use crate::known::Known;
 use crate::local::Local;
+use crate::text::Text;
 use crate::uses::{announced, defined};
 use c_linker::system::InSystem;
 use c_linker::types::Spot;
+use c_linker::words::word_around;
 
 /// How sure an answer is, from the best one.
 pub use c_linker::LinkKind as Sure;
@@ -57,7 +59,10 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
     if let Some(found) = elsewhere::of_text(code.project, &view, offset) {
         return Some(found);
     }
-    match what_is_at(&view, text, offset, &known)? {
+    let Some(found) = what_is_at(&view, text, offset, &known) else {
+        return guess(&view, path, text, offset);
+    };
+    match found {
         Found::Name(at) => {
             let mut found = of_name(code.project, &view, &at)?;
             if let Some(system) = known.at_in_system(&around, &view, &at) {
@@ -69,6 +74,56 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
         Found::Local(local) => Some(of_local(code.project, file, local)),
         Found::Field(field) => Some(of_field(&known, field)),
     }
+}
+
+/// What a name in a comment, in a text, or under `#if 0` can be. Nothing when several things have this name, and none of them is
+/// a better answer.
+fn guess(view: &View, path: &str, text: &[u8], offset: usize) -> Option<Definitions> {
+    let project = view.project();
+    let word = word_around(text, offset)?;
+    let is_out = *project.condition_at(view.id(), word.start) == Condition::Never;
+    if !is_out && !Text::new(path, text).is_in_comment(word.start) {
+        return None;
+    }
+    let name = std::str::from_utf8(&text[word.clone()]).ok()?;
+    // `count` or `list` is most of the time a word of English.
+    let is_marked = name.contains('_') || name.chars().skip(1).any(char::is_uppercase);
+    let is_code = is_marked
+        || is_out
+        || text[word.end..].starts_with(b"(")
+        || word.start > 0 && b"@`%#".contains(&text[word.start - 1]);
+    let all = project.declared_as(project.find_name(name)?);
+    let is_defined = |place: &&c_linker::Place| project.declared(**place).is_defined();
+    let mut places: Vec<c_linker::Place> = all.iter().filter(is_defined).copied().collect();
+    if places.is_empty() {
+        places = all.to_vec();
+    }
+    let is_near = |place: &c_linker::Place| project.sees(view.id(), place.file);
+    if places.iter().any(is_near) {
+        places.retain(is_near);
+    } else if !is_code {
+        return None;
+    }
+    let count = |places: &[c_linker::Place]| {
+        let mut files: Vec<_> = places.iter().map(|place| place.file).collect();
+        files.dedup();
+        files.len()
+    };
+    if count(&places) != 1 {
+        return None;
+    }
+    places.dedup_by_key(|place| project.declared(*place).start());
+    let places = places.into_iter().map(|place| Place {
+        path: project.file(place.file).path().to_owned(),
+        word: project.declared(place).word(),
+        when: shown_condition(&project.condition(place)),
+    });
+    Some(Definitions {
+        name: name.to_owned(),
+        sure: Sure::CantTell,
+        places: places.collect(),
+        is_left_out: false,
+    })
 }
 
 /// Where the name at this offset of a file is announced: the prototypes of a function, the `extern` of a variable. Those

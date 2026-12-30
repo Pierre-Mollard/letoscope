@@ -338,15 +338,21 @@ Proposed, and already done, to be reviewed by Pierre:
   text of the current parameter. (+) An ordinary comment stays as it is written, and so does a command that isn't known. The commands that
   only place the comment in the pages of Doxygen, such as `@ingroup`, are left out.
 - (+) The outline of a file has the functions, the types with their fields and values, the variables and the macros, on all the
-  `#if` sides, each with its condition. Editors ask it by themselves, so nothing is said when there is no answer.
+  `#if` sides, each with its type and its condition. Editors ask it by themselves, so nothing is said when there is no answer.
 - The uses and the callers of `zmalloc` include those of `s_malloc` after `#define s_malloc zmalloc`. A message says how
   many there are, and through which names.
 - (+) The callers of a function, and what it calls, are given one level at a time. A call in a macro belongs to the macro.
   The calls through a pointer that can reach the function are in the list, as "possible". When nothing says which calls these are, a
   message says at how many places the function is given or stored.
+- The callers also work on a variable and on a value of an `enum`: the functions that use it, and then what calls these functions.
+- `gd` on a name in a comment, in a text, or in some code that is never compiled (`#if 0`) is a guess, and a message says that it isn't
+  sure. (+) Nothing happens when the definitions with this name are in several files that the file sees, or when a word such as `list` is
+  only a name of a file that this one doesn't see.
+- The colors also say what is a function, a variable, a field, what nothing can change (`const`), what only this file has (`static`),
+  and what comes with the system.
 - (+) The declaration of a name is the one that the file sees, or else all of them. Without any, it is the definition.
 - (+) The search of a name takes some of its letters, as the completion. It leads to the definitions, or to the declarations
-  when there is none, up to 200 places. The functions and the types come before the macros.
+  when there is none, up to 200 places. The functions and the types come before the macros. The fields come last, with their structure.
 - (+) The local variables, the parameters and the labels are followed too. They are read when a question
   needs them, only for its file, so that they cost nothing to the reading of the project.
 - (+) A field is followed too: `b` in `a->b`, through the types, the `typedef`s and the macros of the project. The types

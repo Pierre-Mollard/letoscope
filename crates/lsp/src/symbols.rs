@@ -25,7 +25,8 @@ pub fn in_file(symbol: Symbol, text: &Text, encoding: Encoding) -> DocumentSymbo
     let when = symbol
         .when
         .map(|when| format!("when {}", shortened(&when, MOST_SHOWN)));
-    let detail: Vec<String> = declared.into_iter().chain(when).collect();
+    let detail = symbol.detail.into_iter().chain(declared).chain(when);
+    let detail: Vec<String> = detail.collect();
     let inside = symbol.inside.into_iter();
     let inside: Vec<_> = inside.map(|one| in_file(one, text, encoding)).collect();
     DocumentSymbol::new(
@@ -42,9 +43,11 @@ pub fn in_file(symbol: Symbol, text: &Text, encoding: Encoding) -> DocumentSymbo
 
 /// Neovim shows `[Function] push in #if defined(SMP)`.
 pub fn in_project(found: FoundName, location: lsp::Location) -> WorkspaceSymbol {
-    let container = found
+    let when = found
         .when
         .map(|when| format!("#if {}", shortened(&when, MOST_SHOWN)));
+    let container: Vec<String> = found.inside.into_iter().chain(when).collect();
+    let container = (!container.is_empty()).then(|| container.join(", "));
     WorkspaceSymbol {
         location: location.into(),
         data: None,

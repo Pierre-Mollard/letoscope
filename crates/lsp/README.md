@@ -437,6 +437,8 @@ For another editor, the commands are `letoscope.selectBuild`, with a name or not
 `gy` goes to the type instead: from a variable, a parameter, a field, or a function, for what it returns. A `typedef` leads to its
 structure when it has one.
 
+On a name in a comment, in a text or under `#if 0`, `gd` goes to the only thing that can have this name, and says that it isn't sure.
+
 From a definition, it goes to its declaration. On an `#include`, it opens the file. On the field of `a->b`, it
 goes to its line in the structure of `a`: the type is followed from file to file, through the macros such as
 `container_of`. When it isn't known, all the fields with this name are shown, if they are not too many.
@@ -475,8 +477,10 @@ copy the part of [init.lua](../letoscope/tests/neovim/init.lua) about it.
 These are asked by the editor by itself, and each one can be turned off there:
 
 - **Colors:** Neovim already colors C, and letoscope adds what it can't know: a macro that looks like a function or a constant,
-  the values of an enum, the types defined with `typedef`, and the parameters. The groups are `@lsp.type.macro.c`,
-  `@lsp.type.enumMember.c`, `@lsp.type.type.c` and `@lsp.type.parameter.c`.
+  the values of an enum, the types defined with `typedef`, the parameters, the functions, the global variables and the fields. The groups
+  are `@lsp.type.macro.c`, `enumMember`, `type`, `parameter`, `function`, `variable` and `property`. What a name is more is another
+  group: `@lsp.mod.readonly.c` for a `const`, `@lsp.mod.static.c`, and `@lsp.mod.defaultLibrary.c` for what comes with the system. Your
+  colors decide what is shown: many of them only change a few of these groups.
 - **The names of the parameters**, before the arguments that don't already say the same thing: `push(list: b, count: 1, size)`.
   Also in a call through a pointer, `ops->run(depth: 1)`, and before the values of a structure: `struct point p = { x: 1, y: 2 }`.
   `:lua vim.lsp.inlay_hint.enable(false)` turns them off. LazyVim has `<leader>uh`, and shows them from the start.
@@ -493,7 +497,7 @@ These are asked by the editor by itself, and each one can be turned off there:
   end
   ```
 
-- **Folding:** the blocks, the sides of the `#if`s, the comments and the `#include`s, with
+- **Folding:** the blocks, the sides of the `#if`s, the comments, the `#include`s and `#pragma region`, with
   `vim.wo.foldmethod = "expr"` and `vim.wo.foldexpr = "v:lua.vim.lsp.foldexpr()"`.
 - **Selection step by step:** the word, the argument, what is between the parentheses, the statement, the block, the side of an
   `#if`. `an` makes it larger, and `in` smaller, when something is selected in Neovim 0.12.
@@ -510,7 +514,8 @@ LazyVim shows it alone, and `<leader>uh` turns it off and on. In Neovim alone: `
 ## Who calls a function
 
 `gC` lists the functions that call the one under the cursor, and `vim.lsp.buf.outgoing_calls()` what it calls. Both sides of
-an `#if` are there. A plugin that shows a tree can go further: the callers of the callers.
+an `#if` are there. A plugin that shows a tree can go further: the callers of the callers. On a variable or a value of an `enum`, `gC` lists
+the functions that use it.
 
 - A call of `s_malloc` is one of `zmalloc` after `#define s_malloc zmalloc`. A plugin that shows the details says "through
   s_malloc".
@@ -649,7 +654,11 @@ It shows, in a window:
   is cut;
 - for a macro, what it becomes where the cursor is, with its arguments and once all the macros inside are replaced too, and its
   value when it is a constant: `= 4096 (0x1000)`. A macro inside that has several definitions stays as it is;
-- the comment written just before it, or on the same line. Without any, the one of its declaration;
+- the comment written just before it, or on the same line. Without any, the one of its declaration. The comments with `@param` or `@name:`
+  are shown as a small page: what it is, the parameters, what is returned, the notes. On a parameter or a field, only its part;
+- the value of a constant, such as `BLUE` or `sizeof(struct point)`. `K` also works on the word `sizeof`;
+- the size of a type or a variable, the place of a field, and for a structure the place of all its fields, with the holes. It is for the
+  processor of the selected build, or else for 64 and for 32 bits. "Its size depends on the build" means that an `#if` decides it;
 - the file and the line, and when it is there: "when `defined(CONFIG_SMP)`";
 - the `#include` of this file that gives it, when it is another header: "Given by `#include "server.h"`";
 - on an `#include`, the names of this file that come from it, and how many times: "Used here: `push` (2 times), `queue`". `gr` lists
@@ -659,12 +668,12 @@ It shows, in a window:
 ## What the outline and the search do
 
 `gO` lists what the file declares outside its functions: functions, types with their fields and their values, variables and
-macros. In a plugin that shows it as a tree, such as the ones of LazyVim, each name also says "declaration" when it is
-defined somewhere else, and "when `CONFIG_SMP`" when it isn't always there. Nothing disappears while you write.
+macros. In a plugin that shows it as a tree, such as the ones of LazyVim, each name also has its type, such as
+`int (struct queue *queue)`, says "declaration" when it is defined somewhere else, and "when `CONFIG_SMP`" when it isn't always there. Nothing disappears while you write.
 
 The search finds a name of the whole project, by some of its letters: `mutex_l`, or `mli` for `mutex_lock_io`. The best
 ones come first, up to 200 places. It leads to the definitions, on all the `#if` sides, or to the declarations when there is
-no definition.
+no definition. The fields are there too, with their structure.
 
 ## What the completion does
 

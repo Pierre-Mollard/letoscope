@@ -1666,10 +1666,12 @@ fn views() {
     };
     assert_eq!(hints(&mut editor), ["3:16 \"value:\"", "4:8 \"count:\""]);
     let colors = ask(&mut editor, "textDocument/semanticTokens/full", json!({}));
-    // The parameter, twice, and the value of the enum.
+    // The functions, the parameter, twice, and the value of the enum.
     assert_eq!(
         colors["data"],
-        json!([1, 10, 1, 4, 0, 2, 16, 1, 4, 0, 1, 8, 4, 2, 0])
+        json!([
+            1, 4, 1, 5, 0, 0, 6, 1, 4, 0, 2, 11, 4, 5, 0, 0, 5, 1, 4, 0, 1, 8, 4, 2, 0
+        ])
     );
     // They stay at the right place when the text isn't finished.
     editor.change("a.c", 2, (1, 1), "\n    if (é");
@@ -2155,9 +2157,9 @@ fn outline_of_a_file() {
         outline_shown(&answer.response_result.unwrap())
     };
     let (function, structure, field) = (12, 23, 8);
-    let node = format!("{structure} node 0:7 {{ {field} next 0:27 }}");
-    let declared = format!("{function} é 1:4 (declaration)");
-    let run = format!("{function} run 3:4 (when defined(SMP))");
+    let node = format!("{structure} node 0:7 {{ {field} next 0:27 (struct node *) }}");
+    let declared = format!("{function} é 1:4 (int (void), declaration)");
+    let run = format!("{function} run 3:4 (int (void), when defined(SMP))");
     assert_eq!(ask(&mut editor, "a.c"), [&*node, &declared, &run]);
     // What is not saved, and not finished: nothing disappears.
     editor.change("a.c", 1, (0, 0), "int first;\n");
@@ -2165,8 +2167,8 @@ fn outline_of_a_file() {
     editor.change("a.c", 2, (0, 0), "/* ");
     let expected = [
         node,
-        "13 first 1:4".into(),
-        format!("{function} run 4:4 (when defined(SMP))"),
+        "13 first 1:4 (int)".into(),
+        format!("{function} run 4:4 (int (void), when defined(SMP))"),
     ];
     assert_eq!(ask(&mut editor, "a.c"), expected);
     // Editors ask it by themselves: nothing is said.
@@ -2305,8 +2307,8 @@ fn calls_between_functions() {
     editor.change("main.c", 0, (0, 0), "\n\n");
     assert!(ask(&mut editor, "incoming", &callers[0].1).is_empty());
     assert!(editor.message().starts_with("the code has changed"));
-    // Not a function.
-    assert!(prepare(&mut editor, (5, 8)).is_empty());
+    // Nothing is there.
+    assert!(prepare(&mut editor, (0, 0)).is_empty());
 }
 
 /// It is asked while the text changes: what is not saved, and even not known by the project, counts.

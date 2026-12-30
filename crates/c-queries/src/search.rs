@@ -3,10 +3,12 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
+use c_linker::types::Spot;
 use c_linker::{Kind, NameId, Place, Project};
 
 use crate::Code;
 use crate::definition::shown_condition;
+use crate::known::Known;
 use crate::matching::Typed;
 use crate::outline::SymbolKind;
 
@@ -16,8 +18,15 @@ const PART: usize = 100_000;
 /// The same name can be defined in thousands of files, such as `main`: the other names must have a place too.
 const MOST_PLACES: usize = 100;
 
+/// How much a field counts, beside the other kinds.
+const FIELD: f32 = 0.7;
+
+/// The names of the fields that are looked for, for each search.
+const MOST_FIELDS: usize = 40;
+
 /// A search that is cut into parts, so that several threads can share it.
 pub struct NameSearch<'p> {
+    code: Code<'p>,
     project: &'p Project,
     typed: Typed,
 }
@@ -31,6 +40,8 @@ pub struct FoundName {
     pub path: String,
     /// The offsets of the name, in bytes.
     pub word: Range<usize>,
+    /// The structure of a field.
+    pub inside: Option<String>,
     /// When it is compiled, if it isn't always.
     pub when: Option<String>,
 }
@@ -46,6 +57,7 @@ pub struct Match {
 /// `typed` are some letters of the name: `mli` finds `mutex_lock_io`.
 pub fn search<'p>(code: &Code<'p>, typed: &str) -> NameSearch<'p> {
     NameSearch {
+        code: *code,
         project: code.project,
         typed: Typed::new(typed.trim()),
     }
@@ -92,7 +104,8 @@ impl NameSearch<'_> {
         let found = names.filter_map(|(id, name)| {
             let places = self.project.declared_as(id);
             // Many names are only used, or are the ones of a local variable.
-            if places.is_empty() {
+            let is_field = places.is_empty();
+            if is_field && self.project.with_field(id).is_empty() {
                 return None;
             }
             let quality = self.typed.quality(name)?;
@@ -101,7 +114,7 @@ impl NameSearch<'_> {
             let is_all = if name == self.typed.text() { 2.0 } else { 1.0 };
             Some(Match {
                 name: id,
-                score: is_all * quality * kinds.fold(0.0, f32::max),
+                score: is_all * quality * kinds.fold(if is_field { FIELD } else { 0.0 }, f32::max),
                 length: name.len(),
             })
         });
@@ -114,18 +127,61 @@ impl NameSearch<'_> {
     pub fn best(&self, found: impl IntoIterator<Item = Vec<Match>>, most: usize) -> Vec<FoundName> {
         let mut found: Vec<Match> = found.into_iter().flatten().collect();
         keep_best(&mut found, most);
-        let places = found.iter().flat_map(|one| self.places(one.name));
-        let found = places.take(most).map(|place| {
-            let declared = self.project.declared(place);
-            FoundName {
-                name: self.project.name(declared.name()).to_owned(),
-                kind: declared.kind.into(),
-                path: self.project.file(place.file).path().to_owned(),
-                word: declared.word(),
-                when: shown_condition(&self.project.condition(place)),
+        let known = Known::new(self.code);
+        // Their files have to be read.
+        let mut fields_left = MOST_FIELDS;
+        let places = found.iter().flat_map(|one| {
+            let own = self.places(one.name).map(|place| self.found(place));
+            let mut own: Vec<FoundName> = own.collect();
+            if fields_left > 0 && !self.project.with_field(one.name).is_empty() {
+                fields_left -= 1;
+                own.extend(self.fields(&known, one.name));
             }
+            own
         });
-        found.collect()
+        places.take(most).collect()
+    }
+
+    /// Where the structures have a field with this name.
+    fn fields(&self, known: &Known, name: NameId) -> Vec<FoundName> {
+        const MOST_FILES: usize = 8;
+        let text = self.project.name(name);
+        let files = self.project.with_field(name).iter().take(MOST_FILES);
+        let mut found = Vec::new();
+        for &file in files {
+            let spot = Spot::own(file);
+            let types = known.file(spot);
+            let structures = types.iter().flat_map(|types| &types.types.structures);
+            for field in structures.flat_map(|one| &one.fields) {
+                if field.name.as_deref() != Some(text) {
+                    continue;
+                }
+                found.push(FoundName {
+                    name: text.to_owned(),
+                    kind: SymbolKind::Field,
+                    path: self.project.file(file).path().to_owned(),
+                    word: field.at..field.at + text.len(),
+                    inside: types
+                        .as_ref()
+                        .and_then(|types| types.structure_of(field.at)),
+                    when: shown_condition(self.project.condition_at(file, field.at)),
+                });
+            }
+        }
+        found.dedup_by_key(|one| one.word.start);
+        found
+    }
+
+    fn found(&self, place: Place) -> FoundName {
+        let declared = self.project.declared(place);
+        FoundName {
+            name: self.project.name(declared.name()).to_owned(),
+            kind: declared.kind.into(),
+            path: self.project.file(place.file).path().to_owned(),
+            word: declared.word(),
+            inside: None,
+            when: shown_condition(&self.project.condition(place)),
+        }
     }
 
     /// Where a name is defined, or else where it is declared.

@@ -4,10 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use c_linker::{Kind, View};
+use c_linker::types::Spot;
+use c_linker::{FileId, Kind, NameId, Place, View};
 use c_parser::{DirectiveKind, Directives, Locals, Source, Token, TokenKind, UseKind};
 
 use crate::Code;
+use crate::known::Known;
+use crate::text::Text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FoldKind {
@@ -178,6 +181,26 @@ pub fn folds(path: &str, text: &[u8]) -> Vec<Fold> {
         }
     }
     add(group.take(), FoldKind::Includes);
+    // `#pragma region NAME`, up to `#pragma endregion`.
+    let mut regions = Vec::new();
+    for directive in &parts.directives.list {
+        let line = String::from_utf8_lossy(&text[directive.start..directive.end]).into_owned();
+        let mut words = line.trim_start_matches('#').split_whitespace();
+        if words.next() != Some("pragma") {
+            continue;
+        }
+        match words.next() {
+            Some("region") => regions.push(directive.end),
+            Some("endregion") => {
+                let range = regions.pop().map(|start| start..directive.end);
+                found.extend(range.filter(is_long).map(|range| Fold {
+                    range,
+                    kind: FoldKind::Code,
+                }));
+            }
+            _ => {}
+        }
+    }
     found.sort_by_key(|one| (one.range.start, std::cmp::Reverse(one.range.end)));
     found
 }
@@ -342,10 +365,89 @@ pub enum NameKind {
     EnumValue,
     Type,
     Parameter,
+    Function,
+    /// A variable outside of the functions.
+    Variable,
+    Field,
 }
 
-/// The names of a file whose kind is known only by reading the other files, in order.
-pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<(Range<usize>, NameKind)> {
+/// What else is worth a color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NameMarks {
+    /// Nothing can change it: `const int a`, or `char *const a`.
+    pub is_constant: bool,
+    /// Only its file has it.
+    pub is_static: bool,
+    /// It comes with the system.
+    pub is_system: bool,
+}
+
+/// A name in a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenName {
+    pub word: Range<usize>,
+    pub kind: NameKind,
+    pub marks: NameMarks,
+}
+
+fn name_kind(kind: Kind) -> Option<NameKind> {
+    Some(match kind {
+        Kind::Macro => NameKind::Macro,
+        Kind::EnumValue => NameKind::EnumValue,
+        Kind::Typedef => NameKind::Type,
+        Kind::Function => NameKind::Function,
+        Kind::Variable => NameKind::Variable,
+        Kind::Struct | Kind::Union | Kind::Enum => return None,
+    })
+}
+
+/// Finds what each name of a file is.
+struct Colors<'c, 'p> {
+    known: &'c Known<'p>,
+    file: FileId,
+    /// Those that were already looked for.
+    places: HashMap<Place, NameMarks>,
+    system: HashMap<(NameId, UseKind), Option<NameKind>>,
+}
+
+impl Colors<'_, '_> {
+    fn marks(&mut self, place: Place) -> NameMarks {
+        if let Some(known) = self.places.get(&place) {
+            return *known;
+        }
+        let project = self.known.code.project;
+        let declared = project.declared(place);
+        let is_constant = || {
+            let bytes = self.known.text(Spot::own(place.file))?;
+            // Only what is before the name: the header can be long.
+            let before = bytes.get(declared.range().start..declared.start())?;
+            let text = Text::new(project.file(place.file).path(), before);
+            Some(text.is_constant(0..before.len(), before.len()))
+        };
+        let marks = NameMarks {
+            is_static: declared.is_static(),
+            is_constant: declared.kind == Kind::Variable && is_constant() == Some(true),
+            is_system: false,
+        };
+        self.places.insert(place, marks);
+        marks
+    }
+
+    /// What a name of the system is.
+    fn of_system(&mut self, name: NameId, kind: UseKind) -> Option<NameKind> {
+        let (known, file) = (self.known, Spot::own(self.file));
+        *self.system.entry((name, kind)).or_insert_with(|| {
+            let project = known.code.project;
+            let found = known.in_system(file, project.name(name), kind, |_| true);
+            let (place, _) = found.places.first().filter(|_| found.is_seen)?;
+            let system = known.code.system?.project;
+            name_kind(system.declared(*place).kind)
+        })
+    }
+}
+
+/// The names of a file whose kind is known only by reading the other files, and the fields. In order.
+pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<SeenName> {
     let project = code.project;
     let Some(file) = project
         .find_file(path)
@@ -354,33 +456,59 @@ pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<(Range<usize>, NameKin
         return Vec::new();
     };
     let view = View::new(project, file);
+    let known = Known::new(*code);
+    let mut colors = Colors {
+        known: &known,
+        file,
+        places: HashMap::new(),
+        system: HashMap::new(),
+    };
     let mut found = Vec::new();
     for used in view.file().uses() {
-        let kind = match used.kind {
-            _ if used.is_local() => continue,
-            UseKind::Value | UseKind::Call | UseKind::Macro | UseKind::Type => {
-                let Some(links) = view.links(used) else {
-                    continue;
-                };
-                let mut kinds = links
-                    .list
-                    .iter()
-                    .map(|link| project.declared(link.place).kind);
-                let Some(first) = kinds.next() else {
-                    continue;
-                };
-                // A macro on one side, and a function on the other one.
-                match first {
-                    _ if kinds.any(|kind| kind != first) => continue,
-                    Kind::Macro => NameKind::Macro,
-                    Kind::EnumValue => NameKind::EnumValue,
-                    Kind::Typedef => NameKind::Type,
-                    _ => continue,
-                }
-            }
-            _ => continue,
+        let is_name = matches!(
+            used.kind,
+            UseKind::Value | UseKind::Call | UseKind::Macro | UseKind::Type
+        );
+        if used.is_local() || !is_name {
+            continue;
+        }
+        let Some(links) = view.links(used) else {
+            continue;
         };
-        found.push((used.word(), kind));
+        // The prototype of a function, when its code isn't in the project.
+        let places = match links.list.is_empty() {
+            true => links.declared.clone(),
+            false => links.list.iter().map(|link| link.place).collect(),
+        };
+        let mut kinds = places.iter().map(|&place| project.declared(place).kind);
+        let (kind, marks) = match kinds.next() {
+            // A macro on one side, and a function on the other one.
+            Some(first) if kinds.any(|kind| kind != first) => continue,
+            Some(first) => (name_kind(first), colors.marks(places[0])),
+            None => {
+                let marks = NameMarks {
+                    is_system: true,
+                    ..NameMarks::default()
+                };
+                (colors.of_system(used.name(), used.kind), marks)
+            }
+        };
+        found.extend(kind.map(|kind| SeenName {
+            word: used.word(),
+            kind,
+            marks,
+        }));
+    }
+    // Where the file declares them.
+    for place in project.places(file) {
+        let declared = project.declared(place);
+        let kind = name_kind(declared.kind);
+        let kind = kind.filter(|kind| matches!(kind, NameKind::Function | NameKind::Variable));
+        found.extend(kind.map(|kind| SeenName {
+            word: declared.word(),
+            kind,
+            marks: colors.marks(place),
+        }));
     }
     let source = Source::of_file(path, text);
     let locals = Locals::read(&source, path, project.macros());
@@ -395,15 +523,44 @@ pub fn kinds(code: &Code, path: &str, text: &[u8]) -> Vec<(Range<usize>, NameKin
             range.contains(&at) && !text[range.start..at].contains(&b'{')
         })
     };
-    let mut known: HashMap<usize, bool> = HashMap::new();
+    let own = Text::new(path, text);
+    let mut parameters: HashMap<usize, Option<NameMarks>> = HashMap::new();
     for one in &locals.names {
-        let mut declared = one.declared.iter();
-        if declared.all(|&at| *known.entry(at).or_insert_with(|| is_parameter(at))) {
-            found.push((one.name.start()..one.name.end(), NameKind::Parameter));
+        let mut all = one.declared.iter().map(|&at| {
+            *parameters.entry(at).or_insert_with(|| {
+                is_parameter(at).then(|| NameMarks {
+                    is_constant: own.is_constant(own.around(at), at),
+                    ..NameMarks::default()
+                })
+            })
+        });
+        let first = all.next().unwrap_or(Some(NameMarks::default()));
+        if let Some(marks) = first.filter(|_| all.all(|one| one.is_some())) {
+            found.push(SeenName {
+                word: one.name.start()..one.name.end(),
+                kind: NameKind::Parameter,
+                marks,
+            });
         }
     }
-    found.sort_by_key(|(range, kind)| (range.start, *kind));
+    // `a.b`, `a->b`, and `{ .b = 1 }`.
+    let mut before = None;
+    for token in own
+        .tokens
+        .iter()
+        .filter(|token| token.kind.is_significant())
+    {
+        let is_access = matches!(before.replace(token), Some(last) if [&b"."[..], b"->"].contains(&source.raw_text(last)));
+        if is_access && token.kind == TokenKind::Word {
+            found.push(SeenName {
+                word: token.start()..token.end(),
+                kind: NameKind::Field,
+                marks: NameMarks::default(),
+            });
+        }
+    }
+    found.sort_by_key(|one| (one.word.start, one.kind));
     let mut seen = HashSet::new();
-    found.retain(|(range, _)| seen.insert(range.start));
+    found.retain(|one| seen.insert(one.word.start));
     found
 }
