@@ -371,7 +371,13 @@ Proposed, and already done, to be reviewed by Pierre:
   computer, are shown. The code of the project keeps all its sides.
 - (+) Completion: the fields after `a->`, the tags, the labels, the paths, the macros of an `#if`, or any name. The order
   is measured on real code, by hiding real names. A name that is only there in some builds says when. A name whose
-  header isn't included comes last, from the third letter. No parentheses are inserted.
+  header isn't included comes last, from the third letter.
+- A function that is accepted comes with its parentheses, and the cursor inside: `push()`. The arguments are not inserted: the small window
+  shows them. After them when it takes nothing. Nothing is added when a `(` is already there, after `&`, in a list of values, or where a
+  pointer to a function is expected.
+- The completion also gives the form of `while`, `for`, `if`, `switch` and `do`, the directives after `#`, the attributes in
+  `__attribute__((...))` and `[[...]]`, and the names of the C library whose header isn't included anywhere yet, with their `#include`.
+  (+) `return` has no form. (+) These last names are a list of about 400 names, only for the headers that are installed.
 - (+) The added path is one that other files of the project already write. When it works in the code but not in the
   include folders of the file, such as a component of ESP-IDF that is not in `REQUIRES`, it is added and the list says it.
 - (+) The line goes after the ones of the same folder, or else after the last one with the same quotes, and never in an

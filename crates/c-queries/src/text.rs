@@ -36,7 +36,7 @@ impl<'c> Text<'c> {
     }
 
     /// The same before an offset, from the last one.
-    fn before(&self, offset: usize) -> impl Iterator<Item = usize> {
+    pub(crate) fn before(&self, offset: usize) -> impl Iterator<Item = usize> {
         let first = self.tokens.partition_point(|token| token.start() < offset);
         let is_significant = |index: &usize| self.tokens[*index].kind.is_significant();
         (0..first).rev().filter(is_significant)

@@ -684,8 +684,11 @@ no definition. The fields are there too, with their structure.
 | `goto` | the labels of the function |
 | `case` | the values of the enum of the `switch`, first those that are not there yet. When the value is an `int`, the other `case`s say which enum it is |
 | `#include <` or `"` | the paths that the project includes, then the other headers that this file can include. After `<`, those of the system too |
+| `#` | the directives. `#endif`, `#else` and `#elif` only when an `#if` is open |
+| `__attribute__((` and `[[` | the attributes, with what they need: `aligned()` |
+| the start of a statement | also the whole form of `while`, `for`, `if`, `switch` and `do`. The word alone is above it |
 | `#if`, `#ifdef` | the macros that are tested somewhere, such as `CONFIG_SMP` |
-| anything else | the local names, then what the file sees and the words of C. From the third letter, the names of the other headers that start with them come last, and add their `#include` |
+| anything else | the local names, then what the file sees and the words of C. From the third letter, the names of the other headers that start with them come last, and add their `#include`. Also the usual names of the C library when no file of the project has their header yet: `EXIT_FAILURE` |
 
 - The names of the type that is expected come first: after `=` and the comparisons, in the arguments of a call and after
   `return`. When it is an enum, its values are at the top.
@@ -694,7 +697,9 @@ no definition. The fields are there too, with their structure.
 - A name that isn't there in all the builds says when it is: "when `CONFIG_SMP`".
 - The name that is selected shows the same text as `K`.
 - Nothing is proposed for the name of something new, in a comment or in a text.
-- No parentheses are inserted.
+- A function comes with its parentheses, and the cursor is inside: `push()`. It is after them when the function takes nothing. They are
+  not added when a `(` is already there, nor when it is only given: after `&`, in a list of values, or for a parameter that is a
+  pointer to a function.
 
 ### The parameters of a function
 

@@ -2324,7 +2324,12 @@ impl Owner {
         let found = found.filter(|found| completion::is_useful(found, is_after_character))?;
         let range = text.range(&found.word, self.editor.encoding);
         let position = |offset| text.position(offset, self.editor.encoding);
-        Some(completion::to_list(found, range, &position))
+        Some(completion::to_list(
+            found,
+            range,
+            self.editor.client.abilities.has_snippets,
+            &position,
+        ))
     }
 
     /// The parameters of the call around the cursor, as quickly as [`Self::complete`].
