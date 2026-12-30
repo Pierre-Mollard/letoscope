@@ -2226,53 +2226,6 @@ fn completion_of_a_name_that_is_not_included() {
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 
-/// An application, with a small ESP-IDF somewhere else. The last build says where it is.
-#[test]
-fn names_of_a_framework() {
-    let idf = [
-        ("tools/cmake/project.cmake", ""),
-        ("tools/cmake/idf.cmake", ""),
-        ("Kconfig", ""),
-        (
-            "components/driver/CMakeLists.txt",
-            "idf_component_register(INCLUDE_DIRS include)",
-        ),
-        (
-            "components/driver/include/driver/gpio.h",
-            "/* Turns a pin on. */\nint gpio_set_level(int pin, int level);\n",
-        ),
-        (
-            "examples/a/main.c",
-            "#include \"driver/gpio.h\"\nvoid f(void) { gpio_set_level(1, 1); }\n",
-        ),
-    ];
-    // The files of a project are in a folder of their own.
-    let other = Editor::new(&idf);
-    let place = other.folder.to_str().unwrap();
-    let about = format!("{{ \"version\": \"1.4\", \"idf_path\": \"{place}\" }}");
-    let list = "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(app)\n";
-    let code = "/* Mine. */\n\nvoid app_main(void) {\n    gpio_set\n}\n";
-    let files = [
-        ("CMakeLists.txt", list),
-        ("main/CMakeLists.txt", "idf_component_register(SRCS main.c)"),
-        ("main/main.c", code),
-        ("build/project_description.json", &about),
-    ];
-    let mut editor = Editor::ready(&files, &["utf-8"]);
-    editor.open("main/main.c", code);
-    let list = editor.complete("main/main.c", 3, 12);
-    assert_eq!(labels(&list), ["gpio_set_level"]);
-    let edit = &list[0]["additionalTextEdits"][0]["newText"];
-    assert_eq!(edit, "\n#include \"driver/gpio.h\"\n");
-    let accepted = "#include \"driver/gpio.h\"\nvoid app_main(void) { gpio_set_level(1, 1); }\n";
-    editor.open("main/main.c", accepted);
-    let found = editor.definition("main/main.c", 1, 25);
-    assert_eq!(found.len(), 1);
-    let end = "/components/driver/include/driver/gpio.h 1:4";
-    assert!(found[0].ends_with(end), "{found:?}");
-    assert!(editor.said.is_empty(), "{:?}", editor.said);
-}
-
 /// What the user is writing hides nothing until it is finished, or saved.
 #[test]
 fn code_that_is_half_written() {
@@ -2566,7 +2519,7 @@ fn macro_that_many_files_use() {
     }
 }
 
-/// The build files say which header is the right one, and `idf.py menuconfig` changes the chip.
+/// The build files say which header is the right one.
 #[test]
 fn build_that_changes() {
     let makefile = "main: main.c\n\tcc -Ione -o main main.c\n";
@@ -2583,37 +2536,6 @@ fn build_that_changes() {
     editor.write("Makefile", &makefile.replace("-Ione", "-Itwo"));
     editor.wait_for_definition(("main.c", 1, 9), &["two/size.h 1:8"]);
     assert!(editor.said.is_empty(), "{:?}", editor.said);
-
-    let list = "idf_build_get_property(target IDF_TARGET)\n\
-                idf_component_register(INCLUDE_DIRS ${target}/include)\n";
-    let idf = [
-        ("tools/cmake/project.cmake", ""),
-        ("Kconfig", ""),
-        ("components/soc/CMakeLists.txt", list),
-        ("components/soc/esp32/include/soc/reg.h", "#define REG 1\n"),
-        (
-            "components/soc/esp32s3/include/soc/reg.h",
-            "#define REG 2\n",
-        ),
-    ];
-    let other = Editor::new(&idf);
-    let folder = other.folder.to_str().unwrap();
-    let about = format!("{{ \"idf_path\": \"{folder}\" }}");
-    let list = "include($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(app)\n";
-    let code = "#include \"soc/reg.h\"\nint a = REG;\n";
-    let files = [
-        ("CMakeLists.txt", list),
-        ("main/CMakeLists.txt", "idf_component_register(SRCS main.c)"),
-        ("main/main.c", code),
-        ("build/project_description.json", &about),
-    ];
-    let mut editor = Editor::ready(&files, &["utf-8"]);
-    editor.open("main/main.c", code);
-    let shown = other.uri("components/soc").replace("file://", "");
-    let place = |chip: &str| format!("{shown}/{chip}/include/soc/reg.h 0:8");
-    assert_eq!(editor.definition("main/main.c", 1, 8), [place("esp32")]);
-    editor.write("sdkconfig", "CONFIG_IDF_TARGET=\"esp32s3\"\n");
-    editor.wait_for_definition(("main/main.c", 1, 8), &[&place("esp32s3")]);
 }
 
 /// The editor asks after some characters. Nothing must come after `a >`, and nothing is ever said.

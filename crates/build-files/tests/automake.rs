@@ -194,39 +194,3 @@ fn chosen_files() {
         src/main.c, src/posix.c when @SEMA@ = src/posix.c, src/sysv.c when @SEMA@ = src/sysv.c";
     assert_eq!(products(&build(files)), [expected]);
 }
-
-/// The modules of Python have their own lists, and `configure.ac` gives one object among others.
-#[test]
-fn modules_of_python() {
-    let files: Files = &[
-        (
-            "configure.ac",
-            "case $x in\n  hp) LOAD=\"load_hp.o\";;\n  *) LOAD=\"load_dl.o\"\nesac\n",
-        ),
-        ("Modules/makesetup", ""),
-        (
-            "Modules/Setup.bootstrap.in",
-            "# Inside Python\n*static*\nposix posixmodule.c\n",
-        ),
-        (
-            "Modules/Setup.stdlib.in",
-            "*@MODULE_BUILDTYPE@*\n@MODULE_ZLIB_TRUE@zlib zlibmodule.c -DZ -lz\n",
-        ),
-        (
-            "Makefile.pre.in",
-            "MODOBJS = _MODOBJS_\nLOAD = @LOAD@\nEXT_SUFFIX = .so\npython: main.o src/$(LOAD) $(MODOBJS)\n\
-             \t$(CC) -o $@ $^\n.c.o:\n\t$(CC) -c -o $@ $<\n",
-        ),
-        ("main.c", ""),
-        ("src/load_hp.c", ""),
-        ("src/load_dl.c", ""),
-        ("Modules/posixmodule.c", ""),
-        ("Modules/zlibmodule.c", ""),
-    ];
-    let expected = [
-        "Modules/zlib.so (shared) when @MODULE_ZLIB@ is on: Modules/zlibmodule.c, [-lz]",
-        "python (program): Modules/posixmodule.c, main.c, src/load_dl.c when @LOAD@ = load_dl.o, \
-            src/load_hp.c when @LOAD@ = load_hp.o",
-    ];
-    assert_eq!(products(&build(files)), expected);
-}

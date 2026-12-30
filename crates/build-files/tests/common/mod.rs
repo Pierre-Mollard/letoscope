@@ -42,19 +42,9 @@ impl Configuration for Values {
     }
 }
 
-/// Reads a project. The same is also read in several parts, as several threads do.
 pub fn build(files: Files) -> Build {
-    const PARTS: usize = 3;
-    let paths = || files.iter().map(|(path, _)| *path);
-    let read = |path: &str| text(files, path);
-    let build = Build::read(paths(), &read);
-    let parts = (0..PARTS).map(|number| Build::read_part(paths(), &read, number, PARTS));
-    let joined = Build::join(parts);
-    assert_eq!(joined.compiled, build.compiled);
-    assert_eq!(joined.products, build.products);
-    assert_eq!(joined.refused, build.refused);
-    assert_eq!(joined.not_read, build.not_read);
-    build
+    let paths = files.iter().map(|(path, _)| *path);
+    Build::read(paths, &|path| text(files, path))
 }
 
 pub fn build_one(files: Files, values: &Values) -> Build {

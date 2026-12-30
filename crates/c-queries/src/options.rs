@@ -81,7 +81,7 @@ impl OptionChange {
     }
 }
 
-/// `CONFIG_IS_ENABLED(`, that U-Boot has: its argument is an option without `CONFIG_`.
+/// `CONFIG_IS_ENABLED(`, that some projects have: its argument is an option without `CONFIG_`.
 fn is_argument(before: &[u8]) -> bool {
     let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     let Some(before) = before.strip_suffix(b"(") else {

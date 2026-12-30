@@ -206,6 +206,10 @@ impl Evaluator<'_, '_> {
             [first, ..] if self.uses_scope(written) => describe(self.conditions, &first.text),
             _ => written.split_whitespace().collect::<Vec<_>>().join(" "),
         };
+        let is_date = name.contains("-newer") && !self.up_to_date.is_empty();
+        if is_date && self.up_to_date.iter().all(|file| name.contains(file)) {
+            return Text::default();
+        }
         let unknown = Unknown::Shell(simple_command(&name).into());
         let unknown = self.conditions.unknown(unknown);
         Text::unknown(self.conditions, unknown)

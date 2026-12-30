@@ -27,10 +27,10 @@ pub fn is_preprocessed(path: &str) -> bool {
     ) && !path.ends_with("onfig.in")
 }
 
-/// Whether a file gives values to the options: `arm_defconfig`, `sdkconfig.defaults`.
+/// Whether a file gives values to the options: `arm_defconfig`, `.config`.
 pub fn has_values(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with("defconfig") || name.ends_with(".config") || name.starts_with("sdkconfig")
+    name.ends_with("defconfig") || name.ends_with(".config")
 }
 
 #[cfg(test)]

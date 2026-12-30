@@ -2,7 +2,6 @@
 
 use std::rc::Rc;
 
-use super::esp_idf;
 use super::evaluator::{Evaluator, Level};
 use super::syntax::{self, Argument};
 use super::value::{Item, hidden, list, shown};
@@ -212,7 +211,6 @@ impl Evaluator<'_, '_> {
             "include_guard" => self.include_guard(now),
             "add_subdirectory" => self.add_folder(arguments, now),
             "project" => self.project(arguments, now),
-            esp_idf::PROGRAM => self.add_idf_program(arguments, now),
             "add_library" | "add_executable" => {
                 self.add_target(arguments, name == "add_executable", now);
             }
@@ -586,13 +584,6 @@ impl Evaluator<'_, '_> {
         for name in self.choices_of(first, now) {
             let now = name.when;
             let text = &*name.text;
-            // What it does is known.
-            if esp_idf::is_start(text) {
-                if esp_idf::has_program(text) {
-                    self.starts_idf = self.conditions.or(self.starts_idf, now);
-                }
-                continue;
-            }
             let folder = self.folder.clone();
             // The others come with CMake.
             let is_file = text.contains(['/', '.']);
@@ -700,10 +691,6 @@ impl Evaluator<'_, '_> {
             );
         }
         self.assign("PROJECT_NAME", name, now, Level::Here);
-        let now = self.conditions.and(now, self.starts_idf);
-        if now != When::NEVER {
-            self.call_named(esp_idf::PROJECT, &arguments[..1], now);
-        }
     }
 
     /// `add_library(name STATIC a.c b.c)`
@@ -792,10 +779,6 @@ impl Evaluator<'_, '_> {
             let when = self.conditions.or(self.targets[number].when, now);
             let target = &mut self.targets[number];
             target.when = when;
-            // A component of ESP-IDF is known before its file is read.
-            if target.place.line == 0 {
-                target.place = place;
-            }
             return number;
         }
         let number = self.targets.len();
@@ -993,17 +976,9 @@ impl Evaluator<'_, '_> {
         }
         for target in targets {
             let now = target.when;
-            let number = self.find_target(&target.text);
-            let is_of_another = number.is_some_and(|number| {
-                let target = &self.targets[number];
-                self.components.is_of_another(target, &self.folder)
-            });
-            if number.is_none() || is_of_another {
+            if self.find_target(&target.text).is_none() {
                 let shown = shown(self.conditions, &target.text);
-                self.report(match shown.strip_prefix("idf::") {
-                    Some(name) => format!("a change of the component {name}, for one project only"),
-                    None => format!("a target that is not known: {shown}"),
-                });
+                self.report(format!("a target that is not known: {shown}"));
                 continue;
             }
             let owner = self.owner_of(&target.text);

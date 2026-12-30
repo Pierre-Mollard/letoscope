@@ -208,15 +208,11 @@ fn sign_after(text: &[u8], start: usize) -> Option<usize> {
         } else if part.is(at, &[b")"]) && is_in_name && part.is(at + 1, &[b"("]) {
             is_in_name = false;
             at = part.after_close(at + 1)?;
-        } else if !is_in_name
-            && part
-                .tokens
-                .get(at)
-                .is_some_and(|token| token.kind == TokenKind::Word)
-        {
-            // `__ro_after_init`
-            at += 1;
-        } else if part.is(at, &[b"__ro_after_init", b"__read_mostly", b"__initdata"]) {
+        } else if part.tokens.get(at).is_some_and(|token| {
+            let is_attribute = || text[token.start()..].starts_with(b"__");
+            token.kind == TokenKind::Word && (!is_in_name || is_attribute())
+        }) {
+            // `run[2] __read_mostly = ...`
             at += 1;
         } else {
             return None;

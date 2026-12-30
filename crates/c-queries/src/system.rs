@@ -20,8 +20,6 @@ pub struct System<'p> {
     pub headers: &'p HashMap<Box<str>, Box<str>>,
     /// All the headers that are installed, as an `#include` writes them.
     pub installed: &'p [Box<str>],
-    /// What the project uses outside its folder, such as ESP-IDF for an application.
-    pub framework: Option<&'p (dyn Framework + Sync)>,
 }
 
 impl<'p> System<'p> {
@@ -38,22 +36,6 @@ impl<'p> System<'p> {
     pub fn header(&self, include: &str) -> Option<&'p str> {
         self.linked().header(include)
     }
-}
-
-/// Some headers that the project can include, even if none of its files does it yet. They are known by their paths.
-pub trait Framework {
-    /// How to write the `#include` of a header, and how many examples do it with `"`, then with `<`.
-    fn written(&self, header: &str) -> Option<(&str, [usize; 2])>;
-    /// How many files there are in the examples.
-    fn count_examples(&self) -> usize;
-    /// How many of them use a name.
-    fn count_uses(&self, name: &str) -> usize;
-    /// Among those that use a name, how many include each path.
-    fn paths_with(&self, name: &str) -> HashMap<&str, usize>;
-    /// Whether the compiler finds a header when it reads a file of the project.
-    fn is_in_reach(&self, file: &str, header: &str) -> bool;
-    /// The header that must be read before another one.
-    fn needed_before(&self, header: &str) -> Option<&str>;
 }
 
 impl Known<'_> {

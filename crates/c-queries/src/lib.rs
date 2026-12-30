@@ -107,7 +107,7 @@ pub use search::{FoundName, Match, NameSearch, search};
 pub use selected::{Needs, left_out, needs};
 pub use settle::{Settled, Settling, settle, tested_macro};
 pub use signature::{Signature, signatures};
-pub use system::{Framework, System};
+pub use system::System;
 pub use typing::{HalfWritten, Written, written};
 pub use unused::{Deleted, Unused, delete, unused_without};
 pub use uses::{FileUses, Search, Use, uses, uses_of_name};

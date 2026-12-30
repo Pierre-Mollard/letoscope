@@ -14,11 +14,6 @@ use super::disk::BuildTexts;
 /// `scripts/Makefile.build` is what Kbuild starts in each folder.
 const SCRIPT: &str = "scripts/Makefile.build";
 
-/// Only U-Boot has one of them. Most of its files are made for one architecture, so the folders of the headers
-/// settle a lot. Most files of Linux can be compiled for all of them: there, reading the project would take
-/// twice the time, for nothing.
-const STAGES: [&str; 2] = ["scripts/Makefile.xpl", "scripts/Makefile.spl"];
-
 /// It can be shared between threads: what Kbuild says is already found.
 #[derive(Clone)]
 pub struct Built {
@@ -33,23 +28,15 @@ pub struct Built {
 
 /// What is still being read.
 pub struct Reading {
-    searches: Option<Receiver<KbuildSearches>>,
+    searches: Receiver<KbuildSearches>,
     built: JoinHandle<Option<Built>>,
 }
 
 impl Reading {
-    /// Whether the folders of the headers will be known.
-    pub fn has_searches(&self) -> bool {
-        self.searches.is_some()
-    }
-
     /// Where the headers of each file are. Waits until it is known.
     pub fn searches(&self) -> KbuildSearches {
         // Nothing comes when there is no project made with Kbuild after all.
-        let searches = self.searches.as_ref();
-        searches
-            .and_then(|searches| searches.recv().ok())
-            .unwrap_or_default()
+        self.searches.recv().unwrap_or_default()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -71,16 +58,12 @@ impl Built {
         let paths = paths.to_vec();
         let others = build.compiled.iter().map(|one| one.file.clone());
         let others: HashSet<_> = others.collect();
-        let is_stage = |path: &String| STAGES.iter().any(|stage| path.ends_with(stage));
-        let has_searches = paths.iter().any(is_stage);
         let (sender, searches) = mpsc::channel();
         let built = thread::spawn(move || {
             let read = |path: &str| texts.read(path);
             let mut kbuild = Kbuild::read(paths.iter().map(String::as_str), &read)?;
-            if has_searches {
-                // Nobody waits for it when reading the project failed.
-                _ = sender.send(kbuild.searches());
-            }
+            // Nobody waits for it when reading the project failed.
+            _ = sender.send(kbuild.searches());
             let mut whens: HashMap<_, Vec<_>> = HashMap::new();
             for file in &kbuild.files {
                 let known = whens.entry(file.file.clone()).or_default();
@@ -93,10 +76,7 @@ impl Built {
                 macros: Arc::new(kbuild.macros()),
             })
         });
-        Some(Reading {
-            searches: has_searches.then_some(searches),
-            built,
-        })
+        Some(Reading { searches, built })
     }
 
     /// Whether two files are never compiled for the same build. When it isn't sure, they can be.

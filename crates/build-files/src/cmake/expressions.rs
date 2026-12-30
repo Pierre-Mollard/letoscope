@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 
-use super::esp_idf::Asked;
 use super::evaluator::Evaluator;
 use super::made::{COMPILE_DEFINITIONS, COMPILE_OPTIONS, INCLUDE_DIRECTORIES, SOURCES};
 use super::targets::folder_owner;
@@ -405,16 +404,9 @@ impl Evaluator<'_, '_> {
         found
     }
 
-    /// The number of a target. A component of ESP-IDF is searched from the folder that is read.
+    /// The number of a target.
     pub fn find_target(&self, name: &str) -> Option<usize> {
-        if let Some(number) = self.target_names.get(name) {
-            return Some(*number);
-        }
-        match self.components.asked(name, &self.folder)? {
-            Asked::One(found) => found.ok(),
-            Asked::Maybe(found) => found,
-            Asked::All(_) => None,
-        }
+        self.target_names.get(name).copied()
     }
 
     /// The same, or the real one for a name that is only an alias.

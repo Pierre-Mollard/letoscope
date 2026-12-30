@@ -56,7 +56,7 @@ They are in their own crate, `c-project`, which also reads the disk and the Make
 | `files <folder> <file>` | the files that a file really uses, and those that use it |
 | `includes <folder> <file>` | what each `#include` of a file is good for. For a folder, those whose own content isn't used |
 | `check <folder>` | the share of each kind of link, and the headers that are missing |
-| `builds <folder>` | the files that describe a build: `.config`, `sdkconfig`, `compile_commands.json` |
+| `builds <folder>` | the files that describe a build: `.config`, `compile_commands.json` |
 | `left-out <folder> <file>` | the lines of a file that the selected build doesn't compile, and those that nobody can tell |
 | `ask <folder>` | reads the project once, then answers the questions that are typed |
 

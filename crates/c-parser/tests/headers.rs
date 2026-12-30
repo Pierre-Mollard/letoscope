@@ -1,6 +1,6 @@
 use c_parser::{
     BuildWhen, Candidates, Directives, Headers, IncludedFiles, Includes, Macros, SearchFolder,
-    SearchPath, SearchPaths, Source,
+    SearchPath, Source,
 };
 
 fn includes(path: &str, code: &str) -> Includes {
@@ -299,39 +299,6 @@ fn folders_of_the_compiler() {
     // Nobody compiles a file without its header: the first way is only not known well.
     assert_eq!(find(&[way(&[]), way(&["b"])])[0], "b/config.h");
     assert_eq!(find(&[way(&[])])[0], "?");
-}
-
-/// The build makes `asm/arch`, a link to the folder of the chip.
-#[test]
-fn links_made_by_the_build() {
-    let headers = [
-        ("arch/arm/include/asm/arch-one/clock.h", ""),
-        ("arch/arm/include/asm/arch-two/clock.h", ""),
-        ("arch/arm/mach-three/include/mach/clock.h", ""),
-        ("arch/arm/include/asm/arch-two/only.h", ""),
-    ];
-    let code = "#include <asm/arch/clock.h>\n#include <asm/arch/only.h>\n#include <asm/arch-one/clock.h>\n\
-                #include <asm/arch/none.h>";
-    let mut macros = macros(&headers);
-    let file = includes("a.c", code);
-    let folder = SearchPath {
-        is_complete: true,
-        ..way(&["arch/arm/include"])
-    };
-    let link = |real: &str| ("arch/arm/include/asm/arch".into(), real.into());
-    let links = vec![
-        link("arch/arm/include/asm/arch-one"),
-        link("arch/arm/include/asm/arch-two"),
-        link("arch/arm/mach-three/include/mach"),
-    ];
-    macros.set_paths(SearchPaths::new([(file.clone(), vec![folder])]).with_links(links));
-    let found = macros.headers();
-    let possible = found.possible(&file).into_iter();
-    let possible: Vec<_> = possible.map(|one| paths(found, one.headers)).collect();
-    assert_eq!(possible[0].len(), 3);
-    assert_eq!(possible[1], ["arch/arm/include/asm/arch-two/only.h"]);
-    assert_eq!(possible[2], ["arch/arm/include/asm/arch-one/clock.h"]);
-    assert!(possible[3].is_empty());
 }
 
 #[test]

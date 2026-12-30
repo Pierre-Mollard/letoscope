@@ -54,14 +54,13 @@ For Linux, U-Boot, and the other projects made with Kbuild:
 |---|---|
 | `kbuild <folder>` | how many files are compiled, and what can't be read |
 | `kbuild <folder> <file or folder>` | the options that each file needs. For one file, also its folders and its macros. `.` is everything |
-| `kbuild <folder> --config <.config>` | the files that are compiled with the options of a build. In U-Boot, also those of its first stages |
+| `kbuild <folder> --config <.config>` | the files that are compiled with the options of a build. |
 | `kbuild-products <folder> [name]` | the kernel, its modules, its libraries and its images, or the files of one of them |
 | `kbuild-option <folder> <CONFIG_NAME>` | what an option needs, what turns it on, and the others of the same choice |
 
 For Makefiles and CMake, with values at the end, only one configuration is read: `BUILD_TLS=yes` for an option, or
 `"uname -s=Linux"` for what a command prints (a part of the command is enough). For CMake, what the computer says is
-also an option: `UNIX=1`, `CMAKE_SYSTEM_NAME=Linux`, `HAVE_POLL=1`. For ESP-IDF, the chip is `IDF_TARGET=esp32c3`:
-without it, it is `esp32`.
+also an option: `UNIX=1`, `CMAKE_SYSTEM_NAME=Linux`, `HAVE_POLL=1`.
 
 What git doesn't track is ignored: it can be what a build left behind. Without git, all the files
 are read, except the headers and the Makefiles that `./configure` made from a template of the project: it says
@@ -116,8 +115,6 @@ this one. Both must agree: the tests check it.
 `make/automake.rs` gives the evaluator what a Makefile doesn't say. A `Makefile.am` is read by the same evaluator, then the rules of its
 programs are added from the names of its variables. `configure.ac` is a script: only a few of its macros are read, in `Configured`.
 
-`make/python.rs` does the same for the modules of CPython: `Modules/Setup*` have a line for each one.
-
 ### CMake
 
 It is another language, with its own evaluator, in `cmake/`. Both sides of each `if` are read, each with its
@@ -134,27 +131,6 @@ condition. The outermost `CMakeLists.txt` with a `project()` is read first, then
    the `$<...>` expressions.
 
 A project is read as if `cmake -B build` made it: a library is `build/lib/liba.a`. The names are those of Linux.
-
-The components of ESP-IDF have their own functions, such as `idf_component_register`. The real ones start Python and a
-second CMake, so they are not followed: what they do is in `esp_idf.cmake`, a short file read like the others. No other
-file adds a component, so `esp_idf.rs` finds them, and which one a name asks for: the one of the same project, or else
-the one of ESP-IDF. A component is the library `build/esp-idf/log/liblog.a`, from the folder of its project.
-
-The projects are read first. Each one says which components its program has, and whether it is the bootloader, the TEE or
-an application. The components are then read once for all of them, with an option that says which program is built. A
-component that the bootloader doesn't need is only for the others.
-
-An application is usually in another folder than ESP-IDF. `Build.framework` then says what is missing and where it can be,
-and `Framework::read` reads both together, as if ESP-IDF was a folder of the application: it gives the folders where the
-headers are, for each file of the application. Only the chip is known, so that the folders of the options that are off
-are there too, at the end. The options come from `sdkconfig`. Without it, `kconfig/usual.rs` finds the value that each
-one has by default, from the `Kconfig` files, as the first build does.
-
-Most of the time is spent on what each library gets from the others: there are 1,900 of them in ESP-IDF, and each one sees
-about 90 components. So this work can be shared. `Build::parts` says in how many parts it is worth reading a project,
-several threads can each read one with `Build::read_part`, and `Build::join` puts them together. Each part reads all the
-files, but only finishes its own libraries. The result is the same as with `Build::read`: the tests check it for each
-project. The crate itself starts no thread.
 
 ### Meson
 
@@ -185,7 +161,7 @@ only gives lists, such as `obj-$(CONFIG_USB) += usbcore.o`.
    left out: only a build outside of the sources gives it. `Kbuild::macros` gives the names of the macros.
 
 The options are the unknowns: `CONFIG_USB = y`, and `SRCARCH = arm` for the architecture. A text has no
-quotes: `CONFIG_SYS_CPU = armv8`. In U-Boot, `CONFIG_SPL_BUILD = y` is the first stage.
+quotes: `CONFIG_SYS_CPU = armv8`.
 
 Each Makefile is also read from its own folder, since a script can start it. When another one
 starts it, only what this one says is kept. In the configurations where it compiles nothing from its
@@ -218,18 +194,6 @@ For CMake:
   library outside of the project.
 - `if(DEFINED A)` can be wrong when `A` is a copy of an option that is given empty.
 - One library that is made in several folders, depending on an option, has the path and the options of the first one.
-
-For ESP-IDF:
-
-- `$ENV{IDF_PATH}` hidden in another variable is not followed: the application is then not recognized.
-- The programs of the ULP processor and `project_include.cmake` are not read. Of the second version of the build,
-  `cmakev2`, only the programs are.
-- The bootloader is read once, as in ESP-IDF: the components that a project adds or replaces in its own bootloader
-  (`bootloader_components`) are read, but they are in no program.
-- The options `CONFIG_...` are independent: nothing says that `CONFIG_IDF_TARGET_ESP32` goes with `IDF_TARGET = esp32`,
-  or what Kconfig says of the others.
-- An application can change a component of ESP-IDF for itself only: it is reported, and the component stays as it is.
-- `EXTRA_COMPONENT_DIRS` is not read. A component of another folder is only found when no other one has its name.
 - What `check_symbol_exists`, `find_package` or `execute_process` say is an option with the name of the variable.
 - The options of the computer are independent: nothing says that `WIN32` and `UNIX` are never both on.
 - A value with more than 64 different texts is not known, and reported.

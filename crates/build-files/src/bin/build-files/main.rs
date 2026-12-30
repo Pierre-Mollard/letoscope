@@ -38,7 +38,7 @@ Usage:
   build-files product <folder> <name> [NAME=value]...
                                        print the files and the libraries of one of them
 
-    build-files kbuild <folder>          for Linux and U-Boot, made with Kbuild: print how many files
+    build-files kbuild <folder>          for a project made with Kbuild, as Linux: print how many files
                                        are compiled, and what can't be read
   build-files kbuild <folder> <file or folder>
                                                                               print the options that each file needs. `.` is everything. For
@@ -452,7 +452,7 @@ fn kbuild_products(folder: &Path, name: Option<&str>) -> io::Result<String> {
     Ok(out)
 }
 
-/// The options of a real build of Linux or U-Boot.
+/// The options of a real build, made with Kbuild.
 struct Options {
     all: HashMap<String, String>,
     architecture: String,
@@ -467,12 +467,11 @@ impl Options {
             is_option.then(|| (name.to_owned(), value.trim_matches('"').to_owned()))
         });
         let all: HashMap<_, _> = options.collect();
-        // `# Linux/x86 7.0.0 Kernel Configuration`. U-Boot has an option for it.
-        let mut titles = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("# Linux/"));
-        let title = titles.next().and_then(|title| title.split(' ').next());
-        let name = title.or_else(|| all.get("CONFIG_SYS_ARCH").map(String::as_str));
+        // `# Linux/x86 7.0.0 Kernel Configuration`
+        let name = text.lines().find_map(|line| {
+            let (project, rest) = line.strip_prefix("# ")?.split_once('/')?;
+            (!project.contains(' ')).then(|| rest.split(' ').next())?
+        });
         let Some(name) = name else {
             let message = format!("{}: the architecture is not there", config.display());
             return Err(io::Error::other(message));
@@ -506,41 +505,27 @@ impl Configuration for Options {
     }
 }
 
-/// The files that a build compiles, from its `.config`. In U-Boot, also those of its first stages.
+/// The files that a build compiles, from its `.config`.
 fn kbuild_with(folder: &Path, config: &Path) -> io::Result<String> {
-    let mut options = Options::read(config)?;
+    let options = Options::read(config)?;
     let compiled = read_with_kbuild(folder)?.files;
     let mut out = String::new();
-    let stages = ["SPL", "TPL", "VPL"].into_iter();
-    let has_stage = |stage: &&str| options.all.contains_key(&format!("CONFIG_{stage}"));
-    let stages: Vec<_> = stages.filter(has_stage).map(Some).collect();
-    for stage in [None].into_iter().chain(stages) {
-        let option = stage.map(|stage| format!("CONFIG_{stage}_BUILD"));
-        if let Some(option) = &option {
-            options.all.insert(option.clone(), "y".into());
-            let _ = writeln!(out);
-        }
-        let mut files = BTreeSet::new();
-        let mut unclear = BTreeSet::new();
-        for one in &compiled {
-            match one.when.holds(&options) {
-                Ok(true) => files.insert(&one.file),
-                Ok(false) => false,
-                Err(_) => unclear.insert(&one.file),
-            };
-        }
-        for file in &files {
-            let _ = writeln!(out, "{file}");
-        }
-        for file in unclear.difference(&files) {
-            let _ = writeln!(out, "{file}   can't tell");
-        }
-        let place = stage.map_or(String::new(), |stage| format!(" in the stage {stage}"));
-        let _ = writeln!(out, "{} are compiled{place}", count(files.len(), "file"));
-        if let Some(option) = option {
-            options.all.remove(&option);
-        }
+    let mut files = BTreeSet::new();
+    let mut unclear = BTreeSet::new();
+    for one in &compiled {
+        match one.when.holds(&options) {
+            Ok(true) => files.insert(&one.file),
+            Ok(false) => false,
+            Err(_) => unclear.insert(&one.file),
+        };
     }
+    for file in &files {
+        let _ = writeln!(out, "{file}");
+    }
+    for file in unclear.difference(&files) {
+        let _ = writeln!(out, "{file}   can't tell");
+    }
+    let _ = writeln!(out, "{} are compiled", count(files.len(), "file"));
     Ok(out)
 }
 

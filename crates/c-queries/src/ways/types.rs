@@ -75,7 +75,6 @@ impl<'k, 'p> Types<'k, 'p> {
         });
         // What is only wrong on 32 bits isn't said, unless the user looks at a build that has them.
         let target = Target::all(known.code.build.map(|build| &**build))[0];
-        let framework = known.code.system.and_then(|system| system.framework);
         Self {
             known,
             file: Spot::own(file),
@@ -89,7 +88,7 @@ impl<'k, 'p> Types<'k, 'p> {
             plain: RefCell::default(),
             removed: removed.collect(),
             has_build: known.code.build.is_some_and(|build| build.bits.is_some()),
-            is_small: framework.is_some() || target.bits == 32,
+            is_small: target.bits == 32,
         }
     }
 }

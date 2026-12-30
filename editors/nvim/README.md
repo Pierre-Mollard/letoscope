@@ -82,7 +82,7 @@ opts = {
   cmd = nil,            -- { "/path/to/letoscope", "lsp" }
   -- For the server. `lsp/README.md` explains them.
   beside = nil,         -- "clangd" when clangd is there too: the plugin also does what is needed in clangd
-  build = nil,          -- "build/sdkconfig"
+  build = nil,          -- "build/.config"
   index = nil,          -- "none", or a folder
   twins = nil,          -- false: nothing on the other versions of a function
 }

@@ -6,10 +6,13 @@ use std::ops::Range;
 
 use super::{Kind, Name, lines, without_comments, words};
 
-/// The macros of Linux, U-Boot, ESP-IDF and others that start a function.
+/// The macros that start a function in many projects.
 const STARTS: [&str; 9] = [
     "ENTRY", "WEAK", "GLOBAL", "LEAF", "NESTED", "FEXPORT", "_GLOBAL", "ENTRY_NP", "PROC",
 ];
+
+/// A word in the name of any other macro that does it: `SYM_FUNC_START`. With `END`, it is the end.
+const START_WORDS: [&str; 7] = ["FUNC", "FUNCTION", "SYM", "ENTRY", "PROC", "START", "LABEL"];
 
 const CALLS: [&str; 26] = [
     "call", "callq", "jmp", "jmpq", "bl", "b", "blx", "bsr", "bsr.l", "jal", "jalr", "jarl", "j",
@@ -71,15 +74,15 @@ pub(crate) fn names(text: &str) -> Vec<Name> {
             continue;
         }
         if is_alone && after.starts_with('(') {
-            let is_alias = first.starts_with("SYM_FUNC_ALIAS");
-            let is_symbol = first.starts_with("SYM_") && !first.contains("END")
-                || first == "SYM_TYPED_FUNC_START";
-            if is_symbol || STARTS.contains(&first) {
+            let has = |wanted: &[&str]| first.split('_').any(|word| wanted.contains(&word));
+            let is_alias = has(&["ALIAS"]);
+            let is_start = has(&START_WORDS) && !first.contains("END") && !has(&["EXPORT"]);
+            if is_start || STARTS.contains(&first) {
                 all.next().into_iter().for_each(|one| add(one, true));
                 if is_alias {
                     all.next().into_iter().for_each(|one| add(one, false));
                 }
-            } else if first.starts_with("EXPORT_SYMBOL") {
+            } else if has(&["EXPORT"]) {
                 all.next().into_iter().for_each(|one| add(one, false));
             }
             continue;

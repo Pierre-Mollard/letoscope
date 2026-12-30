@@ -1,4 +1,4 @@
-//! One build, as a file that it left behind describes it: `.config`, `sdkconfig`, `compile_commands.json`, or the `config.mak`
+//! One build, as a file that it left behind describes it: `.config`, `compile_commands.json`, or the `config.mak`
 //! of `./configure`. It can also be some values that the user gives, such as `BUILD_TLS=yes`.
 
 use crate::FolderKind;
@@ -15,7 +15,7 @@ pub struct OneBuild {
     pub has_kconfig: bool,
     /// `./configure` wrote all the options: the user gives no other one to Make.
     has_all: bool,
-    /// The folder of the processor in `arch`, for Linux and U-Boot.
+    /// The folder of the processor in `arch`, for a project made with Kbuild.
     pub architecture: Option<Box<str>>,
     /// All the commands are for the compiler of this computer.
     is_native: bool,
@@ -161,11 +161,11 @@ impl OneBuild {
         });
         let mut options: HashMap<Box<str>, Box<str>> = options.collect();
         let mut lines = text.lines();
-        // `# Linux/x86 7.0.0 Kernel Configuration`. U-Boot has an option for it.
-        let title = lines.find_map(|line| line.strip_prefix("# Linux/")?.split(' ').next());
-        let value = |name: &str| options.get(name).map(|value| value.trim_matches('"'));
-        let chip = value("CONFIG_IDF_TARGET").map(Into::into);
-        let name = title.or_else(|| value("CONFIG_SYS_ARCH"));
+        // `# Linux/x86 7.0.0 Kernel Configuration`
+        let name = lines.find_map(|line| {
+            let (project, rest) = line.strip_prefix("# ")?.split_once('/')?;
+            (!project.contains(' ')).then(|| rest.split(' ').next())?
+        });
         // Both have only one folder for the 32 and 64 bits.
         let architecture: Option<Box<str>> = name.map(|name| match name {
             "x86_64" | "i386" => "x86".into(),
@@ -177,9 +177,6 @@ impl OneBuild {
             for option in ["ARCH", "SRCARCH"] {
                 options.insert(option.into(), name.clone());
             }
-        }
-        if let Some(chip) = chip {
-            options.insert("IDF_TARGET".into(), chip);
         }
         Self {
             options,
@@ -243,21 +240,13 @@ impl OneBuild {
         {
             return Some(64);
         }
-        const LONG: [&str; 4] = [
-            "CONFIG_64BIT",
-            "CONFIG_ARM64",
-            "CONFIG_X86_64",
-            "CONFIG_ARCH_RV64I",
-        ];
-        let is_on = |name: &&str| self.options.get(*name).is_some_and(|value| &**value == "y");
-        // ESP-IDF can also be compiled for this computer.
-        let chip = self
+        let is_long = self
             .options
-            .get("IDF_TARGET")
-            .filter(|chip| &***chip != "linux");
+            .get("CONFIG_64BIT")
+            .is_some_and(|value| &**value == "y");
         match self.has_kconfig {
-            true if LONG.iter().any(is_on) => Some(64),
-            true if chip.is_some() || self.architecture.is_some() => Some(32),
+            true if is_long => Some(64),
+            true if self.architecture.is_some() => Some(32),
             _ => None,
         }
     }

@@ -35,7 +35,7 @@ Usage:
                                        After a change in a file, `update src/main.c` reads it again,
                                        and only the files that depend on it
 
-  c-linker builds <folder>             list the files that describe a build: .config, sdkconfig and
+  c-linker builds <folder>             list the files that describe a build: .config and
                                        compile_commands.json
   c-linker left-out <folder> <file>    print the lines of a file that a build doesn't compile
 

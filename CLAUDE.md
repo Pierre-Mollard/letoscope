@@ -32,6 +32,9 @@ This project is fully vibe coded.
 ## Constraints already known
 
 - C is the first language, but nothing outside the C support may assume C.
+- Hard rule: letoscope works on any C project, so no code knows one project: no file name, script, variable or function that only one project,
+  framework or board has. The conventions of a build tool that any project can use are fine (Make, Automake, CMake, Meson, Kbuild). When a
+  general rule isn't enough, report what can't be read and ask Pierre: never add a special case.
 - C++, Objective-C, OpenCL and CUDA are not planned for a very long while. Each one would need its own parser. Only the
   `#include` lines of the C++ files are read, to know which C headers they use.
 - Neovim is the first editor to open code in, others may follow.

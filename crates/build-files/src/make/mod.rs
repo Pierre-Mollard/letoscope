@@ -7,7 +7,6 @@ mod functions;
 mod inherited;
 mod lines;
 mod products;
-mod python;
 pub(crate) mod rules;
 pub(crate) mod script;
 pub(crate) mod shell;
@@ -36,16 +35,15 @@ use crate::conditions::{Condition, Conditions, Configuration, Unknown, UnknownId
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
 use crate::text::{Text, Word, are_same, has_unknown};
-use crate::{Compiler, Framework, NotRead, Place};
+use crate::{NotRead, Place};
 
 /// The names of a Makefile in a folder, the first one that Make reads first.
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 5] = [
     "GNUmakefile",
     "makefile",
     "Makefile",
     automake::NAME,
     "Makefile.in",
-    python::NAME,
 ];
 
 /// Where a Makefile runs when it is made to be started from another folder than its own.
@@ -107,8 +105,6 @@ pub(crate) struct Found {
     /// The configurations that each Makefile refuses.
     pub refused: Vec<(Rc<str>, Condition)>,
     pub not_read: Vec<NotRead>,
-    pub compiler: Option<&'static Compiler>,
-    pub framework: Option<&'static Framework>,
 }
 
 impl Found {
@@ -120,8 +116,6 @@ impl Found {
             .sort_by(|one, other| one.path.cmp(&other.path));
         self.refused.append(&mut other.refused);
         self.not_read.append(&mut other.not_read);
-        self.compiler = self.compiler.or(other.compiler);
-        self.framework = self.framework.or(other.framework);
     }
 }
 
@@ -249,7 +243,7 @@ impl Makefiles<'_, '_> {
         });
     }
 
-    /// Linux, U-Boot and others have their own tool, written with Make: Kbuild. It isn't read yet.
+    /// Kbuild is another tool, written with Make: it is read apart.
     fn leave_kbuild(&mut self) {
         let scripts = self.files.paths().filter_map(|path| {
             let folder = path.strip_suffix("scripts/Makefile.build")?;
@@ -397,16 +391,9 @@ impl Makefiles<'_, '_> {
         if all.is_automake {
             automake::start(&mut all);
         }
-        let is_python = file.ends_with(python::NAME);
-        if is_python {
-            python::start(&mut all);
-        }
         all.read_file(&file, When::ALWAYS);
         if all.is_automake {
             automake::finish(&mut all);
-        }
-        if is_python {
-            python::finish(&mut all);
         }
         automake::add_links(&mut all);
         if let Some(known) = &mut self.with_targets
@@ -619,8 +606,6 @@ impl Makefiles<'_, '_> {
             targets: self.targets,
             refused,
             not_read,
-            compiler: None,
-            framework: None,
         }
     }
 }

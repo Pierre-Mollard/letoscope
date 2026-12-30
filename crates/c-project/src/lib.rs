@@ -11,8 +11,6 @@ mod disk;
 pub mod files;
 #[path = "folders.rs"]
 mod folders;
-#[path = "framework.rs"]
-mod framework;
 mod index;
 #[path = "modes.rs"]
 mod modes;
@@ -26,7 +24,6 @@ mod system;
 #[path = "together.rs"]
 mod together;
 
-pub use build_files::VARIABLES;
 use commands::Commands;
 use disk::Summary;
 pub use disk::{
@@ -34,7 +31,6 @@ pub use disk::{
     files_with_word, index_of, is_built_otherwise, is_ignored, untracked_files,
 };
 use folders::FolderConditions;
-pub use framework::{Installed, Written};
 pub use hardware_files::text_of;
 pub use index::{ForIndex, IndexFile, SavedBuild, Summaries};
 pub use modes::Modes;
@@ -55,8 +51,8 @@ use std::thread;
 use std::time::SystemTime;
 
 use build_files::{
-    Build, Compiled, Condition, Folder, FolderKind, Framework, KbuildMacro, KbuildSearches,
-    ProductKind, Targets, Unknown,
+    Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, ProductKind,
+    Targets, Unknown,
 };
 use c_linker::{
     FileContent, FileId, GivenMacro, Kept, OtherFile, Part, Program, Project, SavedProject,
@@ -128,8 +124,6 @@ pub struct Found {
     pub ways: Arc<Ways>,
     /// Where its compiler looks for the headers of the system.
     pub system: SystemFolders,
-    /// What it uses outside its folder, and that is nowhere on the disk.
-    pub missing: Option<&'static Framework>,
     /// All its files, with those that are not read, and what they were on the disk before the reading.
     pub stamps: Stamps,
     /// The files that say how it is built. Some of them are not files of the project, or don't exist yet.
@@ -205,14 +199,12 @@ impl Late {
                 modes,
                 include,
             } => {
-                let mut started = StartedBuild::read(&texts, &paths, modes);
+                let started = StartedBuild::read(&texts, &paths, modes);
                 let mut conditions = FolderConditions::new(&started.build);
                 // It gives their numbers to the conditions, that the project already has.
                 search_paths(&started.build, &paths, &mut conditions);
-                let framework = started.framework.take();
                 let folders = (&started.commands, &*include);
-                let mut others =
-                    FromBuild::new(&started.build, framework, conditions, &files, folders);
+                let mut others = FromBuild::new(&started.build, conditions, &files, folders);
                 Settled {
                     built: started.reading.and_then(Reading::end),
                     files: texts.files(),
@@ -242,7 +234,6 @@ impl Settled {
 /// The build files, once they are read. What Kbuild says is still being found.
 struct StartedBuild {
     build: Build,
-    framework: Option<Installed>,
     reading: Option<Reading>,
     /// Those of the files that nothing else explains.
     commands: Commands,
@@ -255,7 +246,6 @@ impl StartedBuild {
         let build = read_build(texts, made);
         let reading = Built::start(texts.clone(), made, &build);
         Self {
-            framework: framework::of_build(texts, &build, made),
             commands: Commands::read(texts, made, &build, reading.is_some()),
             reading,
             build,
@@ -272,14 +262,12 @@ struct FromBuild {
     unknown: HashSet<String>,
     ways: Arc<Ways>,
     system: SystemFolders,
-    missing: Option<&'static Framework>,
 }
 
 impl FromBuild {
     /// `paths` are the files that the project reads.
     fn new<'b>(
         build: &'b Build,
-        framework: Option<Installed>,
         mut conditions: FolderConditions<'b>,
         paths: &[String],
         (commands, include): (&Commands, &[PathBuf]),
@@ -296,10 +284,7 @@ impl FromBuild {
             conditions: conditions.end(),
             unknown: unknown.cloned().collect(),
             ways: Arc::new(Ways::new(build, &has_other_tool)),
-            missing: build.framework.filter(|_| framework.is_none()),
-            system: commands
-                .folders(SystemFolders::new(build.compiler).with(framework))
-                .with_given(include),
+            system: commands.folders(SystemFolders::new()).with_given(include),
         }
     }
 
@@ -593,7 +578,7 @@ impl Prepared {
             }
             (saved, changed, _) => (saved, changed),
         };
-        let mut started = build.unwrap_or_else(|| {
+        let started = build.unwrap_or_else(|| {
             let started = StartedBuild::read(&texts_of_build, &all, modes);
             given = with_build(&named, &started, &all);
             started
@@ -613,10 +598,7 @@ impl Prepared {
         let compiled: Vec<_> = compiled.collect();
         let known: HashSet<&str> = compiled.iter().map(|(one, _)| &*one.path).collect();
         let others = others(&|path| known.contains(path));
-        let search = SearchPaths::new(compiled).with_links(match &started.reading {
-            Some(_) => chip_folders(&all),
-            None => Vec::new(),
-        });
+        let search = SearchPaths::new(compiled);
         let changed = changed.zip(saved.as_ref()).and_then(|(changed, saved)| {
             let has_changed = |path: &str| changed.iter().any(|one| one == path);
             let is_same = saved.macros().has_search_paths(&search, has_changed)
@@ -646,9 +628,8 @@ impl Prepared {
                 Base::Macros(Box::new(macros), saved.map(Box::new))
             }
         };
-        let framework = started.framework.take();
         let folders = (&started.commands, reader.include);
-        let from = FromBuild::new(&started.build, framework, conditions, &paths, folders);
+        let from = FromBuild::new(&started.build, conditions, &paths, folders);
         Ok(Self {
             stamps,
             listed,
@@ -724,16 +705,14 @@ impl Prepared {
             }
         };
         let mut is_index_old = has_index && (count > 0 || changed.len() > FEW_CHANGES);
-        let mut missing = None;
         let (built, late, files, ways, system) = match self.build {
             PreparedBuild::Known {
                 mut from,
                 built,
                 texts,
             } => {
-                missing = from.missing;
                 // The next start would not have to wait for the build files.
-                is_index_old |= has_index && missing.is_none() && from.system.to_save().is_some();
+                is_index_old |= has_index && from.system.to_save().is_some();
                 let (built, late) = match built {
                     // It would be the only thing to wait for.
                     BuiltLater::Reading(Some(reading))
@@ -762,7 +741,7 @@ impl Prepared {
                 late,
             } => (None, Some(late), files, Arc::default(), system),
         };
-        let folders = system.to_save().filter(|_| missing.is_none());
+        let folders = system.to_save();
         let build = folders.map(|folders| {
             let files = files.iter();
             let files = files.map(|(path, file)| (path.clone(), file.for_later(self.moment)));
@@ -800,7 +779,6 @@ impl Prepared {
             built,
             ways,
             system,
-            missing,
             stamps: self.stamps,
             build: files,
             for_index,
@@ -884,29 +862,20 @@ pub fn targets(folder: &Path, modes: Modes) -> io::Result<String> {
 /// Reads the Makefiles of a project, without running them.
 pub fn read_build(texts: &BuildTexts, paths: &[String]) -> Build {
     let read = |path: &str| texts.read(path);
-    let names = || paths.iter().map(String::as_str);
-    let threads = thread::available_parallelism().map_or(1, |count| count.get());
-    let count = Build::parts(names(), threads);
-    let read_part = |number| Build::read_part(names(), &read, number, count);
+    let names = paths.iter().map(String::as_str);
     // The conditions are trees, and some of them are deep.
-    let start = || thread::Builder::new().stack_size(STACK);
     thread::scope(|scope| {
-        let others = (1..count).map(|number| {
-            let started = start().spawn_scoped(scope, move || read_part(number));
-            started.expect("the computer has room for a thread")
-        });
-        let others: Vec<_> = others.collect();
-        let first = read_part(0);
-        let others = others.into_iter();
-        let others = others.map(|other| other.join().expect("a thread crashed"));
-        Build::join(std::iter::once(first).chain(others))
+        let started = thread::Builder::new().stack_size(STACK);
+        let started = started.spawn_scoped(scope, || Build::read(names, &read));
+        let started = started.expect("the computer has room for a thread");
+        started.join().expect(NO_CRASH)
     })
 }
 
 /// Whether a file is also compiled by a tool that is not read yet: the file of this tool is in one of
 /// the folders around it. It can also be a file of CMake that nobody knows how to start.
 fn other_tools(build: &Build, paths: &[String]) -> impl Fn(&str) -> bool + use<> {
-    let tools = ["meson.build", "SConstruct", "BUILD.bazel"];
+    let tools = ["SConstruct", "BUILD.bazel"];
     let folder_of = |path: &str| {
         path.rsplit_once('/')
             .map_or("", |(folder, _)| folder)
@@ -985,35 +954,6 @@ fn has_files(paths: &[String], folder: &str) -> bool {
     let start = paths.partition_point(|path| *path < inside);
     let is_inside = |path: &String| path.starts_with(&inside);
     folder.is_empty() || paths.get(start).is_some_and(is_inside)
-}
-
-/// In U-Boot, the build makes `asm/arch`, a link to the folder of the chip: `arch/arm/include/asm/arch-mx6`, or
-/// `arch/arm/mach-uniphier/include/mach`. Gives this link with each of these folders.
-fn chip_folders(paths: &[String]) -> Vec<(Box<str>, Box<str>)> {
-    let mut found = Vec::new();
-    for path in paths {
-        let Some((folder, _)) = path.strip_prefix("arch/").and(path.rsplit_once('/')) else {
-            continue;
-        };
-        let mut names = folder.split('/').skip(1);
-        let Some(arch) = names.next() else {
-            continue;
-        };
-        let names: Vec<_> = names.collect();
-        let is_chip = match names[..] {
-            ["include", "asm", chip] => chip.starts_with("arch-"),
-            [chip, "include", "mach"] => chip.starts_with("mach-"),
-            _ => false,
-        };
-        if is_chip {
-            let link = format!("arch/{arch}/include/asm/arch");
-            found.push((link.into(), folder.into()));
-        }
-    }
-    found.sort();
-    found.dedup();
-    // Linux has folders with these names too, but no file asks for the link.
-    found
 }
 
 /// Adds where the headers of the files that Kbuild compiles are. One that is not there is made by the build:

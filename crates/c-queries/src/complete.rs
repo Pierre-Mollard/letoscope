@@ -385,9 +385,8 @@ impl Completer<'_, '_, '_> {
             }
         }
         if let Some(system) = self.code.system {
-            // Those of a framework are written with `"` too.
             let all = system.headers.keys().map(|path| &**path);
-            let all = all.filter(|_| !is_local || system.framework.is_some());
+            let all = all.filter(|_| !is_local);
             let installed = system.installed.iter().map(|path| &**path);
             for path in all.chain(installed.filter(|_| !is_local)) {
                 others.entry(path).or_insert(INSTALLED);
@@ -941,8 +940,6 @@ impl Completer<'_, '_, '_> {
         let project = self.code.project;
         let used = project.find_name(name);
         let used = used.map_or(0, |id| project.used_in(id).len());
-        let framework = self.code.system.and_then(|system| system.framework);
-        let used = used + framework.map_or(0, |one| one.count_uses(name));
         let rare = if used == 0 { 0.3 } else { 1.0 };
         rare * self.weight(name, used)
     }

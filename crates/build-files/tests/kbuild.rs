@@ -12,6 +12,11 @@ fn build(files: Files) -> Kbuild {
             "scripts/Kbuild.include",
             "build := -f $(srctree)/scripts/Makefile.build obj",
         ),
+        (
+            "scripts/Makefile.lib",
+            "c_flags = $(NOSTDINC_FLAGS) $(LINUXINCLUDE) \\\n\
+             \t-include $(srctree)/include/linux/compiler_types.h $(_c_flags)\n",
+        ),
     ];
     let files: Vec<_> = files.iter().copied().chain(script).collect();
     let text = |path: &str| {
@@ -99,7 +104,10 @@ fn products(build: &Kbuild) -> Vec<String> {
 #[test]
 fn modules() {
     let mut build = build(&[
-        ("Makefile", "KBUILD_CFLAGS := -DALL\nexport KBUILD_CFLAGS"),
+        (
+            "Makefile",
+            "KBUILD_CFLAGS := -DALL\nexport KBUILD_CFLAGS\nall: vmlinux\nvmlinux: ;",
+        ),
         ("Kbuild", "obj-$(CONFIG_USB) += usb/"),
         (
             "usb/Makefile",
@@ -241,30 +249,17 @@ fn rules() {
     assert_eq!(reasons, wanted);
 }
 
-/// The boards of U-Boot, and its first stages, which are made of the same files with other options.
+/// A folder and an object whose names depend on an option. The first folders are in a list, with the name of the program.
 #[test]
-fn stages_and_boards() {
+fn boards() {
     let build = build(&[
         (
             "Makefile",
             "BOARD := $(CONFIG_SYS_BOARD:\"%\"=%)\nlibs-y += drivers/ board/$(BOARD)/\n\
-             u-boot-dirs := $(patsubst %/,%,$(libs-y))",
+             loader-dirs := $(patsubst %/,%,$(libs-y))\nloader: $(loader-dirs)\n\tld -o $@",
         ),
-        (
-            "scripts/Makefile.xpl",
-            "include $(srctree)/scripts/Kbuild.uboot\nlibs-y += drivers/\n\
-             u-boot-spl-dirs := $(patsubst %/,$(obj)/%,$(libs-y))",
-        ),
-        (
-            "scripts/Kbuild.uboot",
-            "ifeq ($(CONFIG_SPL_BUILD),y)\nPHASE_ := SPL_\nelse\nPHASE_ :=\nendif",
-        ),
-        (
-            "drivers/Makefile",
-            "obj-$(CONFIG_$(PHASE_)DM) += dm.o\nifdef CONFIG_$(PHASE_)BLK\nobj-y += blk.o\nendif",
-        ),
+        ("drivers/Makefile", "obj-$(CONFIG_DM) += dm.o"),
         ("drivers/dm.c", ""),
-        ("drivers/blk.c", ""),
         ("board/pi/Makefile", "obj-y := pi.o"),
         ("board/pi/pi.c", ""),
         (
@@ -280,25 +275,11 @@ fn stages_and_boards() {
         let files = files.filter(|one| one.when.holds(&options).unwrap_or(false));
         files.map(|one| &*one.file).collect::<Vec<_>>()
     };
-    let last = compiled(&[
-        ("CONFIG_SYS_BOARD", "pi"),
-        ("CONFIG_DM", "y"),
-        ("CONFIG_SPL_BLK", "y"),
-    ]);
-    assert_eq!(last, ["board/pi/pi.c", "drivers/dm.c"]);
-    let first = compiled(&[
-        ("CONFIG_SPL_BUILD", "y"),
-        ("CONFIG_DM", "y"),
-        ("CONFIG_SPL_BLK", "y"),
-    ]);
-    assert_eq!(first, ["drivers/blk.c"]);
+    let pi = compiled(&[("CONFIG_SYS_BOARD", "pi"), ("CONFIG_DM", "y")]);
+    assert_eq!(pi, ["board/pi/pi.c", "drivers/dm.c"]);
     let board = compiled(&[("CONFIG_SYS_BOARD", "zynq"), ("CONFIG_TREE", "zc706")]);
     assert_eq!(board, ["board/zynq/zc706/init.c"]);
-    let names: Vec<_> = build.products.iter().map(|one| &*one.path).collect();
-    assert!(
-        names.starts_with(&["u-boot", "spl/u-boot-spl"]),
-        "{names:?}"
-    );
+    assert_eq!(&*build.products[0].path, "loader");
 }
 
 struct Options(Vec<(&'static str, &'static str)>);
@@ -566,40 +547,6 @@ fn macros() {
     assert_eq!(has("OLD"), None);
 }
 
-/// BusyBox writes its `Kbuild` files from the comments of the C files, before the build.
-#[test]
-fn generated_lists() {
-    let files = [
-        ("scripts/gen_build_files.sh", ""),
-        (
-            "Makefile",
-            "libs-y := coreutils/\nbusybox-dirs := $(patsubst %/,%,$(libs-y))\nall: ;\n",
-        ),
-        ("Config.in", "source coreutils/Config.in\n"),
-        (
-            "coreutils/Config.src",
-            "menu \"Coreutils\"\nINSERT\nendmenu\n",
-        ),
-        (
-            "coreutils/Kbuild.src",
-            "lib-y :=\nINSERT\nlib-$(CONFIG_LESS) += cat.o\n",
-        ),
-        (
-            "coreutils/cat.c",
-            "//config:config CAT\n//config:\tbool \"cat\"\n//kbuild:lib-$(CONFIG_CAT) += cat.o\n",
-        ),
-        ("coreutils/ls.c", "//kbuild:lib-$(CONFIG_LS) += ls.o\n"),
-    ];
-    // Nothing describes the two others: they could be `m`.
-    let expected = [
-        "coreutils/cat.c when CONFIG_CAT = y or CONFIG_LESS = y or CONFIG_LESS = m",
-        "coreutils/ls.c when CONFIG_LS = y or CONFIG_LS = m",
-    ];
-    assert_eq!(read(&files), expected);
-    let option = build(&files).option("CONFIG_CAT");
-    assert_eq!(option.map(|option| option.kind), Some(OptionKind::Bool));
-}
-
 /// The programs that the build runs, and those for the computer of the kernel, have nothing of the kernel.
 #[test]
 fn programs_of_the_build() {
@@ -666,4 +613,30 @@ fn programs_of_the_build() {
         .iter()
         .find(|one| &*one.file == "samples/show.c");
     assert_eq!(show.unwrap().when.to_string(), "CONFIG_SAMPLES = y");
+}
+
+/// Each project says the options of its files itself.
+#[test]
+fn options_of_the_project() {
+    let mut build = build(&[
+        (
+            "Makefile",
+            "OWNINCLUDE := -Iown/include\nexport OWNINCLUDE\n",
+        ),
+        (
+            "scripts/Makefile.lib",
+            "_c_flags = $(KBUILD_CFLAGS) $(ccflags-y) $(CFLAGS_$(target-stem).o)\n\
+             c_flags = -Wp,-MMD,$(depfile) $(OWNINCLUDE) \\\n  -include $(srctree)/own/first.h $(_c_flags)\n",
+        ),
+        ("Kbuild", "obj-y += lib/"),
+        ("lib/Makefile", "obj-y += a.o"),
+        ("lib/a.c", ""),
+        ("own/first.h", ""),
+        ("own/include/a.h", ""),
+        ("arch/x86/Makefile", ""),
+    ]);
+    assert_eq!(searches(&mut build, "lib/a.c"), ["own/include"]);
+    let file = build.files[0].clone();
+    let included = build.options(&file).included;
+    assert_eq!(&*included[0].1, "own/first.h");
 }

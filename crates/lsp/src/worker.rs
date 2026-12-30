@@ -24,16 +24,16 @@ use std::time::{Duration, Instant};
 use build_files::{OptionIndex, OptionPlace, has_options, options_in};
 use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_project::{
-    BuildFiles, Built, Difference, IndexFile, Installed, Late, Modes, Old, Prepared, Reader,
-    SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, changed_files,
-    committed, difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file,
-    read_old, read_project, read_with_index, update,
+    BuildFiles, Built, Difference, IndexFile, Late, Modes, Old, Prepared, Reader, SelectedBuild,
+    Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, changed_files, committed,
+    difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file, read_old,
+    read_project, read_with_index, update,
 };
 use c_queries::files::{is_code, is_elsewhere, is_unit};
 use c_queries::options::{self, OptionChange};
 use c_queries::{
-    Cache, Call, Callable, Code, Definitions, DiagnosticKind, Framework, NotFormatted,
-    ParameterName, Renamed, Renaming, Shown, Style, Sure, Written,
+    Cache, Call, Callable, Code, Definitions, DiagnosticKind, NotFormatted, ParameterName, Renamed,
+    Renaming, Shown, Style, Sure, Written,
 };
 use gen_lsp_types::{
     self as lsp, CallHierarchyIncomingCall, CallHierarchyOutgoingCall, CodeAction, CodeActionKind,
@@ -1406,7 +1406,6 @@ impl Owner {
                     scope.spawn(|| self.cache.prepare(&project));
                     read_system(&project, found.system)
                 });
-                let missing = found.missing;
                 (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
                 let count = project.files().count();
                 let is_long =
@@ -1416,20 +1415,7 @@ impl Owner {
                     None => give_memory_back(),
                 }
                 let time = start.elapsed().as_secs_f32();
-                let framework = system
-                    .as_ref()
-                    .and_then(|Headers(system)| system.folders.framework());
-                let with = framework.map_or_else(String::new, |one| {
-                    format!(", with {} in {}", one.name, one.root.display())
-                });
-                let done = format!("{count} files in {time:.1} s{with}");
-                if let Some(missing) = missing {
-                    let message = format!(
-                        "{} is not found, so its names are unknown: {} can say where it is",
-                        missing.name, missing.variable
-                    );
-                    self.editor.client.say(MessageType::Warning, message);
-                }
+                let done = format!("{count} files in {time:.1} s");
                 (self.project, self.system) = (Some(project), system);
                 self.options = OnceLock::new();
                 (self.ways, self.built) = (found.ways, found.built);
@@ -2245,7 +2231,7 @@ impl Owner {
             .filter_map(|name| SelectedBuild::read(&self.folder, &name).ok())
             .collect();
         if found.is_empty() && self.editor.selected.is_none() {
-            let message = "no build is found in this project: there is no .config, sdkconfig, config.mak or compile_commands.json";
+            let message = "no build is found in this project: there is no .config, config.mak or compile_commands.json";
             return self.editor.client.refuse(id, MessageType::Info, message);
         }
         found.truncate(MOST_BUILDS);
@@ -4110,49 +4096,14 @@ fn has_text(project: &Project, path: &str, text: &Text) -> bool {
 struct Headers(System);
 
 impl Headers {
-    fn installed(&self) -> Option<&Installed> {
-        self.0.folders.framework()
-    }
-
     fn system(&self) -> c_queries::System<'_> {
         let Self(system) = self;
-        let has_framework = self.installed().is_some();
         c_queries::System {
             project: &system.project,
             main: System::MAIN,
             headers: &system.headers,
             installed: system.folders.installed_headers(),
-            framework: has_framework.then_some(self),
         }
-    }
-}
-
-impl Framework for Headers {
-    fn written(&self, header: &str) -> Option<(&str, [usize; 2])> {
-        let written = self.0.written.get(header)?;
-        Some((&written.path, written.counts))
-    }
-
-    fn count_examples(&self) -> usize {
-        self.installed().map_or(0, Installed::count_examples)
-    }
-
-    fn count_uses(&self, name: &str) -> usize {
-        self.installed().map_or(0, |one| one.count_uses(name))
-    }
-
-    fn paths_with(&self, name: &str) -> HashMap<&str, usize> {
-        let found = self.installed().map(|one| one.paths_with(name));
-        found.unwrap_or_default()
-    }
-
-    fn is_in_reach(&self, file: &str, header: &str) -> bool {
-        self.installed()
-            .is_none_or(|one| one.is_in_reach(file, header))
-    }
-
-    fn needed_before(&self, header: &str) -> Option<&str> {
-        self.0.needs.get(header).map(|path| &**path)
     }
 }
 

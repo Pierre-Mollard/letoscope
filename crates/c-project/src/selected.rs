@@ -14,12 +14,12 @@ use super::together::Built;
 use super::with_path;
 
 /// The files that a build leaves behind, and that describe it.
-const NAMES: [&str; 3] = [".config", "sdkconfig", "compile_commands.json"];
+const NAMES: [&str; 2] = [".config", "compile_commands.json"];
 
 /// Those that `./configure` writes for the Makefiles. A person can also write a file with this name.
 const MADE: [&str; 2] = ["config.mak", "config.mk"];
 
-/// How deep they are searched, from the folder of the project: `examples/wifi/scan/sdkconfig`.
+/// How deep they are searched, from the folder of the project: `examples/net/scan/.config`.
 const DEEPEST: usize = 4;
 /// A project of this size has its build at its top.
 const MOST_FOLDERS: usize = 20_000;
@@ -214,7 +214,7 @@ impl SelectedBuild {
             let paths = project.files().map(|file| project.file(file).path());
             let made = paths.filter(|path| {
                 let name = path.rsplit('/').next();
-                name.is_some_and(|name| matches!(name, "sdkconfig.h" | "autoconf.h"))
+                name == Some("autoconf.h")
             });
             given.files.extend(made.map(|path| (path.into(), false)));
         }

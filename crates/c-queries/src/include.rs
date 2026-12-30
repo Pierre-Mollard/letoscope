@@ -15,7 +15,6 @@ use c_parser::{
 
 use crate::known::Known;
 use crate::names::{Included, IncludedPaths};
-use crate::system::Framework;
 use crate::system::System;
 use c_linker::system::value;
 
@@ -138,7 +137,7 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             }
         }
         if choices.is_empty() {
-            // In ESP-IDF, a component only finds the headers of those that its `CMakeLists.txt` names.
+            // The build of a library often only finds the headers of those that it names.
             for &header in &public {
                 for one in included.to_header(project, header) {
                     let is_local = one.counts[0] >= one.counts[1];
@@ -209,12 +208,6 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             let own = one.files.binary_search(&self.file).is_ok();
             one.files.len() - usize::from(own)
         };
-        if let Some(framework) = system.framework {
-            let name = system.project.name_of(place);
-            return self.for_framework(system, framework, (name, headers), |header| {
-                paths_to(header).map(count).sum()
-            });
-        }
         let inside = self.known.cache().included_in_system(system.project);
         let kind = system.project.declared(place).kind;
         if !matches!(kind, Kind::Macro | Kind::Struct | Kind::Union) {
@@ -245,117 +238,6 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
             }
         }
         self.add(system.project, choices)
-    }
-
-    /// For a name of a framework. Its examples show the usual header: one that declares the name, or else the one that
-    /// they include to have it. Without any, the closest one that includes them. `users` counts the files of the project.
-    fn for_framework(
-        &self,
-        system: &System,
-        framework: &dyn Framework,
-        (name, mut headers): (&str, Vec<FileId>),
-        users: impl Fn(FileId) -> usize,
-    ) -> Option<AddedInclude> {
-        let inside = self.known.cache().included_in_system(system.project);
-        let path_of = |header: FileId| system.project.file(header).path();
-        let own = self.known.code.project.file(self.file).path();
-        let count = |header: FileId| {
-            let counts = framework.written(path_of(header)).map(|(_, counts)| counts);
-            counts.map_or(0, |counts| counts.iter().sum()) + users(header)
-        };
-        // `stdint.h` of the compiler is in front of the one of the C library: this one is its part.
-        let is_front = |parent: FileId, header: FileId| {
-            let last = |file| path_of(file).rsplit('/').next();
-            parent != header && last(parent) == last(header)
-        };
-        let parents = |header: FileId| {
-            let paths = inside.to_header(system.project, header);
-            let users = paths.flat_map(|one| one.files.iter().copied());
-            let users = users
-                .filter(|&user| system.project.sees(user, header) && path_of(user) != system.main);
-            let mut users: Vec<FileId> = users.collect();
-            if users.iter().any(|&user| is_front(user, header)) {
-                users.retain(|&user| is_front(user, header));
-            }
-            users
-        };
-        // `freertos/idf_additions.h` is a part of `freertos/task.h`.
-        let is_part = |header: FileId| {
-            let folder = |file| {
-                let path = framework
-                    .written(path_of(file))
-                    .map(|(path, _)| folder_of(path));
-                path.filter(|path| !path.is_empty())
-                    .unwrap_or(folder_of(path_of(file)))
-            };
-            let mut near = parents(header).into_iter();
-            near.any(|parent| {
-                folder(parent) == folder(header) && count(parent) >= RARE * count(header)
-            })
-        };
-        let is_usual = |header: &FileId| count(*header) > 0 && !is_part(*header);
-        if !headers.iter().any(is_usual)
-            && let Some(usual) = usual_header(system, framework, name, &headers)
-        {
-            headers = vec![usual];
-        }
-        let mut known = headers.clone();
-        while !headers.is_empty() {
-            let ways = headers.iter().filter_map(|&header| {
-                let (path, counts) = framework.written(path_of(header))?;
-                let is_free = self.leads_to(self.file, path, true).is_empty();
-                let is_reached = framework.is_in_reach(own, path_of(header));
-                (is_usual(&header) && is_free).then_some((
-                    is_reached,
-                    count(header),
-                    header,
-                    path,
-                    counts,
-                ))
-            });
-            let best = ways.max_by_key(|&(is_reached, count, header, ..)| {
-                (is_reached, count, std::cmp::Reverse(header))
-            });
-            if let Some((is_reached, _, header, path, [local, others])) = best {
-                let mut added = self.top().add(self.text, path, local >= others)?;
-                added.is_out_of_reach = !is_reached;
-                self.add_needed(system, framework, header, &mut added);
-                return Some(added);
-            }
-            let mut next: Vec<FileId> = headers.iter().flat_map(|&one| parents(one)).collect();
-            next.sort();
-            next.dedup();
-            next.retain(|parent| !known.contains(parent));
-            known.extend(&next);
-            headers = next;
-        }
-        None
-    }
-
-    /// `freertos/task.h` must be after `freertos/FreeRTOS.h`.
-    fn add_needed(
-        &self,
-        system: &System,
-        framework: &dyn Framework,
-        header: FileId,
-        added: &mut AddedInclude,
-    ) {
-        let path = system.project.file(header).path();
-        let Some(first) = framework.needed_before(path) else {
-            return;
-        };
-        let seen = self.known.seen_of_system(&system.linked(), self.file);
-        let is_there = system.project.find_file(first);
-        let is_there = is_there.is_some_and(|first| seen.contains(&first));
-        if let Some((path, [local, others])) = framework.written(first)
-            && !is_there
-            && !self.top().written.iter().any(|one| one == path)
-        {
-            let end = self.top().end_of_line;
-            let line = line_of(path, local >= others, end);
-            let at = added.text.find("#include").unwrap_or_default();
-            added.text.insert_str(at, &line);
-        }
     }
 
     /// Whether the compiler finds a header from this file. When the build files don't say it, a file that isn't beside the
@@ -453,33 +335,6 @@ impl<'c, 'p, 't> Includer<'c, 'p, 't> {
     pub fn has(&self, added: &AddedInclude) -> bool {
         self.top().written.contains(&added.path)
     }
-}
-
-/// The header that the examples include to have a name: most of the files with this name have it, and few of the others.
-fn usual_header(
-    system: &System,
-    framework: &dyn Framework,
-    name: &str,
-    headers: &[FileId],
-) -> Option<FileId> {
-    /// One or two files say nothing.
-    const FEWEST: f32 = 3.0;
-    let all = framework.count_examples() as f32;
-    let uses = framework.count_uses(name) as f32;
-    let paths = framework.paths_with(name).into_iter();
-    let shares = paths.filter_map(|(path, count)| {
-        let file = system.project.find_file(system.header(path)?)?;
-        let gives = headers
-            .iter()
-            .any(|&header| system.project.sees(file, header));
-        let (_, counts) = framework.written(system.project.file(file).path())?;
-        let everywhere = counts.iter().sum::<usize>() as f32 / all;
-        let with_name = count as f32 / uses;
-        gives.then_some((with_name - everywhere, file))
-    });
-    let best = shares.max_by(|one, other| one.0.total_cmp(&other.0).then(other.1.cmp(&one.1)));
-    let best = best.filter(|(share, _)| *share > 0.2 && uses >= FEWEST);
-    best.map(|(_, file)| file)
 }
 
 /// The usual header of the types that many headers declare again, each one for itself: any of them would work, but nobody

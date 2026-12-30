@@ -3,7 +3,6 @@
 mod cmake;
 mod conditions;
 mod files;
-mod framework;
 mod hash;
 mod json;
 mod kbuild;
@@ -27,16 +26,12 @@ use make::FolderOption;
 use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
-pub use framework::{Framework, Visible};
 pub use one_build::{Command, OneBuild};
 pub use options::{
     OptionIndex, OptionName, OptionPlace, OptionText, SettledOption, has_options, options_in,
     settle_option,
 };
 pub use targets::{Target, TargetKind, Targets};
-
-/// The variables of the environment that say where a tool or a framework is. With other values, a project isn't the same.
-pub const VARIABLES: [&str; 2] = cmake::VARIABLES;
 
 /// What the build files of a project say.
 #[derive(Debug, Default)]
@@ -51,21 +46,6 @@ pub struct Build {
     /// them.
     pub refused: Vec<(Box<str>, Condition)>,
     pub not_read: Vec<NotRead>,
-    /// The compiler, when the tool has its own one: the headers of the system are then with it.
-    pub compiler: Option<&'static Compiler>,
-    /// What the project uses and doesn't have in its folder.
-    pub framework: Option<&'static Framework>,
-}
-
-/// A compiler that a tool installs for itself, instead of the one of the computer.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Compiler {
-    /// The environment variable with the folder of the tools.
-    pub variable: &'static str,
-    /// The same, from the home of the user, when there is no such variable.
-    pub folder: &'static str,
-    /// The folders of the compilers in it, the usual one first. Each one has a folder for each version.
-    pub names: &'static [&'static str],
 }
 
 /// A file that is compiled, and how.
@@ -184,23 +164,6 @@ pub struct NotRead {
     pub reason: String,
 }
 
-/// A part of the work, for a project that is read by several threads.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Part {
-    number: usize,
-    count: usize,
-    /// What is in this folder is only read for the others.
-    without: Option<&'static str>,
-}
-
-impl Part {
-    const ALL: Self = Self {
-        number: 0,
-        count: 1,
-        without: None,
-    };
-}
-
 impl Build {
     /// Reads the build files of a project. `paths` are those of all its files, from its folder, and
     /// `read` gives the text of one of them. Without what a build made: it would be taken for a part
@@ -209,7 +172,7 @@ impl Build {
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        Self::read_with(paths, read, None, Part::ALL)
+        Self::read_with(paths, read, None)
     }
 
     /// The same, with the rules of the Makefiles.
@@ -217,46 +180,7 @@ impl Build {
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> (Self, Vec<targets::Rule>) {
-        Self::read_all(paths, read, None, Part::ALL, true)
-    }
-
-    /// In how many parts it is worth reading a project, `most` at most. Several threads can each read one with
-    /// [`Self::read_part`], since a project with hundreds of files of CMake takes several seconds. Each thread needs a
-    /// stack of 8 MB.
-    pub fn parts<'p>(paths: impl IntoIterator<Item = &'p str>, most: usize) -> usize {
-        cmake::parts(paths, most)
-    }
-
-    /// One part of a project. [`Self::join`] puts them together.
-    pub fn read_part<'p>(
-        paths: impl IntoIterator<Item = &'p str>,
-        read: &dyn Fn(&str) -> Option<String>,
-        number: usize,
-        count: usize,
-    ) -> Self {
-        let part = Part {
-            number,
-            count,
-            ..Part::ALL
-        };
-        Self::read_with(paths, read, None, part)
-    }
-
-    /// The whole project, from all its parts in order.
-    pub fn join(parts: impl IntoIterator<Item = Self>) -> Self {
-        let mut parts = parts.into_iter();
-        let mut all = parts.next().unwrap_or_default();
-        for mut part in parts {
-            all.compiled.append(&mut part.compiled);
-            all.products.append(&mut part.products);
-            all.refused.append(&mut part.refused);
-            all.not_read.append(&mut part.not_read);
-            all.compiler = all.compiler.or(part.compiler);
-            all.framework = all.framework.or(part.framework);
-        }
-        all.sort();
-        all.not_read.dedup();
-        all
+        Self::read_all(paths, read, None, true)
     }
 
     fn sort(&mut self) {
@@ -273,40 +197,29 @@ impl Build {
         read: &dyn Fn(&str) -> Option<String>,
         configuration: &dyn Configuration,
     ) -> Self {
-        Self::read_with(paths, read, Some(configuration), Part::ALL)
+        Self::read_with(paths, read, Some(configuration))
     }
 
     fn read_with<'p>(
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
         configuration: Option<&dyn Configuration>,
-        part: Part,
     ) -> Self {
-        Self::read_all(paths, read, configuration, part, false).0
+        Self::read_all(paths, read, configuration, false).0
     }
 
     fn read_all<'p>(
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
         configuration: Option<&dyn Configuration>,
-        part: Part,
         wants_rules: bool,
     ) -> (Self, Vec<targets::Rule>) {
         let paths: Vec<&str> = paths.into_iter().collect();
         let files = Files::new(paths, read);
-        if part.number > 0 && !cmake::has_parts(&files) {
-            return Default::default();
-        }
         let mut conditions = Conditions::new(configuration);
         let mut found = make::read(&mut conditions, &files, wants_rules);
-        if part.number > 0 {
-            // The first one has it. It is only read to have the same conditions.
-            found = make::Found::default();
-        }
-        found.join(cmake::read(&mut conditions, &files, part));
-        if part.number == 0 {
-            found.join(meson::read(&mut conditions, &files));
-        }
+        found.join(cmake::read(&mut conditions, &files));
+        found.join(meson::read(&mut conditions, &files));
         let ways = found.compiled.iter();
         let mut shown = Shown::new(&conditions);
         let compiled = ways.map(|one| compiled(&mut shown, one)).collect();
@@ -317,8 +230,6 @@ impl Build {
             products: products.map(|one| product(&mut shown, one)).collect(),
             refused: refused.map(|(file, when)| ((*file).into(), when)).collect(),
             not_read: found.not_read,
-            compiler: found.compiler,
-            framework: found.framework,
         };
         build.sort();
         let rules = found.targets.iter().map(|one| rule(&mut shown, one));
@@ -455,10 +366,7 @@ impl Kbuild {
         }
         let made = tops.iter();
         let made = made.flat_map(|top| kbuild::MADE.map(|name| format!("{top}{name}")));
-        let mut made: HashMap<String, String> = made.map(|path| (path, String::new())).collect();
-        for top in &tops {
-            made.extend(kbuild::generated::files(&paths, top, read));
-        }
+        let made: HashMap<String, String> = made.map(|path| (path, String::new())).collect();
         let read = |path: &str| match made.get(path) {
             Some(text) => Some(text.clone()),
             None => read(path),
@@ -466,9 +374,7 @@ impl Kbuild {
         let all = paths.iter().copied().chain(made.keys().map(String::as_str));
         let files = Files::new(all, &read);
         let mut conditions = Conditions::new(None);
-        let options = tops.iter();
-        let options =
-            options.map(|top| kconfig::read(&files, top, kbuild::has_stages(&files, top)));
+        let options = tops.iter().map(|top| kconfig::read(&files, top));
         let mut options: Vec<_> = options.collect();
         let found = tops.iter().zip(&options).map(|(top, options)| {
             let switches = options.as_ref().map(Kconfig::switches);

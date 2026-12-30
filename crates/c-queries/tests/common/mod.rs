@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use c_linker::{FileContent, GivenBuild, Project};
 use c_parser::{BuildWhen, IncludedFiles, Includes, Macros, SearchFolder, SearchPath, Source};
-use c_queries::{
-    Cache, Calls, Code, Definitions, FileCalls, FileUses, Framework, Hover, Signature, System,
-};
+use c_queries::{Cache, Calls, Code, Definitions, FileCalls, FileUses, Hover, Signature, System};
 
 /// A file without its marks.
 pub struct File {
@@ -147,21 +145,11 @@ impl World {
     }
 
     pub fn ask<T>(&self, question: impl FnOnce(&Code) -> T) -> T {
-        self.ask_with(None, question)
-    }
-
-    /// The headers of the system are then the ones of a framework.
-    pub fn ask_with<T>(
-        &self,
-        framework: Option<&(dyn Framework + Sync)>,
-        question: impl FnOnce(&Code) -> T,
-    ) -> T {
         let read = |path: &str| self.texts.get(path).cloned();
         question(&Code {
             project: &self.project,
             system: Some(System {
                 installed: &self.installed,
-                framework,
                 project: &self.system,
                 main: MAIN,
                 headers: &self.headers,

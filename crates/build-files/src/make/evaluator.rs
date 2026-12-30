@@ -74,6 +74,9 @@ pub(crate) struct Evaluator<'p, 'c> {
     /// The options that have only a few useful values in the name of a variable: `obj-$(CONFIG_A)` is
     /// then `obj-y`, `obj-m` or `obj-`. The other options are then empty in a name.
     pub in_names: Option<InNames>,
+    /// The files that the build makes first, and that are supposed to be there: a command that compares their dates finds
+    /// nothing.
+    pub up_to_date: &'static [&'static str],
     /// The names of the variables that the Makefiles of the project read, in order.
     pub names_read: Rc<NamesRead>,
     /// The files that are missing in some configurations, for those who know which ones really count.
@@ -202,6 +205,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             work: 0,
             is_recipe: false,
             in_names: None,
+            up_to_date: &[],
             names_read: Rc::default(),
             doubts: None,
             is_name: false,
@@ -261,10 +265,6 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             self.included.insert(path.into());
         }
         self.reading.push(path.into());
-        let text = match path.ends_with(super::python::NAME) {
-            true => super::python::template(&text).into(),
-            false => text,
-        };
         let text = if path.ends_with(".in") || self.is_automake {
             let configured = self.configured.clone();
             with_configured(self.conditions, configured.as_deref(), &text).into()

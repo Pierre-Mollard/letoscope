@@ -96,15 +96,7 @@ fn is_value(kind: UseKind) -> bool {
 
 /// The start of a program. The files of the tests have their own ones.
 fn is_main(name: &str) -> bool {
-    matches!(
-        name,
-        "main" | "wmain" | "WinMain" | "wWinMain" | "start_kernel" | "app_main" | "_start"
-    )
-}
-
-/// `SYSCALL_DEFINE3(read, ...)` of Linux makes `__do_sys_read`, or `__arm64_sys_yield`.
-fn is_system_call(name: &str) -> bool {
-    name.starts_with("__") && name.contains("_sys_")
+    matches!(name, "main" | "wmain" | "WinMain" | "wWinMain" | "_start")
 }
 
 fn is_test(path: &str) -> bool {
@@ -472,8 +464,7 @@ impl<T: Threads> PathSearch<'_, '_, T> {
 
     /// The best way to a caller, with its rank.
     fn best(&self, last: &Caller, own: &[Place]) -> ((bool, usize), Path) {
-        /// `main` says more than a system call. A function that nothing calls can be one that is forgotten.
-        const SYSTEM: usize = 4;
+        /// A function that nothing calls can be one that is forgotten.
         const FORGOTTEN: usize = 20;
         const GIVEN: usize = 12;
         const MACRO: usize = 100;
@@ -488,7 +479,6 @@ impl<T: Threads> PathSearch<'_, '_, T> {
             let is_function = project.declared(place).kind == Kind::Function;
             let more = match self.is_start(place) {
                 true if is_main => 0,
-                true if is_system_call(project.name_of(place)) => SYSTEM,
                 true => FORGOTTEN,
                 false if is_function => GIVEN,
                 false => MACRO,

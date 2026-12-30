@@ -118,7 +118,7 @@ pub struct BuildFile {
 }
 
 /// All the files that were read to know how a project is built, from its folder. Those that are not there count too: a
-/// build can make them later, such as `sdkconfig`.
+/// build can make them later, such as `.config`.
 pub type BuildFiles = HashMap<String, BuildFile>;
 
 saved_struct!(BuildFile { stamp, text });

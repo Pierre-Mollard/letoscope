@@ -1,9 +1,7 @@
 //! What the targets make, once all the files are read.
 
-use std::cmp::Reverse;
 use std::rc::Rc;
 
-use super::esp_idf::{self, Asked, Named};
 use super::evaluator::{Evaluator, KnownFolder};
 use super::expressions::{Around, OBJECTS};
 use super::targets::{Kind, file_owner, folder_owner};
@@ -16,7 +14,7 @@ use crate::make::{
     is_source,
 };
 use crate::text::{Text, Word, has_unknown, only_unknown};
-use crate::{FolderKind, Part, ProductKind};
+use crate::{FolderKind, ProductKind};
 
 /// The object libraries that use each other, in a row.
 const MAX_DEPTH: usize = 20;
@@ -47,10 +45,6 @@ pub(super) struct Link {
     pub is_only_linked: bool,
     /// The target asks for it, and not only another library.
     pub is_direct: bool,
-    /// It is not one of those that ESP-IDF gives to all its components.
-    pub is_listed: bool,
-    /// ESP-IDF gives all the components to this one.
-    pub is_from_all: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,36 +55,13 @@ pub(super) enum Linked {
 }
 
 /// The links of a target, while they are searched.
+#[derive(Default)]
 struct Search {
     found: Vec<Link>,
     /// When each target is already there, and whether it is only linked.
     known: HashMap<(usize, bool), When>,
     /// What a static library needs is only linked by a program.
     is_linked: bool,
-    /// The project that is built: the names of the components of ESP-IDF depend on it.
-    project: Rc<str>,
-    /// The same for the components of ESP-IDF itself.
-    shared: Rc<str>,
-    /// The configuration that `shared` has, and the one of the project.
-    configs: Option<(usize, usize)>,
-    /// Only these configurations matter.
-    around: When,
-}
-
-impl Search {
-    fn new(components: &Named, project: Rc<str>, around: When) -> Self {
-        let shared = components.shared(&project);
-        let configs = components.config(&shared).zip(components.config(&project));
-        Self {
-            found: Vec::new(),
-            configs: configs.filter(|(shared, own)| shared != own),
-            known: HashMap::default(),
-            is_linked: false,
-            project,
-            shared,
-            around,
-        }
-    }
 }
 
 /// The files of a target.
@@ -106,93 +77,19 @@ struct Sources {
 impl Evaluator<'_, '_> {
     /// Adds the files that are compiled, and what is made with them.
     pub fn finish(&mut self, file: &str, found: &mut Found, ways: &mut Ways) {
-        self.finish_part(file, found, ways, Part::ALL);
-    }
-
-    /// The same for some of the targets.
-    pub fn finish_part(&mut self, file: &str, found: &mut Found, ways: &mut Ways, part: Part) {
-        let refused = std::mem::take(&mut self.refused);
-        for when in refused.into_iter().filter(|_| part.number == 0) {
+        for when in std::mem::take(&mut self.refused) {
             let refused = self.conditions.describe(when);
             found.refused.push((file.into(), refused));
         }
-        let parts = match part.count {
-            1 => vec![0; self.targets.len()],
-            count => self.parts(count),
-        };
-        for (number, of_part) in parts.into_iter().enumerate() {
-            let folder = &self.targets[number].folder;
-            let is_left_out = |without: &str| {
-                let inside = folder.strip_prefix(without);
-                inside.is_some_and(|inside| inside.is_empty() || inside.starts_with('/'))
-            };
-            if of_part != part.number || part.without.is_some_and(is_left_out) {
-                continue;
-            }
+        for number in 0..self.targets.len() {
             self.place = self.targets[number].place.clone();
             self.folder = self.targets[number].folder.clone();
-            let around = self.valid;
-            self.valid = self.valid_for.get(&number).copied().unwrap_or(around);
-            self.add_made(number, around, found, ways);
-            self.valid = around;
+            self.add_made(number, found, ways);
         }
         found.not_read.append(&mut self.not_read);
     }
 
-    /// Shares the targets between several parts, which take nearly the same time. Those that compile the same file are
-    /// together: what they say of it is then put together.
-    fn parts(&mut self, count: usize) -> Vec<usize> {
-        /// How long a target is, compared with one file.
-        const TARGET: usize = 5;
-        fn first(same: &[usize], mut at: usize) -> usize {
-            while same[at] != at {
-                at = same[at];
-            }
-            at
-        }
-        let mut same: Vec<usize> = (0..self.targets.len()).collect();
-        let mut sizes: Vec<usize> = vec![0; same.len()];
-        let mut of_file: HashMap<Rc<str>, usize> = HashMap::default();
-        for number in 0..same.len() {
-            let around = Around {
-                target: Some(number),
-                ..Around::default()
-            };
-            let words = self.values_of_target(number, SOURCES.0, around);
-            if !words.is_empty() {
-                sizes[number] = TARGET + words.len();
-            }
-            for word in words.iter() {
-                let folder = &self.targets[number].folder;
-                let file: Rc<str> = match self.path_from(folder, &word.text) {
-                    Some(path) => path.into(),
-                    None => word.text.clone(),
-                };
-                let other = *of_file.entry(file).or_insert(number);
-                let (one, other) = (first(&same, number), first(&same, other));
-                same[one.max(other)] = one.min(other);
-            }
-        }
-        let mut groups: Vec<(usize, usize)> = (0..same.len()).map(|number| (0, number)).collect();
-        for (number, size) in sizes.into_iter().enumerate() {
-            groups[first(&same, number)].0 += size;
-        }
-        // The longest ones first, each one for the part that has the least to do.
-        groups.sort_by_key(|&(size, number)| (Reverse(size), number));
-        let mut left = vec![0; count];
-        let mut parts = vec![0; same.len()];
-        for (size, number) in groups {
-            let least = (0..count).min_by_key(|&part| left[part]).unwrap_or(0);
-            left[least] += size;
-            parts[number] = least;
-        }
-        (0..same.len())
-            .map(|number| parts[first(&same, number)])
-            .collect()
-    }
-
-    /// `known` is what everybody knows. What is only true for this target is said once, for what it makes.
-    fn add_made(&mut self, number: usize, known: When, found: &mut Found, ways: &mut Ways) {
+    fn add_made(&mut self, number: usize, found: &mut Found, ways: &mut Ways) {
         let target = self.targets[number].clone();
         let is_compiled = |kind: &Kind| !matches!(kind, Kind::Interface | Kind::Imported);
         let mut when = When::NEVER;
@@ -234,10 +131,6 @@ impl Evaluator<'_, '_> {
                 one.merge(self.conditions, |folder| self.files.rivals(folder));
             }
             one.simplify(self.conditions, self.valid);
-            if self.valid != known {
-                one.when = self.conditions.and(one.when, self.valid);
-                one.when = self.conditions.simplify(one.when, known);
-            }
             if one.when == When::NEVER {
                 continue;
             }
@@ -269,7 +162,7 @@ impl Evaluator<'_, '_> {
                 if when == When::NEVER {
                     continue;
                 }
-                let shown = self.conditions.simplify(when, known);
+                let shown = self.conditions.simplify(when, self.valid);
                 let mut files: Vec<Word> = Vec::new();
                 for file in sources.own.iter().chain(&sources.others) {
                     self.add_word(&mut files, file, when);
@@ -338,11 +231,10 @@ impl Evaluator<'_, '_> {
         let is_program = |kind: &Kind| matches!(kind, Kind::Program | Kind::Shared | Kind::Module);
         let mut kinds = self.targets[number].kinds.iter();
         let is_linked = kinds.any(|(_, kind)| is_program(kind));
-        let project = self.components.project_of(&self.targets[number].folder);
-        let around = self.kinds_for.get(&number).copied().unwrap_or(When::ALWAYS);
-        let mut search = Search::new(&self.components, project, around);
-        search.is_linked = is_linked;
-        // Two components of ESP-IDF often need each other.
+        let mut search = Search {
+            is_linked,
+            ..Search::default()
+        };
         search.known.insert((number, false), When::ALWAYS);
         self.add_links(number, When::ALWAYS, true, false, &mut search);
         let found: Rc<[Link]> = search.found.into();
@@ -366,27 +258,15 @@ impl Evaluator<'_, '_> {
             let when = self.conditions.and(when, now);
             names.push(("LINK_LIBRARIES", true, when));
         }
-        let project = match self.is_of(from, &search.project) {
-            true => search.project.clone(),
-            false => search.shared.clone(),
-        };
         for (name, is_only_linked, now) in names {
-            for asked in self.asked_in(from, name, &project, search.around).iter() {
+            for asked in self.asked(from, name).iter() {
                 let when = self.conditions.and(asked.when, now);
                 if when != When::NEVER {
-                    let to = match (&asked.to, search.configs) {
-                        (Linked::Target(to), Some((shared, own))) if *to == shared => {
-                            Linked::Target(own)
-                        }
-                        (to, _) => to.clone(),
-                    };
                     let link = Link {
                         when,
-                        to,
+                        to: asked.to.clone(),
                         is_only_linked,
                         is_direct: is_first,
-                        is_listed: asked.is_listed,
-                        is_from_all: asked.is_from_all,
                     };
                     let Linked::Target(target) = link.to else {
                         search.found.push(link);
@@ -422,64 +302,26 @@ impl Evaluator<'_, '_> {
         }
     }
 
-    /// Whether a target is one of a project.
-    fn is_of(&mut self, target: usize, project: &Rc<str>) -> bool {
-        let folder = &self.targets[target].folder;
-        let known = self.projects_of.entry(target);
-        *known.or_insert_with(|| self.components.project_of(folder)) == *project
-    }
-
-    /// What a target asks for, when only some configurations matter.
-    fn asked_in(
-        &mut self,
-        from: usize,
-        name: &'static str,
-        project: &Rc<str>,
-        around: When,
-    ) -> Rc<[Link]> {
-        if around == When::ALWAYS {
-            return self.asked(from, name, project);
-        }
-        let key = ((from, name, project.clone()), around);
-        if let Some(known) = self.asked_in.get(&key) {
-            return known.clone();
-        }
-        let mut found = self.asked(from, name, project).to_vec();
-        for link in &mut found {
-            link.when = self.conditions.inside(link.when, around);
-        }
-        found.retain(|link| link.when != When::NEVER);
-        let found: Rc<[Link]> = found.into();
-        self.asked_in.insert(key, found.clone());
-        found
-    }
-
     /// What a property of a target asks for: the targets and the libraries, by their names.
-    pub fn asked(&mut self, from: usize, name: &'static str, project: &Rc<str>) -> Rc<[Link]> {
-        let key = (from, name, project.clone());
+    pub fn asked(&mut self, from: usize, name: &'static str) -> Rc<[Link]> {
+        let key = (from, name);
         if let Some(known) = self.asked.get(&key) {
             return known.clone();
         }
-        let around_folder = std::mem::replace(&mut self.folder, project.clone());
         let around = Around {
             target: Some(from),
             ..Around::default()
         };
         let mut found = Vec::new();
         for word in self.values_of_target(from, name, around).iter() {
-            let is_listed = !esp_idf::is_common(&word.text);
-            let is_from_all = &*word.text == esp_idf::ALL;
             let links = self.linked(&word.text, word.when).into_iter();
             found.extend(links.map(|(when, to)| Link {
                 when,
                 to,
                 is_only_linked: false,
                 is_direct: false,
-                is_listed,
-                is_from_all,
             }));
         }
-        self.folder = around_folder;
         let found: Rc<[Link]> = found.into();
         self.asked.insert(key, found.clone());
         found
@@ -522,15 +364,6 @@ impl Evaluator<'_, '_> {
     /// The targets or the library that a name is.
     fn linked(&mut self, name: &str, now: When) -> Vec<(When, Linked)> {
         let name = name.trim_start_matches("::@");
-        if let Some(asked) = self.components.asked(name, &self.folder) {
-            let target = |number| (now, Linked::Target(number));
-            return match asked {
-                Asked::One(Ok(number)) => vec![target(number)],
-                Asked::One(Err(name)) => vec![(now, Linked::Other(name))],
-                Asked::Maybe(number) => number.map(target).into_iter().collect(),
-                Asked::All(all) => all.into_iter().map(target).collect(),
-            };
-        }
         if let Some(&number) = self.target_names.get(name) {
             let real = self.targets[number].real.clone();
             if real.is_empty() {
@@ -576,7 +409,7 @@ impl Evaluator<'_, '_> {
                 None => found.push((word, is_inside)),
             }
         };
-        for link in links.iter().filter(|link| link.is_listed) {
+        for link in links {
             let number = match &link.to {
                 Linked::Target(number) => *number,
                 Linked::Other(name) => {
@@ -691,8 +524,7 @@ impl Evaluator<'_, '_> {
         let links = match is_own {
             true => self.links(number),
             false => {
-                let project = self.components.project_of(&self.folder);
-                let mut search = Search::new(&self.components, project, When::ALWAYS);
+                let mut search = Search::default();
                 self.add_links(number, When::ALWAYS, false, false, &mut search);
                 search.found.into()
             }

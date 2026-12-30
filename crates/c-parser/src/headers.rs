@@ -315,8 +315,6 @@ struct Links {
     copies: Vec<FolderId>,
     /// For each folder, the first one around it that is made for tests or examples, or the root.
     tests: Vec<FolderId>,
-    /// The link that can lead to each folder. See [`SearchPaths::with_links`].
-    link_to: HashMap<FolderId, FolderId>,
     /// One of the headers of the core.
     hub: Option<HeaderId>,
     /// The same as `included`, as it is written. Only when some folders are known.
@@ -384,8 +382,6 @@ const MANY_WAYS: usize = 4;
 struct Root {
     folder: FolderId,
     header: HeaderId,
-    /// Only when a link leads to its folder.
-    is_link: bool,
 }
 
 /// What an `#include` asks for.
@@ -448,17 +444,13 @@ impl Way {
             let places = places.take_while(|(folder, _)| *folder == root.folder);
             inside.extend(places.map(|&(_, place)| (place, root)));
         }
-        // In the same folder, the first candidate is the good one. But a link leads to one of them, and nothing says which.
+        // In the same folder, the first candidate is the good one.
         inside.sort_by_key(|(place, _)| *place);
-        inside.dedup_by(|(place, root), (known, _)| place == known && !root.is_link);
+        inside.dedup_by_key(|(place, _)| *place);
         let mut found = Vec::new();
         for (place, root) in inside {
             let one = &self.folders[place as usize];
             if one.is_quoted && !is_local {
-                continue;
-            }
-            if root.is_link {
-                found.push((root.header, BuildWhen::Sometimes));
                 continue;
             }
             found.push((root.header, one.when));
@@ -539,8 +531,6 @@ enum Possible {
 struct TargetKind {
     /// The number of folders in its path.
     depth: u32,
-    /// The last of these folders. `None` when no folder has this name.
-    folder: Option<NameId>,
     is_from_system: bool,
     /// See [`Links::doubtful`].
     is_doubtful: bool,
@@ -1439,7 +1429,6 @@ impl Headers {
         let (own, other) = (&self.compiled, &paths.0);
         let mut pairs = own.files.iter().zip(&other.files);
         own.ways == other.ways
-            && own.links == other.links
             && own.files.len() == other.files.len()
             && pairs.all(|((path, own), (other_path, other))| {
                 let has_same = || has_same_includes(&own.includes, &other.includes);
@@ -1751,17 +1740,6 @@ impl Links {
             }
             links.folder_of.push(folder);
             links.by_name[name as usize].push(id as HeaderId);
-        }
-        for (link, real) in &compiled.links {
-            // Without any header in the real folder, it gives nothing.
-            let Some(real) = links.known_folder(real) else {
-                continue;
-            };
-            let link = names(link).fold(ROOT, |folder, name| {
-                let name = links.name(name);
-                links.folder(folder, name)
-            });
-            links.link_to.insert(real, link);
         }
         links.copies = links.copies();
         links.tests = links.tests();
@@ -2138,15 +2116,10 @@ impl Links {
         let others = include.candidates.iter().filter(|id| Some(**id) != from);
         let roots = others.map(|&id| {
             let folder = self.folder_of[id as usize];
-            // `asm/arch-mx6/clock.h` for `<asm/arch/clock.h>`.
-            let link = self.link_to.get(&folder).copied();
-            let link =
-                link.filter(|_| include.kind.folder != Some(self.folders[folder as usize].name));
             let parent = |folder, _| self.folders[folder as usize].parent;
             Root {
-                folder: (0..include.kind.depth).fold(link.unwrap_or(folder), parent),
+                folder: (0..include.kind.depth).fold(folder, parent),
                 header: id,
-                is_link: link.is_some(),
             }
         });
         roots.collect()
@@ -2325,10 +2298,8 @@ impl Links {
     }
 
     fn kind(&self, include: &IncludedPath) -> TargetKind {
-        let last = folders_in(&include.path).last();
         TargetKind {
             depth: folders_in(&include.path).count() as u32,
-            folder: last.and_then(|name| self.names.get(name)).copied(),
             is_from_system: include.is_from_system(),
             is_doubtful: false,
         }
@@ -2617,7 +2588,7 @@ impl Links {
                 folders.iter().all(|name| own.next() == Some(*name))
             };
             let folder = self.folder_of[*id as usize];
-            is_like(folder) || self.link_to.get(&folder).is_some_and(|&link| is_like(link))
+            is_like(folder)
         };
         let same_name = self.by_name[*name as usize].iter().copied();
         same_name.filter(ends_like).collect()

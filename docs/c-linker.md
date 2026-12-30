@@ -141,8 +141,6 @@ In this order, stopping at the first step that finds something:
     - What a header includes counts too. (+) For several headers, only when none of them declares a name itself. (+) A name that the file
       declares, or that another of its headers gives, doesn't count.
     - (+) This is decided when the project is read. While the code is being typed, the headers stay the same.
-  - In U-Boot, the build makes a link, `asm/arch`, to the folder of the chip. `<asm/arch/clock.h>` is the one of each
-    chip that has it, as "can't tell".
   - (+) A folder that depends on an option: `"a.h"` is the header that is there, because nobody
     compiles a file without its headers. `<a.h>` can also be the one of the system: jemalloc in Redis.
   - (+) When the condition of each folder is known, it says which header an `#include` is: it "depends on the
@@ -200,7 +198,7 @@ In this order, stopping at the first step that finds something:
   - (+) The condition shown with such a link is still the one of its `#if`s. What the file needs is given
     by `build-files kbuild`.
   - (+) It says nothing of a `.c` file that another one includes, or that a plain Makefile also compiles.
-  - (+) In U-Boot, the include folders that Kbuild gives are used, for each architecture that the options of
+  - (+) The include folders that Kbuild gives are used, for each architecture that the options of
     the file allow. A header that is in none of them is made by the build: it is outside the project.
   - (+) In Linux, these folders are not used: most files can be compiled for every architecture, so they settle
     nothing, and reading the project takes twice the time.

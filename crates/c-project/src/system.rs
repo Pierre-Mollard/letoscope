@@ -8,14 +8,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use build_files::Compiler;
 use c_linker::{FileContent, FileId, Project};
-use c_parser::{
-    Condition, DirectiveKind, Directives, Includes, Macros, SearchFolder, SearchPath, Source,
-    saved_struct,
-};
+use c_parser::{Directives, Includes, Macros, SearchFolder, SearchPath, Source, saved_struct};
 
-use super::framework::{Installed, Written};
 use super::in_parallel;
 use super::selected::cleaned;
 
@@ -25,12 +20,6 @@ pub struct System {
     pub project: Project,
     /// The file of each `#include` that comes from the system.
     pub headers: HashMap<Box<str>, Box<str>>,
-    /// For the path of a header that any file can include, how to write it. Only for those of a framework, and those that
-    /// its examples use.
-    pub written: HashMap<Box<str>, Written>,
-    /// The headers that refuse to be read before another one, from their paths, and this one: `freertos/task.h` has an
-    /// `#error` without `freertos/FreeRTOS.h`.
-    pub needs: HashMap<Box<str>, Box<str>>,
     /// All the headers that were searched, with those that are not there.
     asked: BTreeSet<Box<str>>,
     pub folders: SystemFolders,
@@ -50,8 +39,6 @@ fn needed(project: &Project, file: FileId) -> impl Iterator<Item = &str> {
 pub struct SystemFolders {
     /// Those of the compiler and of the C library.
     of_compiler: Vec<PathBuf>,
-    /// They come first.
-    framework: Option<Arc<Installed>>,
     /// The folders that the user gives, then those of the commands of a build, outside the project. They come before the
     /// compiler.
     others: Vec<PathBuf>,
@@ -93,12 +80,6 @@ pub fn inside(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Where a build tool installs its compilers.
-pub fn tools(own: &Compiler) -> Option<PathBuf> {
-    let home = || Some(PathBuf::from(env::var_os("HOME")?).join(own.folder));
-    env::var_os(own.variable).map(PathBuf::from).or_else(home)
-}
-
 /// What an index has of the [`SystemFolders`].
 #[derive(Debug, Default)]
 pub struct SavedFolders {
@@ -125,26 +106,9 @@ impl From<Vec<PathBuf>> for SystemFolders {
 }
 
 impl SystemFolders {
-    /// The same with what the project uses outside its folder.
-    pub fn with(self, framework: Option<Installed>) -> Self {
-        Self {
-            framework: framework.map(Arc::new),
-            ..self
-        }
-    }
-
-    pub fn framework(&self) -> Option<&Installed> {
-        self.framework.as_deref()
-    }
-
-    /// Those of the compiler of this computer, or of the one that a build tool has for itself. There is none when this
-    /// one is not installed: the headers of the computer would be the wrong ones.
-    pub fn new(own: Option<&Compiler>) -> Self {
-        let Some(own) = own else {
-            return Self::under(Path::new("/"), env::consts::ARCH);
-        };
-        let folders = tools(own).map(|tools| Self::installed(&tools, own.names));
-        folders.unwrap_or_default()
+    /// Those of the compiler of this computer.
+    pub fn new() -> Self {
+        Self::under(Path::new("/"), env::consts::ARCH)
     }
 
     /// Those of an older reading. `None` when one of them is not there any more.
@@ -265,9 +229,6 @@ impl SystemFolders {
             let folders = folders.iter().map(|folder| folder.to_str());
             folders.map(|folder| folder.map(str::to_owned)).collect()
         };
-        if self.framework.is_some() {
-            return None;
-        }
         Some(SavedFolders {
             of_compiler: list(&self.of_compiler)?,
             others: list(&self.others)?,
@@ -307,30 +268,9 @@ impl SystemFolders {
         folders.into()
     }
 
-    /// `<name>/esp-14.2.0_20241119/xtensa-esp-elf/lib/gcc/xtensa-esp-elf/14.2.0`
-    fn installed(tools: &Path, names: &[&str]) -> Self {
-        let versions = names.iter().flat_map(|name| inside(&tools.join(name)));
-        let mut compilers = versions.flat_map(|version| inside(&version));
-        let found = compilers.find_map(|compiler| {
-            let own = inside(&compiler.join("lib/gcc")).into_iter().next()?;
-            let version = inside(&own).into_iter().next()?;
-            let library = compiler.join(own.file_name()?);
-            let headers = version.join("include");
-            let folders = [
-                headers,
-                library.join("sys-include"),
-                library.join("include"),
-            ];
-            let folders: Vec<PathBuf> = folders.into_iter().filter(|one| one.is_dir()).collect();
-            let has_library = folders.iter().any(|one| one.join("stdio.h").is_file());
-            has_library.then(|| folders.into())
-        });
-        found.unwrap_or_default()
-    }
-
     /// The first header with this path. `is_ours` says whether a file is one of the project.
     fn find(&self, path: &str, is_ours: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
-        let found = self.find_all(path, None).next();
+        let found = self.find_all(path).next();
         found.or_else(|| self.find_made(path, is_ours))
     }
 
@@ -348,48 +288,19 @@ impl SystemFolders {
         Some(first)
     }
 
-    /// Those that a header, `from`, can include with this path. In the folders of the compiler, all of them:
+    /// Those that a header can include with this path. In the folders of the compiler, all of them:
     /// `#include_next` takes the second one.
-    fn find_all(&self, path: &str, from: Option<&Path>) -> impl Iterator<Item = PathBuf> {
-        let of_framework = self.framework().map_or(&[][..], |one| one.headers(path));
-        // Two folders of a framework often have the same headers, for two options that are never together.
-        let own = of_framework.iter().position(|one| Some(&**one) == from);
-        let first = own.map_or(0, |own| own + 1);
-        let of_framework = of_framework.iter().skip(first).take(1);
+    fn find_all(&self, path: &str) -> impl Iterator<Item = PathBuf> {
         let files = self.others.iter().chain(&self.of_compiler);
         let files = files.map(move |folder| folder.join(path));
-        let files = files.filter(|file| file.is_file());
-        of_framework.cloned().chain(files)
+        files.filter(|file| file.is_file())
     }
 
     /// All the folders, in order.
     fn all(&self) -> impl Iterator<Item = &PathBuf> {
-        let of_framework = self.framework().map_or(&[][..], |one| &one.folders);
         let ours = self.others.iter().chain(&self.of_compiler);
-        of_framework.iter().chain(ours).chain(&self.made)
+        ours.chain(&self.made)
     }
-}
-
-/// The macro that a header asks for: `#ifndef INC_FREERTOS_H`, then `#error`.
-fn needed_macro(directives: &Directives) -> Option<Box<str>> {
-    let errors = directives.list.iter();
-    let mut errors = errors.filter(|one| matches!(one.kind, DirectiveKind::Error));
-    errors.find_map(|one| match directives.full_condition(one.branch) {
-        Condition::Not(inside) => match *inside {
-            Condition::Defined(name) => Some(name.into()),
-            _ => None,
-        },
-        _ => None,
-    })
-}
-
-/// The macro that a header defines to be read once.
-fn guard(directives: &Directives) -> Option<Box<str>> {
-    let mut branches = directives.list.iter().filter_map(|one| match one.kind {
-        DirectiveKind::Branch(id) => Some(directives.branch(id)),
-        _ => None,
-    });
-    branches.find_map(|branch| branch.guard.as_deref().map(Box::from))
 }
 
 /// Whether a file of the disk is one of a project, that is read with it.
@@ -464,34 +375,17 @@ impl System {
         is_ours: &dyn Fn(&Path) -> bool,
     ) -> io::Result<Self> {
         let mut headers = HashMap::new();
-        let mut written = HashMap::new();
         let mut main = String::new();
         let mut known: HashSet<PathBuf> = HashSet::new();
         let mut left: Vec<PathBuf> = Vec::new();
-        // All the headers of a framework: their names are proposed before any file includes them.
-        let paths = asked.iter().map(|path| &**path);
-        let paths = paths.chain(folders.framework().into_iter().flat_map(Installed::paths));
-        let paths: BTreeSet<&str> = paths.collect();
-        for path in paths {
+        for path in &asked {
             if let Some(file) = folders.find(path, is_ours) {
                 main += &format!("#include <{path}>\n");
                 let text: Box<str> = file.to_string_lossy().into();
-                if let Some(framework) = folders.framework() {
-                    // Two paths can lead to the same header.
-                    let one = framework.written(&text, path);
-                    let count = |one: &Written| one.counts.iter().sum::<usize>();
-                    let known: &mut Written =
-                        written.entry(text.clone()).or_insert_with(|| one.clone());
-                    if count(&one) > count(known) {
-                        *known = one;
-                    }
-                }
-                headers.insert(path.into(), text);
+                headers.insert(path.clone(), text);
                 left.push(file);
             }
         }
-        let mut needs: Vec<(Box<str>, Box<str>)> = Vec::new();
-        let mut guards: HashMap<Box<str>, Box<str>> = HashMap::new();
         // The headers that they include, and so on.
         let mut texts: Vec<(String, Vec<u8>)> = Vec::new();
         while let Some(file) = left.pop() {
@@ -505,15 +399,13 @@ impl System {
             let path = file.to_string_lossy().into_owned();
             let source = Source::new(&code);
             let directives = Directives::read(&source, &source.tokens());
-            needs.extend(needed_macro(&directives).map(|name| (path.as_str().into(), name)));
-            guards.extend(guard(&directives).map(|name| (name, path.as_str().into())));
             for include in Includes::read(&path, &source, &directives).list {
                 let own = file.parent().map(|folder| folder.join(&*include.path));
                 match own.filter(|own| include.is_local && own.is_file()) {
                     Some(own) => left.push(cleaned(&own)),
                     None => {
                         let before = left.len();
-                        left.extend(folders.find_all(&include.path, Some(&file)));
+                        left.extend(folders.find_all(&include.path));
                         if left.len() == before {
                             left.extend(folders.find_made(&include.path, is_ours));
                         }
@@ -549,13 +441,9 @@ impl System {
         let contents = in_parallel(&texts, |(path, code)| {
             Ok(FileContent::read(path, &Source::new(code), &macros))
         });
-        let needs = needs.into_iter();
-        let needs = needs.filter_map(|(path, name)| Some((path, guards.get(&name)?.clone())));
         Ok(Self {
             project: Project::new(macros, contents?),
             headers,
-            written,
-            needs: needs.collect(),
             asked,
             folders,
         })
@@ -626,39 +514,6 @@ mod tests {
         assert_eq!(folder.inside(&found)[0], "usr/lib/clang/18/include");
         let nothing = SystemFolders::under(&folder.0.join("nothing"), "x86_64");
         assert!(nothing.of_compiler.is_empty());
-    }
-
-    #[test]
-    fn folders_of_an_installed_compiler() {
-        let version = |name: &str, number: &str| {
-            let compiler = format!("tools/{name}/esp-{number}_2024/{name}");
-            [
-                format!("{compiler}/lib/gcc/{name}/{number}/include/stddef.h"),
-                format!("{compiler}/{name}/include/stdio.h"),
-                format!("{compiler}/{name}/sys-include/other.h"),
-            ]
-        };
-        let versions = [
-            version("xtensa", "9.3.0"),
-            version("xtensa", "14.2.0"),
-            version("riscv32", "15.1.0"),
-        ];
-        let files: Vec<(&str, &str)> = versions
-            .iter()
-            .flatten()
-            .map(|path| (&**path, ""))
-            .collect();
-        let folder = Folder::new("installed", &files);
-        let find = |names: &[&str]| folder.inside(&SystemFolders::installed(&folder.0, names));
-        let compiler = "tools/xtensa/esp-14.2.0_2024/xtensa";
-        let expected = [
-            format!("{compiler}/lib/gcc/xtensa/14.2.0/include"),
-            format!("{compiler}/xtensa/sys-include"),
-            format!("{compiler}/xtensa/include"),
-        ];
-        assert_eq!(find(&["tools/xtensa", "tools/riscv32"]), expected);
-        assert!(find(&["tools/none", "tools/riscv32"])[0].contains("riscv32/15.1.0"));
-        assert!(find(&["tools/none"]).is_empty());
     }
 
     fn project(files: &[(&str, &str)]) -> Project {

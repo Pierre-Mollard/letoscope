@@ -23,7 +23,7 @@ All of them are only in the C files. `<leader>` is the space in LazyVim. To chan
 | `<leader>cp` | how the program arrives at this function: the calls from its start down to it | on `ext4_mkdir`: from the system call `mkdirat` |
 | `<leader>cg` | what the changes since the last commit touch | |
 | `<leader>ct` | everything that the project can build, by kind: the names such as `clean`, the programs, the libraries, the images, the generated files | |
-| `<leader>cb` | look at one build. The rest of the code is shown as a comment | needs a `.config`, an `sdkconfig`, the `config.mak` of `./configure`, or a `compile_commands.json` |
+| `<leader>cb` | look at one build. The rest of the code is shown as a comment | needs a `.config`, the `config.mak` of `./configure`, or a `compile_commands.json` |
 
 `CTRL-O` comes back after a jump, and `CTRL-T` after `gd`.
 
@@ -53,7 +53,7 @@ The changes in several files are shown before they are made, and nothing is save
 | Command | |
 |---|---|
 | `:Letoscope settle CONFIG_X on`, or `off` | removes an option from the whole project, as if it was always on, or always off |
-| `:Letoscope build sdkconfig` | looks at this build. Without a name, a list |
+| `:Letoscope build .config` | looks at this build. Without a name, a list |
 | `:Letoscope all-builds` | comes back to all the builds |
 | `:Letoscope definition` | the same as `gd`. Each key has its command: `definition`, `declaration`, `type`, `implementation`, `uses`, `callers`, `header`, `search`, `symbols`, `needs`, `macro`, `versions`, `paths`, `changes`, `targets`, `rename` |
 

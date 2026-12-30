@@ -91,7 +91,6 @@ Proposed, and already done in the editor, to be reviewed by Pierre:
 | Project | Described by |
 |---|---|
 | Linux, U-Boot | `.config` |
-| ESP-IDF | `sdkconfig` of the application |
 | Others | `compile_commands.json`, or values given by the user, such as `BUILD_TLS=yes` |
 
 - Files that only one project has, such as the `.make-settings` of Redis, are not read for this: the user gives the values.
@@ -119,6 +118,14 @@ each name refers to in the whole project. The map and the LSP server both use it
 listed in [c-linker.md](c-linker.md). It is being written.
 
 ## Build files
+
+**A hard rule, decided by Pierre on 2026-12-30 (LETO-130): nothing in letoscope knows how one project is built.** It must work on any C project.
+
+- A build tool that any project can use can be in the code: Make, Autoconf and Automake, CMake, Meson, Kbuild with Kconfig. Not a project, a
+  framework or a board: no file name, script, variable or function that only one of them has.
+- What a project needs is only added as a general rule of its build tool. Otherwise it is reported, and `compile_commands.json` explains it.
+- So BusyBox, CPython and ESP-IDF are only explained once they are built. To be decided: a general way to see all their compilations, which
+  stays the goal.
 
 They say what the project produces (programs, libraries, images to flash), from which files and
 under which conditions. This settles some of the links that the linker can't choose alone, and says
@@ -201,8 +208,6 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
     of the build files by hand: the editor doesn't show it.
 - (+) The programs that a Kbuild build runs, `hostprogs`, and `userprogs`, are given with their own options and folders, never those of the
   kernel (LETO-129). A file that is in the kernel and in such a program is there twice.
-- (+) BusyBox is read as Kbuild, with the files that it writes from the comments of its C files (`//kbuild:`, `//config:`).
-- (+) CPython: `Makefile.pre.in` is a Makefile, and `Modules/Setup*` give its modules.
 - (+) A line of a Makefile whose conditions take too much is read with simpler ones: "a condition that is too long". When all the Makefiles
   together take about 2 GB, the rest isn't read, and it is reported (LETO-95). HAProxy, with its 80 options, is read in 1 s. RIOT stops there.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
@@ -299,21 +304,21 @@ Claude.
 
 Kbuild and Kconfig are written (LETO-35). The precisions added while writing it, to be reviewed:
 
-- (+) The architecture and the stage of U-Boot are options like the others: `SRCARCH = arm`,
-  `CONFIG_SPL_BUILD = y`. All of them are read at once.
+- (+) The architecture is an option like the others: `SRCARCH = arm`. All of them are read at once.
+- (+) The options of the files come from the `c_flags` of the project, in its own `scripts/Makefile.lib`. Its first folders are those of any list whose
+  name ends with `-dirs`, and this name is the one of the program.
 - (+) `CONFIG_USB = m` in a folder's name only builds the modules of this folder, not its `obj-y`, as
   Kbuild does.
 - (+) What no list says, but that the rules need, is given too: the boot images, the vDSO, the EFI stub.
 - (+) A source that the build makes, such as `x509.asn1.c`, is in "not read", with this reason.
-- (+) A module, `usbcore.ko`, is a new kind of product. Each stage of U-Boot is a program:
-  `spl/u-boot-spl`. An image is what the top Makefile starts Kbuild for, such as `bzImage`.
+- (+) A module, `usbcore.ko`, is a new kind of product. An image is what the top Makefile starts Kbuild for, such as `bzImage`.
 - (+) The user is supposed to give no other variable to Make than the options: `KCFLAGS` is empty.
 - (+) Kconfig is only used to say what is impossible. When it isn't sure, a combination is possible. An
   option that is only `y` or nothing is never shown with `m`. The rest of the conditions is shown as the
   Makefiles say it, without what Kconfig adds.
 - (+) A `.config` can be given: it says which files this build compiles.
 
-CMake is written (LETO-36), with the components of ESP-IDF. The precisions added while writing it, to be
+CMake is written (LETO-36). The precisions added while writing it, to be
 reviewed:
 
 - (+) The outermost `CMakeLists.txt` that has a `project()` is read first, and then those that it adds. One that
@@ -334,25 +339,6 @@ reviewed:
   files this way.
 - (+) A condition with more than 1000 tests isn't written: it says the names of its first options. This is also true
   for Makefiles.
-
-For the components of ESP-IDF:
-
-- What its functions do is known in advance, as the rules that Make has by itself. Each component is read alone, from
-  its own `CMakeLists.txt`, with `CONFIG_...` and `IDF_TARGET` as options. It gives a static library, with its files,
-  its folders, and the components of `REQUIRES` and `PRIV_REQUIRES`.
-- (+) `IDF_TARGET` is one of the chips of `components/soc`, or of a list when ESP-IDF isn't in the project. With only
-  one configuration, it is `esp32` when nobody gives it, as for ESP-IDF.
-- (+) Two components can have the same name. The one of the same project is taken first, then the one of ESP-IDF, as
-  the real build does.
-- (+) The components that all the others need, such as `freertos` and `log`, give their folders. They are not in the
-  libraries of each component, since it doesn't ask for them.
-- (+) A component `main` that requires nothing sees the folders of all the others: ESP-IDF does this too.
-- (+) What an application changes in a component of ESP-IDF, for itself only, is in "not read".
-- (+) Each project gives its program, `build/hello_world.elf`, with the libraries of its components: `main` and all that
-  it needs with `MINIMAL_BUILD`, the ones of `COMPONENTS`, or all of them.
-- (+) In ESP-IDF itself, the bootloader and the TEE are other programs, with their own files in the same components. They
-  are values of one option: `when the program = bootloader`. The others are `application`, `TEE` and `ULP`. In the
-  project of a user, there is only the application, and nothing is said.
 
 Proposed:
 
@@ -397,7 +383,7 @@ Decided:
   project and that git doesn't ignore, is known as soon as it is saved.
 - The server follows git: `git add`, `git checkout`, `git pull`. It looks at the date of `.git/index`, so no other
   dependency is needed. A file that another program changes without git is not seen before the next change of git.
-- It also follows the build files: `CMakeLists.txt`, Makefiles, Kconfig and `sdkconfig`, even when git doesn't track them.
+- It also follows the build files: `CMakeLists.txt`, Makefiles, Kconfig and `.config`, even when git doesn't track them.
 
 Proposed, and already done, to be reviewed by Pierre:
 
@@ -468,12 +454,7 @@ Proposed, and already done, to be reviewed by Pierre:
 - (+) The names of the system, such as `printf`, `uint32_t` or the fields of `struct stat`, lead to the headers of the
   compiler and of the C library. They are read apart, after the project, and never change its links. They are used
   when the project doesn't define the name, or only in some builds: then, both are shown.
-- (+) The folders of these headers are the usual ones of GCC and clang, and the ones of the compilers that ESP-IDF
-  installs. No program is run to find them.
-- (+) For an application of ESP-IDF, the headers of ESP-IDF are read apart too, wherever it is on the disk: from
-  the last build, `IDF_PATH`, or the usual places. A message says when it isn't found. Only its headers are read, for the
-  chip of the application.
-- (+) The examples of ESP-IDF say which header to add for a name, and which names come first.
+- (+) The folders of these headers are the usual ones of GCC and clang. No program is run to find them.
 - (+) The headers of the system have sides for all the compilers and all the processors. Only the ones for GCC, on this
   computer, are shown. The code of the project keeps all its sides.
 - (+) Completion: the fields after `a->`, the tags, the labels, the paths, the macros of an `#if`, or any name. The order
@@ -486,7 +467,7 @@ Proposed, and already done, to be reviewed by Pierre:
   `__attribute__((...))` and `[[...]]`, and the names of the C library whose header isn't included anywhere yet, with their `#include`.
   (+) `return` has no form. (+) These last names are a list of about 400 names, only for the headers that are installed.
 - (+) The added path is one that other files of the project already write. When it works in the code but not in the
-  include folders of the file, such as a component of ESP-IDF that is not in `REQUIRES`, it is added and the list says it.
+  include folders of the file, it is added and the list says it.
 - (+) The line goes after the ones of the same folder, or else after the last one with the same quotes, and never in an
   `#if` that doesn't contain the cursor.
 - (+) The names of the type that is expected come first in the completion. The types are compared as they are written,
@@ -656,7 +637,7 @@ Proposed, for the next steps:
 | Step | Gives | Needs |
 | --- | --- | --- |
 | 1. Navigation | definition, declaration, uses, callers, search of a name, outline of a file, signature and condition under the cursor, local variables | the linker, and the local names from the parser |
-| 2. Chosen build | the user picks a `.config` or an `sdkconfig`: its links come first, the rest is dimmed | step 1 |
+| 2. Chosen build | the user picks a `.config`: its links come first, the rest is dimmed | step 1 |
 | 3. Types | fields (`a->b`), completion, better links for the calls through pointers | the types of expressions |
 | 4. Diagnostics and changes | the most common errors while typing, what we are sure of (useless include, broken guard, function defined nowhere), renaming on all the sides | step 1, and step 3 for the fields |
 

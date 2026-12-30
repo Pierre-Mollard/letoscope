@@ -4,7 +4,6 @@
 use std::rc::Rc;
 
 use super::blocks::{Block, Function};
-use super::esp_idf::{self, Named};
 use super::made::Link;
 use super::names::Names;
 use super::syntax::{Argument, Command, Kind};
@@ -46,7 +45,7 @@ const NAMES_ON_LINUX: [(&str, &str); 6] = [
 const BUILD_FOLDERS: [&str; 3] = ["build", "_build", "_cmake_build"];
 
 /// A target, one of its properties, and the project that is built.
-type Asking = (usize, &'static str, Rc<str>);
+type Asking = (usize, &'static str);
 
 /// The blocks of the files, by their path.
 pub(super) type Parsed = HashMap<Rc<str>, Rc<[Block]>>;
@@ -75,25 +74,8 @@ pub(super) struct Evaluator<'p, 'c> {
     pub top: Rc<str>,
     /// The folder where it is built, from the folder of the project.
     pub build: String,
-    /// The same for the folders that are built somewhere else.
-    pub bases: HashMap<Rc<str>, String>,
-    /// The components of ESP-IDF, by their name.
-    pub components: Named,
-    /// When `project()` makes a program of ESP-IDF, and these programs.
-    pub starts_idf: When,
-    pub programs: Vec<esp_idf::Program>,
-    /// What each component needs, for a project, with or without all the components, and those that all of them need.
-    pub needed: HashMap<(usize, Rc<str>, bool, bool), esp_idf::Needed>,
-    /// The variables of the environment that are known.
-    pub environment: HashMap<Rc<str>, Text>,
     /// The configurations that are read: nothing is said of the others.
     pub valid: When,
-    /// The same for some targets.
-    pub valid_for: HashMap<usize, When>,
-    /// For those that are only for one kind of program.
-    pub kinds_for: HashMap<usize, When>,
-    /// The file that says so.
-    pub start: Rc<str>,
     names: &'p Names,
     useful: &'p Useful,
     /// The variables of the functions and the folders that are open, the last one first looked at.
@@ -114,12 +96,8 @@ pub(super) struct Evaluator<'p, 'c> {
     pub target_names: HashMap<Rc<str>, usize>,
     /// What each target is linked with, once all the files are read.
     pub links: HashMap<usize, Rc<[Link]>>,
-    /// The same for each property that says it, by its name only. It depends on the project that is built.
+    /// The same for each property that says it, by its name only.
     pub asked: HashMap<Asking, Rc<[Link]>>,
-    /// The same in some configurations only.
-    pub asked_in: HashMap<(Asking, When), Rc<[Link]>>,
-    /// The project of each target.
-    pub projects_of: HashMap<usize, Rc<str>>,
     /// The values of some properties of the targets, that are the same for all those that read them.
     pub values: HashMap<(usize, &'static str), Rc<[Word]>>,
     /// What each folder of the headers is.
@@ -225,16 +203,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             root,
             top: top.into(),
             build: build_folder(files, top),
-            bases: HashMap::default(),
-            components: Named::default(),
-            starts_idf: When::NEVER,
-            programs: Vec::new(),
-            needed: HashMap::default(),
-            environment: HashMap::default(),
             valid: When::ALWAYS,
-            valid_for: HashMap::default(),
-            kinds_for: HashMap::default(),
-            start: top.into(),
             names,
             useful,
             scopes: vec![Scope::new(When::ALWAYS, When::ALWAYS)],
@@ -248,8 +217,6 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             target_names: HashMap::default(),
             links: HashMap::default(),
             asked: HashMap::default(),
-            asked_in: HashMap::default(),
-            projects_of: HashMap::default(),
             values: HashMap::default(),
             folder_texts: HashMap::default(),
             paths: HashMap::default(),
@@ -291,14 +258,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     /// Reports something that can't be read without running it.
     pub fn report(&mut self, reason: impl Into<String>) {
         let mut reason = reason.into();
-        let mut place = self.place.clone();
+        let place = self.place.clone();
         if let Some(from) = &self.called_from {
-            // Its functions are not in the project.
-            if *place.file == *esp_idf::FILE {
-                place = from.clone();
-            } else {
-                reason += &format!(", called by {}:{}", from.file, from.line);
-            }
+            reason += &format!(", called by {}:{}", from.file, from.line);
         }
         let found = NotRead { place, reason };
         if !self.not_read.contains(&found) {
@@ -317,13 +279,6 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     /// The same in the folder where it is built.
     pub fn built(&self, path: &str) -> String {
-        let mut around = (!self.bases.is_empty()).then_some(path);
-        while let Some(folder) = around {
-            if let Some(base) = self.bases.get(folder) {
-                return self.absolute(&format!("{base}{}", &path[folder.len()..]));
-            }
-            around = folder.rsplit_once('/').map(|(around, _)| around);
-        }
         let inside = path.strip_prefix(&*self.top).unwrap_or(path);
         let inside = inside.trim_start_matches('/');
         match inside {
@@ -892,17 +847,6 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             .insert(name.into(), Variable::new(value));
     }
 
-    /// Opens what is around a component, and closes it. Each one has its own limit.
-    pub fn start_component(&mut self) {
-        self.open_scope(When::ALWAYS);
-        self.steps = 0;
-        self.is_too_long = false;
-    }
-
-    pub fn end_component(&mut self) {
-        self.scopes.pop();
-    }
-
     /// The variable that a command changes, with the condition for its scope.
     fn changed_variable(&mut self, name: &str, now: When, level: Level) -> (&mut Variable, When) {
         let (scope, now) = match level {
@@ -1140,10 +1084,6 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     fn value_of(&mut self, start: &str, name: &Text, now: When) -> Text {
         if start == "$ENV{" {
-            let known = name.always().and_then(|name| self.environment.get(&name));
-            if let Some(known) = known {
-                return known.clone();
-            }
             let shown = name.always().map(|name| shown(self.conditions, &name));
             let shown = shown.unwrap_or_default();
             let unknown = Unknown::Option(format!("ENV{{{shown}}}").into());
@@ -1193,7 +1133,6 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     /// The words that are never there together are only one argument.
     fn choice(&mut self, words: &[Word], now: When) -> Option<Item> {
-        // There are more than ten chips in ESP-IDF.
         const MOST: usize = 32;
         if !(2..=MOST).contains(&words.len()) {
             return None;

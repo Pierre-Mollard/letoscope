@@ -96,8 +96,6 @@ text of the files.
 What they read can be kept in a `Cache` for the next questions, as long as the project is the same: a big header is then
 read once, and not at each letter.
 
-A project can also use a `Framework`, such as ESP-IDF: headers that any file can include, and examples that show how.
-
 ## Code that is half-written
 
 After `/*` or `{`, all that follows would be in the comment or in the function until it is closed. `written` compares a

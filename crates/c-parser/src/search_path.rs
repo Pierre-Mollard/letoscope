@@ -130,13 +130,6 @@ impl SearchPaths {
     pub fn new(files: impl IntoIterator<Item = (Includes, Vec<SearchPath>)>) -> Self {
         Self(Compiled::new(files))
     }
-
-    /// Adds the folders that the build only makes as links: `asm/arch` can be `asm/arch-mx6`, or the folder of another
-    /// chip. Each link comes with one of the folders that it can be.
-    pub fn with_links(mut self, links: Vec<(Box<str>, Box<str>)>) -> Self {
-        self.0.links = links;
-        self
-    }
 }
 
 /// The files whose folders are known.
@@ -146,8 +139,6 @@ pub(crate) struct Compiled {
     pub ways: Vec<SearchPath>,
     /// In order.
     pub files: BTreeMap<Box<str>, CompiledFile>,
-    /// See [`SearchPaths::with_links`].
-    pub links: Vec<(Box<str>, Box<str>)>,
     pub choices: PathChoices,
 }
 
@@ -236,7 +227,6 @@ saved_struct!(SearchFolder {
 saved_struct!(Compiled {
     ways,
     files,
-    links,
     choices
 });
 saved_struct!(CompiledFile { includes, ways });

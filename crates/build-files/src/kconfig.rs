@@ -5,8 +5,6 @@
 //! Only the limits of each option are known. They are too wide sometimes, never too narrow: a condition
 //! that is said to be impossible is.
 
-mod usual;
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +13,6 @@ use crate::Place;
 use crate::conditions::{Allowed, Conditions, Test, Unknown, UnknownId, Values, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
-use crate::kbuild::STAGES;
 
 /// Files inside each other.
 const MAX_DEPTH: usize = 40;
@@ -115,8 +112,6 @@ pub(crate) struct Kconfig {
     options: HashMap<Rc<str>, Described>,
     choices: Vec<Choice>,
     modules: Option<Rc<str>>,
-    /// In U-Boot, the architecture is an option.
-    has_stages: bool,
     limits: HashMap<UnknownId, Rc<Limits>>,
     cases: HashMap<When, Arc<[Case]>>,
 }
@@ -429,20 +424,13 @@ struct Parser<'p> {
 }
 
 /// Reads the options, from the file `Kconfig` of the top folder. `None` when there is none.
-pub(crate) fn read(files: &Files, top: &str, has_stages: bool) -> Option<Kconfig> {
-    // The second one is the name of BusyBox.
-    let mut names = ["Kconfig", "Config.in"]
-        .map(|name| format!("{top}{name}"))
-        .into_iter();
-    let first = names.find(|path| files.has(path))?;
+pub(crate) fn read(files: &Files, top: &str) -> Option<Kconfig> {
+    let first = format!("{top}Kconfig");
     files.text(&first)?;
     let mut parser = Parser {
         files,
         top,
-        found: Kconfig {
-            has_stages,
-            ..Kconfig::default()
-        },
+        found: Kconfig::default(),
         blocks: Vec::new(),
         current: Current::Nothing,
         depth: 0,
@@ -969,22 +957,6 @@ impl Kconfig {
         let Unknown::Option(name) = conditions.get(id).clone() else {
             return Limits::default();
         };
-        if *name == *"SRCARCH" {
-            // U-Boot: `ARCH := $(CONFIG_SYS_ARCH)`.
-            return match self.options.get("SYS_ARCH") {
-                Some(option) if self.has_stages => self.text_limit(conditions, id, option),
-                _ => Limits::default(),
-            };
-        }
-        if let Some((stage, _)) = STAGES.iter().find(|(stage, _)| **stage == *name) {
-            let option = stage
-                .trim_start_matches("CONFIG_")
-                .trim_end_matches("_BUILD");
-            let built = conditions.is(id, "y");
-            let option = Self::id(conditions, option);
-            let option = conditions.is(option, "y");
-            return Limits::from(vec![implies(conditions, built, option)]);
-        }
         let Some(name) = name.strip_prefix("CONFIG_") else {
             return Limits::default();
         };

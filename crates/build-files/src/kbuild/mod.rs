@@ -7,7 +7,6 @@
 //! built is found after, from the folders that lead to it.
 
 mod follow;
-pub(crate) mod generated;
 mod products;
 mod search;
 
@@ -59,22 +58,12 @@ subdir-m :=
 targets :=
 ";
 
-/// The variables with the options of all the files. Few folders change them.
-const COMMON: [&str; 6] = [
-    "NOSTDINC_FLAGS",
-    "LINUXINCLUDE",
-    "UBOOTINCLUDE",
-    "KBUILD_CPPFLAGS",
-    "KBUILD_CFLAGS",
-    "PLATFORM_CPPFLAGS",
-];
-const COMMON_OPTIONS: &str = "$(NOSTDINC_FLAGS) $(LINUXINCLUDE) $(UBOOTINCLUDE) \
-    $(if $(LINUXINCLUDE),-include include/linux/compiler_types.h) \
-        $(KBUILD_CPPFLAGS) $(KBUILD_CFLAGS) $(PLATFORM_CPPFLAGS)";
-/// In the first stages of U-Boot.
-const STAGE_OPTIONS: &str = "$(if $(CONFIG_XPL_BUILD),-DCONFIG_XPL_BUILD) \
-    $(if $(CONFIG_SPL_BUILD),-DCONFIG_SPL_BUILD) $(if $(CONFIG_TPL_BUILD),-DCONFIG_TPL_BUILD) \
-    $(if $(CONFIG_VPL_BUILD),-DCONFIG_VPL_BUILD)";
+/// Where a project says the options of its files, and the variables that have them.
+const FLAGS_FILES: [&str; 2] = ["scripts/Makefile.lib", "scripts/Makefile.build"];
+const FLAGS: [&str; 4] = ["c_flags", "_c_flags", "orig_c_flags", "ccflags-y"];
+
+/// The options that every version has.
+const USUAL_FLAGS: [&str; 2] = ["KBUILD_CPPFLAGS", "KBUILD_CFLAGS"];
 
 /// Where the kernel, or a module, gets its files.
 const OBJECTS: [&str; 4] = ["obj-y", "obj-m", "lib-y", "lib-m"];
@@ -219,17 +208,6 @@ impl Reached {
     }
 }
 
-/// The first programs that U-Boot starts are made of the same files, with other options. The files of
-/// each stage are read with a different prefix: `CONFIG_SPL_DM` instead of `CONFIG_DM`.
-pub(crate) const STAGES: [(&str, &str); 3] = [
-    ("CONFIG_SPL_BUILD", "spl"),
-    ("CONFIG_VPL_BUILD", "vpl"),
-    ("CONFIG_TPL_BUILD", "tpl"),
-];
-
-/// The Makefile of these stages, in U-Boot. It was `Makefile.spl` before 2025.
-const STAGE_FILES: [&str; 2] = ["scripts/Makefile.xpl", "scripts/Makefile.spl"];
-
 struct Kbuild<'k, 'p, 'c> {
     conditions: &'k mut Conditions<'c>,
     files: &'p Files<'p>,
@@ -244,22 +222,16 @@ struct Kbuild<'k, 'p, 'c> {
     known: BTreeSet<&'p str>,
     /// Those that the top Makefile gives itself, without a `Kbuild` file.
     given: Vec<Word>,
-    /// When one of the first stages of U-Boot is built, if it has some, and when each one is.
-    stage: When,
-    stages: Vec<(When, &'static str)>,
+    /// The names of the variables with the options of all the files, and the text with these options.
+    flags: (Vec<String>, String),
+    /// The program that has all of the kernel.
+    program: String,
     /// The name of the architecture.
     architecture: Text,
     /// The options that all the files have, from the first Makefile that doesn't change them.
     common: Option<Rc<Compile>>,
     /// The options that are never `m`.
     switches: Rc<HashSet<Box<str>>>,
-}
-
-/// Whether the project has the first stages of U-Boot.
-pub(crate) fn has_stages(files: &Files, top: &str) -> bool {
-    STAGE_FILES
-        .iter()
-        .any(|name| files.has(&format!("{top}{name}")))
 }
 
 /// Reads the project whose top folder is this one. `switches` are the options that are never `m`.
@@ -280,15 +252,14 @@ pub(crate) fn read(
         not_read: Vec::new(),
         known: BTreeSet::new(),
         given: Vec::new(),
-        stage: When::NEVER,
-        stages: Vec::new(),
+        flags: flags(files, top),
+        program: String::new(),
         architecture: Text::default(),
         common: None,
         switches: Rc::new(switches),
     };
     all.find_folders();
     all.read_top();
-    all.read_stages();
     let mut left = VecDeque::from([Rc::from("")]);
     while let Some(folder) = left.pop_front() {
         let found = all.read_folder(&folder);
@@ -315,6 +286,7 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
         let mut all = Evaluator::new(self.conditions, self.files, folder, file, self.root);
         all.in_names = Some(in_names);
         all.doubts = Some(Vec::new());
+        all.up_to_date = &MADE;
         all
     }
 
@@ -368,7 +340,6 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
     fn read_top(&mut self) {
         self.architecture = self.find_architectures();
         let architecture = self.architecture.clone();
-        let has_stages = self.stage_file().is_some();
         let file = format!("{}Makefile", self.top);
         let mut all = self.evaluator(&file);
         let known = [
@@ -382,8 +353,6 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
             ("KBUILD_SRC", "."),
             ("skip-makefile", ""),
             ("KBUILD_EXTMOD", ""),
-            // In U-Boot, whether `.config` changed.
-            ("autoconf_is_old", ""),
         ];
         let known = known.map(|(name, value)| (name, Text::literal(value)));
         for (name, value) in known {
@@ -392,26 +361,20 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
         for name in ARCHITECTURE {
             Self::fix(&mut all, name, architecture.clone());
         }
-        if has_stages {
-            Self::fix(&mut all, "PHASE_", Text::default());
-        }
         all.read_file(&file, When::ALWAYS);
-        // U-Boot, Linux before 6.1, and BusyBox.
+        // Many projects have the list of their first folders: `vmlinux-dirs`, for `vmlinux`.
         let mut given = Vec::new();
-        for name in ["u-boot-dirs", "vmlinux-dirs", "busybox-dirs"] {
-            if all.find(name).is_some() {
-                given.append(&mut all.list(name));
-            }
+        let is_list = |name: &&Rc<str>| name.ends_with(DIRS);
+        let mut lists: Vec<Rc<str>> = all.variables.keys().filter(is_list).cloned().collect();
+        lists.sort();
+        for name in &lists {
+            given.append(&mut all.list(name));
         }
+        let program = program(&mut all, &lists);
         // The images of the kernel: `$(MAKE) $(build)=$(boot) $(KBUILD_IMAGE)`.
         let mut followed = Followed::default();
         all.follow("all", When::ALWAYS, &mut followed);
         given.append(&mut followed.finish(all.conditions).1);
-        // Only the script that links the kernel says this one.
-        if all.has_source("init/version-timestamp") {
-            let name = format!("init{GOAL}init/version-timestamp.o");
-            given.push(Word::new(When::ALWAYS, name));
-        }
         // `make menuconfig`: the pattern of its rule, `%config`, says no name.
         let settings = "scripts/kconfig";
         if all.has_makefile(settings) {
@@ -420,50 +383,7 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
         }
         self.environment = all.environment();
         self.given = given;
-    }
-
-    /// The file that builds the first stages of U-Boot.
-    fn stage_file(&self) -> Option<String> {
-        let names = STAGE_FILES.iter();
-        let mut paths = names.map(|name| format!("{}{name}", self.top));
-        paths.find(|path| self.files.has(path))
-    }
-
-    /// Finds the folders of the first stages of U-Boot: the same ones as the last stage, but not all.
-    fn read_stages(&mut self) {
-        let Some(file) = self.stage_file() else {
-            return;
-        };
-        for (option, name) in STAGES {
-            let option = self.conditions.unknown(Unknown::Option(option.into()));
-            let when = self.conditions.is(option, "y");
-            self.stages.push((when, name));
-            self.stage = self.conditions.or(self.stage, when);
-        }
-        let stage = self.stage;
-        let architecture = self.architecture.clone();
-        for word in &mut self.given {
-            word.when = self.conditions.without(word.when, stage);
-        }
-        let environment = std::mem::take(&mut self.environment);
-        let mut all = self.evaluator(&file);
-        for given in &environment {
-            all.give(given, false);
-        }
-        Self::fix(&mut all, "obj", Text::literal("spl"));
-        for name in ARCHITECTURE {
-            Self::fix(&mut all, name, architecture.clone());
-        }
-        all.read_file(&file, When::ALWAYS);
-        let folders = all.list("u-boot-spl-dirs");
-        self.environment = environment;
-        for word in folders {
-            let when = self.conditions.and(word.when, stage);
-            let folder = word.text.strip_prefix("spl/").unwrap_or(&word.text);
-            if when != When::NEVER {
-                self.given.push(Word::new(when, folder));
-            }
-        }
+        self.program = program;
     }
 
     /// The folders that a path can be, when a part of it is not known: `board/$(BOARD)`.
@@ -550,50 +470,32 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
             found.kernel = whole.cloned().collect();
         }
         found.file = file.as_str().into();
-        let stage = self.stage;
         let architecture = self.architecture.clone();
         let environment = std::mem::take(&mut self.environment);
         let mut usual = self.common.take();
-        let mut includes = ["scripts/Kbuild.include", "scripts/Makefile.compiler"];
-        if stage != When::NEVER {
-            // It also includes the first one.
-            includes[0] = "scripts/Kbuild.uboot";
-        }
+        let includes = ["scripts/Kbuild.include", "scripts/Makefile.compiler"];
         let includes = includes.map(|name| format!("{}{name}", self.top));
-        let rules = format!("{}scripts/Makefile.lib-u-boot", self.top);
+        let (flags, options) = self.flags.clone();
         let mut all = self.evaluator(&file);
         for given in &environment {
             all.give(given, false);
         }
         let here = if folder.is_empty() { "." } else { folder };
-        all.read(&format!("{LISTS}src := {here}\n"), 0, When::ALWAYS);
+        let start = format!("{LISTS}src := {here}\nsrctree := .\nobjtree := .\n");
+        all.read(&start, 0, When::ALWAYS);
         for name in ARCHITECTURE {
             Self::fix(&mut all, name, architecture.clone());
         }
         Self::fix(&mut all, "obj", Text::literal(here));
-        if stage != When::NEVER {
-            let mut value = Text::default();
-            value.push(stage, "y");
-            Self::fix(&mut all, "CONFIG_XPL_BUILD", value);
-        }
         for path in &includes {
             all.read_file(path, When::ALWAYS);
         }
         all.read_file(&file, When::ALWAYS);
-        // The rules that U-Boot adds to those of Kbuild.
-        if all.files.has(&rules) {
-            all.read_file(&rules, When::ALWAYS);
-        }
-        let is_changed = COMMON.iter().any(|name| all.is_changed(name));
+        let is_changed = flags.iter().any(|name| all.is_changed(name));
         let common = match &usual {
             Some(common) if !is_changed => common.clone(),
             _ => {
-                let mut common = all.options(COMMON_OPTIONS);
-                if stage != When::NEVER {
-                    let options = all.options(STAGE_OPTIONS);
-                    common.extend(all.conditions, &options, When::ALWAYS);
-                }
-                let common = Rc::new(common);
+                let common = Rc::new(all.options(&options));
                 if !is_changed {
                     usual = Some(common.clone());
                 }
@@ -946,7 +848,7 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
             top: self.top.to_owned(),
             common: common.unwrap_or_else(|| Rc::new(Compile::new(Place::default()))),
         };
-        found.products = products::read(conditions, &found, &self.stages);
+        found.products = products::read(conditions, &found, &self.program);
         found
     }
 }
@@ -1145,6 +1047,78 @@ fn add(
             list.push(word);
         }
     }
+}
+
+/// How the names of the lists of folders end.
+const DIRS: &str = "-dirs";
+
+/// The variables with the options of all the files, from the `c_flags` of the project, and the text with them. The others are
+/// those of a folder or of a file: their names are not in capital letters.
+fn flags(files: &Files, top: &str) -> (Vec<String>, String) {
+    let mut names: Vec<String> = Vec::new();
+    let mut found = Vec::new();
+    let texts = FLAGS_FILES.map(|name| files.text(&format!("{top}{name}")));
+    let texts = texts.iter().flatten().map(|text| text.replace("\\\n", " "));
+    let text = texts.collect::<Vec<_>>().join("\n");
+    for flags in FLAGS {
+        let values = text.lines().filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim_end_matches([':', '+']).trim() == flags).then_some(value)
+        });
+        for value in values {
+            let mut words = value.split_whitespace();
+            while let Some(word) = words.next() {
+                let name = word
+                    .strip_prefix("$(")
+                    .and_then(|name| name.strip_suffix(')'));
+                let is_part = |one: char| one.is_ascii_uppercase() || one == '_';
+                match name {
+                    Some(name)
+                        if name.chars().all(is_part) && !names.iter().any(|one| one == name) =>
+                    {
+                        names.push(name.to_owned());
+                        found.push(word.to_owned());
+                    }
+                    None if word == "-include" => {
+                        found.push(format!("-include {}", words.next().unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for name in USUAL_FLAGS {
+        if !names.iter().any(|one| one == name) {
+            names.push(name.to_owned());
+            found.push(format!("$({name})"));
+        }
+    }
+    (names, found.join(" "))
+}
+
+/// The program that has all of the kernel: `vmlinux`, from the name of `vmlinux-dirs`, or what `all` needs first.
+fn program(all: &mut Evaluator, lists: &[Rc<str>]) -> String {
+    let names = lists.iter().map(|name| name.trim_end_matches(DIRS));
+    for name in names {
+        if all.rules.is_target(name) {
+            return name.to_owned();
+        }
+    }
+    // An architecture adds its images to `all`: the one of all of them has the shortest condition.
+    let mut found: Vec<(usize, Rc<str>)> = Vec::new();
+    for rule in all.rules.explicit(all.conditions, "all") {
+        for (word, _) in all.rules.prerequisites(&rule) {
+            let when = all.conditions.and(word.when, rule.when);
+            let is_name = !word.text.contains(['.', '/']) && !has_unknown(&word.text);
+            if is_name && when != When::NEVER && all.rules.is_target(&word.text) {
+                found.push((all.conditions.length(when), word.text));
+            }
+        }
+    }
+    if let Some((_, name)) = found.into_iter().min_by_key(|(length, _)| *length) {
+        return name.to_string();
+    }
+    "the program of the project".to_owned()
 }
 
 impl Evaluator<'_, '_> {

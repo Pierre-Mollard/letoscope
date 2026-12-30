@@ -34,7 +34,7 @@ struct Place {
 }
 
 impl Place {
-    /// Another program, or another place for ESP-IDF, needs another server.
+    /// Another program needs another server.
     fn of(project: &Path) -> io::Result<Self> {
         let folder = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         let folder = folder.filter(|path| path.is_absolute());
@@ -53,9 +53,6 @@ impl Place {
             written.modified()?,
         )
             .hash(&mut hash);
-        for name in c_project::VARIABLES {
-            env::var_os(name).hash(&mut hash);
-        }
         let name = format!("{:016x}", hash.finish());
         // The code that isn't saved goes through it: nobody else can look.
         DirBuilder::new()

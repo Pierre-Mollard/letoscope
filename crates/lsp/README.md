@@ -358,8 +358,7 @@ missing after this, when `defined(CONFIG_SMP)`".
 | `a < b`, where only one of them can be less than 0. **It is off**: write `sign-compared = true` under `[warnings]` to have it | `sign-compared` |
 
 As soon as a type isn't sure, for example because a header is missing or because it depends on an `#if`, nothing is said. Without a
-selected build, the sizes are those of 64 bits, and in a project of a framework such as ESP-IDF, those of small processors are accepted
-too. Only the code of the functions is looked at, and what a macro does wrong by itself isn't shown.
+selected build, the sizes are those of 64 bits, and those of small processors are not looked at. Only the code of the functions is looked at, and what a macro does wrong by itself isn't shown.
 
 All of them are looked for on all the sides of the `#if`s, and the message says when: "the end is reached without a `return`, when `!defined(FAST)`". A
 macro that isn't known here could change anything, so nothing is said around it.
@@ -543,7 +542,7 @@ is the only one that counts, until you pick "all the builds":
   builds, they are shown with a message;
 - `gr` still lists all the uses, and says how many are not in this build.
 
-A build is a file that it left behind: `.config` for Linux and U-Boot, `sdkconfig` for ESP-IDF, the `config.mak` or `config.mk` that
+A build is a file that it left behind: `.config` for a project made with Kbuild, the `config.mak` or `config.mk` that
 `./configure` writes, as in FFmpeg, and `compile_commands.json` for
 anything else. They are searched in the project, 4 folders deep. When the file changes, for example after `make menuconfig`, it is
 read again 2 s later.
@@ -560,7 +559,7 @@ The next start looks at the same build again, and a message says it. The choice 
 project. To always start with one build, or to give one that isn't found, add it to the configuration:
 
 ```lua
-vim.lsp.config("letoscope", { init_options = { build = "build/sdkconfig" } })
+vim.lsp.config("letoscope", { init_options = { build = "build/.config" } })
 ```
 
 For another editor, the commands are `letoscope.selectBuild`, with a name or nothing, and `letoscope.needs`, with a place.
@@ -876,7 +875,7 @@ before:
 | In the list | When the name is accepted |
 |---|---|
 | "adds sys/stat.h" | the line is added |
-| "adds driver/gpio.h, not in the include folders" | the line is added, but the build files must change too: in ESP-IDF, the `REQUIRES` of the component |
+| "adds driver/gpio.h, not in the include folders" | the line is added, but the build files must change too |
 | "gpio.h is not included" | only the name is inserted: the right header isn't clear |
 
 - The path is written as the other files of the project do. A header that only other headers include is replaced by
@@ -889,25 +888,6 @@ before:
 
 For all of them, the text that is not saved counts, in all the open files.
 
-## Applications for ESP-IDF
-
-ESP-IDF is usually in another folder than the application. Its headers are read apart, like those of the C library: all
-its names are proposed, with their `#include`, and `gd`, `K` and `gr` follow them.
-
-It is searched in this order, and nothing is run. The server says which one it takes, or that there is none:
-
-1. the one of the last build of the application, in `build/project_description.json`;
-2. `IDF_PATH`, when the editor is started from a shell where `export.sh` was called;
-3. those that `install.sh` noted, in `~/.espressif/idf-env.json`;
-4. `~/esp/esp-idf`, then `~/.espressif/<version>/esp-idf`.
-
-- Only one chip is read: the one of `sdkconfig`, or of `sdkconfig.defaults`, or else `esp32`.
-- The options come from `sdkconfig`. Before the first build, they have the values that this build would give them. The
-  names of what is off are there too, and say "not in the include folders".
-- The examples of ESP-IDF show which header to include: `driver/gpio.h` for `gpio_num_t`, and not `soc/gpio_num.h`,
-  that declares it. They also give the order of the names.
-- `freertos/task.h` has an `#error` without `freertos/FreeRTOS.h`: both lines are added when they are missing.
-
 ## When the files change
 
 | What changes | When it is known |
@@ -915,7 +895,7 @@ It is searched in this order, and nothing is run. The server says which one it t
 | a text in the editor, saved or not | at once |
 | a new C file, written in the editor | once it is saved, if git doesn't ignore it |
 | `git add`, `git checkout`, `git pull`, `git stash`… | 1 to 2 s later, plus the time to read what has changed |
-| `sdkconfig`, the `CMakeLists.txt`, the Makefiles and the Kconfig files, by any program | 2 to 3 s later, plus this time |
+| `.config`, the `CMakeLists.txt`, the Makefiles and the Kconfig files, by any program | 2 to 3 s later, plus this time |
 | another file that a program changes, without git | when an answer reads this file, or at the next change of git |
 
 Nobody has to restart the server for that. It reads what has changed on the side, and answers with the version of
@@ -946,11 +926,8 @@ The memory is higher for this moment: 1.5 GB instead of 0.6 for ESP-IDF.
 
 ## What it doesn't do yet
 
-- The headers of the system are searched in the usual folders of GCC and of clang, and in the ones of the compilers of
-  ESP-IDF. A compiler that is somewhere else isn't asked: that would mean running it.
-- For an application of ESP-IDF, `gd` opens the header of ESP-IDF, not the `.c` file: these ones are not read. The
-  components that the component manager downloads, in `managed_components/`, are not read either.
-- A change in ESP-IDF itself is only seen after a restart of the server.
+- The headers of the system are searched in the usual folders of GCC and of clang. A compiler that is somewhere else isn't asked: that would mean running it.
+
 - Without git, a file that another program adds or removes is not seen before a restart, or before a new file is saved in
   the editor.
 - Adding an `#include` of something else than a `.h` file takes the time of the second table above. The server says it.
@@ -963,8 +940,7 @@ The memory is higher for this moment: 1.5 GB instead of 0.6 for ESP-IDF.
 Measured on 4 cores, for one letter: 3 ms on Redis, 4 ms on U-Boot, 6 ms on ESP-IDF, and 7 ms on Linux, where the
 first question in a new file can take 0.1 s. A search takes 5 ms on Redis, 20 ms on ESP-IDF and 0.1 s on Linux. The callers of a
 function take 1 to 50 ms, and 2 s for `kfree` in Linux, with its 39,000 calls. An outline takes 1 to 2 ms, and up to 1 s for a file of Linux full of macros. `gr` on a field that thousands of files of Linux use takes 1 to 5 s.
-Reading Linux takes 30 s, and up to 3.2 GB for this moment. A small application for ESP-IDF is ready in 0.7 s, with the 2,600 headers of
-ESP-IDF, and a letter takes 5 ms.
+Reading Linux takes 30 s, and up to 3.2 GB for this moment.
 
 During a `gr` of 5 s on `NULL` in Linux, with its 216,000 places, `K` and `gd` still take 10 ms, and the completion 0.1 s. A `K` that
 comes after a change of the text waits for the end of the `gr`.
