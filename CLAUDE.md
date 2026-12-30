@@ -100,7 +100,7 @@ Approved for it: `wgpu`, `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-
 
 ## LSP server (approved)
 
-Approved for `lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`. The tests of `letoscope` also
-use `lsp-server` and `serde_json`, to talk with the server.
+Approved for `lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`, and `toml`
+for `letoscope.toml`, the settings of a project. The tests of `letoscope` also use `lsp-server` and `serde_json`, to talk with the server.
 
 Everything else, other dependencies included, is still to be decided.

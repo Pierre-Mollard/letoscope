@@ -55,6 +55,8 @@ pub enum DiagnosticKind {
     NeverTrue,
     /// A `static` function, a local variable or a label.
     Unused,
+    /// A parameter of a function that only its file calls.
+    UnusedParameter,
     /// It changed, and another version of it still has the old code.
     ForgottenTwin,
     /// Its attribute says that something else should be used.
@@ -104,6 +106,7 @@ impl DiagnosticKind {
             | Self::UselessInclude
             | Self::NeverTrue
             | Self::Unused
+            | Self::UnusedParameter
             | Self::ForgottenTwin
             | Self::Old
             | Self::IgnoredResult

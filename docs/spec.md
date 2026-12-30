@@ -448,6 +448,11 @@ Proposed, and already done, to be reviewed by Pierre:
   (+) A macro inside it that has several definitions stays as it is.
 - (+) As with `clangd`: the names of the parameters in the calls, the folding, the selection step by step, the links of the
   `#include`s, and the colors that need the other files. How many times a function is used isn't shown above it.
+- A project has its settings in `letoscope.toml`, in its folder: which warnings are shown, for all of it or for some folders, and the style of
+  the files without any `.clang-format`. A comment turns off the warnings of one line. The same file will have the architecture rules of the
+  map. (+) The file is followed, and a name that doesn't exist gives a message. (+) What the configuration of the editor says comes before.
+- The short questions, such as `K`, `gd` and the completion, are answered while a long one is done. (+) The long ones wait for each other. A
+  question that comes after a change of the text also waits, except the completion and what is asked at each letter.
 - The server works alone, or beside clangd: it then only gives what clangd can't, and the configuration of the editor says it. Alone is
   the default.
 - What was read is kept on the disk, to start quickly the next time: Linux in less than 5 s, and with less than 2 GB. The answers are the

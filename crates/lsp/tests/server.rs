@@ -2373,8 +2373,15 @@ fn macro_that_many_files_use() {
     // Without any question, they are read once the header is saved.
     editor.change("a.h", 0, (33, 36), "push");
     editor.save("a.h");
-    thread::sleep(Duration::from_secs(1));
-    assert_eq!(editor.definition("user.c", 1, 26), ["n7.c 2:8"]);
+    let start = Instant::now();
+    loop {
+        // Longer than the pause that the server waits for.
+        thread::sleep(Duration::from_secs(1));
+        if editor.definition("user.c", 1, 26) == ["n7.c 2:8"] {
+            break;
+        }
+        assert!(start.elapsed() < MOST, "{:?}", editor.said);
+    }
 }
 
 /// The build files say which header is the right one, and `idf.py menuconfig` changes the chip.
@@ -2738,4 +2745,96 @@ fn no_folder() {
     assert!(editor.message().contains("which folder is the project"));
     editor.open("main.c", FILES[2].1);
     assert!(editor.definition("main.c", 1, 18).is_empty());
+}
+
+#[test]
+fn questions_during_a_long_one() {
+    // Long enough for the other answers to come first.
+    let call = "    push(1, 2);\n".repeat(300);
+    let files: Vec<(String, String)> = (0..60)
+        .map(|number| {
+            let text = format!("#include \"queue.h\"\nvoid user{number}(void)\n{{\n{call}}}\n");
+            (format!("user{number}.c"), text)
+        })
+        .collect();
+    let mut all = vec![
+        ("queue.h", "/* Adds one. */\nvoid push(int a, int b);\n"),
+        (
+            "queue.c",
+            "#include \"queue.h\"\nvoid push(int a, int b) { }\nvoid other(void) { push(1, 2); }\n",
+        ),
+    ];
+    all.extend(files.iter().map(|(path, text)| (&**path, &**text)));
+    let mut editor = Editor::ready(&all, &["utf-8"]);
+    editor.open("queue.c", all[1].1);
+    let mut place = editor.at("queue.c", 1, 6);
+    place["context"] = json!({ "includeDeclaration": false });
+    let alone = editor.ask("textDocument/references", place.clone());
+    let alone = alone.response_result.unwrap();
+    assert_eq!(alone.as_array().unwrap().len(), 60 * 300 + 1);
+
+    let long = editor.send("textDocument/references", place);
+    let params = editor.at("queue.c", 2, 21);
+    let shown = editor.send("textDocument/hover", params);
+    // The text changes in the meantime.
+    editor.change("queue.c", 2, (19, 19), "pu; ");
+    let params = editor.at("queue.c", 2, 21);
+    let proposed = editor.send("textDocument/completion", params);
+    let mut answers = Vec::new();
+    while answers.len() < 3 {
+        if let Message::Response(response) = editor.receive() {
+            answers.push((response.id, response.response_result.unwrap()));
+        }
+    }
+    let order: Vec<RequestId> = answers.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(order, [shown, proposed, long]);
+    let text = answers[0].1["contents"]["value"].as_str().unwrap();
+    assert!(text.contains("Adds one."), "{text}");
+    assert_eq!(answers[1].1["items"][0]["filterText"], "push");
+    assert_eq!(answers[2].1, alone);
+}
+
+#[test]
+fn settings_of_the_project() {
+    let text = "int f(int a)\n{\n    int b;\n    if (a)\n        return 1;\n}\n";
+    let files = [("a.c", text), ("vendor/b.c", text)];
+    let editor = Editor::new(&files);
+    editor.write(
+        "letoscope.toml",
+        "[[folder]]\npath = \"vendor\"\nwarnings = false\n",
+    );
+    let mut editor = editor.ready_with(&["utf-8"]);
+    editor.open("a.c", text);
+    editor.open("vendor/b.c", text);
+    let wait = |editor: &mut Editor, expected: &[&str]| {
+        let start = Instant::now();
+        while editor
+            .wrong
+            .get("a.c")
+            .is_none_or(|found| found != expected)
+        {
+            assert!(start.elapsed() < MOST, "{:?}", editor.wrong);
+            // As above.
+            thread::sleep(Duration::from_millis(400));
+            editor.ask("workspace/symbol", json!({ "query": "f" }));
+        }
+    };
+    let (unused, missing) = (
+        "2: nothing uses `b`",
+        "5: the end is reached without a `return`",
+    );
+    wait(&mut editor, &[unused, missing]);
+    assert!(editor.wrong["vendor/b.c"].is_empty());
+    // The file is followed.
+    editor.write("letoscope.toml", "[warnings]\nunused = false\n");
+    wait(&mut editor, &[missing]);
+    // A comment is for one line.
+    editor.change("a.c", 5, (1, 1), " // letoscope: ignore missing-return");
+    wait(&mut editor, &[]);
+    editor.write("letoscope.toml", "[warnings]\nunusde = false\n");
+    let message = editor.message();
+    assert!(
+        message.starts_with("letoscope.toml, line 2: there is no warning `unusde`"),
+        "{message}"
+    );
 }

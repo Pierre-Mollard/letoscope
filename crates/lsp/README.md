@@ -303,7 +303,8 @@ macro that isn't known here could change anything, so nothing is said around it.
 | It shows | Its code |
 |---|---|
 | an `#include` that nothing needs, on any `#if` side, or that is there twice. In a header, only if none of the files that include it counts on it. With `// IWYU pragma: keep` after it, or `export`, nothing is said | `useless-include` |
-| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. Also a variable that only receives values, and the parameter of a `static` function that is only called: when its address goes somewhere, what calls it decides its parameters. What a macro of the function can use is not shown | `unused` |
+| a `static` function, a local variable or a label that nothing uses, in any build. For a variable and a label, it can delete it. Also a variable that only receives values. What a macro of the function can use is not shown | `unused` |
+| a parameter that nothing uses, in a `static` function that is only called: when its address goes somewhere, what calls it decides its parameters | `unused-parameter` |
 | the side of an `#if` that no build can have: `#ifndef A` inside `#ifdef A` | `never-true` |
 | the guard of a header that protects nothing, because the `#define` has another name. This one is a warning | `broken-guard` |
 
@@ -313,6 +314,29 @@ macro that isn't known here could change anything, so nothing is said around it.
 |---|---|
 | the result of a function that must be used, and isn't: `get();`. It is a warning, and `(void)get();` says that it is wanted | `ignored-result` |
 | a name that is `deprecated`, with the text that says what to use instead. It is crossed out, also in the completion, where it comes later. Nothing is said in a file that hides these warnings: a `#pragma` for `-Wdeprecated-declarations`, or a macro such as `OPENSSL_SUPPRESS_DEPRECATED` | `old` |
+
+**To turn some of them off** for everybody who works on the project, write a `letoscope.toml` in its folder:
+
+```toml
+# The style of the files without any .clang-format.
+style = "LLVM"
+
+[warnings]
+unused-parameter = false
+missing-case = false
+
+[[folder]]
+path = "vendor"
+warnings = false
+
+[[folder]]
+path = "vendor/ours"
+warnings = { no-value = true }
+```
+
+The names are the codes of these lists. The smallest folder decides, and a file can be a `path` too. For one line, write a comment at its end,
+or alone on the line before: `// letoscope: ignore missing-return`. Without any name, nothing is said of this line. The file is read again when
+it changes, and a message says when a name in it is wrong. What the configuration of the editor says comes before.
 
 A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, corrects a name, a path or a
 guard, and adds a `;`. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
@@ -393,7 +417,7 @@ All the Neovim of a project, and the coding agents, use one server: on Linux, th
 - Another version of letoscope, or another `IDF_PATH`, has its own server: after an update, the editors that are open keep the old one.
 - The socket is in `$XDG_RUNTIME_DIR/letoscope`, or in `~/.cache/letoscope`, that nobody else can read. What the server writes is in the
   `.log` file beside it.
-- The questions are answered one after the other: a long one, from a coding agent, can make an editor wait.
+- The long questions are answered one after the other. In the meantime, the short ones of the same editor are answered at once.
 
 ## The second start
 
@@ -857,6 +881,9 @@ function take 1 to 50 ms, and 2 s for `kfree` in Linux, with its 39,000 calls. A
 Reading Linux takes 30 s, and up to 3.2 GB for this moment. A small application for ESP-IDF is ready in 0.7 s, with the 2,600 headers of
 ESP-IDF, and a letter takes 5 ms.
 
+During a `gr` of 5 s on `NULL` in Linux, with its 216,000 places, `K` and `gd` still take 10 ms, and the completion 0.1 s. A `K` that
+comes after a change of the text waits for the end of the `gr`.
+
 After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less on the others.
 
 ## How it works
@@ -867,7 +894,9 @@ After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less
    after the other: each answer is about the text that the editor had when it asked. A change is taken
    into account after 0.3 s without any message, or when a question comes. The completion doesn't wait for it: it
    only needs the text of the file, which comes with the question. When git has changed something, a third thread
-   looks at the dates of all the files, and prepares the new version of the project if it is needed.
+   looks at the dates of all the files, and prepares the new version of the project if it is needed. A long question, such as `gr`, and
+   the search of the errors are done in another thread too: until their end, the project doesn't change, the short questions are
+   answered, and the others wait.
 3. **`text.rs`** turns the lines and the columns of the editor into offsets in bytes, and back. The
    editor chooses how a column is counted: UTF-8, UTF-16 or UTF-32.
 4. **`memory.rs`** gives the memory back after a reading. Without it, a third of the memory would be holes between what is still used.

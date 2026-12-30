@@ -513,7 +513,8 @@ impl Checker<'_, '_, '_, '_> {
             let is_marked = (first..at).any(|at| function.effect_at(at).is_macro);
             if !is_used && !is_marked && !macros.iter().any(|one| function.can_use(one, &name)) {
                 let message = format!("nothing uses the parameter `{name}`");
-                let mut report = Report::new(words.place(at), DiagnosticKind::Unused, message);
+                let mut report =
+                    Report::new(words.place(at), DiagnosticKind::UnusedParameter, message);
                 report.is_for_all = true;
                 self.reports.push(report);
             }
