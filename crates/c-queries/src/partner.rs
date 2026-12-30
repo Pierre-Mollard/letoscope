@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
 use c_linker::{Declared, FileId, Kind, NameId, Project};
-use c_parser::is_header;
+use c_parser::{header_name, is_header};
 
 use crate::Code;
 
@@ -33,7 +33,7 @@ pub fn partners(code: &Code, path: &str) -> Vec<String> {
 /// `a` for `src/a.c`, `include/a.h` and `a.h.in`.
 fn name_of(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let name = name.strip_suffix(".in").unwrap_or(name);
+    let name = header_name(name);
     name.rsplit_once('.').map_or(name, |(name, _)| name)
 }
 

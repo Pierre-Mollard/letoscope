@@ -196,6 +196,8 @@ struct Links {
     copies: Vec<FolderId>,
     /// For each folder, the first one around it that is made for tests or examples, or the root.
     tests: Vec<FolderId>,
+    /// The link that can lead to each folder. See [`SearchPaths::with_links`].
+    link_to: HashMap<FolderId, FolderId>,
     /// One of the headers of the core.
     hub: Option<HeaderId>,
     /// The same as `included`, as it is written. Only when some folders are known.
@@ -224,11 +226,7 @@ struct InWays {
 }
 
 impl InWays {
-    fn new<'w>(
-        ways: impl Iterator<Item = &'w Way>,
-        roots: &[(FolderId, HeaderId)],
-        is_local: bool,
-    ) -> Self {
+    fn new<'w>(ways: impl Iterator<Item = &'w Way>, roots: &[Root], is_local: bool) -> Self {
         let mut numbers: HashMap<InOneWay, u32> = HashMap::default();
         let mut results = Vec::new();
         let result_of = ways.map(|way| {
@@ -257,6 +255,15 @@ struct InOneWay {
 
 /// With fewer ways than this, each one is looked at.
 const MANY_WAYS: usize = 4;
+
+/// The folder where the path of an `#include` starts from, to be this header.
+#[derive(Clone, Copy, Debug)]
+struct Root {
+    folder: FolderId,
+    header: HeaderId,
+    /// Only when a link leads to its folder.
+    is_link: bool,
+}
 
 /// What an `#include` asks for.
 struct Wanted<'l> {
@@ -287,6 +294,7 @@ struct Way {
     whens: Vec<BuildWhen>,
     is_open: bool,
     is_unknown: bool,
+    is_complete: bool,
 }
 
 #[derive(Debug)]
@@ -307,26 +315,30 @@ impl Way {
 
     /// The headers of these folders that the compiler can take, in the order of its folders. What comes after a
     /// folder that is always there is never taken.
-    fn find(&self, roots: &[(FolderId, HeaderId)], is_local: bool) -> Vec<InFolder> {
-        let mut inside: Vec<(u32, HeaderId)> = Vec::new();
-        for &(root, id) in roots {
-            let Some(&start) = self.starts.get(&root) else {
+    fn find(&self, roots: &[Root], is_local: bool) -> Vec<InFolder> {
+        let mut inside: Vec<(u32, Root)> = Vec::new();
+        for &root in roots {
+            let Some(&start) = self.starts.get(&root.folder) else {
                 continue;
             };
             let places = self.places[start as usize..].iter();
-            let places = places.take_while(|(folder, _)| *folder == root);
-            inside.extend(places.map(|&(_, place)| (place, id)));
+            let places = places.take_while(|(folder, _)| *folder == root.folder);
+            inside.extend(places.map(|&(_, place)| (place, root)));
         }
-        // In the same folder, the first candidate is the good one.
+        // In the same folder, the first candidate is the good one. But a link leads to one of them, and nothing says which.
         inside.sort_by_key(|(place, _)| *place);
-        inside.dedup_by_key(|(place, _)| *place);
+        inside.dedup_by(|(place, root), (known, _)| place == known && !root.is_link);
         let mut found = Vec::new();
-        for (place, id) in inside {
+        for (place, root) in inside {
             let one = &self.folders[place as usize];
             if one.is_quoted && !is_local {
                 continue;
             }
-            found.push((id, one.when));
+            if root.is_link {
+                found.push((root.header, BuildWhen::Sometimes));
+                continue;
+            }
+            found.push((root.header, one.when));
             if one.when == BuildWhen::Always {
                 break;
             }
@@ -375,6 +387,8 @@ enum Possible {
 struct TargetKind {
     /// The number of folders in its path.
     depth: u32,
+    /// The last of these folders. `None` when no folder has this name.
+    folder: Option<NameId>,
     is_from_system: bool,
     /// See [`Links::doubtful`].
     is_doubtful: bool,
@@ -876,14 +890,6 @@ impl IncludedPath {
 }
 
 impl TargetKind {
-    fn new(include: &IncludedPath) -> Self {
-        Self {
-            depth: folders_in(&include.path).count() as u32,
-            is_from_system: include.is_from_system(),
-            is_doubtful: false,
-        }
-    }
-
     fn can_be_missing(self) -> bool {
         self.is_from_system || self.is_doubtful
     }
@@ -1089,6 +1095,7 @@ impl Headers {
         let (own, other) = (&self.compiled, &paths.0);
         let mut pairs = own.files.iter().zip(&other.files);
         own.ways == other.ways
+            && own.links == other.links
             && own.files.len() == other.files.len()
             && pairs.all(|((path, own), (other_path, other))| {
                 let has_same = || has_same_includes(&own.includes, &other.includes);
@@ -1401,6 +1408,17 @@ impl Links {
             links.folder_of.push(folder);
             links.by_name[name as usize].push(id as HeaderId);
         }
+        for (link, real) in &compiled.links {
+            // Without any header in the real folder, it gives nothing.
+            let Some(real) = links.known_folder(real) else {
+                continue;
+            };
+            let link = names(link).fold(ROOT, |folder, name| {
+                let name = links.name(name);
+                links.folder(folder, name)
+            });
+            links.link_to.insert(real, link);
+        }
         links.copies = links.copies();
         links.tests = links.tests();
         for (id, file) in (0..).zip(files) {
@@ -1500,6 +1518,7 @@ impl Links {
                     whens: Vec::new(),
                     is_open: false,
                     is_unknown: true,
+                    is_complete: false,
                 });
                 self.ways.len() - 1
             });
@@ -1571,15 +1590,16 @@ impl Links {
         seen
     }
 
+    fn known_folder(&self, path: &str) -> Option<FolderId> {
+        let inside = |folder, name| self.inside.get(&(folder, *self.names.get(name)?)).copied();
+        names(path).try_fold(ROOT, inside)
+    }
+
     fn way(&self, path: &SearchPath) -> Way {
         let folders = path.folders.iter().filter_map(|one| {
-            let mut folder = ROOT;
-            for name in names(&one.path) {
-                // Without any header, it gives nothing.
-                folder = *self.inside.get(&(folder, *self.names.get(name)?))?;
-            }
             Some(WayFolder {
-                folder,
+                // Without any header, it gives nothing.
+                folder: self.known_folder(&one.path)?,
                 when: one.when,
                 is_quoted: one.is_quoted,
             })
@@ -1599,6 +1619,7 @@ impl Links {
             whens: Vec::new(),
             is_open: path.is_open,
             is_unknown: path.is_unknown,
+            is_complete: path.is_complete,
         }
     }
 
@@ -1697,6 +1718,18 @@ impl Links {
             is_always_sure &= is_sure || !is_there && !kind.is_from_system;
         }
         found.can_be_missing = !is_always_sure || is_never_there;
+        // The build files don't say everything: `./configure` can give the folder. When only one header of the project has
+        // this path, it is a better answer than none.
+        let is_complete = |&way: &WayId| self.ways[way as usize].is_complete;
+        if found.headers.is_empty()
+            && !kind.is_from_system
+            && !self.sets[set as usize].iter().any(is_complete)
+        {
+            let mut others = candidates.iter().filter(|&&id| Some(id) != from);
+            if let (Some(&only), None) = (others.next(), others.next()) {
+                found.headers.push(only);
+            }
+        }
         found.headers.sort();
         found
     }
@@ -1705,12 +1738,12 @@ impl Links {
     fn in_set(&self, set: SetId, include: &Wanted, from: Option<HeaderId>) -> InWays {
         let set = &self.sets[set as usize];
         let Some(target) = include.target.filter(|_| set.len() >= MANY_WAYS) else {
-            let roots = self.roots(include.candidates, include.kind, from);
+            let roots = self.roots(include, from);
             let ways = set.iter().map(|&way| &self.ways[way as usize]);
             return InWays::new(ways, &roots, include.is_local);
         };
         let all = self.in_ways.get((target, include.is_local), || {
-            let roots = self.roots(include.candidates, include.kind, None);
+            let roots = self.roots(include, None);
             InWays::new(self.ways.iter(), &roots, include.is_local)
         });
         // Only the results of this set, with their new numbers.
@@ -1737,17 +1770,20 @@ impl Links {
     }
 
     /// The folder where each candidate must be searched. `from` is not one of them.
-    fn roots(
-        &self,
-        candidates: &[HeaderId],
-        kind: TargetKind,
-        from: Option<HeaderId>,
-    ) -> Vec<(FolderId, HeaderId)> {
-        let others = candidates.iter().filter(|id| Some(**id) != from);
+    fn roots(&self, include: &Wanted, from: Option<HeaderId>) -> Vec<Root> {
+        let others = include.candidates.iter().filter(|id| Some(**id) != from);
         let roots = others.map(|&id| {
             let folder = self.folder_of[id as usize];
+            // `asm/arch-mx6/clock.h` for `<asm/arch/clock.h>`.
+            let link = self.link_to.get(&folder).copied();
+            let link =
+                link.filter(|_| include.kind.folder != Some(self.folders[folder as usize].name));
             let parent = |folder, _| self.folders[folder as usize].parent;
-            ((0..kind.depth).fold(folder, parent), id)
+            Root {
+                folder: (0..include.kind.depth).fold(link.unwrap_or(folder), parent),
+                header: id,
+                is_link: link.is_some(),
+            }
         });
         roots.collect()
     }
@@ -1784,7 +1820,7 @@ impl Links {
         }
         let folder = around.folder;
         let candidates = self.with_path(&include.path);
-        let kind = TargetKind::new(include);
+        let kind = self.kind(include);
         let own_name = names(header_name(&file.path)).next_back();
         let has_same_name = names(&include.path).next_back() == own_name;
         if has_same_name && let Some(own) = self.find(&file.path) {
@@ -1812,7 +1848,7 @@ impl Links {
         Wanted {
             target: target.filter(|_| from.is_none_or(|from| !candidates.contains(&from))),
             candidates,
-            kind: TargetKind::new(include),
+            kind: self.kind(include),
             is_local: include.is_local,
         }
     }
@@ -1874,7 +1910,7 @@ impl Links {
         let target = known.unwrap_or_else(|| {
             let kind = TargetKind {
                 is_doubtful: true,
-                ..TargetKind::new(include)
+                ..self.kind(include)
             };
             self.new_target(vec![header], kind);
             self.candidates.len() as TargetId - 1
@@ -1912,6 +1948,16 @@ impl Links {
         }
     }
 
+    fn kind(&self, include: &IncludedPath) -> TargetKind {
+        let last = folders_in(&include.path).last();
+        TargetKind {
+            depth: folders_in(&include.path).count() as u32,
+            folder: last.and_then(|name| self.names.get(name)).copied(),
+            is_from_system: include.is_from_system(),
+            is_doubtful: false,
+        }
+    }
+
     /// What a path can be, wherever it is written.
     fn target(&mut self, include: &IncludedPath) -> Possible {
         if let Some(&known) = self.targets.get(&include.path) {
@@ -1919,7 +1965,7 @@ impl Links {
         }
         let target = self.candidates.len() as TargetId;
         self.targets.insert(include.path.clone(), target);
-        self.new_target(self.ending_with(&include.path), TargetKind::new(include))
+        self.new_target(self.ending_with(&include.path), self.kind(include))
     }
 
     /// Whether an `#include` can also be a header that is not in the project. See
@@ -2187,8 +2233,12 @@ impl Links {
             return Vec::new();
         };
         let ends_like = |id: &HeaderId| {
-            let mut own = self.names_from(self.folder_of[*id as usize]);
-            folders.iter().all(|name| own.next() == Some(*name))
+            let is_like = |folder| {
+                let mut own = self.names_from(folder);
+                folders.iter().all(|name| own.next() == Some(*name))
+            };
+            let folder = self.folder_of[*id as usize];
+            is_like(folder) || self.link_to.get(&folder).is_some_and(|&link| is_like(link))
         };
         let same_name = self.by_name[*name as usize].iter().copied();
         same_name.filter(ends_like).collect()

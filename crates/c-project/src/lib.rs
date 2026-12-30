@@ -552,7 +552,10 @@ impl Prepared {
         let compiled: Vec<_> = compiled.collect();
         let known: HashSet<&str> = compiled.iter().map(|(one, _)| &*one.path).collect();
         let others = others(&|path| known.contains(path));
-        let search = SearchPaths::new(compiled);
+        let search = SearchPaths::new(compiled).with_links(match &started.reading {
+            Some(_) => chip_folders(&all),
+            None => Vec::new(),
+        });
         let changed = changed.zip(saved.as_ref()).and_then(|(changed, saved)| {
             let has_changed = |path: &str| changed.iter().any(|one| one == path);
             let is_same = saved.macros().has_search_paths(&search, has_changed);
@@ -909,6 +912,35 @@ fn has_files(paths: &[String], folder: &str) -> bool {
     folder.is_empty() || paths.get(start).is_some_and(is_inside)
 }
 
+/// In U-Boot, the build makes `asm/arch`, a link to the folder of the chip: `arch/arm/include/asm/arch-mx6`, or
+/// `arch/arm/mach-uniphier/include/mach`. Gives this link with each of these folders.
+fn chip_folders(paths: &[String]) -> Vec<(Box<str>, Box<str>)> {
+    let mut found = Vec::new();
+    for path in paths {
+        let Some((folder, _)) = path.strip_prefix("arch/").and(path.rsplit_once('/')) else {
+            continue;
+        };
+        let mut names = folder.split('/').skip(1);
+        let Some(arch) = names.next() else {
+            continue;
+        };
+        let names: Vec<_> = names.collect();
+        let is_chip = match names[..] {
+            ["include", "asm", chip] => chip.starts_with("arch-"),
+            [chip, "include", "mach"] => chip.starts_with("mach-"),
+            _ => false,
+        };
+        if is_chip {
+            let link = format!("arch/{arch}/include/asm/arch");
+            found.push((link.into(), folder.into()));
+        }
+    }
+    found.sort();
+    found.dedup();
+    // Linux has folders with these names too, but no file asks for the link.
+    found
+}
+
 /// Adds where the headers of the files that Kbuild compiles are. One that is not there is made by the build:
 /// it isn't in the project.
 fn add_kbuild<'b>(
@@ -933,6 +965,7 @@ fn add_kbuild<'b>(
         SearchPath {
             folders: folders.collect(),
             when: BuildWhen::Sometimes,
+            is_complete: true,
             ..SearchPath::default()
         }
     });

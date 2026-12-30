@@ -37,7 +37,7 @@ pub enum DirectiveKind {
     Include(Include),
     Define(Macro),
     Undef(Token),
-    /// `#undef NAME` in a template such as `config.h.in`: the build defines the macro, or doesn't,
+    /// `#undef NAME` in a template such as `config.h.in`, or `#cmakedefine NAME`: the build defines the macro, or doesn't,
     /// and gives its value.
     BuildDefine(Token),
     /// `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`: the start of a branch.
@@ -277,6 +277,11 @@ impl Reader<'_, '_> {
                         DirectiveKind::Undef(tokens[at])
                     }
                 }
+                _ => self.invalid(ProblemKind::MissingName),
+            },
+            "cmakedefine" | "cmakedefine01" if self.code.source.is_template() => match rest.first()
+            {
+                Some(&at) if self.code.is_word(at) => DirectiveKind::BuildDefine(tokens[at]),
                 _ => self.invalid(ProblemKind::MissingName),
             },
             "error" => DirectiveKind::Error,

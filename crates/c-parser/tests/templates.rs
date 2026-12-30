@@ -23,7 +23,10 @@ fn paths() {
     assert!(is_template("a/config.h.in") && is_header("a/config.h.in"));
     assert!(!is_template("a/config.h") && is_header("a/config.h"));
     assert!(!is_template("Makefile.in") && !is_header("Makefile.in"));
-    assert!(!is_header("a.c"));
+    for name in ["init.h.cmake.in", "config.h.cmake", "zconf.h.cmakein"] {
+        assert!(is_template(name) && is_header(name));
+    }
+    assert!(!is_header("a.c") && !is_header("a.cmake"));
 }
 
 #[test]
@@ -80,6 +83,12 @@ fn the_build_decides() {
     let inside = code.find("int d;").unwrap();
     let condition = file.directives.condition_at(inside).to_string();
     assert_eq!(condition, "@D@");
+    // CMake has its own word.
+    let source = template("#cmakedefine A 1\n#cmakedefine01 B\n");
+    let file = CFile::read(&source);
+    assert_eq!(file.directives.problems, []);
+    let mut kinds = file.directives.list.iter().map(|one| &one.kind);
+    assert!(kinds.all(|kind| matches!(kind, DirectiveKind::BuildDefine(_))));
     // In a real header, it is a real one.
     let source = Source::of_file("config.h", b"#undef A\n");
     let file = CFile::read(&source);
