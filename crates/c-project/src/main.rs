@@ -9,6 +9,7 @@ mod name;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -66,9 +67,11 @@ fn main() -> ExitCode {
     };
     let result = match *arguments {
         ["builds", folder] => {
-            load::builds(Path::new(folder))
-                .iter()
-                .for_each(|path| println!("{path}"));
+            let folder = Path::new(folder);
+            let all = load::builds(folder).into_iter();
+            for name in all.chain(load::configurations(folder)) {
+                println!("{name}");
+            }
             Ok(())
         }
         ["check", folder] => check(Path::new(folder), with_pointers),
@@ -96,8 +99,34 @@ fn main() -> ExitCode {
 }
 
 fn check(folder: &Path, with_pointers: bool) -> io::Result<()> {
-    let project = read_with(folder, with_pointers)?.project;
-    io::stdout().write_all(check::check(&project)?.as_bytes())
+    let found = read_with(folder, with_pointers)?;
+    let mut out = check::check(&found.project)?;
+    out += &explained(&found);
+    io::stdout().write_all(out.as_bytes())
+}
+
+/// What says how the C files are compiled.
+fn explained(found: &load::Found) -> String {
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    let paths = found
+        .project
+        .files()
+        .map(|file| found.project.file(file).path());
+    for path in paths.filter(|path| path.ends_with(".c")) {
+        let name = match found.ways.explained(path, found.built.as_ref()) {
+            load::Explained::ByProject => "the files of the project".into(),
+            load::Explained::ByBuild(file) => format!("{file}, that a build left behind"),
+            load::Explained::ByNothing => "nothing".into(),
+        };
+        *by.entry(name).or_default() += 1;
+    }
+    let lines = by
+        .iter()
+        .map(|(name, count)| format!("  {count:6}  {name}\n"));
+    format!(
+        "how the C files are compiled is said by:\n{}",
+        lines.collect::<String>()
+    )
 }
 
 /// The project, with the calls through a pointer when they are wanted.

@@ -10,9 +10,14 @@ use std::thread::{self, JoinHandle};
 use build_files::{Build, Condition, Kbuild, KbuildMacro, KbuildSearches, Together};
 
 use super::disk::BuildTexts;
+use super::left::Left;
 
 /// `scripts/Makefile.build` is what Kbuild starts in each folder.
 const SCRIPT: &str = "scripts/Makefile.build";
+
+pub fn has_kbuild(paths: &[String]) -> bool {
+    paths.iter().any(|path| path.ends_with(SCRIPT))
+}
 
 /// It can be shared between threads: what Kbuild says is already found.
 #[derive(Clone)]
@@ -24,6 +29,8 @@ pub struct Built {
     others: Arc<HashSet<Box<str>>>,
     /// The macros that each C file gets, and whether it always does.
     pub macros: Arc<Vec<(Box<str>, Vec<KbuildMacro>)>>,
+    /// The C files that only a file written by the build explains, each with this file.
+    pub generated: Arc<HashMap<Box<str>, Box<str>>>,
 }
 
 /// What is still being read.
@@ -51,19 +58,36 @@ impl Reading {
 
 impl Built {
     /// Starts to read. `None` when the project isn't made with Kbuild.
-    pub fn start(texts: BuildTexts, paths: &[String], build: &Build) -> Option<Reading> {
-        if !paths.iter().any(|path| path.ends_with(SCRIPT)) {
+    /// `generated` are those of `paths` that the project wrote itself.
+    pub fn start(
+        texts: BuildTexts,
+        paths: &[String],
+        build: &Build,
+        generated: &[Left],
+    ) -> Option<Reading> {
+        if !has_kbuild(paths) {
             return None;
         }
         let paths = paths.to_vec();
         let others = build.compiled.iter().map(|one| one.file.clone());
         let others: HashSet<_> = others.collect();
+        let generated = generated.iter().map(|one| one.path.clone());
+        let generated: HashSet<String> = generated.collect();
         let (sender, searches) = mpsc::channel();
         let built = thread::spawn(move || {
             let read = |path: &str| texts.read(path);
             let mut kbuild = Kbuild::read(paths.iter().map(String::as_str), &read)?;
             // Nobody waits for it when reading the project failed.
             _ = sender.send(kbuild.searches());
+            let is_generated = |place: &str| generated.contains(place);
+            let (by_build, by_project): (Vec<_>, Vec<_>) =
+                (kbuild.files.iter()).partition(|one| is_generated(&one.place.file));
+            let by_project: HashSet<&str> = by_project.iter().map(|one| &*one.file).collect();
+            let by_build = by_build
+                .iter()
+                .filter(|one| !by_project.contains(&*one.file));
+            let by_build = by_build.map(|one| (one.file.clone(), one.place.file.clone()));
+            let by_build: HashMap<Box<str>, Box<str>> = by_build.collect();
             let mut whens: HashMap<_, Vec<_>> = HashMap::new();
             for file in &kbuild.files {
                 let known = whens.entry(file.file.clone()).or_default();
@@ -74,6 +98,7 @@ impl Built {
                 whens: Arc::new(whens),
                 others: Arc::new(others),
                 macros: Arc::new(kbuild.macros()),
+                generated: Arc::new(by_build),
             })
         });
         Some(Reading { searches, built })

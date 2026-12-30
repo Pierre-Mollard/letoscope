@@ -12,6 +12,7 @@ mod tools;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
+use std::iter;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -24,10 +25,10 @@ use std::time::{Duration, Instant};
 use build_files::{OptionIndex, OptionPlace, has_options, options_in};
 use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_project::{
-    BuildFiles, Built, Difference, IndexFile, Late, Modes, Old, Prepared, Reader, SelectedBuild,
-    Settled, Stamp, Stamps, System, SystemFolders, Ways, builds, changed_files, committed,
-    difference, in_parallel, index_of, is_built_otherwise, is_ignored, other_file, read_old,
-    read_project, read_with_index, update,
+    BuildFiles, Built, Difference, Explained, IndexFile, Late, Leftovers, Modes, Old, Prepared,
+    Reader, SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds,
+    changed_files, committed, configurations, difference, in_parallel, index_of,
+    is_built_otherwise, is_ignored, other_file, read_old, read_project, read_with_index, update,
 };
 use c_queries::files::{is_code, is_elsewhere, is_unit};
 use c_queries::options::{self, OptionChange};
@@ -411,6 +412,9 @@ struct Disk {
     seen: Option<Stamp>,
     /// What it was just before now, and since when.
     last: Option<(Option<Stamp>, Instant)>,
+    /// The builds whose files can be used: for the project, then for what another thread reads.
+    leftovers: Leftovers,
+    asked_leftovers: Leftovers,
     /// Another thread looks at the files.
     is_looking: bool,
     /// It is the one of this number: what the others find is too old.
@@ -1376,10 +1380,18 @@ impl Owner {
         self.disk.is_looking = false;
         (self.disk.is_behind, self.disk.is_build_new) = (false, false);
         let open = self.texts();
+        let index = match self.editor.first.index.as_deref() {
+            Some("none") => None,
+            Some(folder) => IndexFile::in_folder(Path::new(folder), &self.folder),
+            None => IndexFile::of(&self.folder),
+        };
+        self.index = index.clone();
         let include = self.include();
+        let leftovers = self.first_leftovers(index.as_ref());
         let reader = Reader {
             added: &self.disk.added,
             include: &include,
+            leftovers: &leftovers,
             folder: &self.folder,
             open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
             progress: &|percentage| {
@@ -1387,12 +1399,6 @@ impl Owner {
                 progress.report(percentage);
             },
         };
-        let index = match self.editor.first.index.as_deref() {
-            Some("none") => None,
-            Some(folder) => IndexFile::in_folder(Path::new(folder), &self.folder),
-            None => IndexFile::of(&self.folder),
-        };
-        self.index = index.clone();
         let found = without_crash(|| match &index {
             Some(index) => read_with_index(&reader, Modes::default(), index),
             None => read_project(&reader, Modes::default()),
@@ -1430,6 +1436,7 @@ impl Owner {
                 None
             }
         };
+        self.disk.leftovers = leftovers;
         self.known = open;
         self.ready = Instant::now();
         self.reading.is_on.store(false, Ordering::Relaxed);
@@ -1557,6 +1564,8 @@ impl Owner {
         let (client, tasks) = (self.editor.client.clone(), self.tasks.clone());
         let needs_all = self.disk.is_behind || self.disk.is_build_new;
         let include = self.include();
+        let leftovers = self.leftovers();
+        self.disk.asked_leftovers = leftovers.clone();
         let work = move || {
             // Its text is already in the project.
             let is_known = |path: &str| {
@@ -1577,6 +1586,7 @@ impl Owner {
             let reader = Reader {
                 added: &added,
                 include: &include,
+                leftovers: &leftovers,
                 open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
                 ..Reader::new(&folder)
             };
@@ -1610,8 +1620,12 @@ impl Owner {
                     .filter(|path| !self.editor.open.contains_key(path));
                 self.changed.extend(others);
             }
-            Ok(Found::More(prepared, open)) => self.replace(*prepared, open),
+            Ok(Found::More(prepared, open)) => {
+                self.disk.leftovers = self.disk.asked_leftovers.clone();
+                self.replace(*prepared, open);
+            }
             Err(error) => {
+                self.disk.leftovers = self.disk.asked_leftovers.clone();
                 eprintln!("letoscope: the changes of the disk can't be read: {error}");
                 if self.disk.is_behind {
                     self.read();
@@ -1621,6 +1635,8 @@ impl Owner {
         if std::mem::take(&mut self.disk.is_asked_again) {
             self.look();
         }
+        // Another build was selected in the meantime.
+        self.follow_leftovers();
     }
 
     /// Replaces the project by a new version. `open` are the texts of the editor that it has.
@@ -1665,6 +1681,51 @@ impl Owner {
         self.changed.extend(closed.cloned());
         self.known = open;
         self.check_all();
+    }
+
+    /// The builds whose files can be used. With several editors, those of all of them.
+    fn leftovers(&self) -> Leftovers {
+        let editors = iter::once(&self.editor).chain(&self.others);
+        let editors = editors.filter(|editor| editor.number != 0);
+        let all = editors.map(|editor| match &editor.selected {
+            Some(one) => Leftovers::of_build(&self.folder, &one.build.name),
+            None => Leftovers::All,
+        });
+        all.reduce(Leftovers::and).unwrap_or_default()
+    }
+
+    /// The same before the first reading: the build is selected after it.
+    fn first_leftovers(&self, index: Option<&IndexFile>) -> Leftovers {
+        let editor = &self.editor;
+        if editor.selected.is_some() || editor.has_started || !self.others.is_empty() {
+            return self.leftovers();
+        }
+        let last = || {
+            let index = index.filter(|_| !self.is_agent());
+            index.and_then(IndexFile::selected_build)
+        };
+        let name = editor.first.build.clone().or_else(last);
+        name.map_or(Leftovers::All, |name| {
+            Leftovers::of_build(&self.folder, &name)
+        })
+    }
+
+    /// Reads the project again when a build is selected and the files of another one have said something. The old answers are
+    /// there in the meantime.
+    fn follow_leftovers(&mut self) {
+        // What is being read is looked at once it is there.
+        if self.disk.is_looking || self.project.is_none() || self.late.is_some() {
+            return;
+        }
+        if self.ways.left.builds.is_empty() {
+            return;
+        }
+        let wanted = self.leftovers();
+        let is_other = |build: &String| wanted.has(build) != self.disk.leftovers.has(build);
+        if self.ways.left.builds.iter().any(is_other) {
+            self.disk.is_build_new = true;
+            self.look();
+        }
     }
 
     /// Whether an answer has read files that are not the ones that the project knows anymore: another program has changed
@@ -2215,6 +2276,7 @@ impl Owner {
             Ok(()) => {
                 self.editor.client.answer(id, None::<()>);
                 self.remember_build();
+                self.follow_leftovers();
                 let message = match &self.editor.selected {
                     Some(one) => format!("looking at the build of {}", one.build.title()),
                     None => "looking at all the builds".into(),
@@ -2230,8 +2292,9 @@ impl Owner {
         let mut found: Vec<_> = found
             .filter_map(|name| SelectedBuild::read(&self.folder, &name).ok())
             .collect();
-        if found.is_empty() && self.editor.selected.is_none() {
-            let message = "no build is found in this project: there is no .config, config.mak or compile_commands.json";
+        let listed = configurations(&self.folder);
+        if found.is_empty() && listed.is_empty() && self.editor.selected.is_none() {
+            let message = "no build is found in this project: there is no .config, config.mak, compile_commands.json, defconfig or CMakePresets.json";
             return self.editor.client.refuse(id, MessageType::Info, message);
         }
         found.truncate(MOST_BUILDS);
@@ -2239,7 +2302,12 @@ impl Owner {
             .iter()
             .map(|one| (one.title(), one.name.clone().into()));
         let mut options: Vec<(String, Value)> = options.collect();
+        // There can be a thousand of them: they come last.
+        let listed = listed.into_iter();
+        let listed = listed.map(|name| (name.clone(), Value::from(name)));
+        let listed: Vec<_> = listed.collect();
         options.push(("all the builds".into(), "".into()));
+        options.extend(listed);
         let message = match &self.editor.selected {
             Some(one) => format!("Which build? Now: {}", one.build.name),
             None => "Which build? Now: all of them".into(),
@@ -2316,6 +2384,7 @@ impl Owner {
 
     /// Reads the file of the build again when it has changed: `make menuconfig`.
     fn follow_build(&mut self) {
+        self.follow_leftovers();
         let Some(one) = self
             .editor
             .selected
@@ -2615,6 +2684,20 @@ impl Owner {
         Some(lens::Used::Times(found.ok()?.into_iter().sum()))
     }
 
+    /// What isn't sure of how a C file is compiled.
+    fn source_of(&self, path: &str) -> Option<String> {
+        Some(match self.ways.explained(path, self.built.as_ref()) {
+            Explained::ByProject => return None,
+            Explained::ByBuild(by) => {
+                let title = SelectedBuild::age(&by, &self.folder);
+                format!("only {title}, says how the file is compiled: probably one configuration among others")
+            }
+            Explained::ByNothing => {
+                "nothing says how the file is compiled: configure the project, or give a compile_commands.json".into()
+            }
+        })
+    }
+
     fn explain(&self, code: &Code, question: &Question) -> Reply {
         let text = question.text.bytes();
         let Some(found) = c_queries::needs(code, &question.path, text, question.offset) else {
@@ -2626,7 +2709,10 @@ impl Owner {
             .built
             .as_ref()
             .and_then(|built| built.when(&question.path));
-        let message = selected::explain(&found, build, built.as_deref());
+        let mut message = selected::explain(&found, build, built.as_deref());
+        if let Some(source) = self.source_of(&question.path) {
+            message = format!("{message}. {source}");
+        }
         // Our plugin has a window for it.
         let said = (!self.editor.client.abilities.has_plugin).then(|| message.clone());
         Reply::new(message).with(said)

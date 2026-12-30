@@ -106,9 +106,20 @@ pub(super) struct Evaluator<'p, 'c> {
     pub paths: HashMap<(usize, ProductKind), Rc<[Word]>>,
     /// The folder of the `CMakeLists.txt` that is read, from the folder of the project.
     pub folder: Rc<str>,
+    /// The functions of the `.cmake` files, for what is read without the file that includes them.
+    pub library: Rc<[(Rc<Function>, Box<str>)]>,
+    pub has_library: bool,
+    /// Nothing says who adds the first `CMakeLists.txt`.
+    pub is_alone: bool,
+    /// The `CMakeLists.txt` that can be the first one that CMake reads.
+    pub projects: Rc<HashSet<Rc<str>>>,
+    /// Those that are open, the last one last.
+    open_folders: Vec<Rc<str>>,
     pub place: Place,
     /// The line of the file that calls the function which is running.
     pub called_from: Option<Place>,
+    /// The variables of the environment whose value is proven by the project.
+    pub environment: HashMap<Rc<str>, Text>,
     /// The configurations that `message(FATAL_ERROR)` refuses.
     pub refused: Vec<When>,
     pub not_read: Vec<NotRead>,
@@ -221,8 +232,14 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             folder_texts: HashMap::default(),
             paths: HashMap::default(),
             folder: "".into(),
+            library: Rc::from([]),
+            has_library: false,
+            is_alone: false,
+            projects: Rc::default(),
+            open_folders: Vec::new(),
             place: Place::default(),
             called_from: None,
+            environment: HashMap::default(),
             refused: Vec::new(),
             not_read: Vec::new(),
             guards: HashMap::default(),
@@ -316,6 +333,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             return false;
         }
         let around = std::mem::replace(&mut self.folder, folder.into());
+        self.open_folders.push(folder.into());
         self.open_scope(now);
         let (source, binary) = (self.absolute(folder), self.built(folder));
         self.set_known("CMAKE_CURRENT_SOURCE_DIR", &source);
@@ -324,8 +342,54 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         self.read_file(&path, When::ALWAYS);
         self.end_folder();
         self.scopes.pop();
+        self.open_folders.pop();
         self.folder = around;
         true
+    }
+
+    /// For a `CMakeLists.txt` that nothing adds: what the projects proved, and all the functions.
+    pub fn start_alone(&mut self, environment: &HashMap<Rc<str>, Text>) {
+        for (name, value) in environment {
+            self.environment.insert(name.clone(), value.clone());
+            self.set_text(name, value.clone());
+        }
+        self.is_alone = true;
+        self.add_library();
+    }
+
+    /// Defines the functions of the `.cmake` files, except those that are already there.
+    pub fn add_library(&mut self) {
+        if std::mem::replace(&mut self.has_library, true) {
+            return;
+        }
+        for (function, file) in self.library.clone().iter() {
+            let known = self.functions.entry(function.name.clone()).or_default();
+            if known.is_empty() {
+                known.push(Definition {
+                    when: When::ALWAYS,
+                    function: function.clone(),
+                    file: file.clone(),
+                });
+            }
+        }
+    }
+
+    /// Whether the `CMakeLists.txt` of a folder is being read.
+    pub fn is_open(&self, folder: &str) -> bool {
+        self.open_folders.iter().any(|open| **open == *folder)
+    }
+
+    /// The folders that the open `CMakeLists.txt` adds by their name.
+    pub fn named_folders(&self) -> Vec<String> {
+        let path = crate::files::joined(&self.folder, super::NAME).unwrap_or_default();
+        let mut names = Vec::new();
+        if let Some(blocks) = self.parsed.get(&*path) {
+            super::blocks::added_folders(blocks, &mut names);
+        }
+        let names = names.iter();
+        names
+            .filter_map(|name| crate::files::joined(&self.folder, name))
+            .collect()
     }
 
     /// Whether something reads a variable to say what is compiled.
@@ -486,6 +550,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     fn command(&mut self, command: &Command, now: When) {
         self.place.line = command.line;
+        self.conditions.start_line();
         match &*command.name {
             "return" => self.leave(now),
             "break" => self.stopped.broken = self.conditions.or(self.stopped.broken, now),
@@ -1086,6 +1151,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         if start == "$ENV{" {
             let shown = name.always().map(|name| shown(self.conditions, &name));
             let shown = shown.unwrap_or_default();
+            if let Some(known) = self.environment.get(&*shown) {
+                return known.clone();
+            }
             let unknown = Unknown::Option(format!("ENV{{{shown}}}").into());
             let unknown = self.conditions.unknown(unknown);
             return Text::literal(hidden(&text_of(self.conditions, unknown)));

@@ -15,6 +15,9 @@ use std::sync::Arc;
 
 use crate::hash::{HashMap, HashSet, NameHasher};
 
+/// What gives more to a file isn't in the project, or isn't known.
+pub(crate) const NOT_KNOWN: &str = "what adds it is not known";
+
 /// Only the start of a long command is shown.
 const MOST_SHOWN: usize = 80;
 
@@ -135,6 +138,16 @@ impl fmt::Display for Unknown {
 }
 
 impl Unknown {
+    /// Why a file can have more folders and macros than those that are known: `./configure` gives them, or a target that no
+    /// file of the project defines.
+    pub fn is_incomplete(&self) -> bool {
+        match self {
+            Self::Configure(_) => true,
+            Self::Text(text) => **text == *NOT_KNOWN,
+            _ => false,
+        }
+    }
+
     /// The same in a condition: `BUILD_TLS = yes`.
     fn name(&self) -> String {
         match self {
@@ -465,6 +478,8 @@ impl Answers {
 
 /// All the conditions.
 pub(crate) struct Conditions<'c> {
+    /// An unknown that always has a text, such as the folder of the project.
+    pub filled: Option<UnknownId>,
     /// When only one configuration is read, nothing is unknown.
     configuration: Option<&'c dyn Configuration>,
     nodes: Nodes,
@@ -507,6 +522,7 @@ impl<'c> Conditions<'c> {
             uses: Uses::default(),
         };
         let mut conditions = Self {
+            filled: None,
             configuration,
             nodes: Nodes {
                 list: vec![end(When::NEVER), end(When::ALWAYS)],
@@ -584,6 +600,9 @@ impl<'c> Conditions<'c> {
     }
 
     pub fn is_empty(&mut self, unknown: UnknownId) -> When {
+        if self.filled == Some(unknown) {
+            return When::NEVER;
+        }
         let cases = vec![(UNSET, When::ALWAYS), (EMPTY, When::ALWAYS)];
         self.node(unknown, cases, When::NEVER)
     }

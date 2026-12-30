@@ -12,6 +12,8 @@ pub mod files;
 #[path = "folders.rs"]
 mod folders;
 mod index;
+#[path = "left.rs"]
+mod left;
 #[path = "modes.rs"]
 mod modes;
 #[path = "other.rs"]
@@ -33,13 +35,17 @@ pub use disk::{
 use folders::FolderConditions;
 pub use hardware_files::text_of;
 pub use index::{ForIndex, IndexFile, SavedBuild, Summaries};
+use left::Left;
+pub use left::Leftovers;
 pub use modes::Modes;
 pub use other::{has_other_names, other_file};
 pub use pointers::follow_pointers;
-pub use selected::{SelectedBuild, Ways, builds};
+use selected::LeftWays;
+pub use selected::{Explained, SelectedBuild, Ways, builds, configurations};
 pub use system::{System, SystemFolders};
 pub use together::Built;
 use together::Reading;
+use together::has_kbuild;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -52,7 +58,7 @@ use std::time::SystemTime;
 
 use build_files::{
     Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, ProductKind,
-    Targets, Unknown,
+    Targets,
 };
 use c_linker::{
     FileContent, FileId, GivenMacro, Kept, OtherFile, Part, Program, Project, SavedProject,
@@ -78,6 +84,8 @@ pub struct Reader<'a> {
     pub added: &'a [String],
     /// Folders with headers, that the user gives: they come before those of the system.
     pub include: &'a [PathBuf],
+    /// The builds whose files can say what the project doesn't.
+    pub leftovers: &'a Leftovers,
     /// Called when one more hundredth of the C files is read, with their number out of 100.
     pub progress: &'a (dyn Fn(usize) + Sync),
 }
@@ -90,6 +98,7 @@ impl<'a> Reader<'a> {
             open: &|_| None,
             added: &[],
             include: &[],
+            leftovers: &Leftovers::All,
             progress: &|_| {},
         }
     }
@@ -202,9 +211,9 @@ impl Late {
                 let started = StartedBuild::read(&texts, &paths, modes);
                 let mut conditions = FolderConditions::new(&started.build);
                 // It gives their numbers to the conditions, that the project already has.
-                search_paths(&started.build, &paths, &mut conditions);
+                search_paths(&started, &paths, &mut conditions);
                 let folders = (&started.commands, &*include);
-                let mut others = FromBuild::new(&started.build, conditions, &files, folders);
+                let mut others = FromBuild::new(&started, conditions, &files, folders);
                 Settled {
                     built: started.reading.and_then(Reading::end),
                     files: texts.files(),
@@ -237,19 +246,89 @@ struct StartedBuild {
     reading: Option<Reading>,
     /// Those of the files that nothing else explains.
     commands: Commands,
+    left: LeftWays,
 }
 
 impl StartedBuild {
     fn read(texts: &BuildTexts, paths: &[String], modes: Modes) -> Self {
         // Without them, nothing is known of the build.
         let made: &[String] = if modes.build_files { paths } else { &[] };
-        let build = read_build(texts, made);
-        let reading = Built::start(texts.clone(), made, &build);
+        let has_kbuild = has_kbuild(made);
+        let folder = texts.folder();
+        let all = match made {
+            [] => Vec::new(),
+            made => left::generated(folder, made),
+        };
+        let (own, others): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|one| texts.leftovers.has(&one.build));
+        let with_own = left::with_tracked(made, &own);
+        let (mut build, with_generated) = thread::scope(|scope| {
+            // Kbuild reads them with the rest.
+            let is_needed = !own.is_empty() && !has_kbuild;
+            let other = is_needed.then(|| scope.spawn(|| read_build(texts, &with_own)));
+            let build = read_build(texts, made);
+            (build, other.map(|other| other.join().expect(NO_CRASH)))
+        });
+        let reading = Built::start(texts.clone(), &with_own, &build, &own);
+        let mut commands = Commands::read(texts, made, &build, has_kbuild);
+        let known = build.compiled.iter().map(|one| &*one.file);
+        let known: HashSet<&str> = known
+            .chain(commands.by.keys().map(|path| &**path))
+            .collect();
+        let mut unexplained = left::unexplained(made, &known);
+        let mut left = LeftWays {
+            explained: commands.by.clone(),
+            ..LeftWays::default()
+        };
+        // Even when all of them are explained by one build.
+        if !unexplained.is_empty() || !commands.by.is_empty() {
+            let mut all: Vec<Left> = others;
+            all.extend(own.iter().cloned());
+            if !has_kbuild {
+                all.extend(left::commands(folder));
+            }
+            left.builds = all.into_iter().map(|one| one.build).collect();
+            left::wait_for_them(texts);
+        }
+        // Only the files that nothing else explains: the rest stays as the project says it.
+        let added = with_generated.into_iter().flat_map(|one| one.compiled);
+        let added = added.filter(|one| unexplained.contains(&*one.file));
+        let added: Vec<Compiled> = added.collect();
+        let mut folders = Vec::new();
+        for one in &added {
+            unexplained.remove(&*one.file);
+            let place = own.iter().find(|own| *own.path == *one.place.file);
+            // It can be in a file that this one includes.
+            let by = place.or(own.first()).map_or("", |own| &own.path);
+            left.explained
+                .entry(one.file.clone())
+                .or_insert_with(|| by.into());
+            let paths = one
+                .folders
+                .iter()
+                .filter_map(|folder| folder.path.as_deref());
+            let paths = paths.filter(|path| !has_files(made, path));
+            folders.extend(paths.map(PathBuf::from));
+        }
+        folders.sort();
+        folders.dedup();
+        if !folders.is_empty() {
+            commands.add_made(folder, folders);
+        }
+        left.unexplained = unexplained.into_iter().map(Box::from).collect();
+        build.compiled.extend(added);
         Self {
-            commands: Commands::read(texts, made, &build, reading.is_some()),
+            commands,
             reading,
             build,
+            left,
         }
+    }
+
+    /// The C files that the build files of only one build explain.
+    fn is_of_one_build(&self, path: &str) -> bool {
+        self.left.explained.contains_key(path)
     }
 }
 
@@ -267,23 +346,34 @@ struct FromBuild {
 impl FromBuild {
     /// `paths` are the files that the project reads.
     fn new<'b>(
-        build: &'b Build,
+        started: &'b StartedBuild,
         mut conditions: FolderConditions<'b>,
         paths: &[String],
         (commands, include): (&Commands, &[PathBuf]),
     ) -> Self {
-        let given = given_macros(build, paths).into_iter();
+        let build = &started.build;
+        let mut given = given_macros(build, paths);
+        // Another configuration can give other ones.
+        for (path, macros) in &mut given {
+            if started.is_of_one_build(path) {
+                macros.iter_mut().for_each(|one| one.is_always = false);
+            }
+        }
+        let given = given.into_iter();
         let given = given.map(|(path, macros)| (path.to_owned(), macros));
         let programs = programs(build, &mut conditions);
         // Another tool can put a file in programs that nobody knows.
         let has_other_tool = other_tools(build, paths);
-        let unknown = paths.iter().filter(|path| has_other_tool(path));
+        let mut ways = Ways::new(build, &has_other_tool);
+        ways.left = started.left.clone();
+        let is_unknown = |path: &&String| has_other_tool(path) || started.is_of_one_build(path);
+        let unknown = paths.iter().filter(is_unknown);
         Self {
             given: given.collect(),
             programs,
             conditions: conditions.end(),
             unknown: unknown.cloned().collect(),
-            ways: Arc::new(Ways::new(build, &has_other_tool)),
+            ways: Arc::new(ways),
             system: commands.folders(SystemFolders::new()).with_given(include),
         }
     }
@@ -420,11 +510,14 @@ impl Prepared {
         // Before they are read: a file that changes in the meantime then has another one.
         let stamp = |path: &String| Ok((path.clone(), Stamp::of(&folder.join(path))));
         let stamps: Stamps = in_parallel(&paths, stamp)?.into_iter().collect();
-        let texts_of_build = BuildTexts::new(folder);
+        let mut texts_of_build = BuildTexts::new(folder);
+        texts_of_build.leftovers = reader.leftovers.clone();
         let listed = TextHash::new(paths.join("\n").as_bytes());
         // When nothing has changed there, the build files can wait: the index has what they say of the headers.
         let given = |build: &&SavedBuild| {
-            build.paths == listed && build.given.iter().map(Path::new).eq(reader.include)
+            build.paths == listed
+                && build.leftovers == reader.leftovers.text()
+                && build.given.iter().map(Path::new).eq(reader.include)
         };
         let same = known.build.as_ref().filter(given);
         let same = same.filter(|_| can_continue).and_then(|build| {
@@ -584,7 +677,7 @@ impl Prepared {
             started
         });
         let mut conditions = FolderConditions::new(&started.build);
-        let mut searched = search_paths(&started.build, &all, &mut conditions);
+        let mut searched = search_paths(&started, &all, &mut conditions);
         add_commands(&mut searched, &started.commands, &all);
         if let Some(reading) = &started.reading {
             add_kbuild(&mut searched, &reading.searches(), &all);
@@ -629,7 +722,7 @@ impl Prepared {
             }
         };
         let folders = (&started.commands, reader.include);
-        let from = FromBuild::new(&started.build, conditions, &paths, folders);
+        let from = FromBuild::new(&started, conditions, &paths, folders);
         Ok(Self {
             stamps,
             listed,
@@ -747,6 +840,7 @@ impl Prepared {
             let files = files.map(|(path, file)| (path.clone(), file.for_later(self.moment)));
             SavedBuild {
                 files: files.collect(),
+                leftovers: reader.leftovers.text(),
                 paths: self.listed,
                 folders,
                 given: reader
@@ -1021,10 +1115,11 @@ fn add_commands<'f>(
 
 /// Where the compiler looks for the headers of each C file, for all the ways to compile it.
 fn search_paths<'f, 'b: 'f>(
-    build: &'b Build,
+    started: &'b StartedBuild,
     paths: &'f [String],
     conditions: &mut FolderConditions<'b>,
 ) -> HashMap<&'f str, Vec<SearchPath>> {
+    let build = &started.build;
     let has_other_tool = other_tools(build, paths);
     let unknown = || SearchPath {
         is_unknown: true,
@@ -1051,8 +1146,9 @@ fn search_paths<'f, 'b: 'f>(
             .clone();
         way.when = conditions.when(&one.when);
         // `./configure` can add folders of the project. The options of the user usually don't.
-        let is_configured = |unknown: &Unknown| matches!(unknown, Unknown::Configure(_));
-        way.has_unknown_folder = one.unknown.iter().any(|(_, one)| is_configured(one));
+        way.has_unknown_folder = one.unknown.iter().any(|(_, one)| one.is_incomplete());
+        // Another configuration can have other folders.
+        way.has_unknown_folder |= started.is_of_one_build(&one.file);
         way.is_open |= way.has_unknown_folder;
         found.entry(&one.file).or_default().push(way);
     }

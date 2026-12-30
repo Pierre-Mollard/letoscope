@@ -102,6 +102,25 @@ impl<'f> Files<'f> {
         found
     }
 
+    /// The path of the only file with this name, in any folder. `None` when there are several.
+    pub fn only_one(&self, name: &str) -> Option<&'f str> {
+        let is_it = |path: &&str| path.rsplit('/').next() == Some(name);
+        let mut found = self.paths().filter(is_it);
+        found.next().filter(|_| found.next().is_none())
+    }
+
+    /// The `CMakeLists.txt` below a folder, the most outside first.
+    pub fn lists_in(&self, start: &str) -> Vec<&'f str> {
+        let from = (Bound::Included(start), Bound::Unbounded);
+        let inside = self.paths.range::<str, _>(from).copied();
+        let inside = inside.take_while(|path| path.starts_with(start));
+        let mut found: Vec<&str> = inside
+            .filter(|path| path.ends_with("/CMakeLists.txt"))
+            .collect();
+        found.sort_by_key(|path| (path.matches('/').count(), *path));
+        found
+    }
+
     /// The text of a file of the project.
     pub fn text(&self, path: &str) -> Option<Rc<str>> {
         if !self.has(path) {

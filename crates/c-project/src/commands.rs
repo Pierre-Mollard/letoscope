@@ -12,7 +12,8 @@ use c_parser::{BuildWhen, NamedPath, SearchFolder, SearchPath};
 
 use super::disk::BuildTexts;
 use super::has_files;
-use super::selected::{builds, cleaned};
+use super::left;
+use super::selected::cleaned;
 use super::system::SystemFolders;
 
 const NAME: &str = "compile_commands.json";
@@ -29,6 +30,8 @@ const USUAL: [&str; 3] = [
 pub struct Commands {
     /// The ways to compile each file, in order.
     pub ways: BTreeMap<String, Vec<SearchPath>>,
+    /// The file that has the commands of each file.
+    pub by: HashMap<Box<str>, Box<str>>,
     /// The headers of `-include` of each file.
     pub included: Vec<(Box<str>, Vec<Box<str>>)>,
     /// The folders outside the project, in the order where they are found.
@@ -49,11 +52,12 @@ impl Commands {
         if has_kbuild || !paths.iter().any(|path| is_left(path)) {
             return Self::default();
         }
-        let mut names = builds(texts.folder());
-        names.retain(|name| name.rsplit('/').next() == Some(NAME));
-        names.extend(USUAL.map(str::to_owned));
-        names.sort();
-        names.dedup();
+        // The other builds have other folders.
+        let all = left::commands(texts.folder()).into_iter();
+        let own = all.filter(|one| texts.leftovers.has(&one.build));
+        let mut names: Vec<String> = own.map(|one| one.path).collect();
+        let is_away = |name: &&str| !texts.folder().join(name).exists();
+        names.extend(USUAL.iter().copied().filter(is_away).map(str::to_owned));
         let root = texts.folder();
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
         let mut found = Self::default();
@@ -71,6 +75,8 @@ impl Commands {
                     continue;
                 };
                 compilers.insert(other_compiler(&one));
+                let by = found.by.entry(path.into());
+                by.or_insert_with(|| name.as_str().into());
                 found.add(path, &one, (&root, paths), &mut known);
             }
         }
@@ -158,9 +164,20 @@ impl Commands {
         }
     }
 
+    /// The folders where a build wrote headers, from the build files that it also wrote.
+    pub fn add_made(&mut self, root: &Path, folders: impl IntoIterator<Item = PathBuf>) {
+        self.root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+        for folder in folders {
+            let folder = cleaned(&self.root.join(folder));
+            if folder.is_dir() && !self.inside.contains(&folder) {
+                self.inside.push(folder);
+            }
+        }
+    }
+
     /// Adds the folders of the commands to those of the system.
     pub fn folders(&self, system: SystemFolders) -> SystemFolders {
-        if self.ways.is_empty() {
+        if self.ways.is_empty() && self.inside.is_empty() {
             return system;
         }
         let system = match &self.compiler {

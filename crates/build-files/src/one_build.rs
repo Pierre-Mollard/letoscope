@@ -2,17 +2,24 @@
 //! of `./configure`. It can also be some values that the user gives, such as `BUILD_TLS=yes`.
 
 use crate::FolderKind;
-use crate::conditions::{Condition, Unknown};
-use crate::hash::HashMap;
+use crate::conditions::{Condition, Test, Unknown, is_on};
+use crate::hash::{HashMap, HashSet};
 use crate::json::Json;
+use crate::kconfig::Settled;
 
 /// What is known of one build.
 #[derive(Clone, Debug, Default)]
 pub struct OneBuild {
     /// The options that have a value.
     options: HashMap<Box<str>, Box<str>>,
-    /// The options that start with `CONFIG_` are all known: Kconfig wrote them.
+    /// Those that Kconfig describes, and that have none.
+    off: HashSet<Box<str>>,
+    /// Those whose value is not known: the compiler says it.
+    unclear: HashSet<Box<str>>,
+    /// The options that start with `CONFIG_` are those of Kconfig.
     pub has_kconfig: bool,
+    /// Some options of Kconfig are described outside of the project: only those of `options` and `off` are known.
+    pub is_open: bool,
     /// `./configure` wrote all the options: the user gives no other one to Make.
     has_all: bool,
     /// The folder of the processor in `arch`, for a project made with Kbuild.
@@ -153,43 +160,87 @@ impl OneBuild {
         })
     }
 
+    /// The values that Kconfig finds from a `defconfig`.
+    pub(crate) fn of_settled(found: Settled, is_open: bool, architecture: Option<&str>) -> Self {
+        let mut build = Self {
+            options: found.on.into_iter().collect(),
+            off: found.off.into_iter().collect(),
+            unclear: found.unclear.into_iter().collect(),
+            has_kconfig: true,
+            is_open,
+            ..Self::default()
+        };
+        build.set_architecture(architecture);
+        build
+    }
+
+    /// The options that a configuration gives to CMake.
+    pub(crate) fn of_options(options: impl IntoIterator<Item = (Box<str>, Box<str>)>) -> Self {
+        Self {
+            options: options.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    fn set_architecture(&mut self, name: Option<&str>) {
+        for option in ["ARCH", "SRCARCH"] {
+            if let Some(name) = name {
+                self.options.insert(option.into(), name.into());
+            }
+        }
+        self.architecture = name.map(Box::from);
+    }
+
     fn of_kconfig(text: &str) -> Self {
         let options = text.lines().filter_map(|line| {
             let (name, value) = line.split_once('=')?;
             name.starts_with("CONFIG_")
                 .then(|| (name.into(), value.into()))
         });
-        let mut options: HashMap<Box<str>, Box<str>> = options.collect();
+        let options: HashMap<Box<str>, Box<str>> = options.collect();
         let mut lines = text.lines();
         // `# Linux/x86 7.0.0 Kernel Configuration`
         let name = lines.find_map(|line| {
+            // Not `# USB/PCI`, the name of a menu.
+            let line = line.strip_suffix(" Configuration")?;
             let (project, rest) = line.strip_prefix("# ")?.split_once('/')?;
             (!project.contains(' ')).then(|| rest.split(' ').next())?
         });
         // Both have only one folder for the 32 and 64 bits.
-        let architecture: Option<Box<str>> = name.map(|name| match name {
-            "x86_64" | "i386" => "x86".into(),
-            "sparc64" => "sparc".into(),
-            "parisc64" => "parisc".into(),
-            _ => name.into(),
+        let architecture = name.map(|name| match name {
+            "x86_64" | "i386" => "x86",
+            "sparc64" => "sparc",
+            "parisc64" => "parisc",
+            _ => name,
         });
-        if let Some(name) = &architecture {
-            for option in ["ARCH", "SRCARCH"] {
-                options.insert(option.into(), name.clone());
-            }
-        }
-        Self {
+        let mut build = Self {
             options,
             has_kconfig: true,
-            architecture,
             ..Self::default()
-        }
+        };
+        build.set_architecture(architecture);
+        build
     }
 
     /// The options of the build files, without their quotes.
     pub fn options(&self) -> impl Iterator<Item = (&str, &str)> {
         let all = self.options.iter();
         all.map(|(name, value)| (&**name, value.trim_matches('"')))
+    }
+
+    /// The options that have a value, as they are written.
+    pub fn written(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.options.iter().map(|(name, value)| (&**name, &**value))
+    }
+
+    /// The options of Kconfig that have no value.
+    pub fn off(&self) -> impl Iterator<Item = &str> {
+        self.off.iter().map(|name| &**name)
+    }
+
+    /// The options whose value is not known.
+    pub fn unclear(&self) -> impl Iterator<Item = &str> {
+        self.unclear.iter().map(|name| &**name)
     }
 
     /// The macros that Kconfig gives to every C file, with their values.
@@ -240,6 +291,9 @@ impl OneBuild {
         {
             return Some(64);
         }
+        if self.unclear.contains("CONFIG_64BIT") {
+            return None;
+        }
         let is_long = self
             .options
             .get("CONFIG_64BIT")
@@ -259,6 +313,8 @@ impl OneBuild {
             // `$(SRC_PATH)/lib`: only Make knows it.
             Some(value) if self.has_all && value.contains('$') => None,
             Some(value) => Some(value.trim_matches('"')),
+            None if self.off.contains(name) => Some(""),
+            None if self.unclear.contains(name) || self.is_open => None,
             None => (self.has_all || self.has_kconfig && name.starts_with("CONFIG_")).then_some(""),
         }
     }
@@ -281,6 +337,11 @@ impl OneBuild {
             Condition::Never => Some(false),
             Condition::Is(unknown, value) => Some(self.value(unknown)? == &**value),
             Condition::IsSet(unknown) => Some(!self.value(unknown)?.is_empty()),
+            Condition::True(Unknown::Test(test)) => match &**test {
+                // Without any value, only the project says what it is.
+                Test::On(unknown, _) => self.value(unknown).map(is_on),
+                _ => None,
+            },
             Condition::True(_) => None,
             Condition::Not(inner) => Some(!self.is_true(inner)?),
             Condition::All(parts) => all(parts, false),
@@ -473,6 +534,8 @@ mod tests {
         assert_eq!(is("CONFIG_NAME", "a b"), Some(true));
         assert_eq!(is("SRCARCH", "arm"), Some(false));
         assert_eq!(is("CROSS", "a"), None);
+        let text = "# U-Boot 2024.07 Configuration\nCONFIG_A=y\n# DMA/x86 support\n";
+        assert_eq!(OneBuild::read(".config", text).unwrap().architecture, None);
     }
 
     #[test]

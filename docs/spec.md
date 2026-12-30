@@ -73,15 +73,18 @@ Decided:
 
 - All the paths stay the default, and the user can always come back to them.
 - What a build left behind never changes the view of all the paths. It is only used to describe the build that the user selects.
-  One exception (LETO-115): the folders of the headers in `compile_commands.json`, for the C files that no Makefile, Kbuild or CMake file
+  First exception (LETO-115): the folders of the headers in `compile_commands.json`, for the C files that no Makefile, Kbuild or CMake file
   explains. See [Any other build tool](#any-other-build-tool).
+  Second exception, decided by Pierre on 2026-12-30: the build files that the project generates, for the C files that nothing
+  else explains. See [Generated build files](#generated-build-files).
 - On the map, the files and the links outside of the selected build are greyed out, not hidden.
 - The linker gives the answers. The map and the editor only display them.
 
 Proposed, and already done in the editor, to be reviewed by Pierre:
 
 - A build is only used when the user selects it, never by itself. letoscope can list those that it finds.
-- A selected build is a way to look at the project: nothing is read again in the code, and the points of the map don't move.
+- A selected build is a way to look at the project: the points of the map don't move. Nothing is read again, except when the files of another
+  build explained something (LETO-132).
 - There are three answers: in this build, not in this build, and can't tell. When a condition depends on something unknown, such
   as a macro of the compiler, the answer is "can't tell", and it is shown differently from the two others.
 - The build that is shown is always named, with the file that describes it and the date of this file, since it can be older than
@@ -95,6 +98,17 @@ Proposed, and already done in the editor, to be reviewed by Pierre:
 
 - Files that only one project has, such as the `.make-settings` of Redis, are not read for this: the user gives the values.
 - One build at a time. Comparing two builds, and hiding what is outside of the build, come later.
+- The configurations that the project lists itself can be selected too, even on a fresh clone (LETO-131, approved by Pierre on 2026-12-30, and
+  written). They are the `defconfig` files of Kconfig and the presets of `CMakePresets.json`, in the same list, after the builds that are on
+  the disk. The precisions, to be reviewed:
+  - (+) A `defconfig` is one when it is in a folder `configs`, under the folder of a `Kconfig`. The others, as those of Zephyr, are only a part
+    of a configuration, and nothing general says how to join them: they are not listed.
+  - (+) The values that it doesn't give are found as the program of Kconfig does it. What the compiler or the computer says is not known, nor
+    what depends on it: "can't tell".
+  - (+) When a Kconfig file reads one that isn't in the project, as in NuttX, an option that nothing describes is "can't tell".
+  - (+) A preset only says the values that it gives, with those of the presets that it inherits. The others are "can't tell".
+  - (+) With Kconfig and without Kbuild, a file that a plain Makefile leaves out with these options is not in the build.
+- What a build left behind only applies to this build (Pierre, 2026-12-30, LETO-132). See [Generated build files](#generated-build-files).
 - (+) These files are searched in the folder of the project and in 4 levels of folders under it.
 
 ## C parser
@@ -124,8 +138,7 @@ listed in [c-linker.md](c-linker.md). It is being written.
 - A build tool that any project can use can be in the code: Make, Autoconf and Automake, CMake, Meson, Kbuild with Kconfig. Not a project, a
   framework or a board: no file name, script, variable or function that only one of them has.
 - What a project needs is only added as a general rule of its build tool. Otherwise it is reported, and `compile_commands.json` explains it.
-- So BusyBox, CPython and ESP-IDF are only explained once they are built. To be decided: a general way to see all their compilations, which
-  stays the goal.
+- So BusyBox, CPython and ESP-IDF are only explained once they are configured or built. See [Generated build files](#generated-build-files).
 
 They say what the project produces (programs, libraries, images to flash), from which files and
 under which conditions. This settles some of the links that the linker can't choose alone, and says
@@ -144,7 +157,7 @@ Decided:
   of Redis only calls a shell script. The results are then joined by the paths of the libraries.
 - `$(shell ...)` is never run. It becomes an unknown with a name, and what depends on it gets a
   condition, such as "the system is Linux".
-- What a build left behind is ignored: a leftover `.make-settings` silently sets the options of
+- What a build left behind is ignored, with the two exceptions of [Selected build](#selected-build): a leftover `.make-settings` silently sets the options of
   Redis. It is what git doesn't track. Without git, all the files are read, except the headers and the
   Makefiles that `./configure` made from a template of the project.
 - The include folders (`-I`) and the macros (`-D`) of each file are given too.
@@ -276,6 +289,29 @@ What these rules can't cover is reported. A rule for one project only is never a
 Compared by hand with a real `meson setup`: all the C files that it compiles are covered, with the same folders, in dav1d (64), PipeWire (364), GLib (808),
 systemd (1,337) and QEMU (2,677, without what it downloads).
 
+### Generated build files
+
+Decided by Pierre on 2026-12-30, and written (LETO-132). What has a (+) was proposed by Claude, to be reviewed.
+
+- The build files that a project writes itself, when it is configured, are read for the C files that no build file of git explains.
+- (+) They never change what is known of the other files. In a project made with Kbuild, they are read with the other files of Kbuild.
+- (+) Such a file is a `Makefile`, a `Kbuild` or a `*.mk` that git doesn't track and whose first lines say "generated". Those that repeat the
+  project are left out: the ones made from a `Makefile.in` or a `Makefile.am`, and those of CMake.
+- (+) `compile_commands.json` comes first: it is exact, and gives the headers that the build made. The generated files are for what is left.
+- What comes from them is probably only the path of compilation that the user chose, and not all of them. (+) `<leader>cw` says it, with the
+  name of the file and its date. The map will say it too (LETO-65). BusyBox has all its conditions there, but nothing says it in a general way.
+- (+) When nothing explains a file, `<leader>cw` says it: configure the project, or give a `compile_commands.json`.
+- What a build left behind only applies to this build. When the user selects another one, the project is read again without its
+  `compile_commands.json`, its generated headers and its generated build files. The old answers stay there in the meantime.
+  - The files of one folder are one build: `build/.config` and `build/compile_commands.json`. (+) A generated file is of the closest folder
+    around it with a `.config`, a `config.status`, a `config.mak` or a `compile_commands.json`, or else of the folder of the project.
+  - (+) A `defconfig`, a preset or some values have no such file: nothing was built.
+  - (+) The project is only read again when these files explain something.
+  - (+) Several editors share one project: the files of all the builds that they look at are used.
+- (+) Without git, the generated files can't be told apart: they are read with the project, as before.
+
+Measured on configured copies: CPython goes from 1 to 307 C files, and BusyBox from 8 to 615.
+
 ### Any other build tool
 
 Decided by Pierre on 2026-12-30 (LETO-115), for Bazel, SCons and the others, that are not read. What has a (+) was proposed by
@@ -322,7 +358,19 @@ CMake is written (LETO-36). The precisions added while writing it, to be
 reviewed:
 
 - (+) The outermost `CMakeLists.txt` that has a `project()` is read first, and then those that it adds. One that
-  nothing adds is read alone when it has a `project()`, as many examples. Otherwise it is in "not read".
+  nothing adds is read alone when it has a `project()`, as many examples.
+- A package of the project (LETO-127, approved by Pierre on 2026-12-30). `find_package(Name)` finds the `NameConfig.cmake` or
+  `name-config.cmake` that is in the project. What has a (+) was proposed by Claude, to be reviewed:
+  - (+) The package isn't run, only its functions are known. Running it was tried: each of the 1,399 samples and tests of Zephyr would read the
+    whole of Zephyr again, and one of them took more than 45 s and 5 GB.
+  - (+) A `CMakeLists.txt` without `project()` that nothing adds is read once, after the others, with the functions of all the `.cmake` files of the
+    project. A name that several of them define is left out. It is only in "not read" when it compiles nothing.
+  - (+) The files that are given to a target that nothing defines, `target_sources(app PRIVATE main.c)`, are compiled.
+  - (+) In these two cases, other folders and macros can be missing: a header that isn't in the known folders can still be the closest one.
+  - (+) `find_package(A HINTS $ENV{A_BASE})` proves which folder `A_BASE` is, since CMake only searches in some places below it.
+- (+) `add_subdirectory(${ARCH_DIR}/${ARCH})`, when nobody knows the folder, is each folder below this one that has a `CMakeLists.txt` and that
+  nothing else adds, with its condition: `ARCH = arm`. A folder with its own `project()` is left out.
+- (+) A condition of CMake that is too long is cut, as in the Makefiles.
 - (+) An option is what the project declares with `option()` or `set(... CACHE)`, a variable that no file sets, or one
   that is tested before it is set: `if(NOT DEFINED A) set(A 1)`. A variable that the project only uses for itself
   starts empty, even if CMake would let the user give it: `list(APPEND FILES a.c)`.

@@ -7,8 +7,9 @@ use super::syntax::{self, Argument};
 use super::value::{Item, hidden, list, shown};
 use super::variable::Variable;
 use crate::Place;
-use crate::conditions::When;
-use crate::text::{Text, Word, has_unknown, is_unknown};
+use crate::conditions::{Unknown, When};
+use crate::files::Files;
+use crate::text::{Text, Word, has_unknown, is_unknown, mark, only_unknown};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -27,6 +28,8 @@ pub(super) enum Kind {
 /// `add_library` or `add_executable`
 #[derive(Clone, Debug)]
 pub(super) struct Target {
+    /// Nothing defines it: only its files are known.
+    pub is_guessed: bool,
     pub name: Rc<str>,
     /// Who has its properties.
     pub owner: Rc<str>,
@@ -175,6 +178,75 @@ const FROM_VARIABLES: [&str; 3] = [
     "RUNTIME_OUTPUT_DIRECTORY",
 ];
 
+/// The file of a package, when the project has it: `NameConfig.cmake` or `name-config.cmake`. With two of them, nothing
+/// says which one it is.
+fn package_file(files: &Files, names: &[Rc<str>]) -> Option<String> {
+    let mut found = names.iter().flat_map(|name| {
+        let lower = name.to_ascii_lowercase();
+        let own = [
+            format!("{name}Config.cmake"),
+            format!("{lower}-config.cmake"),
+        ];
+        own.into_iter().filter_map(|name| files.only_one(&name))
+    });
+    found.next().map(str::to_owned)
+}
+
+/// The folder that CMake was asked to search, when it finds this file: `share/a-package/cmake/aConfig.cmake` is in `""`.
+fn prefix_of<'p>(path: &'p str, names: &[Rc<str>]) -> Option<&'p str> {
+    let folders: Vec<&str> = path.split('/').rev().skip(1).collect();
+    let is_cmake = |one: &&&str| one.eq_ignore_ascii_case("cmake");
+    let mut left = folders.iter().peekable();
+    let has_cmake = left.next_if(is_cmake).is_some();
+    let is_name = |one: &&&str| {
+        let one = one.to_ascii_lowercase();
+        let mut names = names.iter();
+        names.any(|name| one.starts_with(&*name.to_ascii_lowercase()))
+    };
+    let has_name = left.next_if(is_name).is_some();
+    if has_name && !has_cmake {
+        // `lib/cmake/a`
+        left.next_if(is_cmake);
+    }
+    let is_share = |one: &&&str| **one == "share" || one.starts_with("lib");
+    if has_name {
+        left.next_if(is_share);
+    }
+    match left.count() {
+        0 => Some(""),
+        count => path
+            .match_indices('/')
+            .nth(count - 1)
+            .map(|(at, _)| &path[..at]),
+    }
+}
+
+/// Whether a folder can be the one of a text: each unknown can be any part of a path.
+fn is_like(folder: &str, text: &str) -> bool {
+    let mut left = folder;
+    let mut parts = text.split(is_unknown);
+    let first = parts.next().unwrap_or_default();
+    if !first.is_empty() {
+        let Some(rest) = left.strip_prefix(first) else {
+            return false;
+        };
+        left = rest;
+    }
+    let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+    let ends_with_unknown = text.ends_with(is_unknown);
+    for (number, part) in parts.iter().enumerate() {
+        if number + 1 == parts.len() && !ends_with_unknown {
+            return left.ends_with(part);
+        }
+        // Between two unknowns, `/` is also there when one of them is empty.
+        let Some(at) = left.find(part) else {
+            return *part == "/" && number + 1 == parts.len();
+        };
+        left = &left[at + part.len()..];
+    }
+    true
+}
+
 impl Evaluator<'_, '_> {
     /// Runs a command that CMake knows by itself.
     pub fn known_command(&mut self, name: &str, arguments: &[Argument], now: When) {
@@ -319,12 +391,7 @@ impl Evaluator<'_, '_> {
                     self.assign_missing(&name, now);
                 }
             }
-            "find_package" => {
-                let items = self.items(arguments, now);
-                if let Some(name) = items.first().and_then(Item::always) {
-                    self.assign_missing(&format!("{name}_FOUND"), now);
-                }
-            }
+            "find_package" => self.find_package(arguments, now),
             "pkg_check_modules" | "pkg_search_module" => {
                 let items = self.items(arguments, now);
                 if let Some(name) = items.first().and_then(Item::always) {
@@ -606,6 +673,55 @@ impl Evaluator<'_, '_> {
         }
     }
 
+    /// A package whose `NameConfig.cmake` is in the project gives its functions. It isn't run: hundreds of projects can use the
+    /// same one, and what it compiles is read once, from its own `CMakeLists.txt`. The others come from the computer.
+    fn find_package(&mut self, arguments: &[Argument], now: When) {
+        let items = self.items(arguments, now);
+        let Some(name) = items.first().and_then(Item::always) else {
+            return;
+        };
+        let words = items[1..].iter().filter_map(Item::always);
+        let words: Vec<_> = words.skip_while(|one| **one != *"NAMES").skip(1).collect();
+        let is_word = |one: &&Rc<str>| {
+            let mut letters = one.chars();
+            !letters.all(|one| one.is_ascii_uppercase() || one == '_')
+        };
+        let mut names: Vec<Rc<str>> = words.iter().take_while(is_word).cloned().collect();
+        if names.is_empty() {
+            names.push(name.clone());
+        }
+        let found = format!("{name}_FOUND");
+        let Some(path) = package_file(self.files, &names) else {
+            return self.assign_missing(&found, now);
+        };
+        self.assign(&found, Text::literal("1"), now, Level::Here);
+        self.prove_folder(arguments, &path, &names);
+        self.add_library();
+    }
+
+    /// `find_package(A HINTS $ENV{A_BASE})`: CMake only searches in some places of this folder, so finding the package there
+    /// says which one it is.
+    fn prove_folder(&mut self, arguments: &[Argument], path: &str, names: &[Rc<str>]) {
+        let Some(folder) = prefix_of(path, names) else {
+            return;
+        };
+        let after = arguments.iter();
+        let after = after.skip_while(|one| !one.is("HINTS") && !one.is("PATHS"));
+        let mut given = after.filter_map(|one| {
+            let name = one.text.strip_prefix("$ENV{")?.strip_suffix('}')?;
+            (!name.contains('$')).then(|| Rc::<str>::from(name))
+        });
+        let (Some(name), None) = (given.next(), given.next()) else {
+            return;
+        };
+        let value = Text::literal(self.absolute(folder));
+        self.environment.insert(name.clone(), value);
+        // It is given there, and not in the command.
+        if !self.has(&name) {
+            self.unset(&name, When::ALWAYS, Level::Cache);
+        }
+    }
+
     /// The path of `NAME.cmake` in the folders of `CMAKE_MODULE_PATH`.
     fn module(&mut self, name: &str, now: When) -> Option<String> {
         if !self.has("CMAKE_MODULE_PATH") {
@@ -638,6 +754,13 @@ impl Evaluator<'_, '_> {
             let now = name.when;
             let own = self.folder.clone();
             let path = self.path_from(&own, &name.text);
+            // CMake refuses a folder that is already open: the text was empty.
+            if path.as_ref().is_some_and(|path| self.is_open(path)) {
+                continue;
+            }
+            if path.is_none() && has_unknown(&name.text) && self.add_any_folder(&name.text, now) {
+                continue;
+            }
             if !path
                 .as_ref()
                 .is_some_and(|path| self.read_folder(path, now))
@@ -646,6 +769,63 @@ impl Evaluator<'_, '_> {
                 self.report(format!(
                     "a folder without a CMakeLists.txt in the project: {shown}"
                 ));
+            }
+        }
+    }
+
+    /// `add_subdirectory(${ARCH_DIR}/${ARCH})`, when nobody knows the folder: each one below this one, when no other command
+    /// adds it, with its condition. `false` when there is none.
+    fn add_any_folder(&mut self, text: &str, now: When) -> bool {
+        let inside = text.strip_prefix(mark(self.root));
+        let text = inside.map_or(text, |inside| inside.trim_start_matches('/'));
+        let own = self.folder.to_string();
+        let start = match &*own {
+            "" => String::new(),
+            own => format!("{own}/"),
+        };
+        let mut found: Vec<String> = Vec::new();
+        // Another project, with all that is in it.
+        let mut others = self.named_folders();
+        for path in self.files.lists_in(&start) {
+            let folder = path.strip_suffix("/CMakeLists.txt").unwrap_or_default();
+            let is_inside = |other: &String| {
+                let rest = folder.strip_prefix(other.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            let is_other = folder.is_empty()
+                || *folder == *own
+                || found.iter().chain(&others).any(is_inside)
+                || self.known.contains_key(path)
+                || !is_like(folder, text);
+            match self.projects.contains(path) {
+                true => others.push(folder.to_owned()),
+                false if !is_other => found.push(folder.to_owned()),
+                false => {}
+            }
+        }
+        for folder in &found {
+            let when = self.is_folder(text, folder);
+            let now = self.conditions.and(now, when);
+            if now != When::NEVER {
+                self.read_folder(folder, now);
+            }
+        }
+        !found.is_empty()
+    }
+
+    /// When a text that isn't known is this folder.
+    fn is_folder(&mut self, text: &str, folder: &str) -> When {
+        let (_, last) = text.rsplit_once('/').unwrap_or(("", text));
+        let name = folder.rsplit('/').next().unwrap_or(folder);
+        let is_whole = !text.contains('/');
+        match only_unknown(last) {
+            Some(option) if is_whole => self.conditions.is(option, folder),
+            Some(option) => self.conditions.is(option, name),
+            None => {
+                // Only one of them is there.
+                let shown = self.shown_path(text);
+                let whole = self.conditions.unknown(Unknown::Text(shown.into()));
+                self.conditions.is(whole, folder)
             }
         }
     }
@@ -783,6 +963,7 @@ impl Evaluator<'_, '_> {
         }
         let number = self.targets.len();
         self.targets.push(Target {
+            is_guessed: false,
             name: name.clone(),
             owner: format!("target {name}").into(),
             kinds: Vec::new(),
@@ -977,9 +1158,18 @@ impl Evaluator<'_, '_> {
         for target in targets {
             let now = target.when;
             if self.find_target(&target.text).is_none() {
-                let shown = shown(self.conditions, &target.text);
-                self.report(format!("a target that is not known: {shown}"));
-                continue;
+                // Its files are compiled somewhere: only the rest is not known.
+                let has_name = !has_unknown(&target.text) && !target.text.is_empty();
+                if property == "SOURCES" && has_name && self.has_library {
+                    let number = self.target_number(&target.text, now);
+                    let now = self.whole(now);
+                    self.targets[number].kinds.push((now, Kind::Object));
+                    self.targets[number].is_guessed = true;
+                } else {
+                    let shown = shown(self.conditions, &target.text);
+                    self.report(format!("a target that is not known: {shown}"));
+                    continue;
+                }
             }
             let owner = self.owner_of(&target.text);
             for (start, value) in [("", &own), ("INTERFACE_", &given)] {

@@ -1,11 +1,12 @@
-//! Reads JSON, for `compile_commands.json`.
+//! Reads JSON, for `compile_commands.json` and `CMakePresets.json`.
 
-/// A number, `true`, `false` and `null` are not kept: nothing needs them.
+/// A number and `null` are not kept: nothing needs them.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Json {
     Text(String),
     List(Vec<Json>),
     Object(Vec<(String, Json)>),
+    Bool(bool),
     Other,
 }
 
@@ -93,7 +94,12 @@ impl Reader<'_> {
                     |byte: &&u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.');
                 let count = rest.iter().take_while(is_inside).count();
                 self.at += count;
-                (count > 0).then_some(Json::Other)
+                match &rest[..count] {
+                    b"" => None,
+                    b"true" => Some(Json::Bool(true)),
+                    b"false" => Some(Json::Bool(false)),
+                    _ => Some(Json::Other),
+                }
             }
         }
     }

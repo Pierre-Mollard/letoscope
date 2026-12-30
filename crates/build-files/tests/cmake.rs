@@ -258,6 +258,8 @@ fn several_folders() {
     ];
     let build = build(&with(&files));
     let expected = [
+        // Nothing adds it: it is read alone.
+        "alone/build/y (program): (alone/build/y.c)",
         "build/out/liball.a (static): lib/a.c, lib/b.c",
         "build/out/liblow.a (static): lib/a.c, (build/lib/made.c)",
         "build/prog (program): a.c, [build/out/liblow.a], [-lm]",
@@ -464,4 +466,96 @@ fn the_file_of_a_function() {
         ),
     ];
     assert_eq!(compiled(&files), ["lib/a.c"]);
+}
+
+const NOT_SURE: &str = "what adds it is not known";
+
+/// A project whose samples use its own package. The package is a `cmake` file: its functions are known, and nobody runs it.
+#[test]
+fn package_of_the_project() {
+    let config = "include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/functions.cmake)\nif(NOT BOARD)\n  message(FATAL_ERROR \"no board\")\nendif()\nadd_subdirectory(${P_BASE} p)\n";
+    let functions = "function(p_sources_ifdef option)\n  if(${option})\n    target_sources(p PRIVATE ${ARGN})\n  endif()\nendfunction()\n\
+        function(p_include)\n  target_include_directories(p PRIVATE ${ARGN})\nendfunction()\n";
+    let sample = "cmake_minimum_required(VERSION 3.20)\nfind_package(P REQUIRED HINTS $ENV{P_BASE})\nproject(s)\ntarget_sources(app PRIVATE main.c)\n";
+    let own = "add_library(p STATIC)\np_include(${P_BASE}/inc)\np_sources_ifdef(CONFIG_A a.c)\nadd_subdirectory(lib)\n";
+    let files = [
+        ("CMakeLists.txt", own),
+        (
+            "lib/CMakeLists.txt",
+            "p_sources_ifdef(CONFIG_B ${CMAKE_CURRENT_SOURCE_DIR}/b.c)\n",
+        ),
+        ("cmake/functions.cmake", functions),
+        ("share/p-package/cmake/PConfig.cmake", config),
+        ("samples/one/CMakeLists.txt", sample),
+        ("samples/one/main.c", ""),
+        ("samples/two/CMakeLists.txt", sample),
+        ("samples/two/main.c", ""),
+    ];
+    let expected = [
+        format!("a.c when CONFIG_A is on: -Iinc, {NOT_SURE}"),
+        format!("lib/b.c when CONFIG_B is on: -Iinc, {NOT_SURE}"),
+        format!("samples/one/main.c: {NOT_SURE}"),
+        format!("samples/two/main.c: {NOT_SURE}"),
+    ];
+    assert_eq!(compiled(&files), expected);
+}
+
+/// Another package comes from the computer, and its targets are not known.
+#[test]
+fn package_from_elsewhere() {
+    let lines = "find_package(Q REQUIRED)\nif(Q_FOUND)\n  add_executable(x a.c)\nendif()\ntarget_sources(q PRIVATE b.c)\n";
+    assert_eq!(one(lines), ["a.c when Q_FOUND is on"]);
+    // With two of them, nothing says which one it is.
+    let files = [
+        ("CMakeLists.txt", &*text(lines)),
+        ("one/QConfig.cmake", ""),
+        ("two/QConfig.cmake", ""),
+    ];
+    assert_eq!(compiled(&files), ["a.c when Q_FOUND is on"]);
+}
+
+/// Each folder below, when no other command adds it. They are never there together.
+#[test]
+fn folder_that_is_not_known() {
+    let list = |file: &str| format!("add_library({file}_lib OBJECT {file}.c)\n");
+    let [arm, mips, common, other] = ["arm", "mips", "common", "other"].map(list);
+    let other = text(&other);
+    let files = [
+        ("CMakeLists.txt", &*text("add_subdirectory(arch)\n")),
+        (
+            "arch/CMakeLists.txt",
+            "add_subdirectory(common)\nadd_subdirectory(${DIR}/${ARCH})\n",
+        ),
+        ("arch/arm/CMakeLists.txt", &*arm),
+        ("arch/arm/arm.c", ""),
+        ("arch/mips/CMakeLists.txt", &*mips),
+        ("arch/mips/mips.c", ""),
+        ("arch/common/CMakeLists.txt", &*common),
+        ("arch/common/common.c", ""),
+        // A project of its own.
+        ("arch/other/CMakeLists.txt", &*other),
+        ("arch/other/other.c", ""),
+    ];
+    let expected = [
+        "arch/arm/arm.c when ARCH = arm",
+        "arch/common/common.c",
+        "arch/mips/mips.c when ARCH = mips",
+        "arch/other/other.c",
+    ];
+    assert_eq!(compiled(&files), expected);
+}
+
+/// The text can be empty: it is then the folder that is already open.
+#[test]
+fn folder_that_adds_itself() {
+    let lines =
+        "add_executable(x a.c)\nadd_subdirectory(${CMAKE_SOURCE_DIR})\nadd_subdirectory(.)\n";
+    assert_eq!(one(lines), ["a.c"]);
+}
+
+#[test]
+fn configured_text() {
+    let lines = "set(NAME b)\nset(FILE \"\\${NAME}.c\")\nstring(CONFIGURE \"${FILE}\" FILE)\nstring(CONFIGURE \"@NAME@\" OTHER)\n\
+        add_executable(x ${FILE} lib/${OTHER}.c)\n";
+    assert_eq!(one(lines), ["b.c", "lib/b.c"]);
 }

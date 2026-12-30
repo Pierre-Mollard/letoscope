@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use c_linker::TextHash;
 use c_parser::{Includes, Saved, is_template, saved_struct};
 
+use super::left::Leftovers;
 use super::{Modes, files, has_other_names, in_parallel, is_c_file, is_other};
 
 /// Says whether a file of the disk has changed, without reading it.
@@ -161,6 +162,8 @@ pub fn is_built_otherwise(folder: &Path, files: &mut BuildFiles) -> bool {
 pub struct BuildTexts {
     folder: PathBuf,
     asked: Arc<Mutex<BuildFiles>>,
+    /// The builds whose files can be read.
+    pub leftovers: Leftovers,
 }
 
 impl BuildTexts {
@@ -168,6 +171,7 @@ impl BuildTexts {
         Self {
             folder: folder.to_owned(),
             asked: Arc::default(),
+            leftovers: Leftovers::All,
         }
     }
 
@@ -215,6 +219,15 @@ pub fn untracked_files(folder: &Path) -> Vec<String> {
         &["ls-files", "--others", "--exclude-standard", "-z"],
     );
     let found = found.unwrap_or_default();
+    let found = found.split('\0').filter(|path| !path.is_empty());
+    found.map(str::to_owned).collect()
+}
+
+/// The files that git doesn't track and that match one of these patterns, even those that it leaves out.
+pub fn untracked(folder: &Path, patterns: &[&str]) -> Vec<String> {
+    let mut arguments = vec!["ls-files", "--others", "-z", "--"];
+    arguments.extend(patterns);
+    let found = git(folder, &arguments).unwrap_or_default();
     let found = found.split('\0').filter(|path| !path.is_empty());
     found.map(str::to_owned).collect()
 }

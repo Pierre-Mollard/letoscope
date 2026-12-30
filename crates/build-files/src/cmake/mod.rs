@@ -16,7 +16,7 @@ mod variable;
 
 use std::rc::Rc;
 
-use blocks::{Block, blocks};
+use blocks::{Block, Function, blocks};
 use evaluator::{Evaluator, Parsed};
 use names::Names;
 use syntax::Command;
@@ -72,11 +72,19 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
     }
     let projects = parsed.iter().filter(|(_, blocks)| is_project(blocks));
     let projects: HashSet<_> = projects.map(|(path, _)| path.clone()).collect();
+    let projects = Rc::new(projects);
     for blocks in parsed.values() {
         names.add(blocks);
     }
     let mut useful = Useful::default();
     useful.has_written = has_written;
+    let packages = all_names.iter().filter_map(|name| {
+        let ends = ["Config.cmake", "-config.cmake"];
+        ends.iter().find_map(|end| name.strip_suffix(end))
+    });
+    useful.packages = packages
+        .map(|name| name.to_ascii_lowercase().into())
+        .collect();
     // The order is only the same one each time.
     let mut paths: Vec<_> = parsed.keys().cloned().collect();
     paths.sort();
@@ -92,16 +100,35 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
         parsed.insert(path.clone(), blocks);
     }
     let root = conditions.unknown(Unknown::Text("the folder of the project".into()));
+    conditions.filled = Some(root);
     let mut known: HashSet<Rc<str>> = HashSet::default();
     let mut ways = Ways::default();
+    let library = library(&paths, &parsed);
     let names = (&names, &useful);
-    for path in lists {
+    let mut environment = HashMap::default();
+    // Those that are projects, then those that none of them adds.
+    let (first, last): (Vec<&str>, Vec<&str>) =
+        lists.into_iter().partition(|path| projects.contains(*path));
+    for path in first.into_iter().chain(last) {
         if known.contains(path) {
             continue;
         }
         let folder = path.strip_suffix(NAME).unwrap_or(path);
         let folder = folder.trim_end_matches('/');
-        if !projects.contains(path) {
+        let is_project = projects.contains(path);
+        let parsed_files = std::mem::take(&mut parsed);
+        let mut all = Evaluator::new(conditions, files, names, root, folder, parsed_files);
+        all.projects = projects.clone();
+        all.library = library.clone();
+        if !is_project {
+            all.start_alone(&environment);
+        }
+        all.read_folder(folder, When::ALWAYS);
+        known.extend(all.known.keys().cloned());
+        environment.extend(all.environment.drain());
+        let count = ways.list.len();
+        all.finish(path, &mut found, &mut ways);
+        if !is_project && ways.list.len() == count {
             found.not_read.push(NotRead {
                 place: Place {
                     file: path.into(),
@@ -109,13 +136,7 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files) -> Found {
                 },
                 reason: "a CMakeLists.txt that no other one adds".into(),
             });
-            continue;
         }
-        let parsed_files = std::mem::take(&mut parsed);
-        let mut all = Evaluator::new(conditions, files, names, root, folder, parsed_files);
-        all.read_folder(folder, When::ALWAYS);
-        known.extend(all.known.keys().cloned());
-        all.finish(path, &mut found, &mut ways);
         parsed = all.parsed;
     }
     found.compiled = ways.list;
@@ -159,4 +180,20 @@ fn has_command(blocks: &[Block], name: &str) -> bool {
         Block::If(sides) => sides.iter().any(|(_, side)| has_command(side, name)),
         _ => false,
     })
+}
+
+/// The functions of the `.cmake` files, each with its file. A name with several ones is left out: nothing says which one it is.
+fn library(paths: &[Rc<str>], parsed: &Parsed) -> Rc<[(Rc<Function>, Box<str>)]> {
+    let mut all: Vec<(Rc<Function>, Box<str>)> = Vec::new();
+    for path in paths.iter().filter(|path| path.ends_with(".cmake")) {
+        let mut own = Vec::new();
+        blocks::functions(&parsed[path], &mut own);
+        all.extend(own.into_iter().map(|one| (one, (**path).into())));
+    }
+    let mut counts: HashMap<Rc<str>, usize> = HashMap::default();
+    for (one, _) in &all {
+        *counts.entry(one.name.clone()).or_default() += 1;
+    }
+    all.retain(|(one, _)| counts[&one.name] == 1);
+    all.into()
 }

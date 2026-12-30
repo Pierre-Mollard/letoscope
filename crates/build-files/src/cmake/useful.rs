@@ -111,6 +111,8 @@ pub(super) struct Useful {
     by_name: HashMap<Rc<str>, Vec<usize>>,
     /// The project includes a file that it writes.
     pub has_written: bool,
+    /// The names of the files `NameConfig.cmake` of the project, in lower case and without their end.
+    pub packages: HashSet<Rc<str>>,
     names: HashSet<Rc<str>>,
     partial: Vec<(Rc<str>, Rc<str>)>,
     /// The number of the next command, when the useless ones are removed.
@@ -361,6 +363,8 @@ impl Useful {
                 }])
             }
             // What they say comes from the computer, and not from what they read.
+            // The one of the project can do anything.
+            "find_package" if self.has_package(arguments) => return (Some(Effect::Real), all()),
             "find_package" => {
                 let name = match name_of(what) {
                     Name::Whole(name) => Name::Whole(format!("{name}_FOUND").into()),
@@ -437,6 +441,11 @@ impl Useful {
             }
         }
         (Some(Effect::Variables(outputs, is_own)), read)
+    }
+
+    fn has_package(&self, arguments: &[Argument]) -> bool {
+        let names = arguments.iter().map(|one| one.text.to_ascii_lowercase());
+        !self.packages.is_empty() && names.into_iter().any(|name| self.packages.contains(&*name))
     }
 
     /// The names of the properties that a command changes, when none of them says how files are compiled.

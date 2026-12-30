@@ -7,13 +7,13 @@ use super::expressions::{Around, OBJECTS};
 use super::targets::{Kind, file_owner, folder_owner};
 use super::value::{hidden_letter, plain};
 
-use crate::conditions::When;
+use crate::conditions::{NOT_KNOWN, Unknown, When};
 use crate::hash::HashMap;
 use crate::make::{
     Compile, FolderOption, Found, MacroOption, Product, WITH_VALUE, Ways, add_option, folder_kind,
     is_source,
 };
-use crate::text::{Text, Word, has_unknown, only_unknown};
+use crate::text::{Text, Word, has_unknown, mark, only_unknown};
 use crate::{FolderKind, ProductKind};
 
 /// The object libraries that use each other, in a row.
@@ -84,8 +84,10 @@ impl Evaluator<'_, '_> {
         for number in 0..self.targets.len() {
             self.place = self.targets[number].place.clone();
             self.folder = self.targets[number].folder.clone();
+            self.conditions.start_line();
             self.add_made(number, found, ways);
         }
+        self.conditions.end_lines();
         found.not_read.append(&mut self.not_read);
     }
 
@@ -115,6 +117,13 @@ impl Evaluator<'_, '_> {
             }
             if !options.contains_key(language) {
                 let mut usual = self.options_of(number, &links, language);
+                if target.is_guessed || self.is_alone {
+                    let reason = Unknown::Text(NOT_KNOWN.into());
+                    let reason = mark(self.conditions.unknown(reason));
+                    usual
+                        .unknown
+                        .push(Word::new(When::ALWAYS, reason.to_string()));
+                }
                 usual.merge(self.conditions, |folder| self.files.rivals(folder));
                 options.insert(language, usual);
             }

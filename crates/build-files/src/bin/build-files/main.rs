@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use build_files::{
-    Build, Compiled, Condition, Configuration, FolderKind, Kbuild, OptionKind, Product,
+    Build, Compiled, Condition, Configuration, FolderKind, Kbuild, OneBuild, OptionKind, Product,
     ProductKind, Targets,
 };
 
@@ -35,6 +35,10 @@ Usage:
   build-files targets <folder>
                                        print everything that can be asked to the build, by kind: the
                                        names such as `clean`, the programs, the generated files...
+  build-files configurations <folder>  print the configurations that the project lists itself: its
+                                       `defconfig` files, and the presets of CMake
+  build-files configuration <folder> <name>
+                                       print the values that one of them gives to all the options
   build-files product <folder> <name> [NAME=value]...
                                        print the files and the libraries of one of them
 
@@ -72,6 +76,8 @@ fn main() -> ExitCode {
         ["kbuild-products", folder] => kbuild_products(Path::new(folder), None),
         ["kbuild-products", folder, name] => kbuild_products(Path::new(folder), Some(name)),
         ["products", folder, ref values @ ..] => products(Path::new(folder), values),
+        ["configurations", folder] => listed(Path::new(folder)),
+        ["configuration", folder, name] => configured(Path::new(folder), name),
         ["targets", folder] => targets(Path::new(folder)),
         ["product", folder, name, ref values @ ..] => one_product(Path::new(folder), name, values),
         _ => {
@@ -167,6 +173,36 @@ fn read(folder: &Path, values: &[&str]) -> io::Result<(Vec<String>, Build)> {
         eprintln!("nothing is given for: {command}");
     }
     Ok((paths, build))
+}
+
+fn listed(folder: &Path) -> io::Result<String> {
+    let paths = paths_of(folder)?;
+    let read = |path: &str| {
+        let bytes = std::fs::read(folder.join(path)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let all = build_files::configurations(paths.iter().map(String::as_str), &read);
+    Ok(all.iter().map(|name| format!("{name}\n")).collect())
+}
+
+fn configured(folder: &Path, name: &str) -> io::Result<String> {
+    let paths = paths_of(folder)?;
+    let read = |path: &str| {
+        let bytes = std::fs::read(folder.join(path)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let build = OneBuild::configured(paths.iter().map(String::as_str), &read, name);
+    let Some(build) = build else {
+        return Ok(format!("{name} isn't a configuration of the project\n"));
+    };
+    let on = build
+        .written()
+        .map(|(name, value)| format!("{name}={value}"));
+    let off = build.off().map(|name| format!("# {name} is not set"));
+    let unclear = build.unclear().map(|name| format!("# {name} is not known"));
+    let mut lines: Vec<String> = on.chain(off).chain(unclear).collect();
+    lines.sort();
+    Ok(lines.join("\n") + "\n")
 }
 
 fn targets(folder: &Path) -> io::Result<String> {

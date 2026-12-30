@@ -534,8 +534,8 @@ include = ["/opt/sdk/include"]
 
 ## Looking at one build
 
-By default, all the `#if` sides are there at once. `<leader>cb` shows the builds that are on the disk, and the one that you pick
-is the only one that counts, until you pick "all the builds":
+By default, all the `#if` sides are there at once. `<leader>cb` shows the builds that are on the disk, then the configurations that
+the project lists itself, and the one that you pick is the only one that counts, until you pick "all the builds":
 
 - the lines that it doesn't compile are greyed out, as comments. When it doesn't compile the file at all, all of it is;
 - `gd`, `gD` and `K` leave out the definitions of the other builds. `K` says how many there are, and when they are all in other
@@ -547,6 +547,11 @@ A build is a file that it left behind: `.config` for a project made with Kbuild,
 anything else. They are searched in the project, 4 folders deep. When the file changes, for example after `make menuconfig`, it is
 read again 2 s later.
 
+Nothing has to be built: the `defconfig` files of a project made with Kconfig (Linux, U-Boot, NuttX), in a folder `configs`, and the
+presets of `CMakePresets.json` are in the list too, as `configs/rpi_4_defconfig` or `CMakePresets.json:release`. There can be a thousand
+of them: with a list that filters, as the one of LazyVim, type a part of the name. The values that a `defconfig` doesn't give are found in
+the Kconfig files, as `make rpi_4_defconfig` does it. Those that only the compiler knows are not sure.
+
 What isn't sure is never greyed out: a macro of the compiler, or one that a generated header gives.
 
 `<leader>cw` says what the line under the cursor needs to be compiled, and why it isn't in the selected build:
@@ -554,6 +559,11 @@ What isn't sure is never greyed out: a macro of the compiler, or one that a gene
 ```text
 this line needs CONFIG_SMP && !CONFIG_NUMA. it is not in .config, without CONFIG_SMP
 ```
+
+When git has no build file for the C file, it also says where the answers come from: `only build/Makefile, written 2 days ago, says how the
+file is compiled: probably one configuration among others`, or `nothing says how the file is compiled`. The first case is for the projects
+that write their own Makefiles, as CPython and BusyBox: once they are configured, these files are read. They only count for their build, as
+`compile_commands.json`: when you pick another one, the project is read again without them, and the old answers stay in the meantime.
 
 The next start looks at the same build again, and a message says it. The choice is beside the index, in `~/.cache/letoscope`, never in the
 project. To always start with one build, or to give one that isn't found, add it to the configuration:

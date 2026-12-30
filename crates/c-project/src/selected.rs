@@ -1,6 +1,7 @@
-//! The build that the user selects: which ones are on the disk, and what they say of the files of the project.
+//! The build that the user selects: which ones are on the disk, those that the project lists itself, and what they say of the
+//! files of the project.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +11,8 @@ use std::time::SystemTime;
 use build_files::{Build, Condition, Macro, OneBuild};
 use c_linker::{GivenBuild, Project, Values};
 
+use super::disk::{self, BuildTexts};
+use super::modes::Modes;
 use super::together::Built;
 use super::with_path;
 
@@ -38,6 +41,10 @@ pub struct SelectedBuild {
     pub name: String,
     /// When its file was written: it can be older than the code.
     pub date: Option<SystemTime>,
+    /// The path of its file.
+    file: Option<String>,
+    /// The project lists it itself: nothing was built.
+    is_listed: bool,
     build: OneBuild,
 }
 
@@ -45,6 +52,28 @@ pub struct SelectedBuild {
 #[derive(Clone, Debug, Default)]
 pub struct Ways {
     files: HashMap<Box<str>, Vec<Way>>,
+    pub left: LeftWays,
+}
+
+/// What comes from the files that a build left behind.
+#[derive(Clone, Debug, Default)]
+pub struct LeftWays {
+    /// The C files that only they explain, each with the file that does.
+    pub explained: HashMap<Box<str>, Box<str>>,
+    /// The folders of the builds that can explain some files, even those that are not used.
+    pub builds: BTreeSet<String>,
+    /// The C files that nothing explains, except maybe Kbuild.
+    pub unexplained: HashSet<Box<str>>,
+}
+
+/// What says how a C file is compiled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Explained {
+    /// The files of the project: all the ways are known.
+    ByProject,
+    /// Only a file that a build left behind, with this path.
+    ByBuild(Box<str>),
+    ByNothing,
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +101,23 @@ impl Ways {
                 is_cmake: !one.place.file.contains("akefile"),
             });
         }
-        Self { files }
+        Self {
+            files,
+            left: LeftWays::default(),
+        }
+    }
+
+    /// What says how a C file is compiled.
+    pub fn explained(&self, path: &str, built: Option<&Built>) -> Explained {
+        let by_kbuild = built.and_then(|built| built.generated.get(path));
+        if let Some(by) = self.left.explained.get(path).or(by_kbuild) {
+            return Explained::ByBuild(by.clone());
+        }
+        let is_known = || built.is_some_and(|built| built.whens().any(|(known, _)| known == path));
+        match self.left.unexplained.contains(path) && !is_known() {
+            true => Explained::ByNothing,
+            false => Explained::ByProject,
+        }
     }
 
     /// The files, in order.
@@ -120,6 +165,27 @@ pub fn builds(folder: &Path) -> Vec<String> {
     found
 }
 
+/// The configurations that the project lists itself: its `defconfig` files, and the presets of CMake.
+pub fn configurations(folder: &Path) -> Vec<String> {
+    let paths = disk::paths(folder, &[], Modes::default()).unwrap_or_default();
+    let texts = BuildTexts::new(folder);
+    build_files::configurations(paths.iter().map(String::as_str), &|path| texts.read(path))
+}
+
+/// One of [`configurations`].
+fn configured(folder: &Path, name: &str) -> Option<OneBuild> {
+    let paths = disk::paths(folder, &[], Modes::default()).ok()?;
+    let texts = BuildTexts::new(folder);
+    let paths = paths.iter().map(String::as_str);
+    OneBuild::configured(paths, &|path| texts.read(path), name)
+}
+
+/// The file of a build: `CMakePresets.json:release` is in `CMakePresets.json`.
+pub fn file_of(name: &str) -> &str {
+    name.split_once(".json:")
+        .map_or(name, |(start, _)| &name[..start.len() + ".json".len()])
+}
+
 /// `config.mak`, when `./configure` wrote it.
 pub fn is_made_by_configure(folder: &Path, path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -135,13 +201,29 @@ fn is_made(path: &Path) -> bool {
 impl SelectedBuild {
     /// From the path of a file, in the folder of the project or not, or from values such as `BUILD_TLS=yes`.
     pub fn read(folder: &Path, name: &str) -> io::Result<Self> {
-        let path = folder.join(name);
+        let file = file_of(name);
+        let path = folder.join(file);
         if !path.exists()
             && let Some(build) = OneBuild::of_values(name)
         {
             return Ok(Self {
                 name: name.to_owned(),
                 date: None,
+                file: None,
+                is_listed: false,
+                build,
+            });
+        }
+        let date = || fs::metadata(&path).and_then(|data| data.modified()).ok();
+        // The disk is only searched for a name that can be one of them.
+        if (name.ends_with("defconfig") || file != name)
+            && let Some(build) = configured(folder, name)
+        {
+            return Ok(Self {
+                name: name.to_owned(),
+                date: date(),
+                file: Some(file.to_owned()),
+                is_listed: true,
                 build,
             });
         }
@@ -150,35 +232,36 @@ impl SelectedBuild {
         let build = build.ok_or_else(|| {
             io::Error::other(format!("{name} doesn't describe a build that is known"))
         })?;
-        let date = fs::metadata(&path).and_then(|data| data.modified()).ok();
         Ok(Self {
             name: name.to_owned(),
-            date,
+            date: date(),
+            file: Some(file.to_owned()),
+            is_listed: false,
             build,
         })
     }
 
     /// Whether its file is another one than when it was read.
     pub fn has_changed(&self, folder: &Path) -> bool {
-        let date = fs::metadata(folder.join(&self.name)).and_then(|data| data.modified());
-        self.date.is_some() && date.ok() != self.date
+        let Some(file) = &self.file else {
+            return false;
+        };
+        let date = fs::metadata(folder.join(file)).and_then(|data| data.modified());
+        date.ok() != self.date
     }
 
     /// `.config, written 3 days ago`
     pub fn title(&self) -> String {
-        let age = self.date.and_then(|date| date.elapsed().ok());
-        let Some(age) = age else {
+        if self.is_listed {
             return self.name.clone();
-        };
-        let (minutes, hours) = (age.as_secs() / 60, age.as_secs() / 3600);
-        let (count, unit) = match (minutes, hours) {
-            (0, _) => return format!("{}, just written", self.name),
-            (_, 0) => (minutes, "minute"),
-            (_, 1..48) => (hours, "hour"),
-            _ => (hours / 24, "day"),
-        };
-        let end = if count == 1 { "" } else { "s" };
-        format!("{}, written {count} {unit}{end} ago", self.name)
+        }
+        with_age(&self.name, self.date)
+    }
+
+    /// The same for any file of the project.
+    pub fn age(path: &str, folder: &Path) -> String {
+        let date = fs::metadata(folder.join(path)).and_then(|data| data.modified());
+        with_age(path, date.ok())
     }
 
     /// What the linker needs to know of it.
@@ -202,7 +285,7 @@ impl SelectedBuild {
             given.macros.entry(name.into()).or_insert(value.into());
         }
         if self.build.has_kconfig {
-            given.complete.push("CONFIG_".into());
+            self.add_kconfig(&mut given);
             let enabled = ENABLED.iter().map(|(name, ends)| {
                 let ends = ends.iter().map(|&end| end.into());
                 ((*name).into(), ends.collect())
@@ -221,12 +304,36 @@ impl SelectedBuild {
         if let Some(commands) = &self.build.commands {
             self.add_commands(&mut given, folder, project, commands);
         } else {
-            self.add_ways(&mut given, ways);
+            self.add_ways(&mut given, ways, built.is_some());
             if let Some(built) = built {
                 self.add_kbuild(&mut given, project, built);
             }
         }
         given
+    }
+
+    /// Which options are off, and which ones nobody knows.
+    fn add_kconfig(&self, given: &mut GivenBuild) {
+        let module = |name: &str| format!("{name}_MODULE").into();
+        if !self.build.is_open {
+            given.complete.push("CONFIG_".into());
+            for name in self.build.unclear() {
+                given.unclear.extend([name.into(), module(name)]);
+            }
+            return;
+        }
+        // The others can be described outside of the project.
+        for name in self.build.off() {
+            given.options.insert(name.into(), "".into());
+            given.not_given.extend([name.into(), module(name)]);
+        }
+        for (name, value) in self.build.options() {
+            match value {
+                "y" => _ = given.not_given.insert(module(name)),
+                "m" => _ = given.not_given.insert(name.into()),
+                _ => {}
+            }
+        }
     }
 
     fn add_commands(
@@ -262,16 +369,17 @@ impl SelectedBuild {
         add_own(given, all);
     }
 
-    fn add_ways(&self, given: &mut GivenBuild, ways: &Ways) {
+    fn add_ways(&self, given: &mut GivenBuild, ways: &Ways, has_kbuild: bool) {
+        let is_way = |way: &Way| self.is_way(way, has_kbuild);
         let mut all: HashMap<Box<str>, Vec<Values>> = HashMap::new();
         for (path, ways) in &ways.files {
-            let whens = ways.iter().map(|way| self.is_way(way));
+            let whens = ways.iter().map(is_way);
             let Some(is_there) = any_of(whens) else {
                 continue;
             };
             given.files.insert(path.clone(), is_there);
             let is_other = |way: &&Way| self.build.has_kconfig && !way.is_cmake;
-            let there = ways.iter().filter(|way| self.is_way(way) != Some(false));
+            let there = ways.iter().filter(|way| is_way(way) != Some(false));
             let there = there.filter(|way| !is_other(way));
             let macros = there.map(|way| {
                 let mut values = Values::new();
@@ -294,7 +402,7 @@ impl SelectedBuild {
         let macros = macros.flat_map(|way| way.macros.iter().map(move |one| (way, one)));
         let mut can_be_given: HashMap<&str, bool> = HashMap::new();
         for (way, one) in macros {
-            let whens = [self.is_way(way), self.build.is_true(&one.when)];
+            let whens = [is_way(way), self.build.is_true(&one.when)];
             let can_be = one.value.is_some() && !whens.contains(&Some(false));
             *can_be_given.entry(&one.name).or_default() |= can_be;
         }
@@ -303,11 +411,13 @@ impl SelectedBuild {
         add_own(given, all);
     }
 
-    /// Whether a file is compiled in this way. Kconfig says nothing of what a plain Makefile does: a test, most of the time.
-    fn is_way(&self, way: &Way) -> Option<bool> {
+    /// Whether a file is compiled in this way. Beside Kbuild, Kconfig says nothing of what a plain Makefile does: a test, most of
+    /// the time. Without it, the Makefiles can use the same options, but nothing says that this one is started.
+    fn is_way(&self, way: &Way, has_kbuild: bool) -> Option<bool> {
+        let is_true = self.build.is_true(&way.when);
         match self.build.has_kconfig && !way.is_cmake {
-            true => None,
-            false => self.build.is_true(&way.when),
+            true => is_true.filter(|is_true| !is_true && !has_kbuild),
+            false => is_true,
         }
     }
 
@@ -350,6 +460,22 @@ impl SelectedBuild {
             .map(|name| format!("arch/{name}/").into());
         given.outside = folders.collect();
     }
+}
+
+/// `.config, written 3 days ago`
+fn with_age(name: &str, date: Option<SystemTime>) -> String {
+    let Some(age) = date.and_then(|date| date.elapsed().ok()) else {
+        return name.to_owned();
+    };
+    let (minutes, hours) = (age.as_secs() / 60, age.as_secs() / 3600);
+    let (count, unit) = match (minutes, hours) {
+        (0, _) => return format!("{}, just written", name),
+        (_, 0) => (minutes, "minute"),
+        (_, 1..48) => (hours, "hour"),
+        _ => (hours / 24, "day"),
+    };
+    let end = if count == 1 { "" } else { "s" };
+    format!("{}, written {count} {unit}{end} ago", name)
 }
 
 fn boxed<T: Into<Box<str>>>((name, value): (T, T)) -> (Box<str>, Box<str>) {

@@ -34,13 +34,16 @@ pub struct SavedBuild {
     pub folders: SavedFolders,
     /// Those that the user gave.
     pub given: Vec<String>,
+    /// The builds whose files were used: see `Leftovers`.
+    pub leftovers: String,
 }
 
 saved_struct!(SavedBuild {
     files,
     paths,
     folders,
-    given
+    given,
+    leftovers
 });
 
 /// What an index has besides the project.

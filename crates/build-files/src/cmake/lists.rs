@@ -12,6 +12,31 @@ use crate::text::{Text, Word, has_unknown, only_unknown};
 /// The longest file that `file(READ)` gives.
 const MOST_READ: usize = 1 << 20;
 
+/// `@NAME@` is the same as `${NAME}` in the texts that are configured.
+fn with_dollars(text: &str) -> String {
+    let mut found = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('@') {
+        let name = after.split_once('@');
+        let is_name = |name: &str| {
+            let mut letters = name.chars();
+            !name.is_empty() && letters.all(|one| one.is_ascii_alphanumeric() || one == '_')
+        };
+        found += before;
+        match name.filter(|(name, _)| is_name(name)) {
+            Some((name, after)) => {
+                found += &format!("${{{name}}}");
+                rest = after;
+            }
+            None => {
+                found.push('@');
+                rest = after;
+            }
+        }
+    }
+    found + rest
+}
+
 impl Evaluator<'_, '_> {
     /// Changes each different text, or gives an unknown with the name of the command.
     fn changed(
@@ -454,7 +479,21 @@ impl Evaluator<'_, '_> {
                 (text(4), value)
             }
             "GENEX_STRIP" => (text(2), value(1)),
-            "CONFIGURE" | "ASCII" | "HEX" | "REPEAT" => {
+            // The variables of the text are replaced once more.
+            "CONFIGURE" => {
+                let mut found = Text::default();
+                for one in self.exact_choices(&value(1)) {
+                    let when = self.conditions.and(one.when, now);
+                    if when == When::NEVER {
+                        continue;
+                    }
+                    let input = with_dollars(&plain(&one.text));
+                    let result = self.expand(&input, when);
+                    found.append(result.when(self.conditions, one.when));
+                }
+                (text(2), found)
+            }
+            "ASCII" | "HEX" | "REPEAT" => {
                 let result = match (&*what, text(2).and_then(|text| text.parse::<usize>().ok())) {
                     ("REPEAT", Some(count)) if count < 1000 => {
                         self.changed("repeat", &value(1), |one| Some(one.repeat(count)))

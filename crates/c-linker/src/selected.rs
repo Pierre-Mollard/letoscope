@@ -27,6 +27,8 @@ pub struct GivenBuild {
     pub macros: Values,
     /// All the macros that start like this are known: those that are not in `macros` are not defined. `CONFIG_`
     pub complete: Vec<Box<str>>,
+    /// Those that start like this and that nobody knows, with the options of the same names.
+    pub unclear: HashSet<Box<str>>,
     /// The macros that say whether another one is defined, and what can be added to its name: `IS_ENABLED(CONFIG_A)` is for
     /// `CONFIG_A` or `CONFIG_A_MODULE`.
     pub enabled: Vec<(Box<str>, Vec<Box<str>>)>,
@@ -325,10 +327,8 @@ impl<'p> Selected<'p> {
     }
 
     fn is_complete(&self, name: &str) -> bool {
-        self.given
-            .complete
-            .iter()
-            .any(|start| name.starts_with(&**start))
+        let mut complete = self.given.complete.iter();
+        complete.any(|start| name.starts_with(&**start)) && !self.given.unclear.contains(name)
     }
 
     /// Whether nothing but the `#define`s of the project can define a macro.
@@ -543,7 +543,10 @@ impl<'p> Selected<'p> {
             let about = format!("{about}{end}");
             match self.given.macros.get(&*about) {
                 Some(value) => Some(&**value == "1"),
-                None => self.is_complete(&about).then_some(false),
+                None => {
+                    let is_known = self.is_complete(&about) || self.is_not_given(&about);
+                    is_known.then_some(false)
+                }
             }
         };
         all_of(ends.iter().map(|end| is_on(end).map(|value| !value))).map(|value| !value)
@@ -569,6 +572,10 @@ impl<'p> Selected<'p> {
             Some(value) => Some(&**value),
             None => self.is_complete(name).then_some(""),
         };
+        if let Some(name) = text.strip_suffix(" is on") {
+            // Without any value, only the project says what it is.
+            return self.given.options.get(name).map(|value| is_on(value));
+        }
         if let Some((name, expected)) = text.split_once(" = ") {
             return Some(value(name)? == expected);
         }
@@ -616,6 +623,16 @@ impl<'p> Selected<'p> {
             false => Macro::default(),
         }
     }
+}
+
+/// What CMake thinks of a value.
+fn is_on(value: &str) -> bool {
+    let value = value.to_ascii_uppercase();
+    let is_off = matches!(
+        &*value,
+        "" | "0" | "OFF" | "NO" | "FALSE" | "N" | "IGNORE" | "NOTFOUND"
+    );
+    !is_off && !value.ends_with("-NOTFOUND")
 }
 
 /// Whether some code is inside the `#if` of a `#define` that tests its own name.

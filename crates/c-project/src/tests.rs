@@ -9,8 +9,8 @@ use c_linker::{LinkKind, View};
 use crate::ask::Asked;
 use crate::load::files::is_configured;
 use crate::load::{
-    Difference, Found, IndexFile, Modes, Old, Prepared, Reader, System, difference, in_order,
-    project_and_build, read_project, read_with_index,
+    Difference, Explained, Found, IndexFile, Leftovers, Modes, Old, Prepared, Reader, System,
+    difference, in_order, project_and_build, read_project, read_with_index,
 };
 use crate::name::name;
 
@@ -793,4 +793,104 @@ fn header_that_declares_what_the_file_uses() {
     .unwrap();
     let changed = read_with_index(&reader, modes, &index).unwrap();
     assert_eq!(of(&changed, "a"), ["avr/chip/gpio.h"]);
+}
+
+/// A project that writes its own Makefile, from a file that is not one for any tool.
+fn that_writes_makefiles(name: &str) -> Folder {
+    let generated = "# Generated automatically from Setup.\nVPATH = ..\nall: extra.o main.o\n\
+        extra.o: ../src/extra.c\n\tcc -I../far -I. -c ../src/extra.c\nmain.o: ../src/main.c\n\tcc -I../far -c ../src/main.c\n";
+    let code = "#include \"size.h\"\nint a = SIZE;\n";
+    let files = [
+        (
+            "Makefile",
+            "main.o: src/main.c\n\tcc -Inear -c src/main.c\n",
+        ),
+        ("Setup", "extra extra.c\n"),
+        ("lib/Makefile.in", "lib.o: lib.c\n\tcc -c lib.c\n"),
+        ("src/main.c", code),
+        (
+            "src/extra.c",
+            "#include \"size.h\"\n#include \"made.h\"\nint a = SIZE;\n",
+        ),
+        ("src/old.c", "int old;\n"),
+        ("near/size.h", "#define SIZE 1\n"),
+        ("far/size.h", "#define SIZE 2\n"),
+        (".gitignore", "build\n"),
+        ("build/config.status", ""),
+        ("build/Makefile", generated),
+        // The template of the project says more.
+        (
+            "build/lib/Makefile",
+            "# Generated from Makefile.in by configure.\nold.o: ../../src/old.c\n\tcc -c ../../src/old.c\n",
+        ),
+        ("build/made.h", "#define FROM_BUILD 1\n"),
+        // A person wrote it.
+        (
+            "build/notes/Makefile",
+            "old.o: ../../src/old.c\n\tcc -c ../../src/old.c\n",
+        ),
+    ];
+    let folder = Folder::new(name, &files);
+    folder.git(&["init", "--quiet"]);
+    folder.git(&["add", "."]);
+    folder
+}
+
+#[test]
+fn generated_makefiles() {
+    let folder = that_writes_makefiles("generated");
+    let explained = |found: &Found, path: &str| found.ways.explained(path, found.built.as_ref());
+    let by_build = Explained::ByBuild("build/Makefile".into());
+    let found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
+    assert_eq!(explained(&found, "src/extra.c"), by_build);
+    assert_eq!(first_include(&found, "src/extra.c"), ["far/size.h"]);
+    assert_eq!(headers_of_system(&found, &folder), ["build/made.h"]);
+    // What the project says itself stays the same.
+    assert_eq!(explained(&found, "src/main.c"), Explained::ByProject);
+    assert_eq!(first_include(&found, "src/main.c"), ["near/size.h"]);
+    assert_eq!(explained(&found, "src/old.c"), Explained::ByNothing);
+    // Another build is looked at.
+    let read = |name: &str| {
+        let leftovers = Leftovers::of_build(&folder.0, name);
+        let reader = Reader {
+            leftovers: &leftovers,
+            ..Reader::new(&folder.0)
+        };
+        read_project(&reader, Modes::default()).unwrap()
+    };
+    let found = read("A=1");
+    assert_eq!(explained(&found, "src/extra.c"), Explained::ByNothing);
+    assert!(headers_of_system(&found, &folder).is_empty());
+    assert!(found.ways.left.builds.contains("build"));
+    // This one is in the same folder.
+    fs::write(folder.0.join("build/.config"), "CONFIG_A=y\n").unwrap();
+    let found = read("build/.config");
+    assert_eq!(explained(&found, "src/extra.c"), by_build);
+}
+
+/// It is configured after the first reading.
+#[test]
+fn makefile_written_later() {
+    let folder = that_writes_makefiles("generated-later");
+    let makefile = folder.0.join("build/Makefile");
+    let text = fs::read_to_string(&makefile).unwrap();
+    fs::remove_file(&makefile).unwrap();
+    let found = difference_after(&folder, || fs::write(&makefile, &text).unwrap());
+    assert_eq!(found, Difference::More);
+}
+
+/// The commands are exact: the generated Makefile is only for what they don't have.
+#[test]
+fn commands_before_generated_makefiles() {
+    let folder = that_writes_makefiles("generated-commands");
+    let root = fs::canonicalize(&folder.0).unwrap();
+    let text = format!(
+        r#"[{{"directory": "{}/build", "file": "../src/extra.c", "command": "cc -I../near -c ../src/extra.c"}}]"#,
+        root.display()
+    );
+    fs::write(folder.0.join("build/compile_commands.json"), text).unwrap();
+    let found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
+    assert_eq!(first_include(&found, "src/extra.c"), ["near/size.h"]);
+    let by = found.ways.explained("src/extra.c", None);
+    assert_eq!(by, Explained::ByBuild("build/compile_commands.json".into()));
 }

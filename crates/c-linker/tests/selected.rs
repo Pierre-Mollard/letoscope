@@ -221,3 +221,12 @@ fn definitions() {
     assert_ne!(kind, LinkKind::Certain);
     assert_eq!(files, "smp.c up.c");
 }
+
+/// The compiler says whether it is there: nobody knows it before the build.
+#[test]
+fn an_option_that_is_not_known() {
+    let code = "#ifdef CONFIG_A\nint a; // a\n#endif\n#ifdef CONFIG_B\nint b; // b\n#endif\n";
+    let mut given = kconfig(&[], &[]);
+    given.unclear.insert("CONFIG_A".into());
+    assert_eq!(sides(&[("a.c", code)], given), "?a -b");
+}

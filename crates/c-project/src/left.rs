@@ -1,0 +1,175 @@
+//! What a build left behind, and that says how some files are compiled: `compile_commands.json`, and the build files that the
+//! project writes itself when it is configured. Each one belongs to one build, and only says what this build does.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+
+use super::disk::{BuildTexts, untracked};
+use super::selected::{builds, file_of};
+
+pub const COMMANDS: &str = "compile_commands.json";
+
+/// The files that are in the folder of a build, and nowhere else.
+const MARKS: [&str; 5] = [
+    ".config",
+    COMMANDS,
+    "config.status",
+    "config.mak",
+    "config.mk",
+];
+
+/// The build files that a project can write: those that are read.
+const PATTERNS: [&str; 7] = [
+    "Makefile",
+    "*/Makefile",
+    "GNUmakefile",
+    "*/GNUmakefile",
+    "Kbuild",
+    "*/Kbuild",
+    "*.mk",
+];
+
+/// Where they appear once the project is configured.
+const USUAL: [&str; 4] = [".config", "config.status", "Makefile", "build/Makefile"];
+
+/// The builds whose files can be used.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Leftovers {
+    /// Nobody looks at only one build.
+    #[default]
+    All,
+    /// Only those in these folders.
+    Of(BTreeSet<String>),
+}
+
+impl Leftovers {
+    /// Those of the build with this name. A configuration that was never built has nothing.
+    pub fn of_build(folder: &Path, name: &str) -> Self {
+        let file = file_of(name);
+        let is_left = file == name && !name.ends_with("defconfig") && folder.join(file).is_file();
+        let own = is_left.then(|| folder_of(file).to_owned());
+        Self::Of(own.into_iter().collect())
+    }
+
+    /// Several editors use the same project.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Of(mut one), Self::Of(other)) => {
+                one.extend(other);
+                Self::Of(one)
+            }
+            _ => Self::All,
+        }
+    }
+
+    /// Whether the files of the build in this folder are used.
+    pub fn has(&self, build: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Of(folders) => folders.contains(build),
+        }
+    }
+
+    /// To compare it with the one of an index.
+    pub fn text(&self) -> String {
+        match self {
+            Self::All => "all".into(),
+            Self::Of(folders) => folders.iter().map(|one| format!("/{one}\n")).collect(),
+        }
+    }
+}
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// The folder of the build that wrote a file: the closest one around it. `""` is the one of the project.
+pub fn build_of<'p>(folder: &Path, path: &'p str) -> &'p str {
+    let mut own = folder_of(path);
+    while !own.is_empty() {
+        if MARKS
+            .iter()
+            .any(|name| folder.join(own).join(name).is_file())
+        {
+            return own;
+        }
+        own = folder_of(own);
+    }
+    ""
+}
+
+/// A file that a build left behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    pub path: String,
+    /// The folder of its build.
+    pub build: String,
+}
+
+/// The `compile_commands.json` of all the builds.
+pub fn commands(folder: &Path) -> Vec<Left> {
+    let names = builds(folder).into_iter();
+    let names = names.filter(|name| name.rsplit('/').next() == Some(COMMANDS));
+    let found = names.map(|path| Left {
+        build: folder_of(&path).to_owned(),
+        path,
+    });
+    found.collect()
+}
+
+/// The build files that the project wrote, in order. Those that only repeat what a file of the project says are left out: the
+/// ones that `./configure` makes from a template, and those of CMake. `tracked` are the files of the project, in order.
+pub fn generated(folder: &Path, tracked: &[String]) -> Vec<Left> {
+    let is_tracked = |path: &str| tracked.binary_search_by(|one| (**one).cmp(path)).is_ok();
+    let mut found = Vec::new();
+    for path in untracked(folder, &PATTERNS) {
+        if is_tracked(&path) || !is_generated(&folder.join(&path)) {
+            continue;
+        }
+        let build = build_of(folder, &path).to_owned();
+        let inside = path.strip_prefix(&*build).unwrap_or(&path);
+        let inside = inside.trim_start_matches('/');
+        let has_template = [".in", ".am"].iter().any(|end| {
+            is_tracked(&format!("{inside}{end}")) || is_tracked(&format!("{path}{end}"))
+        });
+        if !has_template {
+            found.push(Left { path, build });
+        }
+    }
+    found.sort_by(|one, other| one.path.cmp(&other.path));
+    found
+}
+
+/// Whether a program wrote a file. It says it at the start.
+fn is_generated(path: &Path) -> bool {
+    const FIRST_LINES: usize = 10;
+    let bytes = fs::read(path).unwrap_or_default();
+    let mut lines = bytes.split(|&byte| byte == b'\n').take(FIRST_LINES);
+    let first = lines.by_ref().map(String::from_utf8_lossy);
+    let first: String = first.collect::<Vec<_>>().join("\n").to_ascii_lowercase();
+    first.contains("generated") && !first.contains("cmake generated")
+}
+
+/// Asks for the files that are not there yet, so that the project is read again once it is configured.
+pub fn wait_for_them(texts: &BuildTexts) {
+    for name in USUAL {
+        if !texts.folder().join(name).exists() {
+            texts.read(name);
+        }
+    }
+}
+
+/// The paths of a list, with those of the project, in order.
+pub fn with_tracked(tracked: &[String], left: &[Left]) -> Vec<String> {
+    let mut all: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
+    all.extend(left.iter().map(|one| &*one.path));
+    all.into_iter().map(str::to_owned).collect()
+}
+
+/// The C files of the project that are not in `known`.
+pub fn unexplained<'p>(paths: &'p [String], known: &HashSet<&str>) -> HashSet<&'p str> {
+    let code = paths.iter().filter(|path| path.ends_with(".c"));
+    let code = code.map(String::as_str);
+    code.filter(|path| !known.contains(path)).collect()
+}

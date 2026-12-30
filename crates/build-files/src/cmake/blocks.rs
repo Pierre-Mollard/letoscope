@@ -119,3 +119,35 @@ fn inside(commands: &mut Commands, ends: &[&str]) -> (Vec<Block>, Option<Command
     }
     (found, None)
 }
+
+/// The folders of the `add_subdirectory` whose names are written.
+pub(super) fn added_folders(blocks: &[Block], found: &mut Vec<Rc<str>>) {
+    for block in blocks {
+        match block {
+            Block::Command(command) if &*command.name == "add_subdirectory" => {
+                let name = command.arguments.first().map(|one| one.text.clone());
+                found.extend(name.filter(|name| !name.contains('$')));
+            }
+            Block::If(sides) => {
+                sides
+                    .iter()
+                    .for_each(|(_, side)| added_folders(side, found));
+            }
+            Block::ForEach(_, body) | Block::While(_, body) | Block::Scope(_, body) => {
+                added_folders(body, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The functions of a file, outside of any other one.
+pub(super) fn functions(blocks: &[Block], found: &mut Vec<Rc<Function>>) {
+    for block in blocks {
+        match block {
+            Block::Function(function) => found.push(function.clone()),
+            Block::If(sides) => sides.iter().for_each(|(_, side)| functions(side, found)),
+            _ => {}
+        }
+    }
+}

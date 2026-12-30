@@ -5,6 +5,8 @@
 //! Only the limits of each option are known. They are too wide sometimes, never too narrow: a condition
 //! that is said to be impossible is.
 
+mod settled;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,6 +15,8 @@ use crate::Place;
 use crate::conditions::{Allowed, Conditions, Test, Unknown, UnknownId, Values, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
+
+pub(crate) use settled::Settled;
 
 /// Files inside each other.
 const MAX_DEPTH: usize = 40;
@@ -42,6 +46,8 @@ enum Expr {
     Or(Rc<Expr>, Rc<Expr>),
     /// `A = b`, or `A != b`
     Same(Operand, Operand, bool),
+    /// `A < 5`
+    Compared(Operand, &'static str, Operand),
     /// `m` in a condition: when there can be modules.
     Modules,
     /// Something that only the build knows, such as `$(cc-option,-fpic)`: true or false.
@@ -61,6 +67,15 @@ enum Value {
 enum Operand {
     Option(Rc<str>),
     Text(Rc<str>),
+}
+
+/// How a text is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Form {
+    #[default]
+    Quoted,
+    Number,
+    Hexadecimal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +98,11 @@ struct Entry {
     asked: Option<Expr>,
     /// The first one whose condition is true counts.
     defaults: Vec<(Expr, Operand, Expr)>,
+    /// The least and the most that a number can be, and when.
+    ranges: Vec<(Operand, Operand, Expr)>,
     choice: Option<usize>,
+    /// The same option can have another kind for another architecture.
+    kind: Option<(Kind, Form)>,
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +123,10 @@ struct Choice {
     options: Vec<Rc<str>>,
     /// The one that is on when the user doesn't choose: the first one whose condition is true.
     defaults: Vec<(Rc<str>, Expr)>,
+    /// When the user can choose one of them.
+    asked: Option<Expr>,
+    /// None of them can be on.
+    is_optional: bool,
 }
 
 /// All the options of a project.
@@ -112,6 +135,8 @@ pub(crate) struct Kconfig {
     options: HashMap<Rc<str>, Described>,
     choices: Vec<Choice>,
     modules: Option<Rc<str>>,
+    /// A file that it reads isn't in the project: there are other options.
+    pub has_lost: bool,
     limits: HashMap<UnknownId, Rc<Limits>>,
     cases: HashMap<When, Arc<[Case]>>,
 }
@@ -360,7 +385,7 @@ impl Reader<'_> {
         Some(match sign {
             "=" => Expr::Same(one, other, true),
             "!=" => Expr::Same(one, other, false),
-            _ => Expr::Asked(format!("{} {sign} {}", one.text(), other.text()).into()),
+            _ => Expr::Compared(one, sign, other),
         })
     }
 
@@ -561,21 +586,23 @@ impl Parser<'_> {
                     true => simple(name),
                     false => format!("{}{name}", self.top),
                 };
-                self.source(&name);
+                let is_optional = first.starts_with('o');
+                self.found.has_lost |= !self.source(&name) && !is_optional;
             }
             "comment" | "mainmenu" => self.current = Current::Nothing,
             _ => self.property(first, rest),
         }
     }
 
-    /// `source "arch/$(SRCARCH)/Kconfig"`
-    fn source(&mut self, name: &str) {
+    /// `source "arch/$(SRCARCH)/Kconfig"`. `false` when there is no such file.
+    fn source(&mut self, name: &str) -> bool {
         let name = name.replace("$(srctree)/", "").replace("$srctree/", "");
         if let Some((before, after)) = name.split_once("$(SRCARCH)")
             && !after.contains('$')
         {
             let files = self.files;
             let paths = files.matching(&format!("{before}*{after}"));
+            let is_there = !paths.is_empty();
             for path in paths {
                 let inside = path.strip_prefix(before);
                 let architecture = inside.and_then(|rest| rest.strip_suffix(after));
@@ -585,10 +612,11 @@ impl Parser<'_> {
                 self.file(path);
                 self.blocks.pop();
             }
-            return;
+            return is_there;
         }
         if !name.contains(['$', '*', '?']) {
-            return self.file(&name);
+            self.file(&name);
+            return self.files.has(&name);
         }
         // `arch/$(HEADER_ARCH)/um/Kconfig`: any of them.
         let mut pattern = String::new();
@@ -600,7 +628,10 @@ impl Parser<'_> {
         }
         pattern += rest;
         let is_unknown = name.contains('$');
-        for path in self.files.matching(&pattern) {
+        let paths = self.files.matching(&pattern);
+        // `source "drivers/*/Kconfig"` can read nothing.
+        let is_there = !is_unknown || !paths.is_empty();
+        for path in paths {
             let reason = match is_unknown {
                 true => Expr::Asked(format!("{name} is {path}").into()),
                 false => Expr::YES,
@@ -609,6 +640,7 @@ impl Parser<'_> {
             self.file(path);
             self.blocks.pop();
         }
+        is_there
     }
 
     fn option(&mut self, name: Rc<str>, place: Place) {
@@ -642,7 +674,9 @@ impl Parser<'_> {
             needs,
             asked: None,
             defaults: Vec::new(),
+            ranges: Vec::new(),
             choice,
+            kind: None,
         });
         self.current = Current::Option(name);
     }
@@ -684,8 +718,24 @@ impl Parser<'_> {
         }
     }
 
+    /// The menus around say when a question is asked. When the one of a choice isn't, its default is
+    /// still chosen.
+    fn visible(&self) -> Expr {
+        let mut visible = Expr::YES;
+        for block in &self.blocks {
+            if let Block::Menu {
+                visible: inside, ..
+            } = block
+            {
+                visible = visible.and(inside.clone());
+            }
+        }
+        visible
+    }
+
     fn block_property(&mut self, name: &str, value: &[Token], when: Expr) {
         let inside = self.needs(value, &when);
+        let around = self.visible();
         match (self.blocks.last_mut(), name) {
             (Some(Block::Menu { needs, .. } | Block::Choice { needs, .. }), "depends") => {
                 *needs = needs.clone().and(inside);
@@ -699,22 +749,20 @@ impl Parser<'_> {
                     choice.defaults.push((name.clone(), when));
                 }
             }
+            (Some(Block::Choice { number, .. }), "optional") => {
+                self.found.choices[*number].is_optional = true;
+            }
+            (Some(Block::Choice { number, .. }), "prompt" | "bool" | "boolean" | "tristate")
+                if !value.is_empty() =>
+            {
+                self.found.choices[*number].asked = Some(around.and(when));
+            }
             _ => {}
         }
     }
 
     fn option_property(&mut self, option: &Rc<str>, name: &str, value: &[Token], when: Expr) {
-        // The menus around say when the question is asked. When the one of a choice isn't, its default is
-        // still chosen.
-        let mut visible = Expr::YES;
-        for block in &self.blocks {
-            if let Block::Menu {
-                visible: inside, ..
-            } = block
-            {
-                visible = visible.and(inside.clone());
-            }
-        }
+        let visible = self.visible();
         let inside = self.needs(value, &when);
         let given = (!value.is_empty()).then(|| self.expr(value));
         let first = value.first().and_then(Operand::of);
@@ -729,8 +777,14 @@ impl Parser<'_> {
             "string" | "int" | "hex" => Some(Kind::Text),
             _ => None,
         };
-        if kind.is_some() {
-            described.kind = kind;
+        if let Some(kind) = kind {
+            described.kind = Some(kind);
+            let form = match name {
+                "int" => Form::Number,
+                "hex" => Form::Hexadecimal,
+                _ => Form::Quoted,
+            };
+            entry.kind = Some((kind, form));
         }
         match name {
             "depends" => entry.needs = entry.needs.clone().and(inside),
@@ -755,9 +809,26 @@ impl Parser<'_> {
                     list.push((target.clone(), when, number));
                 }
             }
+            "range" => {
+                if let [low, high] = value
+                    && let (Some(low), Some(high)) = (Operand::of(low), Operand::of(high))
+                {
+                    entry.ranges.push((low, high, when));
+                }
+            }
             "modules" => self.found.modules = Some(option.clone()),
             "option" if matches!(value.first(), Some(Token::Word(word)) if **word == *"modules") => {
                 self.found.modules = Some(option.clone());
+            }
+            // `option env="HOME"`: only the build knows it.
+            "option" => {
+                if let [Token::Word(word), Token::Sign("="), Token::Quoted(name)] = value
+                    && **word == *"env"
+                {
+                    let value = Operand::Text(format!("$({name})").into());
+                    let asked = Expr::Asked(value.text().into());
+                    entry.defaults.push((asked, value, when));
+                }
             }
             // It only gives its old value to another option.
             "transitional" => entry.asked = Some(Expr::YES),
@@ -767,7 +838,7 @@ impl Parser<'_> {
 }
 
 /// `a/../b/./c` is `b/c`.
-fn simple(path: &str) -> String {
+pub(crate) fn simple(path: &str) -> String {
     let mut names: Vec<&str> = Vec::new();
     for name in path.split('/') {
         match name {
@@ -877,6 +948,11 @@ impl Kconfig {
             Expr::Same(one, other, is_same) => {
                 let same = self.are_same(conditions, one, other);
                 Tri::is(if *is_same { same } else { conditions.not(same) })
+            }
+            // Only one configuration can say it.
+            Expr::Compared(one, sign, other) => {
+                let text = format!("{} {sign} {}", one.text(), other.text());
+                Tri::is(conditions.test(Test::Other(text.into())))
             }
             Expr::Asked(text) => Tri::is(conditions.test(Test::Other((**text).into()))),
             Expr::Architecture(name) => {

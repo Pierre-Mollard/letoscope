@@ -2,6 +2,7 @@
 
 mod cmake;
 mod conditions;
+mod configurations;
 mod files;
 mod hash;
 mod json;
@@ -26,6 +27,7 @@ use make::FolderOption;
 use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
+pub use configurations::configurations;
 pub use one_build::{Command, OneBuild};
 pub use options::{
     OptionIndex, OptionName, OptionPlace, OptionText, SettledOption, has_options, options_in,

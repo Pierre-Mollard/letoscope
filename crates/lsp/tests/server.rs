@@ -1972,7 +1972,8 @@ fn selected_build() {
     let place = editor.at("run.c", 3, 0);
     let params = json!({ "command": "letoscope.needs", "arguments": [place] });
     editor.ask("workspace/executeCommand", params);
-    let said = "this line needs !CONFIG_FAST. it is not in .config, without !CONFIG_FAST";
+    let said = "this line needs !CONFIG_FAST. it is not in .config, without !CONFIG_FAST. nothing says how the file is compiled: \
+        configure the project, or give a compile_commands.json";
     assert_eq!(editor.message(), said);
     // `make menuconfig`
     editor.write(".config", "CONFIG_SLOW=y\n");
@@ -2111,6 +2112,105 @@ fn uses_of_the_functions() {
         ask(&mut editor),
         ["1: 0 uses", "3: 4 uses", "5: 4 uses", "7: 1 use"]
     );
+}
+
+/// Nothing was built: the project lists its configurations.
+#[test]
+fn listed_build() {
+    let run = "#ifdef CONFIG_FAST\nvoid run(void) { }\n#else\nvoid run(void) { ; }\n#endif\n";
+    let main = "void run(void);\nint main(void) { run(); }\n";
+    let kconfig = "config FAST\n\tbool\n\tdefault y if BIG\nconfig BIG\n\tbool \"big\"\n";
+    let files = [
+        ("run.c", run),
+        ("main.c", main),
+        ("Kconfig", kconfig),
+        ("configs/big_defconfig", "CONFIG_BIG=y\n"),
+        ("configs/small_defconfig", ""),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-16"]);
+    editor.open("main.c", main);
+    let select = |editor: &mut Editor, names: &[&str]| {
+        let params = json!({ "command": "letoscope.selectBuild", "arguments": names });
+        let answer = editor.ask("workspace/executeCommand", params);
+        assert_eq!(answer.response_result.unwrap(), Value::Null);
+        editor.message()
+    };
+    editor.write(".config", "CONFIG_FAST=y\n");
+    editor.picks = Some(2);
+    let said = select(&mut editor, &[]);
+    assert_eq!(said, "looking at the build of configs/big_defconfig");
+    let expected = [
+        ".config, just written",
+        "all the builds",
+        "configs/big_defconfig",
+        "configs/small_defconfig",
+    ];
+    assert_eq!(editor.offered, expected);
+    assert_eq!(editor.definition("main.c", 1, 17), ["run.c 1:5"]);
+    select(&mut editor, &["configs/small_defconfig"]);
+    assert_eq!(editor.definition("main.c", 1, 17), ["run.c 3:5"]);
+    // Its file is read again when it changes.
+    editor.write("configs/small_defconfig", "CONFIG_BIG=y\n");
+    editor.wait_for_definition(("main.c", 1, 17), &["run.c 1:5"]);
+}
+
+/// The commands of a build are only for it: with another one, the project is read again without them.
+#[test]
+fn build_that_was_left_behind() {
+    let code = "#include \"size.h\"\nint a = SIZE;\n";
+    let kconfig = "config A\n\tbool \"a\"\n";
+    let files = [
+        ("Kconfig", kconfig),
+        ("configs/a_defconfig", "CONFIG_A=y\n"),
+        ("src/a.c", code),
+        ("near/size.h", "#define SIZE 1\n"),
+        ("far/inc/size.h", "\n#define SIZE 2\n"),
+        (".gitignore", "build\n"),
+        ("build/compile_commands.json", ""),
+    ];
+    let editor = Editor::new(&files);
+    let root = editor.folder.canonicalize().unwrap();
+    let text = r#"[{"directory": "ROOT/build", "file": "../src/a.c", "command": "cc -I../far/inc -c ../src/a.c"}]"#;
+    let text = text.replace("ROOT", root.to_str().unwrap());
+    editor.write("build/compile_commands.json", &text);
+    editor.git(&["init", "--quiet"]);
+    editor.git(&["add", "."]);
+    let mut editor = editor.ready_with(&["utf-8"]);
+    editor.open("src/a.c", code);
+    let needs = |editor: &mut Editor| {
+        let place = editor.at("src/a.c", 1, 0);
+        let params = json!({ "command": "letoscope.needs", "arguments": [place] });
+        editor.ask("workspace/executeCommand", params);
+        editor.message()
+    };
+    let select = |editor: &mut Editor, name: &str| {
+        let params = json!({ "command": "letoscope.selectBuild", "arguments": [name] });
+        editor.ask("workspace/executeCommand", params);
+        editor.message();
+    };
+    let place = ("src/a.c", 1, 9);
+    editor.wait_for_definition(place, &["far/inc/size.h 1:8"]);
+    let said = needs(&mut editor);
+    let by = "only build/compile_commands.json, just written, says how the file is compiled";
+    assert!(said.contains(by), "{said}");
+    select(&mut editor, "configs/a_defconfig");
+    editor.wait_for_definition(place, &["near/size.h 0:8"]);
+    let said = needs(&mut editor);
+    assert!(
+        said.contains("nothing says how the file is compiled"),
+        "{said}"
+    );
+    select(&mut editor, "build/compile_commands.json");
+    editor.wait_for_definition(place, &["far/inc/size.h 1:8"]);
+    select(&mut editor, "configs/a_defconfig");
+    editor.wait_for_definition(place, &["near/size.h 0:8"]);
+    select(&mut editor, "");
+    editor.wait_for_definition(place, &["far/inc/size.h 1:8"]);
+    // Back at once: the first reading is not done yet.
+    select(&mut editor, "configs/a_defconfig");
+    select(&mut editor, "");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(editor.definition("src/a.c", 1, 9), ["far/inc/size.h 1:8"]);
 }
 
 /// The next start looks at the same build.
