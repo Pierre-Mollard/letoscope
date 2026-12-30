@@ -7,13 +7,15 @@ use c_queries::{FoldKind, NameKind, around, folds, hover, includes, kinds};
 use common::{World, cursor, read};
 
 /// What the macro under the cursor becomes, and its value.
-fn becomes(text: &str) -> (String, Option<i64>) {
+fn becomes(text: &str) -> (String, Option<i128>) {
     let files = read(text);
     let (file, offset) = cursor(&files);
     World::new(&files).ask(|code| {
         let found = hover(code, &file.path, file.code.as_bytes(), offset).expect("a name");
         let one = found.shown.into_iter().next().expect("a definition");
-        (one.becomes.unwrap_or_default(), one.value)
+        let measured = one.measured.first().and_then(|one| one.value);
+        let value = measured.or(one.value.map(i128::from));
+        (one.becomes.unwrap_or_default(), value)
     })
 }
 

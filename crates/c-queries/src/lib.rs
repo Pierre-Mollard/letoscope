@@ -30,6 +30,7 @@ mod known;
 mod lens;
 mod local;
 mod matching;
+mod measure;
 mod moving;
 mod named;
 mod names;
@@ -80,6 +81,7 @@ pub use hover::{Hover, Shown, hover};
 pub use include::AddedInclude;
 pub use kind::type_definition;
 pub use lens::{Defined, functions};
+pub use measure::{FieldAt, Layout, Measured, Size, Why};
 pub use moving::{Changes, Meanings, Moved, differences, meanings, movable, move_function};
 pub use named::{
     FileLinks, Named, NamedField, SharedNames, fields_named, file_links, files_with_field, named,

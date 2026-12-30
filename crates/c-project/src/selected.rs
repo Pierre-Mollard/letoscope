@@ -193,6 +193,7 @@ impl SelectedBuild {
         let mut given = GivenBuild {
             macros: self.build.macros().into_iter().map(boxed).collect(),
             options: options.map(boxed).collect(),
+            bits: self.build.bits(),
             ..GivenBuild::default()
         };
         let (there, never) = self.build.of_compiler();

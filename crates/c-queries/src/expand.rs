@@ -3,10 +3,11 @@
 //! The parser also replaces macros, but it keeps what is easier to read as it is written. Here, the user wants to see all of
 //! it. When a macro that is inside has several definitions, nothing says which one it is: it stays as it is.
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
-use c_linker::{Kind, View};
+use c_linker::{FileId, Kind, View};
 use c_parser::{Source, TokenKind, UseKind};
 
 use c_linker::words::word_around;
@@ -15,6 +16,7 @@ use crate::Code;
 use crate::definition::{Sure, definition};
 use crate::format::{Style, apply, format};
 use crate::known::Known;
+use crate::measure::{Kept, Target};
 use c_linker::types::Spot;
 
 /// A longer result is not shown.
@@ -34,9 +36,11 @@ struct Definition {
 }
 
 #[derive(Clone, Debug)]
-struct Piece {
-    text: String,
-    kind: TokenKind,
+pub(crate) struct Piece {
+    pub text: String,
+    pub kind: TokenKind,
+    /// Its offset in the text, when it doesn't come from a macro.
+    pub at: Option<usize>,
     has_space: bool,
     /// The macros that it comes from: they are not replaced again.
     hidden: Option<Rc<Hidden>>,
@@ -53,6 +57,25 @@ pub(crate) struct Expander<'k, 'p> {
     known: &'k Known<'p>,
     file: Spot,
     view: View<'p>,
+    /// The macros that were already looked for.
+    found: Kept<(String, usize), Option<Rc<Definition>>>,
+    /// To choose between several definitions.
+    target: Option<Target>,
+    /// Where the code is, for the macros that the file removes later.
+    place: Cell<usize>,
+}
+
+/// Whether a file sees another one. A header can also need what most of the files that include it have before.
+pub(crate) fn is_given(view: &View, other: FileId) -> bool {
+    const MOST: usize = 16;
+    let project = view.project();
+    if project.sees(view.id(), other) {
+        return true;
+    }
+    let is_code = |user: &FileId| project.file(*user).path().ends_with(".c");
+    let users = view.includers().filter(is_code).take(MOST);
+    let (with, without): (Vec<_>, Vec<_>) = users.partition(|&user| project.sees(user, other));
+    with.len() > without.len()
 }
 
 struct TooLong;
@@ -60,13 +83,13 @@ struct TooLong;
 /// How the arguments of a macro go into its body.
 #[derive(Clone, Copy)]
 enum Given<'a> {
-    /// Their own macros are replaced before, as the preprocessor does it. This is how deep it can still go.
-    Replaced(usize),
+    /// Their own macros are replaced before, as the preprocessor does it. This is how deep it can still go, and the longest result.
+    Replaced(usize, usize),
     /// As they are written: the next step replaces their macros. What comes from the body has this name hidden.
     AsWritten(&'a Piece),
 }
 
-fn pieces(text: &[u8]) -> Vec<Piece> {
+pub(crate) fn pieces(text: &[u8]) -> Vec<Piece> {
     let source = Source::new(text);
     let mut found = Vec::new();
     let mut has_space = false;
@@ -78,6 +101,7 @@ fn pieces(text: &[u8]) -> Vec<Piece> {
         found.push(Piece {
             text: String::from_utf8_lossy(&source.text(token)).into_owned(),
             kind: token.kind,
+            at: Some(token.start()),
             has_space,
             hidden: None,
         });
@@ -184,6 +208,9 @@ impl Definition {
             names.retain(|name| !name.is_empty());
             found.parameters = Some(names);
         }
+        for piece in &mut all {
+            piece.at = None;
+        }
         found.body = all;
         if let Some(first) = found.body.first_mut() {
             first.has_space = false;
@@ -223,6 +250,7 @@ fn symbol(text: &str) -> Piece {
     Piece {
         text: text.to_owned(),
         kind: TokenKind::Symbol,
+        at: None,
         has_space: false,
         hidden: None,
     }
@@ -272,14 +300,55 @@ impl<'k, 'p> Expander<'k, 'p> {
             known,
             file,
             view: View::new(known.project_of(file), file.file),
+            found: RefCell::default(),
+            target: None,
+            place: Cell::new(usize::MAX),
         }
     }
 
+    /// For one processor.
+    pub fn for_target(known: &'k Known<'p>, file: Spot, target: Target) -> Self {
+        Self {
+            target: Some(target),
+            ..Self::new(known, file)
+        }
+    }
+
+    /// Some code without its macros. `None` when it becomes too long.
+    pub fn replaced(&self, code: Vec<Piece>) -> Option<Vec<Piece>> {
+        let place = code.iter().find_map(|piece| piece.at);
+        self.place.set(place.unwrap_or(usize::MAX));
+        let most = MOST + 4 * code.len();
+        self.replace(code, DEEPEST, &mut 0, most).ok()
+    }
+
+    pub fn view(&self) -> &View<'p> {
+        &self.view
+    }
+
+    fn definition(&self, name: &str) -> Option<Rc<Definition>> {
+        let key = (name.to_owned(), self.place.get());
+        if let Some(known) = self.found.borrow().get(&key) {
+            return known.clone();
+        }
+        let found = self.find(name).map(Rc::new);
+        self.found.borrow_mut().insert(key, found.clone());
+        found
+    }
+
     /// The only definition of a macro. `None` when it isn't one, or when nothing says which one it is.
-    fn definition(&self, name: &str) -> Option<Definition> {
+    fn find(&self, name: &str) -> Option<Definition> {
         let project = self.known.project_of(self.file);
         let own = project.find_name(name).map(|name| {
-            let links = self.view.links_to(name, UseKind::Macro);
+            let mut links = self.view.links_at(name, UseKind::Macro, self.place.get());
+            if let Some(target) = self
+                .target
+                .filter(|_| self.file.is_system || links.list.len() > 1)
+            {
+                links.list.retain(|link| {
+                    target.value(&link.condition, self.file.is_system) != Some(false)
+                });
+            }
             match self.known.code.in_build(|selected| selected.links(&links)) {
                 Some(links) if !self.file.is_system => links,
                 _ => links,
@@ -287,12 +356,14 @@ impl<'k, 'p> Expander<'k, 'p> {
         });
         let own = own.filter(|links| !links.list.is_empty());
         if let Some(links) = own {
-            let [link] = &links.list[..] else {
-                return None;
-            };
+            let same = links.list.iter().map(|link| link.place);
+            let link = links
+                .list
+                .first()
+                .filter(|_| self.are_same(self.file.is_system, same))?;
             // Another one that this file doesn't see says nothing: `spinlock_t` is a macro in the tests of Linux.
             let is_macro = project.declared(link.place).kind == Kind::Macro
-                && project.sees(self.file.file, link.place.file);
+                && is_given(&self.view, link.place.file);
             // The place can be on another side: `#ifndef A`, for what the system doesn't have.
             return is_macro
                 .then(|| self.read(self.file.is_system, link.place))
@@ -301,12 +372,39 @@ impl<'k, 'p> Expander<'k, 'p> {
         let found = self
             .known
             .in_system(self.file, name, UseKind::Macro, |kind| kind == Kind::Macro);
+        let same = found.places.iter().map(|(place, _)| *place);
         match (&found.places[..], found.sure()) {
-            ([(place, _)], Sure::Certain | Sure::DependsOnBuild | Sure::Outside) => {
+            ([(place, _), ..], Sure::Certain | Sure::DependsOnBuild | Sure::Outside)
+                if self.are_same(true, same.clone()) =>
+            {
                 self.read(true, *place)
             }
             _ => None,
         }
+    }
+
+    /// Whether these definitions are written in the same way.
+    fn are_same(&self, is_system: bool, places: impl Iterator<Item = c_linker::Place>) -> bool {
+        const MOST: usize = 8;
+        let mut places = places.peekable();
+        let Some(first) = places.next() else {
+            return false;
+        };
+        if places.peek().is_none() {
+            return true;
+        }
+        let body = |place| {
+            let definition = self.read(is_system, place)?;
+            let words = definition.body.iter().map(|piece| piece.text.clone());
+            Some((definition.parameters.clone(), words.collect::<Vec<_>>()))
+        };
+        let first = body(first);
+        let mut count = 1;
+        first.is_some()
+            && places.all(|place| {
+                count += 1;
+                count <= MOST && body(place) == first
+            })
     }
 
     fn read(&self, is_system: bool, place: c_linker::Place) -> Option<Definition> {
@@ -326,6 +424,7 @@ impl<'k, 'p> Expander<'k, 'p> {
         mut input: Vec<Piece>,
         depth: usize,
         count: &mut usize,
+        most: usize,
     ) -> Result<Vec<Piece>, TooLong> {
         if depth == 0 {
             return Err(TooLong);
@@ -334,7 +433,7 @@ impl<'k, 'p> Expander<'k, 'p> {
         let mut out: Vec<Piece> = Vec::new();
         while let Some(piece) = input.pop() {
             *count += 1;
-            if *count > MOST || input.len() > MOST {
+            if *count > most || input.len() > most {
                 return Err(TooLong);
             }
             let is_field = out
@@ -362,7 +461,8 @@ impl<'k, 'p> Expander<'k, 'p> {
                 given = all;
                 input.truncate(input.len() - length);
             }
-            let mut body = self.substitute(&definition, &given, Given::Replaced(depth), count)?;
+            let mut body =
+                self.substitute(&definition, &given, Given::Replaced(depth, most), count)?;
             if let Some(first) = body.first_mut() {
                 first.has_space = piece.has_space;
             }
@@ -381,7 +481,7 @@ impl<'k, 'p> Expander<'k, 'p> {
         count: &mut usize,
     ) -> Result<Vec<Piece>, TooLong> {
         let own = |piece: Piece| match way {
-            Given::Replaced(_) => piece,
+            Given::Replaced(..) => piece,
             Given::AsWritten(call) => hide(piece, &call.text, call.hidden.as_ref()),
         };
         let body = &definition.body;
@@ -437,9 +537,9 @@ impl<'k, 'p> Expander<'k, 'p> {
             };
             let mut value = given[number].clone();
             if !is_paste(at)
-                && let Given::Replaced(depth) = way
+                && let Given::Replaced(depth, most) = way
             {
-                value = self.replace(value, depth - 1, count)?;
+                value = self.replace(value, depth - 1, count, most)?;
             }
             if let Some(first) = value.first_mut() {
                 first.has_space = piece.has_space;
@@ -462,10 +562,17 @@ impl<'k, 'p> Expander<'k, 'p> {
         }
         let mut count = 0;
         let body = self
-            .substitute(&definition, &given, Given::Replaced(DEEPEST), &mut count)
+            .substitute(
+                &definition,
+                &given,
+                Given::Replaced(DEEPEST, MOST),
+                &mut count,
+            )
             .ok()?;
         let body = body.into_iter().map(|piece| hide(piece, &name, None));
-        let found = self.replace(body.collect(), DEEPEST, &mut count).ok()?;
+        let found = self
+            .replace(body.collect(), DEEPEST, &mut count, MOST)
+            .ok()?;
         Some(shown(&found))
     }
 

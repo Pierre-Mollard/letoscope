@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use c_queries::{Described, Doc, Hover, Shown, Sure};
+use c_queries::{Described, Doc, Hover, Layout, Measured, Shown, Sure};
 
 /// More lines of a comment than this are cut.
 const MOST_LINES: usize = 20;
@@ -55,6 +55,7 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
             };
             let _ = write!(out, "= {value}{hexadecimal}\n\n");
         }
+        out += &measures(&one.measured);
         out += &quoted(&match line(one).filter(|_| !one.code.is_empty()) {
             Some(line) => format!("{}:{line}", one.path),
             None => one.path.clone(),
@@ -93,6 +94,136 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
         parts.push(format!("Used here: {}", used.join(", ")));
     }
     parts.join("\n\n---\n\n")
+}
+
+/// The value, the size, and how a structure is made.
+fn measures(all: &[Measured]) -> String {
+    let mut out = String::new();
+    // `24 bytes on 64 bits, 16 bytes on 32 bits`
+    let mut line = |title: &str, show: &dyn Fn(&Measured) -> Option<String>| {
+        let mut found: Vec<(String, Option<u8>)> = Vec::new();
+        for one in all {
+            if let Some(text) = show(one) {
+                match found.last_mut() {
+                    Some((known, bits)) if *known == text => *bits = None,
+                    _ => found.push((text, one.bits)),
+                }
+            }
+        }
+        let found = found.into_iter().map(|(text, bits)| match bits {
+            Some(bits) => format!("{text} on {bits} bits"),
+            None => text,
+        });
+        let found: Vec<String> = found.collect();
+        if !found.is_empty() {
+            let _ = write!(out, "{title}{}\n\n", found.join("; "));
+        }
+    };
+    line("= ", &|one| {
+        one.value.map(|value| match value {
+            10.. => format!("{value} ({value:#x})"),
+            _ => value.to_string(),
+        })
+    });
+    line("**Size** ", &|one| {
+        let size = one.size?;
+        // Most of the time, it is what everybody expects.
+        let is_usual = size.align == size.size || size.align == 1;
+        let align = match is_usual {
+            true => String::new(),
+            false => format!(", aligned on {}", size.align),
+        };
+        Some(format!("{}{align}", bytes(size.size)))
+    });
+    line("Its ", &|one| {
+        let what = one.depends_on_build?;
+        Some(format!("{what} depends on the build"))
+    });
+    line("**Place** ", &|one| {
+        let field = one.field.as_ref()?;
+        let hole = match one.hole {
+            0 => String::new(),
+            hole => format!(", then {} that nothing uses", bits(hole)),
+        };
+        let start = field.start / 8;
+        Some(if field.is_bits {
+            let first = field.start % 8;
+            format!(
+                "{} of byte {start}, from bit {first}{hole}",
+                bits_of(field.length)
+            )
+        } else {
+            format!("byte {start}, {}{hole}", bytes(field.length / 8))
+        })
+    });
+    let layout = all
+        .iter()
+        .find_map(|one| Some((one.layout.as_ref()?, one.bits)));
+    if let Some((layout, processor)) = layout.filter(|(layout, _)| layout.fields.len() > 1) {
+        block(&mut out, "text", &table(layout, processor));
+    }
+    out
+}
+
+fn bytes(count: u64) -> String {
+    match count {
+        1 => "1 byte".into(),
+        _ => format!("{count} bytes"),
+    }
+}
+
+fn bits_of(count: u64) -> String {
+    match count {
+        1 => "1 bit".into(),
+        _ => format!("{count} bits"),
+    }
+}
+
+/// Some space, in bytes when it can be.
+fn bits(count: u64) -> String {
+    match count % 8 {
+        0 => bytes(count / 8),
+        _ => bits_of(count),
+    }
+}
+
+/// Where each field is, with the holes.
+fn table(layout: &Layout, processor: Option<u8>) -> String {
+    /// More fields than this are cut.
+    const MOST: usize = 24;
+    let head = processor.map_or(String::new(), |bits| format!("  on {bits} bits"));
+    let mut lines = vec![format!(" byte  size{head}")];
+    let fields = layout.fields.iter();
+    let fields: Vec<_> = fields
+        .filter(|field| !field.is_inside || layout.is_union)
+        .collect();
+    for field in fields.iter().take(MOST) {
+        let start = field.start / 8;
+        let name = &field.name;
+        lines.push(if field.is_bits {
+            let first = field.start % 8;
+            format!(
+                "{start:5}        {name}, {} from bit {first}",
+                bits_of(field.length)
+            )
+        } else {
+            format!("{start:5} {:5}  {name}", field.length / 8)
+        });
+        let hole = layout.hole_after(field);
+        if hole > 0 {
+            lines.push(match hole % 8 {
+                0 => format!("      {:5}  (nothing)", hole / 8),
+                _ => format!("             ({} of nothing)", bits_of(hole)),
+            });
+        }
+    }
+    if fields.len() > MOST {
+        lines.push(format!("... {} more fields", fields.len() - MOST));
+    }
+    if layout.size.is_none() {
+        lines.push("... then it depends on the build, or on something that isn't known".into());
+    }
+    lines.join("\n")
 }
 
 /// A documentation comment: always in the same order, whatever its style.
@@ -171,6 +302,7 @@ pub fn of_builds(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Optio
         comment: None,
         becomes: None,
         value: None,
+        measured: Vec::new(),
         path: line(one).map_or_else(|| one.path.clone(), |line| format!("{}:{line}", one.path)),
         ..one.clone()
     };
@@ -278,6 +410,7 @@ pub fn shortened(text: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use c_queries::{FieldAt, Size};
 
     fn shown(code: &str, comment: Option<&str>, when: Option<&str>) -> Shown {
         Shown {
@@ -289,6 +422,7 @@ mod tests {
             inside: None,
             becomes: None,
             value: None,
+            measured: Vec::new(),
         }
     }
 
@@ -328,6 +462,54 @@ Twice.
             hover(Sure::Certain, vec![shown("", None, None)], 1),
             "`src/a.c`"
         );
+    }
+
+    #[test]
+    fn sizes() {
+        let field = |name: &str, start, length, is_bits| FieldAt {
+            name: name.into(),
+            start,
+            length,
+            is_bits,
+            ..FieldAt::default()
+        };
+        let layout = Layout {
+            size: Some(Size { size: 16, align: 8 }),
+            fields: vec![field("one", 0, 8, false), field("two", 64, 3, true)],
+            ..Layout::default()
+        };
+        let one = Measured {
+            size: layout.size,
+            bits: Some(64),
+            layout: Some(layout),
+            ..Measured::default()
+        };
+        let other = Measured {
+            size: Some(Size { size: 8, align: 4 }),
+            bits: Some(32),
+            ..Measured::default()
+        };
+        let expected = "\
+**Size** 16 bytes, aligned on 8 on 64 bits; 8 bytes, aligned on 4 on 32 bits
+
+```text
+ byte  size  on 64 bits
+    0     1  one
+          7  (nothing)
+    8        two, 3 bits from bit 0
+             (61 bits of nothing)
+```
+
+";
+        assert_eq!(measures(&[one, other]), expected);
+        let one = Measured {
+            value: Some(255),
+            field: Some(field("three", 13, 1, true)),
+            hole: 16,
+            ..Measured::default()
+        };
+        let expected = "= 255 (0xff)\n\n**Place** 1 bit of byte 1, from bit 5, then 2 bytes that nothing uses\n\n";
+        assert_eq!(measures(&[one]), expected);
     }
 
     #[test]

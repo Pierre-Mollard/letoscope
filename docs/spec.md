@@ -324,6 +324,14 @@ Proposed, and already done, to be reviewed by Pierre:
   ones of something else with the same name are in the list too, and a message says how many they are.
 - (+) What is shown about a name: its signature or its content, its comment, the file and the line, the
   condition, and why the answer isn't sure. Up to 4 definitions.
+- The value of a constant is shown: `BLUE` is 6, `sizeof(struct point)` is 12, `const int half = MAX / 2` is 8. (+) `K` on the word
+  `sizeof`, `_Alignof` or `offsetof` gives the value of this call.
+- The size and the alignment of a type or of a variable are shown, the place of a field, and for a structure the place of all its fields with
+  the holes between them. The bit-fields, `packed`, `aligned` and `#pragma pack` count.
+  - It depends on the processor: the one of the selected build. Without a build, `K` gives the answers for 64 and for 32 bits when they are
+    not the same. (+) On 32 bits, the types of the headers of this computer are not known, except those of the standard: `uint64_t`, `size_t`...
+  - When an `#if` of the project decides it, `K` says "depends on the build", and only gives the place of the first fields.
+  - What isn't known is not shown. (+) The rules of the old compilers of Windows for the bit-fields are not followed.
 - The documentation comments are shown as a small page, always in the same order: what it is, the parameters, what is returned, the notes.
   The commands of Doxygen (`@param`, `\param`) and the style of Linux (`@name:`, `Return:`) are read. (+) `K` on a parameter, a field or a
   value of an `enum` also shows what the comment of the function or of the structure says of it. (+) The small window of a call shows the

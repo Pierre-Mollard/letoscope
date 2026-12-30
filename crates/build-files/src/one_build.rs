@@ -222,6 +222,35 @@ impl OneBuild {
         (there, if is_gcc { never } else { Vec::new() })
     }
 
+    /// Whether the processor has 32 or 64 bits.
+    pub fn bits(&self) -> Option<u8> {
+        if self
+            .of_compiler()
+            .0
+            .iter()
+            .any(|(name, _)| *name == "__LP64__")
+        {
+            return Some(64);
+        }
+        const LONG: [&str; 4] = [
+            "CONFIG_64BIT",
+            "CONFIG_ARM64",
+            "CONFIG_X86_64",
+            "CONFIG_ARCH_RV64I",
+        ];
+        let is_on = |name: &&str| self.options.get(*name).is_some_and(|value| &**value == "y");
+        // ESP-IDF can also be compiled for this computer.
+        let chip = self
+            .options
+            .get("IDF_TARGET")
+            .filter(|chip| &***chip != "linux");
+        match self.has_kconfig {
+            true if LONG.iter().any(is_on) => Some(64),
+            true if chip.is_some() || self.architecture.is_some() => Some(32),
+            _ => None,
+        }
+    }
+
     fn value(&self, unknown: &Unknown) -> Option<&str> {
         let Unknown::Option(name) = unknown else {
             return None;
