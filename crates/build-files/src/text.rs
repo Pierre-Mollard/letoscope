@@ -239,7 +239,7 @@ impl Text {
                         }
                     } else {
                         open = extended(conditions, open, piece.when, part);
-                        if open.len() > most {
+                        if open.len() > most || conditions.is_line_too_long() {
                             return None;
                         }
                     }

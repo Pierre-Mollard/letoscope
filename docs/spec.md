@@ -190,11 +190,26 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) A target that is needed under more than 64 different conditions, such as a header that all the files need, is needed under all of them.
 - (+) The `config.mak` or `config.mk` that `./configure` writes describes a build, that can be selected. What it doesn't give is not given.
   Without git, it is not read with the Makefiles: it is only one of the builds.
+- Autoconf and Automake are read (LETO-95), decided by Pierre on 2026-12-30. Coverage means: every C file that a real build compiles is covered,
+  and the others are listed with the reason.
+  - `Makefile.am` is read as a Makefile, with the rules that Automake writes for `bin_PROGRAMS`, `prog_SOURCES`, `lib_LTLIBRARIES`...
+    (+) `if NAME` is an unknown: `@NAME@ is on`. (+) The condition of a folder in `SUBDIRS` is not known.
+  - (+) `configure.ac` is only read for a few things: its folder (`@top_srcdir@`), the folder of `config.h`, the files that replace a function of
+    the system (`AC_LIBOBJ`), the lists of object files, and `AC_CONFIG_LINKS`. It is a script: the rest is not followed.
+  - (+) When `./configure` gives the list of the programs, those that have their own variables are given: `src_cp_SOURCES`.
+  - `build-files left <folder>` lists the C files that nothing compiles, with the reason of each one. (+) It is only a command, to try the reading
+    of the build files by hand: the editor doesn't show it.
+- (+) The programs that a Kbuild build runs, `hostprogs`, and `userprogs`, are given with their own options and folders, never those of the
+  kernel (LETO-129). A file that is in the kernel and in such a program is there twice.
+- (+) BusyBox is read as Kbuild, with the files that it writes from the comments of its C files (`//kbuild:`, `//config:`).
+- (+) CPython: `Makefile.pre.in` is a Makefile, and `Modules/Setup*` give its modules.
+- (+) A line of a Makefile whose conditions take too much is read with simpler ones: "a condition that is too long". When all the Makefiles
+  together take about 2 GB, the rest isn't read, and it is reported (LETO-95). HAProxy, with its 80 options, is read in 1 s. RIOT stops there.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 ### Any other build tool
 
-Decided by Pierre on 2026-12-30 (LETO-115), for Meson, Bazel, SCons and the others, that are not read. What has a (+) was proposed by
+Decided by Pierre on 2026-12-30 (LETO-115), for Bazel, SCons and the others, that are not read. Meson will be read: LETO-125. What has a (+) was proposed by
 Claude.
 
 - `compile_commands.json` says where the headers are, but only for the C files that nothing else explains. Its `-D` are only for the build

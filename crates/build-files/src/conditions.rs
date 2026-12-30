@@ -22,6 +22,19 @@ const MOST_SHOWN: usize = 80;
 /// tree, there would be one node for each group of words. Such a condition becomes a single unknown.
 const MOST_NEW_NODES: usize = 20_000;
 
+/// How many nodes one line of a Makefile can add. After that, each operation can only add a few: a line with 80 options
+/// asks for thousands of operations, and each one would take the most.
+const MOST_IN_LINE: usize = 200_000;
+const MOST_NEW_AFTER: usize = 200;
+
+/// How many operations one line of a Makefile can ask for. They can all be small ones: a command with 3,000 optional
+/// words, each compared with hundreds of others.
+const MOST_ASKED: usize = 5_000_000;
+
+/// With more nodes than this, a line can add fewer of them. They take about 2 GB.
+const MANY_NODES: usize = 10_000_000;
+const MOST_IN_LINE_AFTER: usize = 5_000;
+
 /// The longest condition that is written with all its tests.
 const MOST_WRITTEN: usize = 1000;
 
@@ -471,6 +484,10 @@ pub(crate) struct Conditions<'c> {
     cases: Vec<(ValueId, When)>,
     /// How many conditions became a single unknown.
     too_long: usize,
+    /// How many nodes there were when the line of a Makefile that is read started.
+    line_start: Option<usize>,
+    /// How many operations this line asked for.
+    asked: usize,
 }
 
 /// The one that is there the most, and the last one of those.
@@ -507,6 +524,8 @@ impl<'c> Conditions<'c> {
             lengths: RefCell::default(),
             cases: Vec::new(),
             too_long: 0,
+            line_start: None,
+            asked: 0,
         };
         assert_eq!(conditions.value(""), EMPTY);
         assert_eq!(conditions.value("\0true"), TRUE);
@@ -881,6 +900,39 @@ impl<'c> Conditions<'c> {
         (unknown, values)
     }
 
+    /// What comes next is another line of a Makefile.
+    pub fn start_line(&mut self) {
+        self.line_start = Some(self.nodes.len());
+        self.asked = 0;
+    }
+
+    /// The Makefiles are read: nothing limits the rest.
+    pub fn end_lines(&mut self) {
+        self.line_start = None;
+    }
+
+    /// Whether the line of a Makefile takes too much time.
+    pub fn is_line_too_long(&self) -> bool {
+        self.line_start.is_some() && self.asked > MOST_ASKED
+    }
+
+    /// Whether the conditions take too much to read more Makefiles.
+    pub fn are_many(&self) -> bool {
+        self.nodes.len() > MANY_NODES
+    }
+
+    /// How many nodes the next operation can add.
+    fn most_new(&self) -> usize {
+        let most = match self.are_many() {
+            true => MOST_IN_LINE_AFTER,
+            false => MOST_IN_LINE,
+        };
+        match self.line_start {
+            Some(start) if self.nodes.len() - start > most => MOST_NEW_AFTER,
+            _ => MOST_NEW_NODES,
+        }
+    }
+
     pub fn and(&mut self, one: When, other: When) -> When {
         match (one, other) {
             (When::NEVER, _) | (_, When::NEVER) => return When::NEVER,
@@ -888,7 +940,8 @@ impl<'c> Conditions<'c> {
             _ if one == other => return one,
             _ => {}
         }
-        let most = self.nodes.len() + MOST_NEW_NODES;
+        self.asked += 1;
+        let most = self.nodes.len() + self.most_new();
         self.and_until(one, other, most).unwrap_or_else(|| {
             self.too_long += 1;
             let name = format!("a condition that is too long ({})", self.too_long);
@@ -1533,6 +1586,38 @@ mod tests {
                 .holds(&One(Some("y".into())))
                 .is_err()
         );
+    }
+
+    /// Each operation is small enough, but a line asks for thousands of them.
+    #[test]
+    fn too_many_for_a_line() {
+        let grown = |has_line: bool| {
+            let mut conditions = Conditions::new(None);
+            let options: Vec<_> = (0..60)
+                .map(|number| option(&mut conditions, &format!("O{number}")))
+                .collect();
+            let words: Vec<_> = (0..30)
+                .map(|number| option(&mut conditions, &format!("A{number}")))
+                .collect();
+            if has_line {
+                conditions.start_line();
+            }
+            for word in words {
+                let mut any = When::NEVER;
+                for (number, option) in options.iter().enumerate() {
+                    let there = conditions.is(*option, "y");
+                    let same = conditions.is(word, &format!("name{number}"));
+                    let both = conditions.and(there, same);
+                    any = conditions.or(any, both);
+                }
+                assert!(!matches!(any, When::ALWAYS | When::NEVER));
+            }
+            conditions.size()
+        };
+        let (without, with) = (grown(false), grown(true));
+        // The opposites of the conditions count too.
+        assert!(with < 3 * MOST_IN_LINE, "{with}");
+        assert!(without > 2 * with, "{without} {with}");
     }
 
     #[test]

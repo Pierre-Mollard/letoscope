@@ -771,8 +771,8 @@ fn located(all: &mut Evaluator, words: Vec<Word>, folder: &str) -> Vec<Word> {
 #[derive(Default)]
 pub(crate) struct Steps {
     made: HashMap<Rc<str>, Vec<Made>>,
-    /// Those whose name has a part that is not known.
-    unknown: BTreeSet<Rc<str>>,
+    /// Those whose name has a part that is not known, for each folder.
+    unknown: HashMap<Box<str>, BTreeSet<Rc<str>>>,
     /// The files that are renamed after they are made.
     renamed: HashMap<Rc<str>, When>,
 }
@@ -802,7 +802,9 @@ impl Steps {
             }
         }
         if has_unknown(output) {
-            self.unknown.insert(output.clone());
+            let folder = output.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let same = self.unknown.entry(folder.into()).or_default();
+            same.insert(output.clone());
         }
         let made = self.made.entry(output.clone()).or_default();
         let is_same = |one: &&mut Made| one.kind == step.kind && one.inputs == *inputs;
@@ -833,10 +835,7 @@ impl Steps {
     /// `lib/libjemalloc.a` is what makes `lib/@libprefix@jemalloc.@a@`.
     fn like(&self, conditions: &mut Conditions, path: &str) -> Option<&Rc<str>> {
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let mut others = self
-            .unknown
-            .iter()
-            .filter(|other| other.rsplit_once('/').map_or("", |(folder, _)| folder) == folder);
+        let mut others = self.unknown.get(folder)?.iter();
         others.find(|other| are_same(conditions, other, path) != When::NEVER)
     }
 
@@ -870,6 +869,7 @@ impl Steps {
                     files,
                     product: &mut product,
                     open: HashSet::default(),
+                    places: HashMap::default(),
                 };
                 parts.add(conditions, &path, when);
                 product.simplify(conditions);
@@ -938,6 +938,8 @@ struct Parts<'s, 'f> {
     product: &'s mut Product,
     /// The files whose content is looked for, to stop when they need each other.
     open: HashSet<Rc<str>>,
+    /// Where each file is in the lists of the product: a program can have thousands of them.
+    places: HashMap<Rc<str>, usize>,
 }
 
 impl Parts<'_, '_> {
@@ -976,13 +978,7 @@ impl Parts<'_, '_> {
         let path = &input.path;
         // A generated file is also one that something makes.
         if is_source(path) {
-            let is_there = self.files.has(path);
-            let list = if is_there {
-                &mut self.product.files
-            } else {
-                &mut self.product.missing
-            };
-            return add(conditions, list, path, when);
+            return self.add_file(conditions, path, when);
         }
         let made = self.steps.made.get_key_value(path).map(|(path, _)| path);
         let Some(path) = made.or_else(|| self.steps.like(conditions, path)) else {
@@ -991,17 +987,27 @@ impl Parts<'_, '_> {
                 return add_library(conditions, self.product, path, true, when);
             }
             // Such as `data.bin`, that `objcopy` puts in an object file.
-            let list = if self.files.has(path) {
-                &mut self.product.files
-            } else {
-                &mut self.product.missing
-            };
-            return add(conditions, list, path, when);
+            return self.add_file(conditions, path, when);
         };
         if is_library(path) || self.steps.makes_library(path, 0) {
             return add_library(conditions, self.product, path, true, when);
         }
         self.add(conditions, path, when);
+    }
+
+    fn add_file(&mut self, conditions: &mut Conditions, path: &Rc<str>, when: When) {
+        let list = if self.files.has(path) {
+            &mut self.product.files
+        } else {
+            &mut self.product.missing
+        };
+        match self.places.get(path) {
+            Some(&at) => list[at].when = conditions.or(list[at].when, when),
+            None => {
+                self.places.insert(path.clone(), list.len());
+                list.push(Word::new(when, path.clone()));
+            }
+        }
     }
 
     /// `-lfoo`: one of the libraries of the project, or one of the system.
@@ -1037,13 +1043,6 @@ impl Parts<'_, '_> {
         if left != When::NEVER {
             add_library(conditions, self.product, name, false, left);
         }
-    }
-}
-
-fn add(conditions: &mut Conditions, list: &mut Vec<Word>, path: &Rc<str>, when: When) {
-    match list.iter_mut().find(|word| word.text == *path) {
-        Some(known) => known.when = conditions.or(known.when, when),
-        None => list.push(Word::new(when, path.clone())),
     }
 }
 

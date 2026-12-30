@@ -95,6 +95,9 @@ pub(crate) fn commands(conditions: &mut Conditions, line: &Text) -> Option<Comma
         depth: 0,
     }];
     for word in hidden.words(conditions)? {
+        if conditions.is_line_too_long() {
+            return None;
+        }
         let mut letters = word.text.chars();
         let first = letters.next().unwrap_or_default();
         let is_end = matches!(first, END | OPEN | CLOSE) && letters.next().is_none();

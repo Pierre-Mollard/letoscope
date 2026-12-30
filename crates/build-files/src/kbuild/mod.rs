@@ -7,6 +7,7 @@
 //! built is found after, from the folders that lead to it.
 
 mod follow;
+pub(crate) mod generated;
 mod products;
 mod search;
 
@@ -85,6 +86,18 @@ const FOLDERS: [&str; 2] = ["subdir-y", "subdir-m"];
 /// makes this file there.
 const GOAL: char = '|';
 
+/// The programs that the build compiles for this computer, to run them. The last ones are for the computer of the kernel.
+/// None of them has the options of the kernel.
+const PROGRAMS: [(&str, bool); 7] = [
+    ("hostprogs", true),
+    ("hostprogs-y", true),
+    ("hostprogs-m", true),
+    ("hostprogs-always-y", true),
+    ("hostprogs-always-m", true),
+    ("userprogs", false),
+    ("userprogs-always-y", false),
+];
+
 /// The suffixes of the lists of files that make one object: `usbcore-y`, `usbcore-objs`.
 const PARTS: [&str; 3] = ["-objs", "-y", "-m"];
 
@@ -98,6 +111,8 @@ pub(crate) struct Compiled {
     /// The folder of this Makefile, and the numbers of the parts of its list.
     folder: Rc<str>,
     parts: Vec<usize>,
+    /// It is in a program: it has nothing of the kernel.
+    is_program: bool,
 }
 
 pub(crate) struct Found {
@@ -130,6 +145,8 @@ enum Goes {
     Goal(Rc<str>),
     /// Somewhere else, such as a file that is then put in another one.
     Elsewhere,
+    /// In a program that the build runs, or that runs on the kernel: its name in the folder.
+    Program(Rc<str>),
 }
 
 /// An object of a list.
@@ -166,6 +183,8 @@ struct Folder {
     options: Option<Rc<Compile>>,
     inherited: Option<Rc<Compile>>,
     of_objects: HashMap<Rc<str>, Rc<Compile>>,
+    /// All the options of the objects of the programs.
+    of_programs: HashMap<Rc<str>, Rc<Compile>>,
 }
 
 /// When a folder is built.
@@ -359,6 +378,9 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
             ("srctree", "."),
             ("objtree", "."),
             ("srcroot", "."),
+            // The same, for the older ones.
+            ("KBUILD_SRC", "."),
+            ("skip-makefile", ""),
             ("KBUILD_EXTMOD", ""),
             // In U-Boot, whether `.config` changed.
             ("autoconf_is_old", ""),
@@ -374,9 +396,9 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
             Self::fix(&mut all, "PHASE_", Text::default());
         }
         all.read_file(&file, When::ALWAYS);
-        // U-Boot, and Linux before 6.1.
+        // U-Boot, Linux before 6.1, and BusyBox.
         let mut given = Vec::new();
-        for name in ["u-boot-dirs", "vmlinux-dirs"] {
+        for name in ["u-boot-dirs", "vmlinux-dirs", "busybox-dirs"] {
             if all.find(name).is_some() {
                 given.append(&mut all.list(name));
             }
@@ -388,6 +410,12 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
         // Only the script that links the kernel says this one.
         if all.has_source("init/version-timestamp") {
             let name = format!("init{GOAL}init/version-timestamp.o");
+            given.push(Word::new(When::ALWAYS, name));
+        }
+        // `make menuconfig`: the pattern of its rule, `%config`, says no name.
+        let settings = "scripts/kconfig";
+        if all.has_makefile(settings) {
+            let name = format!("{settings}{GOAL}config");
             given.push(Word::new(When::ALWAYS, name));
         }
         self.environment = all.environment();
@@ -694,6 +722,7 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
                 found.of_objects.insert(name.clone(), options);
             }
         }
+        all.programs(&mut found, &mut objects);
         found.lost.extend(all.doubts.take().unwrap_or_default());
         let mut not_read = std::mem::take(&mut all.not_read);
         self.not_read.append(&mut not_read);
@@ -723,7 +752,9 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
                 let object = object.clone();
                 found.files.push(Part { file, object });
             }
-            if left != When::NEVER {
+            // Many files of the programs are written by Yacc, or are in C++.
+            let is_program = matches!(object.goes, Goes::Program(_));
+            if left != When::NEVER && !is_program {
                 let shown = describe(self.conditions, &word.text);
                 let reason = if has_unknown(&word.text) {
                     "an object whose name is not known"
@@ -847,7 +878,7 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
         }
         let mut compiled: Vec<Compiled> = Vec::new();
         // A file can be compiled for several objects, and a folder read for several goals.
-        let mut numbers: HashMap<(Rc<str>, Rc<str>), usize> = HashMap::default();
+        let mut numbers: HashMap<(Rc<str>, Rc<str>, bool), usize> = HashMap::default();
         let mut all_lost = Vec::new();
         for (name, folder) in &self.folders {
             let around = reached.get(name).copied().unwrap_or(Reached::NEVER);
@@ -864,11 +895,20 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
                 if when == When::NEVER {
                     continue;
                 }
-                let key = (part.file.text.clone(), name.clone());
+                let is_program = matches!(part.object.goes, Goes::Program(_));
+                // The programs of a folder are the same for all the files that are made there.
+                let place = match is_program {
+                    true => name.split(GOAL).next().unwrap_or_default().into(),
+                    false => name.clone(),
+                };
+                let key = (part.file.text.clone(), place, is_program);
                 if let Some(&number) = numbers.get(&key) {
                     let known: &mut Compiled = &mut compiled[number];
                     known.when = conditions.or(known.when, when);
-                    known.parts.push(at);
+                    // The parts are those of one folder.
+                    if known.folder == *name {
+                        known.parts.push(at);
+                    }
                     continue;
                 }
                 numbers.insert(key, compiled.len());
@@ -881,6 +921,7 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
                     when,
                     folder: name.clone(),
                     parts: vec![at],
+                    is_program,
                 });
             }
         }
@@ -920,6 +961,13 @@ impl Found {
             return all;
         }
         let folder = &self.folders[&compiled.folder];
+        if compiled.is_program {
+            let own = self.of_program(conditions, compiled);
+            all.extend(conditions, &own, When::ALWAYS);
+            all.merge(conditions, |_| Rc::new([]));
+            all.simplify(conditions, compiled.when);
+            return all;
+        }
         let common = folder.options.as_ref().unwrap_or(&self.common);
         all.extend(conditions, common, When::ALWAYS);
         let mut seen = Vec::new();
@@ -972,6 +1020,19 @@ impl Found {
         all
     }
 
+    /// The options of a file of a program.
+    fn of_program(&self, conditions: &mut Conditions, compiled: &Compiled) -> Compile {
+        let folder = &self.folders[&compiled.folder];
+        let mut all = Compile::new(Place::default());
+        for &part in &compiled.parts {
+            let Part { file, object } = &folder.files[part];
+            if let Some(own) = folder.of_programs.get(&object.name.text) {
+                all.extend(conditions, own, file.when);
+            }
+        }
+        all
+    }
+
     /// The names of the macros that a file gets. `known` keeps those that all the files of a folder get.
     pub fn macros(
         &self,
@@ -980,6 +1041,14 @@ impl Found {
         known: &mut HashMap<Rc<str>, Rc<[KbuildMacro]>>,
     ) -> Vec<KbuildMacro> {
         let folder = &self.folders[&compiled.folder];
+        if compiled.is_program {
+            let mut macros = Vec::new();
+            for one in &self.of_program(conditions, compiled).macros {
+                let when = conditions.simplify(one.when, compiled.when);
+                add_macro(&mut macros, one, when == When::ALWAYS);
+            }
+            return macros;
+        }
         let of_folder = known.entry(compiled.folder.clone()).or_insert_with(|| {
             let common = folder.options.as_ref().unwrap_or(&self.common);
             let mut all = Compile::new(Place::default());
@@ -1079,6 +1148,15 @@ fn add(
 }
 
 impl Evaluator<'_, '_> {
+    /// Whether a folder of the project, from the top one, has a Makefile.
+    fn has_makefile(&self, folder: &str) -> bool {
+        let mut names = ["Kbuild", "Makefile"].iter();
+        names.any(|name| {
+            let path = self.path(&format!("{folder}/{name}"));
+            path.is_some_and(|path| self.files.has(&path))
+        })
+    }
+
     /// The words of one of the lists.
     fn list(&mut self, name: &str) -> Vec<Word> {
         let text = self.value(name, When::ALWAYS);
@@ -1116,6 +1194,50 @@ impl Evaluator<'_, '_> {
         // Those that depend on the compiler: they give neither folders nor macros.
         found.unknown.clear();
         found
+    }
+
+    /// The programs of a folder: `hostprogs := conf`, with `conf-objs := conf.o menu.o`.
+    fn programs(&mut self, found: &mut Folder, objects: &mut Vec<Object>) {
+        for (list, is_host) in PROGRAMS {
+            for word in self.list(list) {
+                if has_unknown(&word.text) {
+                    continue;
+                }
+                let first = objects.len();
+                let name = word.text.clone();
+                let goes = Goes::Program(name.clone());
+                let list = format!("{name}-objs");
+                if self.find(&list).is_some() {
+                    for part in self.list(&list) {
+                        let when = self.conditions.and(part.when, word.when);
+                        if let Some(stem) = part.text.strip_suffix(".o")
+                            && when != When::NEVER
+                        {
+                            let name = Word::new(when, stem);
+                            let goes = goes.clone();
+                            objects.push(Object { name, goes });
+                        }
+                    }
+                } else {
+                    objects.push(Object { name: word, goes });
+                }
+                for object in &objects[first..] {
+                    let stem = &object.name.text;
+                    let short = stem.rsplit('/').next().unwrap_or(stem);
+                    let text = match is_host {
+                        true => format!(
+                            "$(KBUILD_HOSTCFLAGS) $(HOSTCFLAGS) $(HOST_EXTRACFLAGS) $(HOSTCFLAGS_{short}.o) \
+                             $(HOSTCFLAGS_{stem}.o)"
+                        ),
+                        false => {
+                            format!("$(KBUILD_USERCFLAGS) $(userccflags) $({name}-userccflags)")
+                        }
+                    };
+                    let options = Rc::new(self.options(&text));
+                    found.of_programs.insert(stem.clone(), options);
+                }
+            }
+        }
     }
 
     /// `usbcore.o` is made of the objects of `usbcore-y` and `usbcore-objs`. Without them, it comes from

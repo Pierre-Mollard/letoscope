@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::rc::Rc;
 
+use super::automake::Configured;
 use super::inherited::{Inherited, Names};
 use super::lines::{Line, joined as joined_lines, lines};
 use super::rules::{Recipe, Rule, Rules, TargetVariable};
@@ -88,6 +89,12 @@ pub(crate) struct Evaluator<'p, 'c> {
     problems: usize,
     /// The folder of `./configure`, when it isn't the one where Make runs.
     pub configured_from: Option<Rc<str>>,
+    /// What `configure.ac` says, when the project has one.
+    pub configured: Option<Rc<Configured>>,
+    /// The file is one of Automake: it has its own `if`.
+    pub is_automake: bool,
+    /// Where each variable of Automake gets its first value.
+    pub assigned: HashMap<Rc<str>, Place>,
     /// The options that are a folder of the project: `$(SRC_PATH)`.
     sources: HashMap<UnknownId, Rc<str>>,
     /// What the targets give to those that they need, and what is read of it.
@@ -202,6 +209,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             uses_target: Cell::new(false),
             problems: 0,
             configured_from: None,
+            configured: None,
+            is_automake: false,
+            assigned: HashMap::default(),
             sources: HashMap::default(),
             inherited: Inherited::default(),
             values: HashMap::default(),
@@ -251,8 +261,13 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             self.included.insert(path.into());
         }
         self.reading.push(path.into());
-        let text = if path.ends_with(".in") {
-            with_configured(self.conditions, &text).into()
+        let text = match path.ends_with(super::python::NAME) {
+            true => super::python::template(&text).into(),
+            false => text,
+        };
+        let text = if path.ends_with(".in") || self.is_automake {
+            let configured = self.configured.clone();
+            with_configured(self.conditions, configured.as_deref(), &text).into()
         } else {
             text
         };
@@ -287,9 +302,14 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let mut ifs: Vec<OpenIf> = Vec::new();
         let mut all = lines(text, first.max(1));
         while let Some(line) = all.next() {
+            if self.conditions.are_many() {
+                ifs.clear();
+                break;
+            }
             if !is_eval {
                 self.place.line = line.number;
                 self.work = 0;
+                self.conditions.start_line();
             }
             let now = ifs.last().map_or(when, |last| last.now);
             if line.raw.starts_with('\t') {
@@ -308,6 +328,28 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 "" => {}
                 "ifeq" | "ifneq" | "ifdef" | "ifndef" => {
                     let is_true = self.condition(word, rest, now);
+                    ifs.push(OpenIf {
+                        around: now,
+                        taken: is_true,
+                        now: self.conditions.and(now, is_true),
+                    });
+                }
+                // Automake: `if HAVE_ZLIB`, `if !WIN32`.
+                "if" if self.is_automake => {
+                    let name = rest.trim();
+                    let (name, is_not) = match name.strip_prefix('!') {
+                        Some(name) => (name.trim(), true),
+                        None => (name, false),
+                    };
+                    let mut is_true = When::ALWAYS;
+                    if now != When::NEVER {
+                        let unknown = Unknown::Configure(name.into());
+                        let unknown = self.conditions.unknown(unknown);
+                        is_true = self.conditions.is_on(unknown, false);
+                    }
+                    if is_not {
+                        is_true = self.conditions.not(is_true);
+                    }
                     ifs.push(OpenIf {
                         around: now,
                         taken: is_true,
@@ -506,6 +548,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             }
             if found.is_exported {
                 self.export(&name.text, when);
+            }
+            if self.is_automake && !self.assigned.contains_key(&name.text) {
+                self.assigned.insert(name.text.clone(), self.place.clone());
             }
             let when = self.not_given(&name.text, when, found.is_override);
             if when != When::NEVER {
@@ -958,6 +1003,12 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         match self.conditions.get(unknown) {
             // `@srcdir@`: usually, the project is built in its own folder.
             Unknown::Configure(name) if !is_installed(name) => {
+                // `@top_srcdir@`, `@abs_top_builddir@`
+                if name.contains("top_")
+                    && let Some(known) = &self.configured
+                {
+                    return Some(&known.top);
+                }
                 let is_source = name.ends_with("srcdir");
                 let source = self.configured_from.as_deref().filter(|_| is_source);
                 Some(source.unwrap_or(folder))
@@ -993,7 +1044,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         open.any(|(when, _)| conditions.and(*when, now) != When::NEVER)
     }
 
-    fn close_rules(&mut self, now: When) {
+    pub fn close_rules(&mut self, now: When) {
         for (when, _) in &mut self.open {
             *when = self.conditions.without(*when, now);
         }
@@ -1589,7 +1640,11 @@ pub(crate) fn relative(folder: &str, path: &str) -> String {
 }
 
 /// Replaces each `@NAME@` of a template such as `Makefile.in` with an unknown.
-fn with_configured(conditions: &mut Conditions, text: &str) -> String {
+fn with_configured(
+    conditions: &mut Conditions,
+    configured: Option<&Configured>,
+    text: &str,
+) -> String {
     let mut found = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('@') {
@@ -1606,7 +1661,9 @@ fn with_configured(conditions: &mut Conditions, text: &str) -> String {
                 Some(known) => found += &known.configure(name),
                 None => {
                     let unknown = conditions.unknown(Unknown::Configure(name.into()));
-                    found += &text_of(conditions, unknown);
+                    let text = text_of(conditions, unknown);
+                    let objects = configured.and_then(|known| known.objects(name, &text));
+                    found += &objects.unwrap_or(text);
                 }
             }
             rest = &after[end + 1..];

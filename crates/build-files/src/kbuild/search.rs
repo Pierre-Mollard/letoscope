@@ -112,6 +112,14 @@ impl<'f> Searches<'f> {
     }
 
     fn folders(&mut self, conditions: &mut Conditions, file: &Compiled) -> List {
+        if file.is_program {
+            let mut all = self.found.of_program(conditions, file);
+            all.merge(conditions, |_| Rc::new([]));
+            for one in &mut all.folders {
+                one.when = conditions.simplify(one.when, file.when);
+            }
+            return all.folders.into();
+        }
         let folder = &self.found.folders[&file.folder];
         let own = file.parts.iter().filter_map(|&part| {
             let part = &folder.files[part];

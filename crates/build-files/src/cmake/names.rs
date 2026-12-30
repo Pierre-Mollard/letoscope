@@ -7,6 +7,12 @@ use super::blocks::Block;
 use super::syntax::Command;
 use crate::hash::HashSet;
 
+/// What CMake says of the system and of the compiler. A project can set them too, in a file for another system.
+const OF_CMAKE: [&str; 13] = [
+    "ANDROID", "APPLE", "BSD", "CYGWIN", "IOS", "LINUX", "MINGW", "MSVC", "MSYS", "UNIX", "WIN32",
+    "WINCE", "XCODE",
+];
+
 /// The names of the variables of a project.
 #[derive(Debug, Default)]
 pub(super) struct Names {
@@ -20,7 +26,8 @@ pub(super) struct Names {
 impl Names {
     /// Whether the project only uses this variable for itself.
     pub fn is_own(&self, name: &str) -> bool {
-        self.set.contains(name) && !self.given.contains(name) && !name.starts_with("CMAKE_")
+        let is_of_cmake = name.starts_with("CMAKE_") || OF_CMAKE.contains(&name);
+        self.set.contains(name) && !self.given.contains(name) && !is_of_cmake
     }
 
     pub fn add(&mut self, blocks: &[Block]) {

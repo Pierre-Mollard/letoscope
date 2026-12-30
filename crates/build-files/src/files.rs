@@ -151,15 +151,22 @@ impl<'f> Files<'f> {
     /// The files of a folder and of those inside, whose names are like the end of a pattern: `src/*.c`.
     pub fn matching_inside(&self, pattern: &str) -> Vec<&'f str> {
         let (folder, name) = pattern.rsplit_once('/').unwrap_or(("", pattern));
-        let start = if folder.is_empty() {
-            String::new()
-        } else {
-            format!("{folder}/")
+        // `tests/*/*.c` searches in each folder of `tests`.
+        let depth = folder.matches('/').count();
+        let is_inside = |path: &str| {
+            let end = path.match_indices('/').nth(depth);
+            folder.is_empty() || end.is_some_and(|(end, _)| matches(folder, &path[..end]))
         };
-        let from = (Bound::Included(&*start), Bound::Unbounded);
+        let known = match folder.find(['*', '?', '[']) {
+            Some(end) => folder[..end].to_owned(),
+            None if folder.is_empty() => String::new(),
+            None => format!("{folder}/"),
+        };
+        let from = (Bound::Included(&*known), Bound::Unbounded);
         let files = self.paths.range::<str, _>(from).copied();
-        let files = files.take_while(|path| path.starts_with(&start));
-        let is_like = |path: &&str| matches(name, path.rsplit('/').next().unwrap_or(path));
+        let files = files.take_while(|path| path.starts_with(&known));
+        let is_like =
+            |path: &&str| matches(name, path.rsplit('/').next().unwrap_or(path)) && is_inside(path);
         files.filter(is_like).collect()
     }
 }
@@ -246,6 +253,26 @@ mod tests {
         assert_eq!(files.matching("src"), ["src"]);
         assert!(files.matching("*.c").is_empty());
         assert!(files.has_folder("src/sub") && files.has_folder("") && !files.has_folder("sub"));
+    }
+
+    /// `file(GLOB_RECURSE ... "tests/*/*.c")` of CMake.
+    #[test]
+    fn patterns_inside() {
+        let paths = [
+            "a.c",
+            "tests/main.c",
+            "tests/one/a.c",
+            "tests/one/a.h",
+            "tests/one/deep/b.c",
+            "tests/two/c.c",
+            "tests-2/one/d.c",
+        ];
+        let files = Files::new(paths, &|_| None);
+        let inside = ["tests/one/a.c", "tests/one/deep/b.c", "tests/two/c.c"];
+        assert_eq!(files.matching_inside("tests/*/*.c"), inside);
+        assert_eq!(files.matching_inside("tests/o*/*.c"), inside[..2]);
+        assert_eq!(files.matching_inside("tests/*.c").len(), 4);
+        assert_eq!(files.matching_inside("*.c").len(), 6);
     }
 
     #[test]

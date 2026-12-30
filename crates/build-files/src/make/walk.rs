@@ -472,11 +472,12 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
 
     fn line(&mut self, line: &Recipe, target: &Rc<str>, when: When) {
         let when = self.all.conditions.and(line.when, when);
-        if when == When::NEVER {
+        if when == When::NEVER || self.all.conditions.are_many() {
             return;
         }
         let around = std::mem::replace(&mut self.all.place, line.place.clone());
         self.all.work = 0;
+        self.all.conditions.start_line();
         let text = self.all.expand(&line.text, when);
         match shell::commands(self.all.conditions, &text) {
             Some(commands) => self.found.push(Ran {

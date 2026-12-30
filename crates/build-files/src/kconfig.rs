@@ -430,7 +430,11 @@ struct Parser<'p> {
 
 /// Reads the options, from the file `Kconfig` of the top folder. `None` when there is none.
 pub(crate) fn read(files: &Files, top: &str, has_stages: bool) -> Option<Kconfig> {
-    let first = format!("{top}Kconfig");
+    // The second one is the name of BusyBox.
+    let mut names = ["Kconfig", "Config.in"]
+        .map(|name| format!("{top}{name}"))
+        .into_iter();
+    let first = names.find(|path| files.has(path))?;
     files.text(&first)?;
     let mut parser = Parser {
         files,

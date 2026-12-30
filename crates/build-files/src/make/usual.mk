@@ -8,6 +8,7 @@ LD ?= ld
 MAKE = make
 SHELL = /bin/sh
 MAKE_VERSION = 4.4
+.FEATURES := archives cut-short-circuit else-if grouped-target jobserver order-only output-sync second-expansion shortest-stem target-specific undefine
 ARFLAGS = rv
 RM = rm -f
 CPP = $(CC) -E

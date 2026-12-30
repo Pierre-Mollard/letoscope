@@ -1,10 +1,11 @@
 //! Commands to try the reading of the build files by hand.
 
 mod files;
+mod left;
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
@@ -22,6 +23,7 @@ const USAGE: &str = "\
 Usage:
   build-files check <folder> [NAME=value]...
                                        print how many files are compiled, and what can't be read
+  build-files left <folder>            print the C files that nothing compiles, each with the reason
   build-files file <folder> <file> [NAME=value]...
                                        print how a file is compiled: where its headers are, and its
                                        macros
@@ -60,6 +62,7 @@ fn main() -> ExitCode {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments[..] {
         ["check", folder, ref values @ ..] => check(Path::new(folder), values),
+        ["left", folder] => left_out(Path::new(folder)),
         ["file", folder, file, ref values @ ..] => one_file(Path::new(folder), file, values),
         ["all", folder, ref values @ ..] => every_file(Path::new(folder), values),
         ["kbuild", folder] => kbuild(Path::new(folder), ""),
@@ -241,6 +244,34 @@ fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
     Ok(out)
 }
 
+/// The C files that nothing compiles, Kbuild included, with the reason of each one.
+fn left_out(folder: &Path) -> io::Result<String> {
+    let (paths, build) = read(folder, &[])?;
+    let is_kbuild = paths
+        .iter()
+        .any(|path| path.ends_with("scripts/Makefile.build"));
+    let kbuild = is_kbuild.then(|| read_with_kbuild(folder)).transpose()?;
+    let compiled = build.compiled.iter().map(|one| &*one.file);
+    let others = kbuild.iter().flat_map(|kbuild| &kbuild.files);
+    let compiled: HashSet<&str> = compiled.chain(others.map(|one| &*one.file)).collect();
+    let found = left::find(folder, &paths, &compiled);
+    let mut out = String::new();
+    for (path, reason) in &found {
+        let _ = writeln!(out, "{path}   {reason}");
+    }
+    let sources = paths.iter().filter(|path| path.ends_with(".c")).count();
+    let _ = writeln!(
+        out,
+        "\n{} of {} are not compiled:",
+        found.len(),
+        count(sources, "C file")
+    );
+    for (reason, files) in left::totals(&found) {
+        let _ = writeln!(out, "  {files:>6}  {reason}");
+    }
+    Ok(out)
+}
+
 /// Says which C files nothing compiles, and why it can be.
 fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator<Item = &'p str>) {
     let mut folders: BTreeMap<&str, usize> = BTreeMap::new();
@@ -265,12 +296,12 @@ fn add_not_compiled<'p>(out: &mut String, paths: &[String], files: impl Iterator
         let rest = count(folders.len() - SHOWN, "other folder");
         let _ = writeln!(out, "          and {rest}");
     }
+    let _ = writeln!(out, "`build-files left` gives the reason of each one.");
     // What can compile them, and is not read.
     let others = [
         ("meson.build", "of Meson"),
         ("SConstruct", "of SCons"),
         ("BUILD.bazel", "of Bazel"),
-        ("Makefile.am", "of Automake"),
     ];
     let mut found = Vec::new();
     for (name, tool) in others {

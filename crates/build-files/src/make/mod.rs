@@ -1,11 +1,13 @@
 //! Reads Makefiles. What is only true for a tool built on Make, such as Kbuild, has no place here.
 
+mod automake;
 mod commands;
 pub(crate) mod evaluator;
 mod functions;
 mod inherited;
 mod lines;
 mod products;
+mod python;
 pub(crate) mod rules;
 pub(crate) mod script;
 pub(crate) mod shell;
@@ -17,6 +19,7 @@ mod walk;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use automake::Configured;
 pub(crate) use commands::{
     Compile, FolderOption, MacroOption, WITH_VALUE, add_option, folder_kind, is_source, options,
 };
@@ -36,7 +39,14 @@ use crate::text::{Text, Word, are_same, has_unknown};
 use crate::{Compiler, Framework, NotRead, Place};
 
 /// The names of a Makefile in a folder, the first one that Make reads first.
-const NAMES: [&str; 4] = ["GNUmakefile", "makefile", "Makefile", "Makefile.in"];
+const NAMES: [&str; 6] = [
+    "GNUmakefile",
+    "makefile",
+    "Makefile",
+    automake::NAME,
+    "Makefile.in",
+    python::NAME,
+];
 
 /// Where a Makefile runs when it is made to be started from another folder than its own.
 const BUILD_FOLDER: &str = "build";
@@ -134,6 +144,10 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files, wants_targets: bo
     let mut next = 0;
     let mut has_tried = false;
     while next < all.starts.len() {
+        if all.conditions.are_many() {
+            all.leave_rest(next);
+            break;
+        }
         if !all.is_part(next) {
             all.read(next);
         }
@@ -143,6 +157,7 @@ pub(crate) fn read(conditions: &mut Conditions, files: &Files, wants_targets: bo
             all.try_build_folders();
         }
     }
+    all.conditions.end_lines();
     all.finish()
 }
 
@@ -170,7 +185,9 @@ impl Makefiles<'_, '_> {
         for name in NAMES {
             for path in self.files.paths() {
                 let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
-                if file == name && known.insert(folder) {
+                // Automake makes a `Makefile` beside its file: another one is for something else.
+                let is_first = file == name && known.insert(folder);
+                if is_first || file == name && name == automake::NAME {
                     self.starts.push(Start {
                         folder: folder.into(),
                         file: path.into(),
@@ -208,6 +225,28 @@ impl Makefiles<'_, '_> {
                 });
             }
         }
+    }
+
+    /// The conditions already take too much memory. What was read stays.
+    fn leave_rest(&mut self, next: usize) {
+        let left = self
+            .starts
+            .drain(next..)
+            .filter(|start| start.from.is_empty());
+        let files: Vec<_> = left.map(|start| start.file).collect();
+        let Some(first) = files.first() else {
+            return;
+        };
+        self.not_read.push(NotRead {
+            place: Place {
+                file: (&**first).into(),
+                line: 0,
+            },
+            reason: format!(
+                "this Makefile and {} others: there are too many options",
+                files.len() - 1
+            ),
+        });
     }
 
     /// Linux, U-Boot and others have their own tool, written with Make: Kbuild. It isn't read yet.
@@ -351,7 +390,25 @@ impl Makefiles<'_, '_> {
             };
         }
         all.configured_from = self.configured.get(&folder).cloned();
+        let source = all.configured_from.clone();
+        let configured = Configured::find(self.files, source.as_deref().unwrap_or(&folder));
+        all.configured = configured.map(Rc::new);
+        all.is_automake = file.ends_with(automake::NAME);
+        if all.is_automake {
+            automake::start(&mut all);
+        }
+        let is_python = file.ends_with(python::NAME);
+        if is_python {
+            python::start(&mut all);
+        }
         all.read_file(&file, When::ALWAYS);
+        if all.is_automake {
+            automake::finish(&mut all);
+        }
+        if is_python {
+            python::finish(&mut all);
+        }
+        automake::add_links(&mut all);
         if let Some(known) = &mut self.with_targets
             && known.insert(file.clone())
         {

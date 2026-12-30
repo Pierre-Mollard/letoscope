@@ -42,6 +42,7 @@ assert_eq!((&**file, when.to_string()), ("tls.c", "BUILD_TLS = yes".to_string())
 | Command | Shows |
 |---|---|
 | `check <folder>` | how many files are compiled, those that nothing compiles, and what can't be read |
+| `left <folder>` | the C files that nothing compiles, with the reason of each one. For Kbuild too |
 | `products <folder>` | the programs, the libraries, and the images to write in a device |
 | `product <folder> <name>` | the files and the libraries of one of them |
 | `file <folder> <file>` | how a file is compiled: its folders and its macros |
@@ -109,6 +110,13 @@ this one. Both must agree: the tests check it.
 
 7. **Targets** (`make/targets.rs`, then `targets.rs`): everything that can be asked to the build, by kind. Only `Targets::read`
    does it.
+
+### Autoconf and Automake
+
+`make/automake.rs` gives the evaluator what a Makefile doesn't say. A `Makefile.am` is read by the same evaluator, then the rules of its
+programs are added from the names of its variables. `configure.ac` is a script: only a few of its macros are read, in `Configured`.
+
+`make/python.rs` does the same for the modules of CPython: `Modules/Setup*` have a line for each one.
 
 ### CMake
 
@@ -181,7 +189,9 @@ For Kbuild:
 - The macros and the folders that a rule only gives to its own target, `$(vobjs): KBUILD_CFLAGS += -DA`,
   are not known: in Linux, it is the vDSO of x86.
 - What depends on the compiler, such as `-DCONFIG_CC_HAS_K_CONSTRAINT`, is not known.
-- The programs that the build runs (`hostprogs`), and modules outside of the project, are not given.
+- The programs that the build runs (`hostprogs`) are given with their own options, without those of the kernel. Their files in C++, or that
+  Yacc and Lex write, are not. When a folder is only entered for one file, its programs are given with the condition of this file.
+- The modules outside of the project are not given.
 - The objects of a `lib.a` are given to this library. The kernel only takes those that it needs.
 - The options that the user gives to Make, `KCFLAGS=-DA`, are supposed to be empty.
 - A condition that would be too long is "a condition that is too long": nobody can say if it is true.
@@ -238,6 +248,9 @@ For Makefiles:
 - A folder can be there twice, each time with a condition: the compiler ignores the second one when it has the first
   one. This is only shown when a folder between them has a header with the same path.
 - With more than 64 different values, a word of a command is left out, and reported.
+- For Automake, the conditions of `SUBDIRS` and a file that another program writes, such as `gnulib.mk`, are not known.
+- A line can only add some conditions (`MOST_IN_LINE`), and so can all the Makefiles together (`MANY_NODES`): the rest is then reported.
+  Nothing is known of RIOT, where each of the 1,900 Makefiles reads the whole project. MicroPython takes 20 s.
 - When a variable that the user can give is compared with many words that depend on other options, in
   `$(filter-out $(COMPAT),$(OBJS))`, the condition is only one question: `$(OBJS) is in ...`.
 - A Makefile with hundreds of optional files is slow to read: 26 s for the one of git.

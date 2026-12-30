@@ -565,3 +565,105 @@ fn macros() {
     assert_eq!((has("SMP"), has("MODULE")), (Some(false), Some(false)));
     assert_eq!(has("OLD"), None);
 }
+
+/// BusyBox writes its `Kbuild` files from the comments of the C files, before the build.
+#[test]
+fn generated_lists() {
+    let files = [
+        ("scripts/gen_build_files.sh", ""),
+        (
+            "Makefile",
+            "libs-y := coreutils/\nbusybox-dirs := $(patsubst %/,%,$(libs-y))\nall: ;\n",
+        ),
+        ("Config.in", "source coreutils/Config.in\n"),
+        (
+            "coreutils/Config.src",
+            "menu \"Coreutils\"\nINSERT\nendmenu\n",
+        ),
+        (
+            "coreutils/Kbuild.src",
+            "lib-y :=\nINSERT\nlib-$(CONFIG_LESS) += cat.o\n",
+        ),
+        (
+            "coreutils/cat.c",
+            "//config:config CAT\n//config:\tbool \"cat\"\n//kbuild:lib-$(CONFIG_CAT) += cat.o\n",
+        ),
+        ("coreutils/ls.c", "//kbuild:lib-$(CONFIG_LS) += ls.o\n"),
+    ];
+    // Nothing describes the two others: they could be `m`.
+    let expected = [
+        "coreutils/cat.c when CONFIG_CAT = y or CONFIG_LESS = y or CONFIG_LESS = m",
+        "coreutils/ls.c when CONFIG_LS = y or CONFIG_LS = m",
+    ];
+    assert_eq!(read(&files), expected);
+    let option = build(&files).option("CONFIG_CAT");
+    assert_eq!(option.map(|option| option.kind), Some(OptionKind::Bool));
+}
+
+/// The programs that the build runs, and those for the computer of the kernel, have nothing of the kernel.
+#[test]
+fn programs_of_the_build() {
+    let files = [
+        (
+            "Makefile",
+            "KBUILD_CFLAGS := -D__KERNEL__ -Iinclude\nKBUILD_HOSTCFLAGS := -DHOST\nexport KBUILD_CFLAGS KBUILD_HOSTCFLAGS\n",
+        ),
+        ("Kbuild", "obj-y += lib/ samples/"),
+        (
+            "lib/Makefile",
+            "obj-y += main.o shared.o\nhostprogs := gen table\ntable-objs := table.o shared.o\n\
+             HOSTCFLAGS_table.o := -Ilib/own\nccflags-y := -DLIB\n",
+        ),
+        ("lib/main.c", ""),
+        ("lib/shared.c", ""),
+        ("lib/gen.c", ""),
+        ("lib/table.c", ""),
+        (
+            "samples/Makefile",
+            "userprogs-always-$(CONFIG_SAMPLES) += show\nuserccflags += -DUSER\n",
+        ),
+        ("samples/show.c", ""),
+        ("scripts/kconfig/Makefile", "hostprogs := conf\n"),
+        ("scripts/kconfig/conf.c", ""),
+        ("arch/x86/Makefile", ""),
+    ];
+    let mut build = build(&files);
+    let macros = build.macros();
+    let names = |file: &str| -> Vec<String> {
+        let found = macros.iter().find(|(path, _)| **path == *file);
+        let (_, macros) = found.expect("it is compiled");
+        macros.iter().map(|one| one.name.to_string()).collect()
+    };
+    assert_eq!(
+        names("lib/main.c"),
+        ["__KERNEL__", "LIB", "KBUILD_BASENAME"]
+    );
+    assert_eq!(names("lib/gen.c"), ["HOST"]);
+    assert_eq!(names("lib/table.c"), ["HOST"]);
+    assert_eq!(names("samples/show.c"), ["USER"]);
+    assert_eq!(names("scripts/kconfig/conf.c"), ["HOST"]);
+    assert_eq!(searches(&mut build, "lib/table.c"), ["lib/own"]);
+    assert!(!searches(&mut build, "lib/main.c").contains(&"lib/own".to_owned()));
+    let expected = [
+        "lib/gen when always: lib/gen.c",
+        "lib/table when always: lib/shared.c, lib/table.c",
+    ];
+    let products = products(&build);
+    for one in expected {
+        assert!(
+            products.iter().any(|product| product == one),
+            "{products:?}"
+        );
+    }
+    // This one is in the kernel, and in a program.
+    let shared = build
+        .files
+        .iter()
+        .filter(|one| &*one.file == "lib/shared.c");
+    assert_eq!(shared.count(), 2);
+    let show = build
+        .files
+        .iter()
+        .find(|one| &*one.file == "samples/show.c");
+    assert_eq!(show.unwrap().when.to_string(), "CONFIG_SAMPLES = y");
+}

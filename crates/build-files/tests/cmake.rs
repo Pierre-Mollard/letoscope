@@ -215,6 +215,22 @@ fn a_library_or_another_name() {
     assert_eq!(made(lines), expected);
 }
 
+/// FreeType has a file for iOS that says `UNIX`, which CMake also says by itself.
+#[test]
+fn system_set_by_the_project() {
+    let files = [
+        (
+            "CMakeLists.txt",
+            &*text(
+                "if(UNIX)\nset(FILES a.c)\nelse()\nset(FILES b.c)\nendif()\nadd_executable(prog ${FILES})",
+            ),
+        ),
+        ("cmake/iOS.cmake", "set(UNIX True)"),
+    ];
+    let expected = "build/prog (program): a.c when UNIX is on, b.c when not (UNIX is on)";
+    assert_eq!(products(&build(&with(&files))), [expected]);
+}
+
 #[test]
 fn several_folders() {
     let files = [

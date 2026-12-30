@@ -451,12 +451,15 @@ impl Kbuild {
         }
         let made = tops.iter();
         let made = made.flat_map(|top| kbuild::MADE.map(|name| format!("{top}{name}")));
-        let made: Vec<String> = made.collect();
-        let read = |path: &str| match made.iter().any(|other| other == path) {
-            true => Some(String::new()),
-            false => read(path),
+        let mut made: HashMap<String, String> = made.map(|path| (path, String::new())).collect();
+        for top in &tops {
+            made.extend(kbuild::generated::files(&paths, top, read));
+        }
+        let read = |path: &str| match made.get(path) {
+            Some(text) => Some(text.clone()),
+            None => read(path),
         };
-        let all = paths.iter().copied().chain(made.iter().map(String::as_str));
+        let all = paths.iter().copied().chain(made.keys().map(String::as_str));
         let files = Files::new(all, &read);
         let mut conditions = Conditions::new(None);
         let options = tops.iter();

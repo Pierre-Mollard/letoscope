@@ -65,6 +65,7 @@ pub(super) fn read(
                 Goes::Module(name) => (inside(&format!("{name}.ko")).into(), ProductKind::Module),
                 Goes::Goal(path) if path.ends_with(".o") => continue,
                 Goes::Goal(path) => (format!("{}{path}", found.top).into(), ProductKind::Image),
+                Goes::Program(name) => (inside(name).into(), ProductKind::Program),
                 Goes::Elsewhere => continue,
             };
             let files = all.entry(path).or_default();
