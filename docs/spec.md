@@ -324,6 +324,11 @@ Proposed, and already done, to be reviewed by Pierre:
   ones of something else with the same name are in the list too, and a message says how many they are.
 - (+) What is shown about a name: its signature or its content, its comment, the file and the line, the
   condition, and why the answer isn't sure. Up to 4 definitions.
+- The documentation comments are shown as a small page, always in the same order: what it is, the parameters, what is returned, the notes.
+  The commands of Doxygen (`@param`, `\param`) and the style of Linux (`@name:`, `Return:`) are read. (+) `K` on a parameter, a field or a
+  value of an `enum` also shows what the comment of the function or of the structure says of it. (+) The small window of a call shows the
+  text of the current parameter. (+) An ordinary comment stays as it is written, and so does a command that isn't known. The commands that
+  only place the comment in the pages of Doxygen, such as `@ingroup`, are left out.
 - (+) The outline of a file has the functions, the types with their fields and values, the variables and the macros, on all the
   `#if` sides, each with its condition. Editors ask it by themselves, so nothing is said when there is no answer.
 - The uses and the callers of `zmalloc` include those of `s_malloc` after `#define s_malloc zmalloc`. A message says how

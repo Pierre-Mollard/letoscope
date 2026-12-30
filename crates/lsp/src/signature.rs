@@ -1,6 +1,6 @@
 //! The parameters of the function that is being called, as the editor wants them.
 
-use c_queries::Signature;
+use c_queries::{Doc, Signature};
 use gen_lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, SignatureHelp,
     SignatureHelpOptions, SignatureInformation,
@@ -37,10 +37,25 @@ pub fn to_help(found: Vec<Signature>, has_offsets: bool) -> SignatureHelp {
     }
 }
 
+fn markdown(value: String) -> Documentation {
+    Documentation::MarkupContent(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value,
+    })
+}
+
 fn to_information(one: Signature, has_offsets: bool) -> SignatureInformation {
     // The offsets are the ones of UTF-16, whatever the editor uses for the text of the files.
     let units = |end: usize| one.label[..end].encode_utf16().count() as u32;
+    let doc = one.comment.as_deref().and_then(Doc::read);
     let parameters = one.parameters.iter().map(|range| {
+        // `const char *name`, or `int sizes[4]`
+        let parameter = &one.label[range.clone()];
+        let mut words = parameter.split(|one: char| !one.is_alphanumeric() && one != '_');
+        let text = doc
+            .as_ref()
+            .and_then(|doc| words.by_ref().rev().find_map(|word| doc.parameter(word)));
+        let documentation = text.map(|text| markdown(text.to_owned()));
         let label = if has_offsets {
             (units(range.start), units(range.end)).into()
         } else {
@@ -48,14 +63,19 @@ fn to_information(one: Signature, has_offsets: bool) -> SignatureInformation {
         };
         ParameterInformation {
             label,
-            documentation: None,
+            documentation,
         }
     });
     let mut about = String::new();
     if let Some(when) = &one.when {
         about = format!("when {}\n\n", quoted(&shortened(when, MOST_SHOWN)));
     }
-    if let Some(comment) = &one.comment {
+    if let Some(doc) = &doc {
+        let lines: Vec<&str> = doc.text.lines().take(MOST_LINES).collect();
+        // Not a part of some code.
+        let lines = lines.split(|line| line.starts_with("```")).next();
+        about += &lines.unwrap_or_default().join("\n");
+    } else if let Some(comment) = &one.comment {
         let lines: Vec<&str> = comment.lines().take(MOST_LINES).collect();
         block(&mut about, "text", &lines.join("\n"));
     }
@@ -63,12 +83,7 @@ fn to_information(one: Signature, has_offsets: bool) -> SignatureInformation {
     let parameters = one.active.map(|_| parameters.collect());
     SignatureInformation {
         parameters,
-        documentation: (!about.is_empty()).then(|| {
-            Documentation::MarkupContent(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: about.trim_end().to_owned(),
-            })
-        }),
+        documentation: (!about.is_empty()).then(|| markdown(about.trim_end().to_owned())),
         active_parameter: one.active.map(|number| (number as u32).into()),
         label: one.label,
     }

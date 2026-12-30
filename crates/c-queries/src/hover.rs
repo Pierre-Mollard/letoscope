@@ -2,12 +2,13 @@
 
 use std::ops::Range;
 
-use c_linker::{Kind, OtherPlace, Place, Project, View};
+use c_linker::{Kind, OtherPlace, Place, View};
 use c_parser::Condition;
 
 use crate::Code;
 use crate::at::At;
 use crate::definition::{Found, Links, Sure, of_include, of_links, shown_condition, what_is_at};
+use crate::doc::Doc;
 use crate::expand::becomes;
 use crate::field::FieldAt;
 use crate::given::{declaring, include_of, uses_of_include};
@@ -117,19 +118,47 @@ fn in_all_builds(code: &Code, path: &str, text: &[u8], offset: usize) -> Option<
                     .unwrap_or_default(),
             })
         }
-        Found::Local(local) => Some(of_local(project, &view, text, &local)),
+        Found::Local(local) => Some(of_local(&known, &view, text, &local)),
         Found::Field(field) => Some(of_field(&known, &field)),
     }
 }
 
-fn of_local(project: &Project, view: &View, code: &[u8], local: &Local) -> Hover {
+/// What the header says of a parameter of the function that is defined at this offset.
+fn of_announced(known: &Known, view: &View, name: &str, at: usize) -> Option<String> {
+    let project = known.code.project;
+    let mut around = project.places(view.id()).filter(|&place| {
+        let declared = project.declared(place);
+        declared.kind == Kind::Function && declared.is_defined() && declared.range().contains(&at)
+    });
+    let declared = project.declared(around.next()?);
+    let code = known.text(Spot::own(view.id()))?;
+    // Not a variable in its code.
+    let head = code.get(declared.start()..at)?;
+    if head.contains(&b'{') {
+        return None;
+    }
+    view.links_of(declared).declared.iter().find_map(|&place| {
+        let bytes = known.text(Spot::own(place.file))?;
+        let text = Text::new(project.file(place.file).path(), &bytes);
+        let comment = text.comment(&project.declared(place).range())?;
+        let doc = Doc::read(&comment)?;
+        Some(format!("@brief {}", doc.parameter(name)?))
+    })
+}
+
+fn of_local(known: &Known, view: &View, code: &[u8], local: &Local) -> Hover {
+    let project = known.code.project;
     let path = view.file().path();
     let text = Text::new(path, code);
+    let of_parameter = |word: &Range<usize>| {
+        let own = text.comment_of_part(&local.name, word.start);
+        own.or_else(|| of_announced(known, view, &local.name, word.start))
+    };
     let shown = local.declared.iter().map(|word| Shown {
         path: path.to_owned(),
         start: word.start,
         code: text.of_local(word.start),
-        comment: None,
+        comment: of_parameter(word),
         when: shown_condition(project.condition_at(view.id(), word.start)),
         inside: None,
         becomes: None,
@@ -167,7 +196,9 @@ fn of_field(known: &Known, field: &FieldAt) -> Hover {
                 path: path.to_owned(),
                 start: place.at,
                 code: text.of_local(place.at),
-                comment: text.comment(&text.around(place.at)),
+                comment: text
+                    .comment(&text.around(place.at))
+                    .or_else(|| text.comment_of_part(&field.name, place.at)),
                 when: known.condition_at(place),
                 inside: types.and_then(|types| types.structure_of(place.at)),
                 becomes: None,
@@ -318,7 +349,12 @@ fn of_name(
         let path = project.file(place.file).path();
         let bytes = read(path)?;
         let text = Text::new(path, &bytes);
-        let own = text.comment(&project.declared(*place).range());
+        let declared = project.declared(*place);
+        let own = text.comment(&declared.range()).or_else(|| {
+            let is_value = declared.kind == Kind::EnumValue;
+            let name = project.name(declared.name());
+            is_value.then(|| text.comment_of_part(name, declared.start()))?
+        });
         let of_announced = || {
             announced.iter().find_map(|other| {
                 let path = project.file(other.file).path();
@@ -326,7 +362,6 @@ fn of_name(
                 Text::new(path, &bytes).comment(&project.declared(*other).range())
             })
         };
-        let declared = project.declared(*place);
         let becomes = (declared.kind == Kind::Macro).then(|| {
             let definition = bytes.get(declared.start()..declared.range().end)?;
             let word = at.word(project);

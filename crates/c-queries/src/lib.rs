@@ -12,6 +12,7 @@ mod cases;
 mod changed;
 mod complete;
 mod definition;
+mod doc;
 mod elsewhere;
 mod error;
 mod expand;
@@ -65,6 +66,7 @@ pub use changed::{
 };
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
 pub use definition::{Definitions, Place, Sure, declaration, definition};
+pub use doc::{Described, Doc};
 pub use elsewhere::{declaration_of, definition_from, uses_from};
 pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics, useless_in_header};
 pub use expand::{MacroSteps, Step, macro_steps};

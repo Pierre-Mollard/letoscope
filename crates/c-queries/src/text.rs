@@ -2,9 +2,10 @@
 
 use std::ops::Range;
 
+use crate::doc::Doc;
 use crate::expected::{NUMBERS, QUALIFIERS};
 use c_linker::{Kind, Place, Project};
-use c_parser::{Source, Token, TokenKind, comment_before, comment_of};
+use c_parser::{Source, Token, TokenKind, comment_before, comment_of, comment_text};
 
 /// More lines than this are cut.
 const MOST_LINES: usize = 24;
@@ -246,16 +247,7 @@ impl<'c> Text<'c> {
 
     /// The offsets of the braces around a place.
     pub fn braces_around(&self, start: usize) -> Option<Range<usize>> {
-        let mut depth = 0;
-        let mut before = self.before(start);
-        let open = before.find(|&index| {
-            if self.is(index, CLOSE) {
-                depth += 1;
-            } else if self.is(index, OPEN) {
-                depth -= 1;
-            }
-            depth < 0
-        });
+        let open = self.bracket_around(start);
         let open = open.filter(|&open| self.is(open, &["{"]))?;
         let close = self.next_of(start, &["}"])?;
         Some(self.tokens[open].start()..close.end())
@@ -288,6 +280,44 @@ impl<'c> Text<'c> {
     /// The comment that describes the code of a range.
     pub fn comment(&self, range: &Range<usize>) -> Option<String> {
         comment_of(&self.source, &self.tokens, range)
+    }
+
+    fn comment_at(&self, range: Range<usize>) -> Option<String> {
+        comment_text(self.source.bytes().get(range)?)
+    }
+
+    /// What the comment of a function says of its parameter at this offset, or the one of a structure of its field.
+    pub fn comment_of_part(&self, name: &str, at: usize) -> Option<String> {
+        let mut at = at;
+        let mut is_first = true;
+        while let Some(open) = self.bracket_around(at) {
+            // In the code of a function, a name is not a parameter.
+            if is_first && !self.is(open, &["(", "{"]) {
+                return None;
+            }
+            is_first = false;
+            at = self.tokens[open].start();
+            let comment = self.comment_before(&self.around(at));
+            let comment = comment.and_then(|range| self.comment_at(range));
+            let doc = comment.and_then(|comment| Doc::read(&comment));
+            if let Some(text) = doc.as_ref().and_then(|doc| doc.parameter(name)) {
+                // It is shown as a documentation comment too.
+                return Some(format!("@brief {text}"));
+            }
+        }
+        None
+    }
+
+    fn bracket_around(&self, at: usize) -> Option<usize> {
+        let mut depth = 0;
+        self.before(at).find(|&index| {
+            if self.is(index, CLOSE) {
+                depth += 1;
+            } else if self.is(index, OPEN) {
+                depth -= 1;
+            }
+            depth < 0
+        })
     }
 
     /// Where the comment just before the code of a range is.

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use c_queries::{Hover, Shown, Sure};
+use c_queries::{Described, Doc, Hover, Shown, Sure};
 
 /// More lines of a comment than this are cut.
 const MOST_LINES: usize = 20;
@@ -27,14 +27,18 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
         let mut before = found.shown[..number].iter();
         let is_known = before.any(|other| other.comment == one.comment);
         if let Some(comment) = one.comment.as_ref().filter(|_| !is_known) {
-            let count = comment.lines().count();
-            let mut kept: Vec<_> = comment.lines().take(MOST_LINES).collect();
-            let more = format!("... {} more lines", count.saturating_sub(MOST_LINES));
-            if count > MOST_LINES {
-                kept.push(&more);
+            if let Some(doc) = Doc::read(comment) {
+                out += &page(&doc);
+            } else {
+                let count = comment.lines().count();
+                let mut kept: Vec<_> = comment.lines().take(MOST_LINES).collect();
+                let more = format!("... {} more lines", count.saturating_sub(MOST_LINES));
+                if count > MOST_LINES {
+                    kept.push(&more);
+                }
+                // As it is written: a star or a line of it means nothing in Markdown.
+                block(&mut out, "text", &kept.join("\n"));
             }
-            // As it is written: a star or a line of it means nothing in Markdown.
-            block(&mut out, "text", &kept.join("\n"));
         }
         if let Some(becomes) = &one.becomes {
             block(
@@ -89,6 +93,68 @@ pub fn to_markdown(found: &Hover, line: impl Fn(&Shown) -> Option<usize>) -> Str
         parts.push(format!("Used here: {}", used.join(", ")));
     }
     parts.join("\n\n---\n\n")
+}
+
+/// A documentation comment: always in the same order, whatever its style.
+fn page(doc: &Doc) -> String {
+    let mut out = String::new();
+    let mut text = |title: &str, text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        // A list or some code starts on its own line.
+        let is_apart = text.starts_with("- ") || text.starts_with("```");
+        let between = if is_apart { "\n\n" } else { " " };
+        match title {
+            "" => out += text,
+            _ => out += &format!("**{title}**{between}{text}"),
+        }
+        out += "\n\n";
+    };
+    let list = |all: &[Described]| {
+        let lines = all.iter().map(|one| {
+            let way = one.way.as_ref().map(|way| format!(" ({way})"));
+            let way = way.unwrap_or_default();
+            // The next lines stay in the list.
+            let text = one.text.replace('\n', "\n  ");
+            let between = if text.is_empty() { "" } else { ": " };
+            format!("- {}{way}{between}{text}", quoted(&one.name))
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    text("", &first_lines(&doc.text));
+    let title = if doc.are_fields {
+        "Fields"
+    } else {
+        "Parameters"
+    };
+    text(title, &list(&doc.parameters));
+    let values = list(&doc.values);
+    match (doc.returns.is_empty(), values.is_empty()) {
+        (false, false) => text("Returns", &format!("{}\n\n{values}", doc.returns)),
+        (true, _) => text("Returns", &values),
+        (_, true) => text("Returns", &doc.returns),
+    }
+    for (title, note) in &doc.notes {
+        text(title, &first_lines(note));
+    }
+    out
+}
+
+/// The first lines of a text in Markdown.
+fn first_lines(text: &str) -> String {
+    let count = text.lines().count();
+    if count <= MOST_LINES {
+        return text.to_owned();
+    }
+    let kept: Vec<_> = text.lines().take(MOST_LINES).collect();
+    let is_open = kept.iter().filter(|line| line.starts_with("```")).count() % 2 == 1;
+    let end = if is_open { "\n```" } else { "" };
+    format!(
+        "{}{end}\n\n... {} more lines",
+        kept.join("\n"),
+        count - MOST_LINES
+    )
 }
 
 /// Only what a server that reads one build can't say: the other builds, and the doubts. `None` when there is nothing of it.
@@ -262,6 +328,20 @@ Twice.
             hover(Sure::Certain, vec![shown("", None, None)], 1),
             "`src/a.c`"
         );
+    }
+
+    #[test]
+    fn documentation() {
+        let comment =
+            "@brief Runs.\n@param[in] a One\n  or two\n@param b\n@return\n - OK\n@note Slow.";
+        let text = hover(
+            Sure::Certain,
+            vec![shown("int run", Some(comment), None)],
+            1,
+        );
+        let expected = "Runs.\n\n**Parameters**\n\n- `a` (in): One\n  or two\n- `b`\n\n\
+                        **Returns**\n\n- OK\n\n**Note** Slow.\n\n`src/a.c:12`";
+        assert!(text.ends_with(expected), "{text}");
     }
 
     #[test]
