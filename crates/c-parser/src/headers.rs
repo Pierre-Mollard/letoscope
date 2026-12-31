@@ -1436,6 +1436,12 @@ impl Headers {
             })
     }
 
+    /// Whether [`Self::replace_file`] has something to do.
+    pub(crate) fn is_changed_by(&self, includes: &Includes) -> bool {
+        let known = self.compiled.files.get(&includes.path);
+        known.is_some_and(|known| !has_same_includes(&known.includes, includes))
+    }
+
     /// Replaces what a compiled file includes. Some headers then have other folders, and can lead to other ones.
     pub(crate) fn replace_file(&mut self, includes: &Includes) -> Vec<HeaderId> {
         let Some(known) = self.compiled.files.get(&includes.path) else {

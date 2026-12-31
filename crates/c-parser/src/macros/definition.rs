@@ -280,6 +280,20 @@ impl Definition {
         })
     }
 
+    /// Whether `##` takes the last parameter as it is written: `a##__VA_ARGS__`, and not `, ##__VA_ARGS__`.
+    pub fn pastes_last(&self) -> bool {
+        let last = self.parameters.and_then(|count| count.checked_sub(1));
+        self.body.iter().enumerate().any(|(at, part)| {
+            let is_last = matches!(part, Part::Parameter(number) if Some(*number) == last);
+            let before = |count: usize| at.checked_sub(count).and_then(|at| self.body.get(at));
+            let is_after_comma =
+                matches!(before(2), Some(Part::Token(_, _, text)) if **text == *b",");
+            is_last
+                && (self.body.get(at + 1) == Some(&Part::Paste)
+                    || before(1) == Some(&Part::Paste) && !is_after_comma)
+        })
+    }
+
     /// Whether it is short enough to be only a name: `a##b`, `PASTE(a, b)`.
     pub fn can_be_name(&self) -> bool {
         let is_simple = |part: &Part| match part {

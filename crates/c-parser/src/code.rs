@@ -19,7 +19,7 @@ pub(crate) enum Bracket {
     Close(Shape),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Shape {
     Round,
     Square,

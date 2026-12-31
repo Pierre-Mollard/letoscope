@@ -2,6 +2,7 @@
 
 use super::local::{Local, hash};
 use super::lookup::Shared;
+use super::recent::Recent;
 use super::text::Context;
 use crate::code::Code;
 use crate::declaration::{DeclarationKind, Declarations};
@@ -34,6 +35,8 @@ pub struct Macros {
     pub(super) functions: HashMap<Box<[u8]>, Vec<HeaderId>>,
     /// Whether some headers are templates, such as `config.h.in`: their macros can contain `@A@`.
     pub(super) has_templates: bool,
+    /// It has to be cleared at each change.
+    pub(super) recent: Recent,
 }
 
 /// What one header gives to the other files.
@@ -75,6 +78,7 @@ impl Macros {
     /// The path is only used to find which files include it. It has to start from the same folder
     /// for all the files.
     pub fn add(&mut self, path: &str, header: &Source) {
+        self.recent.clear();
         let id = self.headers.len();
         let given = Given::read(id, path, header);
         self.has_templates |= header.is_template();
@@ -93,6 +97,7 @@ impl Macros {
     /// Says what the lines of the files don't say of their `#include`s. Once all the headers are added, and before
     /// [`Self::set_paths`].
     pub fn set_given_includes(&mut self, given: GivenIncludes) {
+        self.recent.clear();
         self.headers.set_given(given);
     }
 
@@ -108,11 +113,13 @@ impl Macros {
 
     /// The same, when they are already compared with other ones.
     pub fn set_paths(&mut self, paths: SearchPaths) {
+        self.recent.clear();
         self.headers.set_search_paths(paths);
     }
 
     /// Says which of the headers that are in no folder are the right ones. Once [`Self::set_paths`] is done.
     pub fn set_choices(&mut self, choices: PathChoices) {
+        self.recent.clear();
         self.headers.set_choices(choices);
     }
 
@@ -127,6 +134,9 @@ impl Macros {
 
     /// Replaces what a file of [`Macros::set_search_paths`] includes.
     pub fn replace_file(&mut self, includes: &Includes) -> Changes {
+        if self.headers.is_changed_by(includes) {
+            self.recent.clear();
+        }
         let moved = self.headers.replace_file(includes);
         self.changes(moved, HashSet::default())
     }
@@ -186,6 +196,7 @@ impl Macros {
 
     /// Adds everything that another one contains.
     pub fn join(&mut self, other: Self) {
+        self.recent.clear();
         let first = self.headers.len();
         self.has_templates |= other.has_templates;
         self.headers.join(other.headers);
@@ -215,6 +226,7 @@ impl Macros {
         users: impl IntoIterator<Item = &'u str>,
     ) -> Option<Changes> {
         let id = self.headers.find(path)?;
+        self.recent.clear();
         let Given {
             mut includes,
             definitions,
@@ -329,7 +341,8 @@ saved_struct!(Macros {
     headers,
     definitions,
     functions,
-    has_templates
+    has_templates,
+    recent
 });
 
 impl Macros {

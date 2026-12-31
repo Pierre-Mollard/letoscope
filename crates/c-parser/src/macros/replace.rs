@@ -1,13 +1,14 @@
 //! Replaces the macros in a file.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use super::Read;
 use super::expand::Run;
 use super::local::{Local, starts_condition};
 use super::lookup::Lookup;
+use super::recent::{Answer, Asked as Question, Recent};
 use super::shape::Shape;
 use super::text::{Context, Origin, Part, Piece, Text};
 use crate::code::{Code, Shape as Bracket};
@@ -36,12 +37,13 @@ pub(super) struct Replacer<'l, 's, 'a> {
     closing: Vec<u32>,
     /// The offsets of the macros that become too long.
     too_long: RefCell<HashSet<usize>>,
-    /// See [`Run::opens_stored`].
-    opens_stored: bool,
+    /// The number of tokens that were read to replace the macros.
+    length: Cell<usize>,
+    asked: Asked,
 }
 
 /// The file, once its macros are replaced.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Replaced {
     pub text: Text,
     /// The offsets of each replaced macro, with its arguments.
@@ -56,7 +58,7 @@ pub(super) struct Replaced {
 }
 
 /// The offsets of the macros that made the code impossible to read.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Wrong {
     /// Without the definitions that are only a guess, they may be fine.
     pub guesses: HashSet<usize>,
@@ -98,8 +100,14 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
                 .map(|used| (used.name.start(), used.kind, used.is_local))
                 .collect(),
             too_long: RefCell::default(),
-            opens_stored: first.asked == Asked::Types,
+            length: Cell::new(0),
+            asked: first.asked,
         }
+    }
+
+    /// See [`Run::opens_stored`].
+    fn opens_stored(&self) -> bool {
+        self.asked == Asked::Types
     }
 
     pub fn is_too_long(&self, offset: usize) -> bool {
@@ -133,8 +141,32 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         })
     }
 
+    /// The same as [`Self::replace`], without doing again what was just done for another question about the same text.
+    pub fn replace_once(&self, path: &str, wrong: &Wrong, recent: &Recent) -> Option<Replaced> {
+        let question = Question {
+            path: path.to_owned(),
+            text: self.code.source.bytes().to_vec(),
+            uses: self.uses.clone(),
+            opens_stored: self.opens_stored(),
+            wrong: wrong.clone(),
+        };
+        // For the mistakes, the macros are looked at again after that, and what was found here on the way counts: see [`Self::is_value`].
+        let is_enough = self.asked != Asked::Mistakes;
+        if let Some(known) = is_enough.then(|| recent.find(&question)).flatten() {
+            self.too_long.borrow_mut().extend(known.too_long);
+            return known.replaced;
+        }
+        self.length.set(0);
+        let answer = Answer {
+            replaced: self.replace(wrong),
+            too_long: self.too_long.borrow().clone(),
+        };
+        recent.keep(self.length.get(), question, &answer);
+        answer.replaced
+    }
+
     /// `None` when nothing has to be replaced.
-    pub fn replace(&self, wrong: &Wrong) -> Option<Replaced> {
+    fn replace(&self, wrong: &Wrong) -> Option<Replaced> {
         let code = self.code;
         let bytes = code.source.bytes();
         let mut replaced = Replaced::default();
@@ -220,7 +252,7 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
         let is_attribute = shapes().all(|shape| matches!(shape, Shape::Nothing | Shape::Attribute));
         let mut run = Run::new(&self.lookup, moment, None);
         run.has_content = self.with_code.contains(&start);
-        run.opens_stored = self.opens_stored;
+        run.opens_stored = self.opens_stored();
         let mut last = index;
         if known.has_parameters() {
             last = self.call_end(index)?;
@@ -250,7 +282,9 @@ impl<'l, 's, 'a: 'l> Replacer<'l, 's, 'a> {
             last = end;
         }
         let (pieces, other_sides) = self.pieces(index..last + 1);
-        let Ok(mut items) = run.pieces(pieces, 0, 0) else {
+        let items = run.pieces(pieces, 0, 0);
+        self.length.set(self.length.get() + run.length());
+        let Ok(mut items) = items else {
             self.too_long.borrow_mut().insert(start);
             return None;
         };

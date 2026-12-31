@@ -6,7 +6,7 @@
 use crate::code::{Bracket, Shape};
 use crate::saved_enum;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Mark {
     /// A name, or something else that says nothing alone.
     None,

@@ -7,6 +7,7 @@
 //! - `stored` finds the macros that put an argument in a structure.
 //! - `expand` replaces macros in a list of tokens, and `replace` in a file. When a macro has
 //!   several definitions, they become the sides of an `#if`, so all of them are read.
+//! - `recent` keeps the last results, for the files that take a long time.
 //! - The new `text` is read like any other file.
 //! - `restore` puts what was found back at its place in the original file.
 
@@ -16,6 +17,7 @@ mod definition_uses;
 mod expand;
 mod local;
 mod lookup;
+mod recent;
 mod replace;
 mod restore;
 mod shape;
@@ -83,7 +85,7 @@ pub(crate) fn read(
     // A definition can make the code around it impossible to read: these macros are then left as
     // they are written. Usually once is enough.
     for pass in 0..PASSES {
-        let Some(replaced) = replacer.replace(&wrong) else {
+        let Some(replaced) = replacer.replace_once(&includes.path, &wrong, &macros.recent) else {
             break;
         };
         let can_have_unknowns = macros.has_templates || first.source.is_template();

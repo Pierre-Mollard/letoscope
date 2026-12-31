@@ -13,7 +13,7 @@ use crate::token::TokenKind;
 pub(crate) const CHOICE: &str = "c_parser_choice_";
 
 /// Where a token comes from.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Origin {
     /// The index of a token of the file. In the summary of a macro, the number of a parameter.
     Original(u32),
@@ -32,7 +32,7 @@ pub(super) enum Context {
 }
 
 /// A token, before it is written in a text.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Piece<'t> {
     pub kind: TokenKind,
     pub mark: Mark,
@@ -119,7 +119,7 @@ pub(super) enum Part {
 /// A part, and where it starts.
 type Placed = (usize, Part);
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Text {
     pub bytes: Vec<u8>,
     /// In order, with the offset where each one starts.

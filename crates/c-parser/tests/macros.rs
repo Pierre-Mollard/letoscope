@@ -550,6 +550,109 @@ fn attribute_before_a_type() {
     );
 }
 
+/// Each level gives its argument to another macro: looking for what is in it again at each place would double the work each time.
+#[test]
+fn argument_inside_many_macros() {
+    let mut header =
+        String::from("#define SKIP(n, ...) __VA_ARGS__\n#define L0(...) SKIP(0, __VA_ARGS__)\n");
+    for level in 1..=30 {
+        let inside = level - 1;
+        header += &format!("#define L{level}(...) SKIP(0, L{inside}(__VA_ARGS__))\n");
+    }
+    header += "#define MAKE(name, ...) int name(void) { return max(L30(__VA_ARGS__)); }\n";
+    let code = "#include \"a.h\"\nMAKE(first, a, b)\nint after(void) { return first(); }\n";
+    let files = [("a.c", code), ("a.h", &header)];
+    assert_eq!(declarations(&files), ["function first", "function after"]);
+    assert_eq!(
+        uses(&files),
+        ["call make", "value a", "value b", "call first"]
+    );
+    assert_eq!(problems(&files), []);
+}
+
+/// In C, a macro that gives several arguments is replaced before `...` takes them.
+#[test]
+fn list_given_to_a_variadic_macro() {
+    let header = "#define LIST(...) __VA_ARGS__\n#define PAIR one, two\n\
+        #define COUNT(a, b, c, n, ...) n\n#define CAT(a, b) CAT_(a, b)\n#define CAT_(a, b) a##b\n\
+        #define EACH_1(f, x) f(x)\n\
+        #define EACH_2(f, x, ...) f(x) EACH_1(f, __VA_ARGS__)\n\
+        #define EACH_3(f, x, ...) f(x) EACH_2(f, __VA_ARGS__)\n\
+        #define EACH(f, ...) CAT(EACH_, COUNT(__VA_ARGS__, 3, 2, 1))(f, __VA_ARGS__)\n\
+        #define MAKE(name) int name(void) { return 0; }\n";
+    let found = |code: &str| declarations(&[("a.c", code), ("a.h", header)]);
+    let include = "#include \"a.h\"\n";
+    let both = ["function one", "function two"];
+    assert_eq!(found(&format!("{include}EACH(MAKE, one, two)\n")), both);
+    assert_eq!(
+        found(&format!("{include}EACH(MAKE, LIST(one, two))\n")),
+        both
+    );
+    let all = ["function zero", "function one", "function two"];
+    let code = format!("{include}EACH(MAKE, zero, LIST(one, two))\n");
+    assert_eq!(found(&code), all);
+    // Their names are only in the header.
+    let code = format!("{include}EACH(MAKE, PAIR)\n");
+    let uses = uses(&[("a.c", &code), ("a.h", header)]);
+    assert!(uses.contains(&"macro pair".into()), "{uses:?}");
+}
+
+/// A list between braces is only one thing.
+#[test]
+fn braces_given_to_a_variadic_macro() {
+    let header = "#define ITEM(a) { .first = a, .second = 1 }\n\
+        #define TABLE(name, ...) const struct item name[] = { __VA_ARGS__ }\n";
+    let code = "#include \"a.h\"\nTABLE(table, ITEM(one), ITEM(two));\n";
+    let uses = uses(&[("a.c", code), ("a.h", header)]);
+    assert_eq!(
+        uses,
+        [
+            "call table",
+            "call item",
+            "value one",
+            "call item",
+            "value two"
+        ]
+    );
+}
+
+/// What takes a long time is kept, until a header says something else.
+#[test]
+fn header_that_changes_after_a_long_file() {
+    let header = |start: &str| {
+        let mut header = String::from(
+            "#define SKIP(n, ...) __VA_ARGS__\n#define L0(...) SKIP(0, __VA_ARGS__)\n",
+        );
+        for level in 1..=20 {
+            let inside = level - 1;
+            header += &format!("#define L{level}(...) SKIP(0, L{inside}(__VA_ARGS__))\n");
+        }
+        header
+            + &format!("#define MAKE(name) int {start}##name(void) {{ return max(L20(0, 1)); }}\n")
+    };
+    let calls: String = (0..300).map(|n| format!("MAKE(f{n})\n")).collect();
+    let code = format!("#include \"a.h\"\n{calls}");
+    let source = Source::new(code.as_bytes());
+    let read = |macros: &Macros| {
+        format!(
+            "{:?}",
+            CFile::read_with(&source, "a.c", macros).declarations.list
+        )
+    };
+
+    let (old, new) = (header("before_"), header("after_"));
+    let mut macros = Macros::default();
+    macros.add("a.h", &Source::new(old.as_bytes()));
+    let first = read(&macros);
+    assert_eq!(read(&macros), first);
+    assert!(first.contains("before") && !first.contains("after"));
+
+    let changes = macros.replace("a.h", &Source::new(new.as_bytes()), ["a.c"]);
+    assert!(changes.is_some());
+    let second = read(&macros);
+    assert!(second.contains("after") && !second.contains("before"));
+}
+
 /// One macro of a function that can't be replaced doesn't change what the others do, even when
 /// there are many of them.
 #[test]

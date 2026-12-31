@@ -16,6 +16,7 @@ use super::lookup::{Known, Lookup};
 use super::shape::Shape;
 use super::summary::{ARGUMENT, Alias, Effects, Role, Summary};
 use super::text::{Item, Origin, Piece};
+use crate::hash::HashMap;
 use crate::mark::Mark;
 use crate::token::TokenKind;
 use crate::uses::UseKind;
@@ -34,12 +35,22 @@ const MAX_OPENED: usize = 2;
 
 pub(super) struct TooLong;
 
+/// The name of a macro that can't be replaced, and the index of the next one in [`Run::hidden`].
+type Hidden<'l> = (Cow<'l, [u8]>, u32);
+
 /// The replacement of one macro of a file, or of all those in a definition.
 pub(super) struct Run<'r, 'l> {
     lookup: &'r Lookup<'l>,
     moment: usize,
-    /// Each one has a name, and the index of the next one. The first one is empty.
-    hidden: RefCell<Vec<(Cow<'l, [u8]>, u32)>>,
+    /// The first one is empty.
+    hidden: RefCell<Vec<Hidden<'l>>>,
+    /// The index of each one in `hidden`: the same names are only there once, so that equal tokens can be compared.
+    hidden_at: RefCell<HashMap<Hidden<'l>, u32>>,
+    /// The name that each argument becomes, if it becomes one: see [`Self::name_from_macro`]. An argument is copied as it is written, so
+    /// a deep macro asks it for the same one hundreds of times.
+    names: RefCell<HashMap<Vec<Piece<'l>>, Option<Piece<'l>>>>,
+    /// The arguments that each argument becomes, if there are several: see [`Self::list`].
+    lists: RefCell<HashMap<Vec<Piece<'l>>, Option<Arguments<'l>>>>,
     /// The macros of the file that are not in the result, and how each one is used.
     replaced: RefCell<Vec<(usize, UseKind)>>,
     length: Cell<usize>,
@@ -99,6 +110,9 @@ impl<'l> Run<'_, 'l> {
             lookup,
             moment,
             hidden: RefCell::new(vec![(Cow::Borrowed(&[][..]), 0)]),
+            hidden_at: RefCell::default(),
+            names: RefCell::default(),
+            lists: RefCell::default(),
             replaced: RefCell::default(),
             length: Cell::new(0),
             rest,
@@ -108,6 +122,11 @@ impl<'l> Run<'_, 'l> {
             has_stored: Cell::new(false),
             needs_arguments: Cell::new(false),
         }
+    }
+
+    /// The number of tokens that were read.
+    pub fn length(&self) -> usize {
+        self.length.get()
     }
 
     pub fn needs_arguments(&self) -> bool {
@@ -145,9 +164,10 @@ impl<'l> Run<'_, 'l> {
                 out.last(),
                 Some(Item::Piece(last)) if last.mark == Mark::Access
             );
-            // Nothing from the file is in it: only its brackets could change something, and it
-            // is already inside others.
-            let is_useless = || brackets > 0 && !piece.is_original() && !has_original(&input);
+            // Nothing from the file is in it, and it is only a value: only its brackets could change something, and it is
+            // already inside others.
+            let is_useless =
+                || brackets > 0 && !piece.is_original() && !has_original_or_statement(&input);
             let known = self.known(&piece);
             let known = known.filter(|known| {
                 let mut definitions = known.definitions.iter();
@@ -209,9 +229,13 @@ impl<'l> Run<'_, 'l> {
 
     /// The macro is not replaced again in what comes from its own definition.
     fn hide(&self, piece: &Piece<'l>) -> u32 {
-        let mut hidden = self.hidden.borrow_mut();
-        hidden.push((piece.text.clone(), piece.hidden));
-        hidden.len() as u32 - 1
+        let one = (piece.text.clone(), piece.hidden);
+        let mut places = self.hidden_at.borrow_mut();
+        *places.entry(one).or_insert_with_key(|one| {
+            let mut hidden = self.hidden.borrow_mut();
+            hidden.push(one.clone());
+            hidden.len() as u32 - 1
+        })
     }
 
     /// The macro `b` in `#define a b`.
@@ -264,13 +288,19 @@ impl<'l> Run<'_, 'l> {
         {
             return None;
         }
+        if let Some(name) = self.names.borrow().get(argument) {
+            return name.clone();
+        }
         let items = self.pieces(argument.to_vec(), 0, MAX_DEPTH / 2);
-        match &items.ok()?[..] {
-            [Item::Piece(name)] if name.is_word() || name.kind == TokenKind::Number => {
+        let name = match items.as_deref() {
+            Ok([Item::Piece(name)]) if name.is_word() || name.kind == TokenKind::Number => {
                 Some(name.clone())
             }
             _ => None,
-        }
+        };
+        let mut names = self.names.borrow_mut();
+        names.insert(argument.to_vec(), name.clone());
+        name
     }
 
     fn is_replaced(&self, piece: &Piece, kind: UseKind) {
@@ -458,6 +488,10 @@ impl<'l> Run<'_, 'l> {
             matching = self.matching(&known, &more);
             arguments = more;
         }
+        if let Some(more) = self.open_lists(&known, &matching, &arguments) {
+            matching = self.matching(&known, &more);
+            arguments = more;
+        }
         if let Some(rest) = self.rest {
             let is_rest = |piece: &Piece| piece.origin == Origin::Original(rest as u32);
             for (number, argument) in arguments.iter().enumerate() {
@@ -546,6 +580,96 @@ impl<'l> Run<'_, 'l> {
         all.push(Piece::symbol(")"));
         all.reverse();
         Ok(self::arguments(&all).map(|(arguments, _)| arguments))
+    }
+
+    /// `EACH(f, LIST)`, where `LIST` is a macro that gives `a, b`. C replaces it before `EACH` takes its arguments, so there are
+    /// three of them, and not two. It only matters for `...`: elsewhere, the number would be wrong. `None` when nothing changes.
+    fn open_lists(
+        &self,
+        known: &Known<'l>,
+        matching: &[usize],
+        arguments: &Arguments<'l>,
+    ) -> Option<Arguments<'l>> {
+        // The first argument that goes in `...`, for all the definitions.
+        let mut first = 0;
+        for &at in matching {
+            let definition = known.definitions[at].0;
+            let last = definition.parameters?.checked_sub(1)?;
+            if !definition.is_variadic || definition.pastes_last() {
+                return None;
+            }
+            first = first.max(last);
+        }
+        let lists = arguments.iter().skip(first).map(|one| self.list(one));
+        let lists: Vec<_> = lists.collect();
+        if lists.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut all = arguments[..first].to_vec();
+        for (argument, list) in arguments[first..].iter().zip(lists) {
+            match list {
+                Some(list) => all.extend(list),
+                None => all.push(argument.clone()),
+            }
+        }
+        Some(all)
+    }
+
+    /// The arguments that an argument becomes, when it is only a macro that gives several ones.
+    fn list(&self, argument: &[Piece<'l>]) -> Option<Arguments<'l>> {
+        let (name, rest) = argument.split_first()?;
+        // With a guess, a name that is only there to be a part of a longer one could be cut: `COLOR(RED)`.
+        let known = self.known(name).filter(|known| !known.is_guess)?;
+        let [(definition, _)] = known.definitions[..] else {
+            return None;
+        };
+        if let Some(list) = self.lists.borrow().get(argument) {
+            return list.clone();
+        }
+        let list = self.find_list(name, definition, rest);
+        let mut lists = self.lists.borrow_mut();
+        lists.insert(argument.to_vec(), list.clone());
+        list
+    }
+
+    fn find_list(
+        &self,
+        name: &Piece<'l>,
+        definition: &'l Definition,
+        rest: &[Piece<'l>],
+    ) -> Option<Arguments<'l>> {
+        let found = if rest.is_empty() {
+            definition.parameters.is_none().then(Vec::new)?
+        } else {
+            let input: Vec<_> = rest.iter().rev().cloned().collect();
+            let (found, length) = arguments(&input)?;
+            let found = (length == input.len()).then(|| definition.fit(&found))??;
+            found.into_owned()
+        };
+        let hidden = self.hide(name);
+        let mut pieces = self.substitute(definition, &found, &Names::default(), hidden);
+        if !has_list(&pieces) {
+            // Not inside brackets: a comma can come from a macro where nothing is from the file.
+            let items = self.pieces(pieces, 0, MAX_DEPTH / 2).ok()?;
+            let items = items.into_iter().map(|item| match item {
+                Item::Piece(piece) => Some(piece),
+                Item::Choice(..) => None,
+            });
+            pieces = items.collect::<Option<_>>()?;
+            if !has_list(&pieces) {
+                return None;
+            }
+        }
+        let kind = if rest.is_empty() {
+            UseKind::Macro
+        } else {
+            UseKind::Call
+        };
+        self.is_replaced(name, kind);
+        pieces.insert(0, Piece::symbol("("));
+        pieces.push(Piece::symbol(")"));
+        pieces.reverse();
+        arguments(&pieces).map(|(list, _)| list)
     }
 
     fn meaning(&self, call: &Call<'l>) -> Meaning {
@@ -827,9 +951,9 @@ fn arguments<'t>(input: &[Piece<'t>]) -> Option<(Arguments<'t>, usize)> {
     None
 }
 
-/// Whether the parentheses that follow a name, if any, contain something from the file. A macro
-/// can also give them: `NAME PAIR(a, b)`. The input is in reverse order.
-fn has_original(input: &[Piece]) -> bool {
+/// Whether the parentheses that follow a name, if any, contain something from the file, or a statement: `NAME((a = 1;))` can't be
+/// read as it is written. A macro can also give them: `NAME PAIR(a, b)`. The input is in reverse order.
+fn has_original_or_statement(input: &[Piece]) -> bool {
     let mut depth = 0usize;
     let is_macro = input.last().is_some_and(Piece::is_word);
     for piece in input.iter().rev().skip(usize::from(is_macro)) {
@@ -837,7 +961,7 @@ fn has_original(input: &[Piece]) -> bool {
             depth += 1;
         } else if piece.is_close() {
             depth = depth.saturating_sub(1);
-        } else if piece.is_original() && depth > 0 {
+        } else if depth > 0 && (piece.is_original() || piece.mark == Mark::Semicolon) {
             return true;
         }
         if depth == 0 {
@@ -845,6 +969,20 @@ fn has_original(input: &[Piece]) -> bool {
         }
     }
     false
+}
+
+/// Whether there is a comma outside all the brackets. Those of `{ .a = 1, .b = 2 }` also separate arguments in C, but it is
+/// one thing for whoever wrote it, and the macros that only copy it do the same with it.
+fn has_list(pieces: &[Piece]) -> bool {
+    let mut depth = 0usize;
+    pieces.iter().any(|piece| {
+        match piece.mark {
+            Mark::Open(_) => depth += 1,
+            Mark::Close(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && piece.mark == Mark::Comma
+    })
 }
 
 fn outside_parentheses<'p, 'l>(
