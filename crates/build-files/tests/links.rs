@@ -116,3 +116,20 @@ fn folder_of_the_project_in_another_makefile() {
     ];
     check(files, &["two/a.c: -DGOOD=1"]);
 }
+
+/// A variable before the command is one of the environment, and those that `make` starts pass it on.
+#[test]
+fn environment_of_make() {
+    let files: Files = &[
+        ("Makefile", "all:\n\tFLAGS=-DA make -C one\n"),
+        ("one/Makefile", "all:\n\t$(MAKE) -C ../two\n"),
+        (
+            "two/Makefile",
+            "FLAGS += -DB\na.o: a.c\n\tcc $(FLAGS) -c a.c\n",
+        ),
+        ("two/a.c", ""),
+    ];
+    let build = build(files);
+    let all = commands(&build);
+    assert!(all.contains(&"two/a.c: -DA=1, -DB=1".to_owned()), "{all:?}");
+}

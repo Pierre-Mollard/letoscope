@@ -84,7 +84,7 @@ Proposed, and already done in the editor, to be reviewed by Pierre:
 
 - A build is only used when the user selects it, never by itself. letoscope can list those that it finds.
 - A selected build is a way to look at the project: the points of the map don't move. Nothing is read again, except when the files of another
-  build explained something (LETO-132).
+  build explained something (LETO-132), or when the Makefiles are read for one board at a time (LETO-128).
 - There are three answers: in this build, not in this build, and can't tell. When a condition depends on something unknown, such
   as a macro of the compiler, the answer is "can't tell", and it is shown differently from the two others.
 - The build that is shown is always named, with the file that describes it and the date of this file, since it can be older than
@@ -224,10 +224,17 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) A line of a Makefile whose conditions take too much is read with simpler ones: "a condition that is too long". When all the Makefiles
   together take about 2 GB, the rest isn't read, and it is reported (LETO-95). HAProxy, with its 80 options, is read in 1 s.
   - (+) When one Makefile takes most of this memory because of a file that it includes, all of them are read again without this file, and it is
-    reported (LETO-128). In RIOT, `Makefile.include` is read by 650 applications, for 300 boards: without it, 1,197 of the 2,724 C files are
-    covered, instead of none. The applications are not.
-  - (+) The variables that such a file sets are not options of the user: nobody knows what they add. When a C file has no other folder for its
-    headers, they are found as if no build file explained it.
+    reported (LETO-128). In RIOT, `Makefile.include` finds the modules of 650 applications, for 300 boards.
+  - Decided by Pierre on 2026-12-31: the Makefiles that need such a file are read for one board at a time. (+) It is the one of `make` alone:
+    nobody gives any option, so `BOARD ?= native` is `native`, and what is compiled has the condition `BOARD = native`.
+  - (+) The option of this condition is the one whose usual value is the most different from one Makefile to another. Nothing names `BOARD`.
+  - (+) The parts that the applications share are read once for each board, with what the first application gives them.
+  - Another board is read when the user selects it, with values such as `BOARD=nucleo-f411re`: the project is then read again, as for the
+    [generated build files](#generated-build-files). (+) When several editors choose different ones, the usual boards are read.
+  - (+) A part that is read alone, without any application, doesn't know the folders of its headers. When a C file has no other folder,
+    they are found as if no build file explained it.
+  - RIOT goes from 0 to 2,068 C files, of 2,724, in about 45 s.
+- (+) `A=b make -C lib` gives a variable of the environment, and the Makefiles pass on those that they receive, as Make does.
 - The links that the build creates are followed (LETO-126): `ln -s`, in a rule or in a script that it starts. When a path isn't in the project and goes
   through a link, each file or folder that it can be is given, with its condition: `chip/Make.defs` is `src/stm32/Make.defs` when `CHIP = stm32`.
   - (+) It works for `include`, `VPATH`, `-I`, `make -C` and the compiled files. An `include` also proves which folders the link can be.

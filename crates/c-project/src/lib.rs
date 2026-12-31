@@ -98,7 +98,7 @@ impl<'a> Reader<'a> {
             open: &|_| None,
             added: &[],
             include: &[],
-            leftovers: &Leftovers::All,
+            leftovers: &left::ALL,
             progress: &|_| {},
         }
     }
@@ -279,6 +279,7 @@ impl StartedBuild {
         let mut unexplained = left::unexplained(made, &known);
         let mut left = LeftWays {
             explained: commands.by.clone(),
+            choice: build.choice.clone(),
             ..LeftWays::default()
         };
         // Even when all of them are explained by one build.
@@ -957,10 +958,11 @@ pub fn targets(folder: &Path, modes: Modes) -> io::Result<String> {
 pub fn read_build(texts: &BuildTexts, paths: &[String]) -> Build {
     let read = |path: &str| texts.read(path);
     let names = paths.iter().map(String::as_str);
+    let chosen = texts.leftovers.values();
     // The conditions are trees, and some of them are deep.
     thread::scope(|scope| {
         let started = thread::Builder::new().stack_size(STACK);
-        let started = started.spawn_scoped(scope, || Build::read(names, &read));
+        let started = started.spawn_scoped(scope, || Build::read_chosen(names, &read, &chosen));
         let started = started.expect("the computer has room for a thread");
         started.join().expect(NO_CRASH)
     })

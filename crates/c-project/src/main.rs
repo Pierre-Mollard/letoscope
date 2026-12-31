@@ -74,7 +74,7 @@ fn main() -> ExitCode {
             }
             Ok(())
         }
-        ["check", folder] => check(Path::new(folder), with_pointers),
+        ["check", folder] => check(Path::new(folder), (build, with_pointers)),
         ["ask", folder] if !with_pointers => ask(Path::new(folder), build),
         [question, folder, ref about @ ..]
             if QUESTIONS.contains(&question) && !about.is_empty() =>
@@ -98,8 +98,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn check(folder: &Path, with_pointers: bool) -> io::Result<()> {
-    let found = read_with(folder, with_pointers)?;
+fn check(folder: &Path, (build, with_pointers): (Option<&str>, bool)) -> io::Result<()> {
+    let found = read_with(folder, build, with_pointers)?;
     let mut out = check::check(&found.project)?;
     out += &explained(&found);
     io::stdout().write_all(out.as_bytes())
@@ -130,8 +130,12 @@ fn explained(found: &load::Found) -> String {
 }
 
 /// The project, with the calls through a pointer when they are wanted.
-fn read_with(folder: &Path, with_pointers: bool) -> io::Result<load::Found> {
-    let reader = load::Reader::new(folder);
+fn read_with(folder: &Path, build: Option<&str>, with_pointers: bool) -> io::Result<load::Found> {
+    let leftovers = leftovers(folder, build);
+    let reader = load::Reader {
+        leftovers: &leftovers,
+        ..load::Reader::new(folder)
+    };
     let mut found = load::read_project(&reader, load::Modes::default())?;
     if with_pointers {
         let system = load::System::read(&found.project, found.system.clone())?;
@@ -146,7 +150,7 @@ fn answer(
     question: &str,
     about: &str,
 ) -> io::Result<()> {
-    let found = read_with(folder, with_pointers)?;
+    let found = read_with(folder, build, with_pointers)?;
     let build = build
         .map(|name| OneBuild::read(folder, &found, name, None))
         .transpose()?;
@@ -171,7 +175,7 @@ fn answer_to(asked: &Asked, question: &str, about: &str) -> io::Result<String> {
 }
 
 fn ask(folder: &Path, build: Option<&str>) -> io::Result<()> {
-    let mut found = read(folder)?;
+    let mut found = read(folder, build)?;
     let mut build = build
         .map(|name| OneBuild::read(folder, &found, name, None))
         .transpose()?;
@@ -200,6 +204,10 @@ fn ask(folder: &Path, build: Option<&str>) -> io::Result<()> {
         };
         let start = Instant::now();
         if question == "build" {
+            // The Makefiles are read for one value at a time.
+            if found.ways.left.choice.is_some() {
+                found = read(folder, Some(&about))?;
+            }
             let one = match &*about {
                 "" => Ok(None),
                 name => OneBuild::read(folder, &found, name, build.as_ref()).map(Some),
@@ -231,16 +239,31 @@ fn ask(folder: &Path, build: Option<&str>) -> io::Result<()> {
                 let (count, time) = (ask::count(count, "file"), start.elapsed().as_secs_f32());
                 println!("{count} read again in {time:.2} s");
             }
-            Ok(None) => found = read(folder)?,
+            Ok(None) => {
+                let name = build.as_ref().map(OneBuild::name);
+                found = read(folder, name)?;
+            }
             Err(error) => println!("{error}"),
         }
     }
 }
 
+/// `BOARD=uno` can change what is read: see [`load::Leftovers`].
+fn leftovers(folder: &Path, build: Option<&str>) -> load::Leftovers {
+    build.map_or(load::Leftovers::ALL, |name| {
+        load::Leftovers::of_values(folder, name)
+    })
+}
+
 /// Reads the project, and says how long it took.
-fn read(folder: &Path) -> io::Result<load::Found> {
+fn read(folder: &Path, build: Option<&str>) -> io::Result<load::Found> {
     let start = Instant::now();
-    let found = load::read_project(&load::Reader::new(folder), load::Modes::default())?;
+    let leftovers = leftovers(folder, build);
+    let reader = load::Reader {
+        leftovers: &leftovers,
+        ..load::Reader::new(folder)
+    };
+    let found = load::read_project(&reader, load::Modes::default())?;
     let count = found.project.files().count();
     let time = start.elapsed().as_secs_f32();
     eprintln!("{count} files read in {time:.1} s. Ask a question, such as: name src/main.c:12");

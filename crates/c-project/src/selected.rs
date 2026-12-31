@@ -62,6 +62,8 @@ pub struct LeftWays {
     pub explained: HashMap<Box<str>, Box<str>>,
     /// The folders of the builds that can explain some files, even those that are not used.
     pub builds: BTreeSet<String>,
+    /// See [`Build::choice`].
+    pub choice: Option<Box<str>>,
     /// The C files that nothing explains, except maybe Kbuild.
     pub unexplained: HashSet<Box<str>>,
 }

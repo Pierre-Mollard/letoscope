@@ -215,14 +215,22 @@ fn split_closed(text: &str) -> (&str, &str) {
     (&text[1..], "")
 }
 
-/// The first place of a character that is not inside brackets.
+/// The first place of an ASCII character that is not inside brackets.
 pub(crate) fn find_outside(text: &str, wanted: char) -> Option<usize> {
-    let mut depth = 0;
-    for (at, one) in text.char_indices() {
+    // Most lines don't have it at all, and some are very long.
+    let first = text.find(wanted)?;
+    let wanted = wanted as u8;
+    let depth_of = |text: &str| {
+        let open = text.bytes().filter(|one| matches!(one, b'(' | b'{'));
+        let closed = text.bytes().filter(|one| matches!(one, b')' | b'}'));
+        open.count() as isize - closed.count() as isize
+    };
+    let mut depth = depth_of(&text[..first]);
+    for (at, one) in text.bytes().enumerate().skip(first) {
         match one {
             _ if one == wanted && depth == 0 => return Some(at),
-            '(' | '{' => depth += 1,
-            ')' | '}' => depth -= 1,
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
             _ => {}
         }
     }

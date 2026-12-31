@@ -48,6 +48,8 @@ pub struct Build {
     /// them.
     pub refused: Vec<(Box<str>, Condition)>,
     pub not_read: Vec<NotRead>,
+    /// The option that has only one value at a time in what was read, because the Makefiles have too many of them: `BOARD`.
+    pub choice: Option<Box<str>>,
 }
 
 /// A file that is compiled, and how.
@@ -177,12 +179,22 @@ impl Build {
         Self::read_with(paths, read, None)
     }
 
+    /// The same, when the user chose some options. They only count where the Makefiles can't be read for all the options at once:
+    /// `BOARD=uno` is then read, instead of the usual board of each Makefile. See [`Self::choice`].
+    pub fn read_chosen<'p>(
+        paths: impl IntoIterator<Item = &'p str>,
+        read: &dyn Fn(&str) -> Option<String>,
+        chosen: &[(Box<str>, Box<str>)],
+    ) -> Self {
+        Self::read_all(paths, read, None, false, chosen).0
+    }
+
     /// The same, with the rules of the Makefiles.
     fn read_rules<'p>(
         paths: impl IntoIterator<Item = &'p str>,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> (Self, Vec<targets::Rule>) {
-        Self::read_all(paths, read, None, true)
+        Self::read_all(paths, read, None, true, &[])
     }
 
     fn sort(&mut self) {
@@ -207,7 +219,7 @@ impl Build {
         read: &dyn Fn(&str) -> Option<String>,
         configuration: Option<&dyn Configuration>,
     ) -> Self {
-        Self::read_all(paths, read, configuration, false).0
+        Self::read_all(paths, read, configuration, false, &[]).0
     }
 
     fn read_all<'p>(
@@ -215,11 +227,12 @@ impl Build {
         read: &dyn Fn(&str) -> Option<String>,
         configuration: Option<&dyn Configuration>,
         wants_rules: bool,
+        chosen: &[(Box<str>, Box<str>)],
     ) -> (Self, Vec<targets::Rule>) {
         let paths: Vec<&str> = paths.into_iter().collect();
         let files = Files::new(paths, read);
         let mut conditions = Conditions::new(configuration);
-        let mut found = make::read(&mut conditions, &files, wants_rules);
+        let mut found = make::read(&mut conditions, &files, wants_rules, chosen);
         found.join(cmake::read(&mut conditions, &files));
         found.join(meson::read(&mut conditions, &files));
         let ways = found.compiled.iter();
@@ -232,6 +245,7 @@ impl Build {
             products: products.map(|one| product(&mut shown, one)).collect(),
             refused: refused.map(|(file, when)| ((*file).into(), when)).collect(),
             not_read: found.not_read,
+            choice: found.choice,
         };
         build.sort();
         let rules = found.targets.iter().map(|one| rule(&mut shown, one));

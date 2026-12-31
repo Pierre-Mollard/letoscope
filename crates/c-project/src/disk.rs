@@ -171,7 +171,7 @@ impl BuildTexts {
         Self {
             folder: folder.to_owned(),
             asked: Arc::default(),
-            leftovers: Leftovers::All,
+            leftovers: Leftovers::ALL,
         }
     }
 

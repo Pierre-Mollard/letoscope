@@ -33,7 +33,7 @@ use targets::Target;
 use variables::Variable;
 use walk::Walk;
 
-use crate::conditions::{Condition, Conditions, Configuration, Unknown, UnknownId, When};
+use crate::conditions::{Condition, Conditions, Configuration, Test, Unknown, UnknownId, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
 use crate::text::{Text, Word, are_same, can_be_same, has_unknown};
@@ -52,7 +52,7 @@ const NAMES: [&str; 5] = [
 const BUILD_FOLDER: &str = "build";
 
 /// Beyond this, the Makefiles start each other in too many different ways.
-const MAX_STARTS: usize = 4000;
+const MAX_STARTS: usize = 8000;
 
 /// How many shared files can be left out, because their conditions take too much memory.
 const MOST_TOO_BIG: usize = 4;
@@ -85,6 +85,9 @@ struct Start {
     limit: Option<When>,
     /// What its rules make with a command that can create a link, from the folder of the project.
     linked: Vec<Rc<str>>,
+    is_read: bool,
+    /// Only its usual options are read, and what the most different one of them is: see [`Evaluator::is_usual`].
+    usual: Option<Rc<str>>,
     /// The number of the same one, read from its own folder.
     from_own: Option<usize>,
 }
@@ -98,6 +101,10 @@ fn is_makefile(path: &str) -> bool {
 
 /// What a Makefile does.
 struct Read {
+    /// It has to be read with its usual options only.
+    needs_usual: bool,
+    /// The value of the option that is the most different, in this case.
+    choice: Rc<str>,
     /// See [`Evaluator::growth`].
     growth: HashMap<Box<str>, usize>,
     included: HashSet<Box<str>>,
@@ -120,6 +127,8 @@ pub(crate) struct Found {
     /// The configurations that each Makefile refuses.
     pub refused: Vec<(Rc<str>, Condition)>,
     pub not_read: Vec<NotRead>,
+    /// See [`crate::Build::choice`].
+    pub choice: Option<Box<str>>,
 }
 
 impl Found {
@@ -135,19 +144,52 @@ impl Found {
 }
 
 /// `wants_targets` is for [`Found::targets`].
-pub(crate) fn read(conditions: &mut Conditions, files: &Files, wants_targets: bool) -> Found {
-    let mut too_big = TooBig::default();
+/// `chosen` is for [`crate::Build::read_chosen`].
+pub(crate) fn read(
+    conditions: &mut Conditions,
+    files: &Files,
+    wants_targets: bool,
+    chosen: &[(Box<str>, Box<str>)],
+) -> Found {
+    let mut too_big = TooBig {
+        chosen: chosen.to_vec(),
+        ..TooBig::default()
+    };
     loop {
         match read_without(conditions, files, wants_targets, &too_big) {
-            Ok(found) => return found,
+            Ok(mut found) => {
+                found.choice = too_big.choice;
+                return found;
+            }
             Err(file) => {
                 let text = files.text(&file).unwrap_or_default();
                 too_big.add(file, &text);
+                too_big.choice = most_different(files);
             }
         }
         // Everything is read again without it: nothing stays of these conditions.
         *conditions = conditions.with_same_names();
     }
+}
+
+/// The option that the most Makefiles set in their own way: `BOARD`, for `BOARD ?= native` here and `BOARD ?= uno` there.
+fn most_different(files: &Files) -> Option<Box<str>> {
+    let mut values: BTreeMap<Box<str>, BTreeSet<Box<str>>> = BTreeMap::new();
+    for path in files.paths().filter(|path| is_makefile(path)) {
+        let text = files.text(path).unwrap_or_default();
+        for found in text.lines().filter_map(evaluator::assignment) {
+            let is_name = !found.value.is_empty() && !found.value.contains(['$', '/', ' ']);
+            if found.how == evaluator::Assign::Default && is_name {
+                let known = values.entry(found.name.into()).or_default();
+                known.insert(found.value.into());
+            }
+        }
+    }
+    let values = values
+        .into_iter()
+        .map(|(name, values)| (values.len(), name));
+    let most = values.filter(|(count, _)| *count > 1).max();
+    most.map(|(_, name)| name)
 }
 
 /// Reads them without some shared files. The error is another one that has to be left out: a Makefile takes all the memory because
@@ -512,8 +554,11 @@ impl Makefiles<'_, '_> {
     }
 
     fn read(&mut self, number: usize) {
+        self.starts[number].is_read = true;
         let size = self.conditions.size();
         let Read {
+            needs_usual,
+            choice,
             growth,
             included,
             missing,
@@ -524,6 +569,30 @@ impl Makefiles<'_, '_> {
             refused,
             mut not_read,
         } = self.read_from(number);
+        if needs_usual {
+            // `make -C tests/a clean`: this Makefile is also read alone, with its usual options.
+            let start = &self.starts[number];
+            let is_alone = |other: &Start| {
+                other.targets.is_none() && other.file == start.file && other.folder == start.folder
+            };
+            if start.targets.is_some() && self.starts.iter().any(is_alone) {
+                return;
+            }
+            self.starts[number].usual = Some("".into());
+            for (name, value) in &self.too_big.chosen {
+                self.starts[number].variables.push(Given {
+                    name: (**name).into(),
+                    when: When::ALWAYS,
+                    value: Text::literal(&**value),
+                });
+            }
+            return self.read(number);
+        }
+        if self.starts[number].usual.is_some() && self.starts[number].from.is_empty() {
+            self.starts[number].usual = Some(choice.clone());
+            let limit = self.when_usual(&choice);
+            done.limit(self.conditions, limit);
+        }
         let grown = self.conditions.size() - size;
         if self.growth.as_ref().is_none_or(|(most, _)| *most < grown) {
             self.growth = Some((grown, growth));
@@ -566,7 +635,11 @@ impl Makefiles<'_, '_> {
         self.starts[number].linked = linked;
         self.starts[number].compiled = done.compiled;
         self.starts[number].steps = done.steps;
-        self.starts[number].refused = Some(refused);
+        // With its usual options, what a Makefile checks is often what the user has to install or to give.
+        self.starts[number].refused = Some(match self.starts[number].usual {
+            Some(_) => When::NEVER,
+            None => refused,
+        });
     }
 
     /// `cd build && make -f ../Makefile`: some Makefiles are made to be started from a build folder.
@@ -579,6 +652,8 @@ impl Makefiles<'_, '_> {
             let text = self.files.text(&file).unwrap_or_default();
             if script::is_script(&file)
                 || start.targets.is_some()
+                // It starts the Makefiles that compile its files.
+                || start.usual.is_some()
                 || !text.contains("..")
                 || self.is_part(number)
             {
@@ -617,6 +692,7 @@ impl Makefiles<'_, '_> {
         all.names_read = self.names_read.clone();
         all.links = self.links.clone();
         all.too_big = self.too_big.clone();
+        all.is_usual = start.usual.is_some();
         all.read(include_str!("usual.mk"), 1, When::ALWAYS);
         all.end_of_usual();
         let current = Text::literal(all.absolute(&folder));
@@ -624,6 +700,8 @@ impl Makefiles<'_, '_> {
             .insert("CURDIR".into(), Variable::done(current));
         for given in &start.environment {
             all.give(given, false);
+            // Make gives it to those that it starts too.
+            all.export(&given.name, given.when);
         }
         for given in &start.variables {
             all.give(given, true);
@@ -636,6 +714,8 @@ impl Makefiles<'_, '_> {
             }
             return Read {
                 exported: all.environment(),
+                needs_usual: false,
+                choice: "".into(),
                 growth: HashMap::default(),
                 included: std::mem::take(&mut all.included),
                 missing: std::mem::take(&mut all.missing),
@@ -665,7 +745,12 @@ impl Makefiles<'_, '_> {
             self.targets.append(&mut targets::read(&mut all));
         }
         let targets = wanted(&mut all, start.targets.as_deref());
-        let exported = all.environment();
+        // What a rule gives to its commands isn't exported.
+        let is_usual = all.is_usual;
+        let mut exported = match is_usual {
+            true => Vec::new(),
+            false => all.environment(),
+        };
         let mut walk = Walk::new(&mut all);
         for target in targets {
             walk.target(&target.text, target.when, 0);
@@ -676,8 +761,15 @@ impl Makefiles<'_, '_> {
         for ran in ran {
             commands::read(&mut all, ran, &mut known, &mut done);
         }
+        if is_usual && !done.makes.is_empty() {
+            exported = all.environment();
+        }
         let included = std::mem::take(&mut all.included);
+        let choice = self.too_big.choice.as_ref();
+        let choice = choice.and_then(|name| all.value(name, When::ALWAYS).always());
         Read {
+            needs_usual: all.needs_usual,
+            choice: choice.unwrap_or_default().trim().into(),
             growth: std::mem::take(&mut all.growth),
             included,
             missing: std::mem::take(&mut all.missing),
@@ -688,6 +780,16 @@ impl Makefiles<'_, '_> {
             refused: all.refused,
             not_read: std::mem::take(&mut all.not_read),
         }
+    }
+
+    /// When only the usual options of a Makefile are there: `BOARD = native`, that it says itself, or no `BOARD` at all.
+    fn when_usual(&mut self, value: &str) -> When {
+        let Some(name) = self.too_big.choice.clone().filter(|_| !value.is_empty()) else {
+            let test = Test::Other("make has no option".into());
+            return self.conditions.test(test);
+        };
+        let option = self.conditions.unknown(Unknown::Option(name));
+        self.conditions.is(option, value)
     }
 
     /// Adds a Makefile that another one starts.
@@ -717,9 +819,37 @@ impl Makefiles<'_, '_> {
             return;
         };
         let around = &self.starts[from];
+        let (usual, own_folder) = (around.usual.clone(), around.folder.clone());
         // `$(MAKE) CFLAGS=-g` in its own folder: another way to start the same thing.
         if *around.file == *file && *around.folder == *folder {
             return;
+        }
+        // With its usual options, an application often starts itself for something else, `make flash`, or the same tools as the others.
+        if usual.is_some() {
+            let is_script = script::is_script(&file);
+            let is_known = |start: &Start| {
+                *start.file == *file
+                    && start.usual.is_some()
+                    && (is_script || *start.folder == *folder && start.targets.is_none())
+            };
+            if self.starts.iter().any(is_known) {
+                return;
+            }
+            // `make -C sys`, then `make -C sys clean`: what it does without any target says the most.
+            let is_same = |start: &Start| {
+                *start.file == *file && *start.folder == *folder && start.usual == usual
+            };
+            if let Some(number) = self.starts.iter().position(is_same) {
+                let is_read = self.starts[number].is_read;
+                let known = &mut self.starts[number];
+                if found.targets.is_empty() && !is_read {
+                    known.targets = Some(Vec::new());
+                }
+                if known.targets.as_ref().is_some_and(Vec::is_empty) || !found.targets.is_empty() {
+                    known.from.push((from, found.when));
+                    return;
+                }
+            }
         }
         let mut variables: Vec<Given> = Vec::new();
         for given in found.variables {
@@ -732,13 +862,20 @@ impl Makefiles<'_, '_> {
             }
         }
         variables.sort_by(|one, other| one.name.cmp(&other.name));
-        let environment: Vec<_> = environment.to_vec();
+        let mut environment: Vec<_> = environment.to_vec();
+        for given in found.environment {
+            environment.retain(|other| other.name != given.name);
+            environment.push(given);
+        }
+        environment.sort_by(|one, other| one.name.cmp(&other.name));
+        // With its usual options, each application gives its own values to the parts that they share: the first one is enough.
+        let is_shared = usual.is_some() && *own_folder != *folder;
         let same = self.starts.iter().position(|start| {
             *start.folder == *folder
                 && *start.file == *file
                 && start.targets.as_ref() == Some(&found.targets)
-                && start.variables == variables
-                && start.environment == environment
+                && start.usual == usual
+                && (is_shared || start.variables == variables && start.environment == environment)
         });
         let number = same.unwrap_or_else(|| {
             self.starts.push(Start {
@@ -747,6 +884,7 @@ impl Makefiles<'_, '_> {
                 variables,
                 environment,
                 targets: Some(found.targets),
+                usual,
                 ..Start::default()
             });
             self.starts.len() - 1
@@ -880,6 +1018,7 @@ impl Makefiles<'_, '_> {
             targets: self.targets,
             refused,
             not_read,
+            choice: None,
         }
     }
 }
@@ -953,33 +1092,107 @@ fn wanted(all: &mut Evaluator, asked: Option<&[Word]>) -> Vec<Word> {
 mod tests {
     use super::*;
 
-    /// A shared file that takes too much memory is left out: the others are still read, and what it would give them isn't known.
-    #[test]
-    fn without_a_shared_file() {
+    /// What is compiled when `big.mk` takes too much memory: `a.c when BOARD = uno: src/uno`.
+    fn without_big(files: &[(&str, &str)], chosen: &[(&str, &str)]) -> (Vec<String>, Found) {
         let read = |path: &str| {
-            let text = match path {
-                "Makefile" => "include big.mk\na.o: a.c\n\tcc $(FLAGS) $(OTHER) -c a.c\n",
-                "big.mk" => "export FLAGS += -Iinclude\n",
-                _ => return None,
-            };
-            Some(text.to_owned())
+            let mut files = files.iter();
+            let found = files.find(|(other, _)| *other == path);
+            found.map(|(_, text)| (*text).to_owned())
         };
-        let files = Files::new(["Makefile", "a.c", "big.mk", "include/a.h"], &read);
+        let list = Files::new(files.iter().map(|(path, _)| *path), &read);
         let mut conditions = Conditions::new(None);
-        let mut too_big = TooBig::default();
-        too_big.add("big.mk".into(), &read("big.mk").expect("it is there"));
-        let found = read_without(&mut conditions, &files, false, &too_big);
-        let found = found.expect("nothing else is too big");
-        let [compiled] = &found.compiled[..] else {
-            panic!("only one file is compiled");
+        let chosen = chosen.iter();
+        let mut too_big = TooBig {
+            chosen: chosen
+                .map(|&(name, value)| (name.into(), value.into()))
+                .collect(),
+            ..TooBig::default()
         };
-        assert!(compiled.folders.is_empty());
-        let unknown = compiled.unknown.iter();
-        let unknown: Vec<_> = unknown
-            .map(|word| crate::text::describe(&conditions, &word.text))
-            .collect();
-        let not_known = crate::conditions::NOT_KNOWN;
-        assert_eq!(unknown, ["$(FLAGS)", not_known, "$(OTHER)"]);
+        too_big.add("big.mk".into(), &read("big.mk").expect("it is there"));
+        too_big.choice = most_different(&list);
+        let found = read_without(&mut conditions, &list, false, &too_big);
+        let found = found.expect("nothing else is too big");
+        let shown = found.compiled.iter().map(|one| {
+            let folders = one.folders.iter().map(|folder| &*folder.text);
+            let folders: Vec<&str> = folders.collect();
+            let mut text = one.files[0].text.to_string();
+            if one.when != When::ALWAYS {
+                text += &format!(" when {}", conditions.describe(one.when));
+            }
+            format!("{text}: {}", folders.join(" "))
+        });
+        let mut shown: Vec<String> = shown.collect();
+        shown.sort();
+        (shown, found)
+    }
+
+    /// Two applications with their own usual board, and a file that would read all the boards. It starts what compiles them, and
+    /// a part that they share, two Makefiles further.
+    const BOARDS: &[(&str, &str)] = &[
+        ("one/Makefile", "BOARD ?= uno\ninclude ../big.mk\n"),
+        ("one/main.c", ""),
+        ("two/Makefile", "BOARD ?= due\ninclude ../big.mk\n"),
+        ("two/main.c", ""),
+        (
+            "big.mk",
+            "export INCLUDES = -Iboards/$(BOARD)\nall:\n\tPARTS=\"core\" \"$(MAKE)\" -C $(CURDIR) -f ../app.mk\n",
+        ),
+        (
+            "app.mk",
+            "all: main.o\n\t$(MAKE) -C ../$(PARTS)\nmain.o: main.c\n\tcc $(INCLUDES) -c main.c\n",
+        ),
+        (
+            "core/Makefile",
+            "core.o: core.c\n\tcc $(INCLUDES) -c core.c\n",
+        ),
+        ("core/core.c", ""),
+    ];
+
+    #[test]
+    fn usual_board_of_each_application() {
+        let (shown, found) = without_big(BOARDS, &[]);
+        let own = |shown: &&String| !shown.starts_with("core") && !shown.ends_with(": ");
+        let own: Vec<_> = shown.iter().filter(own).collect();
+        assert_eq!(
+            own,
+            [
+                "one/main.c when BOARD = uno: boards/uno",
+                "two/main.c when BOARD = due: boards/due",
+            ]
+        );
+        let core = shown.iter().filter(|one| one.starts_with("core/core.c"));
+        let core: String = core.cloned().collect();
+        assert!(
+            core.contains("boards/uno") && core.contains("boards/due"),
+            "{core}"
+        );
         assert_eq!(&*found.not_read[0].place.file, "big.mk");
+    }
+
+    #[test]
+    fn chosen_board() {
+        let (shown, _) = without_big(BOARDS, &[("BOARD", "mega")]);
+        let mains = shown.iter().filter(|one| one.contains("main.c when"));
+        let mains: Vec<_> = mains.collect();
+        assert_eq!(
+            mains,
+            [
+                "one/main.c when BOARD = mega: boards/mega",
+                "two/main.c when BOARD = mega: boards/mega",
+            ]
+        );
+    }
+
+    /// A part that is read alone needs what the file that is left out gives: nobody knows the folders of its headers.
+    #[test]
+    fn part_read_alone() {
+        let files = [
+            ("Makefile", "a.o: a.c\n\tcc $(FLAGS) $(OTHER) -c a.c\n"),
+            ("a.c", ""),
+            ("big.mk", "export FLAGS += -Iinclude\n"),
+        ];
+        let (shown, found) = without_big(&files, &[]);
+        assert_eq!(shown, ["a.c: "]);
+        assert_eq!(found.compiled[0].unknown.len(), 3);
     }
 }

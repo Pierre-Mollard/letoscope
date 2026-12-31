@@ -1,9 +1,11 @@
 //! What a build left behind, and that says how some files are compiled: `compile_commands.json`, and the build files that the
 //! project writes itself when it is configured. Each one belongs to one build, and only says what this build does.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
+
+use build_files::OneBuild;
 
 use super::disk::{BuildTexts, untracked};
 use super::selected::{builds, file_of};
@@ -33,52 +35,92 @@ const PATTERNS: [&str; 7] = [
 /// Where they appear once the project is configured.
 const USUAL: [&str; 4] = [".config", "config.status", "Makefile", "build/Makefile"];
 
-/// The builds whose files can be used.
+/// What the selected builds change in the reading of the project.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Leftovers {
-    /// Nobody looks at only one build.
-    #[default]
-    All,
-    /// Only those in these folders.
-    Of(BTreeSet<String>),
+pub struct Leftovers {
+    /// The builds whose files can be used: only those in these folders. `None` when nobody looks at only one build.
+    folders: Option<BTreeSet<String>>,
+    /// The values that describe the build, `BOARD=uno`: they count for the Makefiles that are read for one value at a time.
+    values: BTreeMap<String, String>,
 }
 
 impl Leftovers {
+    /// Nobody looks at only one build.
+    pub const ALL: Self = Self {
+        folders: None,
+        values: BTreeMap::new(),
+    };
+
     /// Those of the build with this name. A configuration that was never built has nothing.
     pub fn of_build(folder: &Path, name: &str) -> Self {
         let file = file_of(name);
-        let is_left = file == name && !name.ends_with("defconfig") && folder.join(file).is_file();
+        let is_file = folder.join(file).is_file();
+        let is_left = file == name && !name.ends_with("defconfig") && is_file;
         let own = is_left.then(|| folder_of(file).to_owned());
-        Self::Of(own.into_iter().collect())
+        let values = OneBuild::of_values(name).filter(|_| !is_file);
+        Self {
+            folders: Some(own.into_iter().collect()),
+            values: values.map(|build| build.values()).unwrap_or_default(),
+        }
     }
 
-    /// Several editors use the same project.
-    pub fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Of(mut one), Self::Of(other)) => {
-                one.extend(other);
-                Self::Of(one)
-            }
-            _ => Self::All,
+    /// Only the values of a build that they describe. The files of all the builds are used.
+    pub fn of_values(folder: &Path, name: &str) -> Self {
+        Self {
+            folders: None,
+            ..Self::of_build(folder, name)
         }
+    }
+
+    /// Several editors use the same project. When they don't give the same values, the usual ones are read.
+    pub fn and(self, other: Self) -> Self {
+        let values = match self.values == other.values {
+            true => self.values,
+            false => BTreeMap::new(),
+        };
+        let folders = self.folders.zip(other.folders).map(|(mut one, other)| {
+            one.extend(other);
+            one
+        });
+        Self { folders, values }
     }
 
     /// Whether the files of the build in this folder are used.
     pub fn has(&self, build: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Of(folders) => folders.contains(build),
-        }
+        let folders = self.folders.as_ref();
+        folders.is_none_or(|folders| folders.contains(build))
+    }
+
+    /// The value of an option, when one was chosen.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    pub fn values(&self) -> Vec<(Box<str>, Box<str>)> {
+        let values = self.values.iter();
+        values
+            .map(|(name, value)| (name.as_str().into(), value.as_str().into()))
+            .collect()
     }
 
     /// To compare it with the one of an index.
     pub fn text(&self) -> String {
-        match self {
-            Self::All => "all".into(),
-            Self::Of(folders) => folders.iter().map(|one| format!("/{one}\n")).collect(),
+        let mut text = match &self.folders {
+            None => "all".into(),
+            Some(folders) => folders
+                .iter()
+                .map(|one| format!("/{one}\n"))
+                .collect::<String>(),
+        };
+        for (name, value) in &self.values {
+            text += &format!("{name}={value}\n");
         }
+        text
     }
 }
+
+/// [`Leftovers::ALL`], for those who only look at it.
+pub static ALL: Leftovers = Leftovers::ALL;
 
 fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)

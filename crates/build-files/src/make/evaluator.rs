@@ -111,6 +111,10 @@ pub(crate) struct Evaluator<'p, 'c> {
     /// The files and the folders that are asked and not in the project, from its folder. A link can lead to them.
     pub missing: HashSet<Box<str>>,
     pub too_big: Rc<TooBig>,
+    /// Only the usual options are read, as `make` alone does: nobody gives any. The files that are too big can then be read.
+    pub is_usual: bool,
+    /// One of the files that are too big was needed.
+    pub needs_usual: bool,
     /// How much the conditions grow with each file that is included, those inside it too.
     pub growth: HashMap<Box<str>, usize>,
     /// The configurations where the links lead to what the `include`s need: `include chip/Make.defs` says which folders `chip` can be.
@@ -138,6 +142,10 @@ pub(crate) struct TooBig {
     pub files: HashSet<Box<str>>,
     /// The variables that they set. Without these files, they look like options that the user doesn't give.
     pub names: HashSet<Box<str>>,
+    /// The option whose usual value is not the same in all the Makefiles: `BOARD ?= native`.
+    pub choice: Option<Box<str>>,
+    /// The options that the user chose, instead of the usual ones.
+    pub chosen: Vec<(Box<str>, Box<str>)>,
 }
 
 impl TooBig {
@@ -254,6 +262,8 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             not_included: HashSet::default(),
             linked: When::ALWAYS,
             too_big: Rc::default(),
+            is_usual: false,
+            needs_usual: false,
             growth: HashMap::default(),
             values: HashMap::default(),
         }
@@ -292,7 +302,8 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let Some(text) = self.files.text(path) else {
             return false;
         };
-        if self.too_big.files.contains(path) {
+        if !self.is_usual && self.too_big.files.contains(path) {
+            self.needs_usual = true;
             self.included.insert(path.into());
             return true;
         }
@@ -641,9 +652,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     fn assign_empty(&mut self, name: &Rc<str>, when: When) {
         let option = self.option_id(name);
         let given = match self.in_names {
+            None if !self.is_usual => self.conditions.is_set(option),
             // The options are known: it isn't one.
-            Some(_) => When::NEVER,
-            None => self.conditions.is_set(option),
+            _ => When::NEVER,
         };
         let variable = self.variables.entry(name.clone()).or_default();
         let missing = self.conditions.without(when, variable.defined.0);
@@ -705,6 +716,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         for (name, when) in names {
             let value = self.value(&name, when);
             let value = value.when(self.conditions, when);
+            // In one piece when nothing changes it: the next Makefiles read it again and again.
+            let value = match value.always() {
+                Some(text) => Text::literal(text),
+                None => value,
+            };
             found.push(Given { name, when, value });
         }
         self.is_recipe = around;
@@ -766,7 +782,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 let missing = self.conditions.without(when, variable.defined.0);
                 let option = self.option_id(name);
                 // With known options, it isn't one.
-                let is_option = self.in_names.is_none() && !self.is_part_of_names(value, missing);
+                let is_option = self.in_names.is_none()
+                    && !self.is_usual
+                    && !self.is_part_of_names(value, missing);
                 let given = match is_option {
                     true => self.conditions.is_set(option),
                     false => When::NEVER,
@@ -834,6 +852,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             return Text::default();
         }
         let option = self.option_id(name);
+        if self.is_usual && !self.sources.contains_key(&option) {
+            return Text::default();
+        }
         if let Some(known) = self.in_names.as_ref().filter(|_| self.is_name) {
             let mut found = Text::default();
             // Without a value, nobody can say which variable it is.

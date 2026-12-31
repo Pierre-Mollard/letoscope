@@ -1689,7 +1689,7 @@ impl Owner {
         let editors = editors.filter(|editor| editor.number != 0);
         let all = editors.map(|editor| match &editor.selected {
             Some(one) => Leftovers::of_build(&self.folder, &one.build.name),
-            None => Leftovers::All,
+            None => Leftovers::ALL,
         });
         all.reduce(Leftovers::and).unwrap_or_default()
     }
@@ -1705,7 +1705,7 @@ impl Owner {
             index.and_then(IndexFile::selected_build)
         };
         let name = editor.first.build.clone().or_else(last);
-        name.map_or(Leftovers::All, |name| {
+        name.map_or(Leftovers::ALL, |name| {
             Leftovers::of_build(&self.folder, &name)
         })
     }
@@ -1717,12 +1717,17 @@ impl Owner {
         if self.disk.is_looking || self.project.is_none() || self.late.is_some() {
             return;
         }
-        if self.ways.left.builds.is_empty() {
+        let left = &self.ways.left;
+        if left.builds.is_empty() && left.choice.is_none() {
             return;
         }
         let wanted = self.leftovers();
-        let is_other = |build: &String| wanted.has(build) != self.disk.leftovers.has(build);
-        if self.ways.left.builds.iter().any(is_other) {
+        let now = &self.disk.leftovers;
+        let is_other = |build: &String| wanted.has(build) != now.has(build);
+        // `BOARD=uno`, when the Makefiles are read for one board at a time.
+        let choice = left.choice.as_deref();
+        let is_chosen = choice.is_some_and(|name| wanted.value(name) != now.value(name));
+        if is_chosen || left.builds.iter().any(is_other) {
             self.disk.is_build_new = true;
             self.look();
         }

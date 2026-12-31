@@ -58,6 +58,8 @@ pub(crate) struct SubMake {
     pub file: Option<String>,
     pub targets: Vec<Word>,
     pub variables: Vec<Given>,
+    /// `A=b make`: the Makefile can change them, unlike those after `make`.
+    pub environment: Vec<Given>,
 }
 
 /// What some commands do.
@@ -198,6 +200,23 @@ fn one(
     done: &mut Done,
 ) {
     let (commands, target) = (&ran.commands, &ran.target);
+    // `A=b "$(MAKE)"`: the quotes change nothing.
+    let count = given_before(&command.words);
+    if let Some(word) = command.words.get_mut(count)
+        && has_quoted(&word.text)
+        && let Some(text) = commands.text(&word.text).always()
+    {
+        word.text = text;
+    }
+    let after = command.words.get(count);
+    let is_make = |word: &Word| matches!(word.text.rsplit('/').next(), Some("make" | "gmake"));
+    let given: Vec<Word> = match after.is_some_and(is_make) {
+        true => command
+            .words
+            .drain(..given_before(&command.words))
+            .collect(),
+        false => Vec::new(),
+    };
     let Some(first) = command.words.first() else {
         return;
     };
@@ -237,7 +256,7 @@ fn one(
             continue;
         };
         if is_make {
-            sub_make(all, commands, command, when, &folder, done);
+            sub_make(all, &given, commands, command, when, &folder, done);
             continue;
         }
         if start_script(all, command, when, &folder, done) {
@@ -316,6 +335,7 @@ fn start_script(
         file: Some(path),
         targets: Vec::new(),
         variables: given.collect(),
+        environment: Vec::new(),
     });
     true
 }
@@ -401,13 +421,41 @@ fn start_scripts(
             file: Some(path),
             targets: Vec::new(),
             variables,
+            environment: Vec::new(),
         });
     }
     is_found
 }
 
+/// `A=b`
+fn given_in(all: &mut Evaluator, commands: &Commands, word: &Word) -> Option<Given> {
+    let (name, value) = word.text.split_once('=')?;
+    let mut value = commands.text(value).when(all.conditions, word.when);
+    value.pieces.retain(|piece| piece.when != When::NEVER);
+    Some(Given {
+        name: name.trim_end_matches([':', '+']).into(),
+        when: word.when,
+        value,
+    })
+}
+
+/// How many words before the command give it a variable: `A=b C=d make`.
+fn given_before(words: &[Word]) -> usize {
+    let is_given = |word: &&Word| {
+        word.text.split_once('=').is_some_and(|(name, _)| {
+            let is_start = |one: char| one.is_ascii_alphabetic() || one == '_';
+            name.starts_with(is_start)
+                && name
+                    .chars()
+                    .all(|one| one.is_ascii_alphanumeric() || one == '_')
+        })
+    };
+    words.iter().take_while(is_given).count()
+}
+
 fn sub_make(
     all: &mut Evaluator,
+    given: &[Word],
     commands: &Commands,
     command: &Command,
     when: When,
@@ -420,6 +468,10 @@ fn sub_make(
         file: None,
         targets: Vec::new(),
         variables: Vec::new(),
+        environment: given
+            .iter()
+            .filter_map(|word| given_in(all, commands, word))
+            .collect(),
     };
     let mut words = command.words.iter().skip(1).peekable();
     while let Some(word) = words.next() {
@@ -445,15 +497,8 @@ fn sub_make(
         } else if let Some(file) = value("-f").or_else(|| value("--file=")) {
             found.file = all.path_from(&found.folder, &file);
         } else if text.starts_with('-') || only_unknown(text).is_some() {
-        } else if let Some((name, value)) = text.split_once('=') {
-            let name = name.trim_end_matches([':', '+']);
-            let mut value = commands.text(value).when(all.conditions, word.when);
-            value.pieces.retain(|piece| piece.when != When::NEVER);
-            found.variables.push(Given {
-                name: name.into(),
-                when: word.when,
-                value,
-            });
+        } else if let Some(given) = given_in(all, commands, word) {
+            found.variables.push(given);
         } else {
             found
                 .targets

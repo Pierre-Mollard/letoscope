@@ -1,6 +1,8 @@
 //! One build, as a file that it left behind describes it: `.config`, `compile_commands.json`, or the `config.mak`
 //! of `./configure`. It can also be some values that the user gives, such as `BUILD_TLS=yes`.
 
+use std::collections::BTreeMap;
+
 use crate::FolderKind;
 use crate::conditions::{Condition, Test, Unknown, is_on};
 use crate::hash::{HashMap, HashSet};
@@ -129,6 +131,14 @@ impl OneBuild {
             options,
             ..Self::default()
         })
+    }
+
+    /// The options that have a value, in order.
+    pub fn values(&self) -> BTreeMap<String, String> {
+        let options = self.options.iter();
+        options
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
     }
 
     /// `config.mak`, that `./configure` writes for the Makefiles: `CONFIG_AAC=yes`, and `!CONFIG_MP3=yes` for what is off.

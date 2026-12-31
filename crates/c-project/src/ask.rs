@@ -116,6 +116,10 @@ impl OneBuild {
         })
     }
 
+    pub fn name(&self) -> &str {
+        &self.build.name
+    }
+
     pub fn title(&self) -> String {
         format!("in the build of {}", self.build.title())
     }
