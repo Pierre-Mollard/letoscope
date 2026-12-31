@@ -247,6 +247,10 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) `-Iarch/$(ARCH)/include` is each folder of the project that it can be, up to 64, when the first folder of the path is known.
 - (+) In a compile command, an unknown text stuck to a folder of the project, `$(INCDIR)$(TOPDIR)/include`, gives a folder of the headers.
 - NuttX goes from 5,922 to 8,538 C files, of 8,739. Of the 201 others, 68 are included by another `.c`. It is read in about 30 s.
+- (+) A program whose name isn't known is a compiler when the name of its variable says it (`CC`, `HOSTCC`, `CC_FOR_BUILD`, `CXX`, `COMPILE`, `AS`), or
+  when the command has `-c` or writes an object. `@PERL@ check.pl $(SOURCES)` only reads the files (LETO-137).
+- (+) The text of a command that nobody knows can have the ones of many others in it. Beyond 8,000 characters, only its start is written, with a
+  number that is the one of the whole text: two different commands stay different (LETO-136).
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 ### Meson

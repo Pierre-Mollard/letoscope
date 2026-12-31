@@ -194,3 +194,33 @@ fn chosen_files() {
         src/main.c, src/posix.c when @SEMA@ = src/posix.c, src/sysv.c when @SEMA@ = src/sysv.c";
     assert_eq!(products(&build(files)), [expected]);
 }
+
+/// `checksrc` in curl: a script reads the files, and nothing says the name of its program. It compiles nothing.
+#[test]
+fn script_that_only_reads_the_files() {
+    let files: Files = &[
+        ("configure.ac", "AC_INIT([a], [1])\n"),
+        ("Makefile.am", "SUBDIRS = lib\nEXTRA_DIST = check.pl\n"),
+        (
+            "lib/Makefile.am",
+            "lib_LTLIBRARIES = liba.la\nliba_la_SOURCES = a.c\nAM_CPPFLAGS = -I$(top_srcdir)/include\n\
+             checksrc:\n\t$(CHECKSRC)(@PERL@ $(top_srcdir)/check.pl -D$(srcdir) $(liba_la_SOURCES))\n",
+        ),
+        ("lib/a.c", ""),
+        ("include/a.h", ""),
+        ("check.pl", ""),
+    ];
+    let build = build(files);
+    let a: Vec<_> = build
+        .compiled
+        .iter()
+        .filter(|one| &*one.file == "lib/a.c")
+        .collect();
+    assert_eq!(a.len(), 1);
+    assert!(
+        a[0].folders
+            .iter()
+            .any(|one| one.path.as_deref() == Some("include"))
+    );
+    assert!(a[0].macros.iter().all(|one| &*one.name != "."));
+}

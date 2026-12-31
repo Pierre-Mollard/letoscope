@@ -563,7 +563,7 @@ fn compile(
     known: &mut Known,
 ) -> Option<Compile> {
     let has = |option: &str| command.words.iter().any(|word| &*word.text == option);
-    let is_compiler = is_compiler(command);
+    let is_compiler = is_compiler(all.conditions, command);
     let has_object = has("-c");
     let is_only_read = !has_object && (has("-E") || has("-M") || has("-MM"));
     if is_only_read || !(is_compiler || has_object && !is_other_program(command)) {
@@ -1069,8 +1069,10 @@ pub(crate) fn is_source(text: &str) -> bool {
 
 /// Whether one of the first words is the name of a C compiler, or a compiler that is not known:
 /// `ccache gcc-12`, `$(CC)`.
-fn is_compiler(command: &Command) -> bool {
+fn is_compiler(conditions: &Conditions, command: &Command) -> bool {
     const MOST: usize = 5;
+    let is_assembly = |word: &Word| word.text.ends_with(".s") || word.text.ends_with(".S");
+    let has_assembly = command.words.iter().any(is_assembly);
     let mut first = command.words.iter().take(MOST);
     first.any(|word| {
         let text = &*word.text;
@@ -1081,17 +1083,47 @@ fn is_compiler(command: &Command) -> bool {
         let name =
             name.trim_end_matches(|one: char| one.is_ascii_digit() || matches!(one, '.' | '-'));
         let ends = ["cc", "clang", "++", "tcc", "icx", "CC"];
-        let is_known = ends.iter().any(|end| name.ends_with(end)) || matches!(name, "c" | "xlc");
-        is_known || is_option_compiler(text)
+        let is_assembler = (name == "as" || name.ends_with("-as")) && has_assembly;
+        let is_known = ends.iter().any(|end| name.ends_with(end))
+            || matches!(name, "c" | "xlc")
+            || is_assembler;
+        is_known || is_option_compiler(conditions, command, text)
     })
 }
 
-/// `$(CC)`, or what `./configure` or a command gives for it.
-fn is_option_compiler(text: &str) -> bool {
-    has_unknown(text)
+/// `$(CC)`, or what `./configure` or a command gives for it. The name of the variable says what it is: `@PERL@ check.pl $(SOURCES)` only
+/// reads the files. Any other name is the one of a compiler when it writes an object.
+fn is_option_compiler(conditions: &Conditions, command: &Command, text: &str) -> bool {
+    let is_program = has_unknown(text)
         && text
             .chars()
-            .all(|one| is_unknown(one) || !one.is_alphanumeric())
+            .all(|one| is_unknown(one) || !one.is_alphanumeric());
+    is_program && (is_compiler_name(&describe(conditions, text)) || writes_object(command))
+}
+
+/// Whether one of the names of a text is the one of a compiler: `CC`, `HOSTCC`, `CC_FOR_BUILD`, `CXX`, `COMPILE.c`, or `AS`.
+fn is_compiler_name(text: &str) -> bool {
+    let mut parts = text.split(|one: char| !one.is_ascii_alphanumeric());
+    parts.any(|part| {
+        let part = part.to_ascii_uppercase();
+        let ends = ["CC", "CXX", "CLANG", "CPP", "CCLD", "OBJC"];
+        // Not all that ends with them: `ALIAS`.
+        let assemblers = ["AS", "GAS", "CCAS", "HOSTAS"];
+        ends.iter().any(|end| part.ends_with(end))
+            || part.contains("COMPILE")
+            || assemblers.contains(&&*part)
+    })
+}
+
+/// `-o a.o`
+fn writes_object(command: &Command) -> bool {
+    let is_object = |text: &str| [".o", ".obj", ".lo"].iter().any(|end| text.ends_with(end));
+    let mut after = command.words.windows(2);
+    after.any(|pair| &*pair[0].text == "-o" && is_object(&pair[1].text))
+        || command
+            .words
+            .iter()
+            .any(|word| word.text.starts_with("-o") && is_object(&word.text))
 }
 
 /// `sh -c` runs a script.

@@ -589,3 +589,61 @@ fn hundreds_of_options() {
     assert_eq!(found.len(), 301);
     assert!(found.contains(&"f7.c when CONFIG_7 = yes".to_owned()));
 }
+
+/// Each line asks the compiler with all the flags before it: written in full, the text of the command doubles each time.
+#[test]
+fn chain_of_questions_to_the_compiler() {
+    let mut make = String::from(
+        "cc-option = $(shell if $(CC) $(CFLAGS) $(1) -S -o /dev/null; then echo \"$(1)\"; else echo \"$(2)\"; fi)\n",
+    );
+    for number in 0..40 {
+        make += &format!("CFLAGS := $(CFLAGS) $(call cc-option,-W{number},)\n");
+    }
+    make += "a.o: a.c\n\t$(CC) -Iinc $(CFLAGS) -DLAST -c a.c\n";
+    let build = build(&[("Makefile", &make), ("a.c", ""), ("inc/a.h", "")]);
+    let a = &build.compiled[0];
+    assert_eq!(a.folders[0].path.as_deref(), Some("inc"));
+    assert!(a.macros.iter().any(|one| &*one.name == "LAST"));
+    // Each question is still another one, and what is written stays short.
+    let shown: Vec<String> = a.unknown.iter().map(|(_, one)| one.to_string()).collect();
+    let mut different = shown.clone();
+    different.sort();
+    different.dedup();
+    assert!(different.len() >= 40, "{}", different.len());
+    assert!(shown.iter().all(|one| one.len() < 10_000));
+}
+
+/// The name of a variable says whether it is a compiler. Any program that writes an object is one too.
+#[test]
+fn compilers_with_a_name_that_is_not_known() {
+    let make = |command: &str| format!("all:\n\t{command}\n");
+    let is_compiled = |command: &str| {
+        let make = make(command);
+        !build(&[("Makefile", &make), ("a.c", ""), ("b.S", "")])
+            .compiled
+            .is_empty()
+    };
+    for command in [
+        "$(CC) a.c",
+        "$(Q)$(HOSTCC) a.c -o a",
+        "$(CC_FOR_BUILD) a.c -o a",
+        "$(CROSS)$(CC) a.c",
+        "$(CCACHE) $(CROSS_COMPILE)gcc a.c",
+        "$(TOOL) -c a.c",
+        "$(TOOL) a.c -o a.o",
+        "$(AS) $(ASFLAGS) b.S",
+        "as b.S",
+        "$(HOST_AS) b.S",
+    ] {
+        assert!(is_compiled(command), "{command}");
+    }
+    for command in [
+        "$(PERL) check.pl -D. a.c",
+        "$(PYTHON) make.py a.c > b.c",
+        "$(CTAGS) a.c",
+        "$(ALIAS) b.S",
+        "$(Q)$(INDENT) a.c -o a.txt",
+    ] {
+        assert!(!is_compiled(command), "{command}");
+    }
+}

@@ -8,6 +8,7 @@
 //! `lib$(NAME).a` is compared, cut and matched like any other word.
 
 use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use crate::conditions::{Conditions, Partial, PartialPart, Test, UnknownId, When};
@@ -617,19 +618,64 @@ fn is(conditions: &mut Conditions, unknown: &str, known: &str) -> When {
 }
 
 /// A text with the names of its unknowns: `lib$(NAME).a`.
+///
+/// The name of an unknown can have others, always older than it: `$(patsubst %.h,%.o,$(NAME)/a.h)`. When each one has the one before
+/// it twice, as with a list of `CFLAGS := $(CFLAGS) $(call cc-option,-Wall)`, the whole text doubles each time: only its start is
+/// then written, with a number that is the one of the whole.
 pub(crate) fn describe(conditions: &Conditions, text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
+    write_names(conditions, text, &mut shown);
+    if shown.len() <= MOST_WRITTEN {
+        return shown;
+    }
+    let mut end = START_OF_LONG;
+    while !shown.is_char_boundary(end) {
+        end -= 1;
+    }
+    let number = number_of(conditions, text, &mut HashMap::default());
+    format!("{}... #{number:016x}", &shown[..end])
+}
+
+/// Beyond this, in bytes, a text is only written by its start.
+const MOST_WRITTEN: usize = 8000;
+const START_OF_LONG: usize = 200;
+
+/// Stops once it is too long.
+fn write_names(conditions: &Conditions, text: &str, shown: &mut String) {
+    if !has_unknown(text) {
+        return *shown += text;
+    }
     for letter in text.chars() {
         match unknown_of(letter) {
-            Some(unknown) => shown += &conditions.get(unknown).to_string(),
+            Some(unknown) => write_names(conditions, &conditions.get(unknown).to_string(), shown),
             None => shown.push(letter),
         }
+        if shown.len() > MOST_WRITTEN {
+            return;
+        }
     }
-    // The name of an unknown can have others, always older than it: `$(patsubst %.h,%.o,$(NAME)/a.h)`.
-    match has_unknown(&shown) {
-        true => describe(conditions, &shown),
-        false => shown,
+}
+
+/// The same number for the same text, without writing it. Each unknown is only read once.
+fn number_of(conditions: &Conditions, text: &str, known: &mut HashMap<UnknownId, u64>) -> u64 {
+    let mut number = DefaultHasher::new();
+    for letter in text.chars() {
+        let Some(unknown) = unknown_of(letter) else {
+            letter.hash(&mut number);
+            continue;
+        };
+        let inside = match known.get(&unknown) {
+            Some(&inside) => inside,
+            None => {
+                let name = conditions.get(unknown).to_string();
+                let inside = number_of(conditions, &name, known);
+                known.insert(unknown, inside);
+                inside
+            }
+        };
+        inside.hash(&mut number);
     }
+    number.finish()
 }
 
 #[cfg(test)]
