@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use super::evaluator::{Evaluator, Scope, relative};
+use super::links::existing;
 use super::template::{Function, Template};
 use super::variables::{Body, Origin, Variable};
 use crate::conditions::{Test, Unknown, When};
@@ -16,6 +17,9 @@ use crate::text::{
 /// How many words that depend on options a word with an unknown is compared with, one by one. Each answer
 /// depends on other options, so all of them together can be a condition with `2^n` cases.
 const MOST_COMPARED: usize = 4;
+
+/// Beyond this number of words, when each one of them is there is not a part of the answer.
+const MOST_REASONS: usize = 64;
 
 /// What `$(origin)` says of an option.
 const USER: &str = "command line";
@@ -563,6 +567,8 @@ impl Evaluator<'_, '_> {
             }
         }
         let mut found = Vec::new();
+        // The text of the whole list, once it is needed.
+        let mut whole: Option<String> = None;
         for word in self.words(text) {
             let mut left = word.when;
             let is_compared = |pattern: &&Word| {
@@ -572,16 +578,24 @@ impl Evaluator<'_, '_> {
                     && pattern.text != word.text
                     && (pattern.text.contains('%') || can_be_same(&pattern.text, &word.text))
             };
-            let has_many = patterns.iter().filter(is_compared).count() > MOST_COMPARED;
+            let compared = patterns.iter().filter(is_compared).count();
+            let has_many = compared > MOST_COMPARED;
             if has_many {
-                // Only one question for all of them.
+                // Only one question for all of them, without saying when each one is there if there are too many.
                 let mut there = When::NEVER;
+                if compared > MOST_REASONS {
+                    there = When::ALWAYS;
+                }
                 for pattern in patterns.iter().filter(is_compared) {
+                    if there == When::ALWAYS {
+                        break;
+                    }
                     there = self.conditions.or(there, pattern.when);
                 }
                 let shown = describe(self.conditions, &word.text);
                 // The whole list: another one can start with the same words.
-                let text = format!("{shown} is in {}", list.describe(self.conditions));
+                let list = whole.get_or_insert_with(|| list.describe(self.conditions));
+                let text = format!("{shown} is in {list}");
                 let is_one = self.conditions.test(Test::Other(text.into()));
                 let when = self.conditions.and(there, is_one);
                 let kept = self.conditions.and(left, when);
@@ -817,6 +831,27 @@ impl Evaluator<'_, '_> {
                 found.push(When::ALWAYS, " ");
                 continue;
             };
+            if !pattern.contains(['*', '?', '[']) && self.is_made_and_included(&path) {
+                // Before the build it isn't there, and nobody knows which one of them reads this.
+                let shown = describe(self.conditions, pattern);
+                let is_there = Test::Other(format!("the file {shown} is there").into());
+                let is_there = self.conditions.test(is_there);
+                let when = self.conditions.and(word.when, is_there);
+                found.push(when, pattern.clone());
+                found.push(When::ALWAYS, " ");
+                continue;
+            }
+            if has_unknown(&path) && !path.contains(['*', '?', '[']) {
+                // `boards/$(BOARD)/common`: it is there for the boards that have this folder.
+                let mut there = When::NEVER;
+                for file in existing(self.conditions, self.files, &path) {
+                    there = self.conditions.or(there, file.when);
+                }
+                let when = self.conditions.and(word.when, there);
+                found.push(when, self.absolute(&path));
+                found.push(When::ALWAYS, " ");
+                continue;
+            }
             for file in self.files.matching(&path) {
                 let shown = self.shown_like(pattern, file);
                 found.push(word.when, shown);
@@ -824,6 +859,20 @@ impl Evaluator<'_, '_> {
             }
         }
         found
+    }
+
+    /// Whether a file isn't in the project, and the Makefile that is read includes it: something has to make it.
+    fn is_made_and_included(&self, path: &str) -> bool {
+        if self.files.has(path) || self.files.has_folder(path) {
+            return false;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let text = self.files.text(&self.place.file).unwrap_or_default();
+        text.lines().any(|line| {
+            let mut words = line.split_whitespace();
+            matches!(words.next(), Some("include" | "-include" | "sinclude"))
+                && words.any(|word| word.rsplit('/').next() == Some(name))
+        })
     }
 
     /// A path of the project written like a pattern that gives it: `../src/a.c` for `../src/*.c`.
@@ -877,6 +926,14 @@ pub(crate) fn with_stem(pattern: &str, stem: &str) -> String {
 
 /// What `echo a b` writes, when the shell has nothing to replace in it.
 fn echoed(command: &str) -> Option<String> {
+    // `echo $(CURDIR) | sed -e 's/ /\\ /g'`: without any space, it changes nothing.
+    if let Some((echo, sed)) = command.split_once('|') {
+        let script = sed.trim().strip_prefix("sed ")?.trim_start();
+        let script = script.strip_prefix("-e ").unwrap_or(script).trim();
+        let is_for_spaces = script.starts_with("'s/ /") && script.ends_with("/g'");
+        let found = echoed(echo).filter(|_| is_for_spaces)?;
+        return (!found.contains(' ')).then_some(found);
+    }
     const SPECIAL: &str = "|&;<>()$`\\\"'*?[]#~{}!\n";
     let text = command.trim().strip_prefix("echo ")?;
     let words: Vec<_> = text.split_whitespace().collect();

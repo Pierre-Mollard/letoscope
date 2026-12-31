@@ -6,6 +6,7 @@ pub(crate) mod evaluator;
 mod functions;
 mod inherited;
 mod lines;
+pub(crate) mod links;
 mod products;
 pub(crate) mod rules;
 pub(crate) mod script;
@@ -15,7 +16,7 @@ pub(crate) mod template;
 pub(crate) mod variables;
 mod walk;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use automake::Configured;
@@ -24,7 +25,8 @@ pub(crate) use commands::{
 };
 use commands::{Done, Known, SubMake};
 pub(crate) use evaluator::relative;
-use evaluator::{Evaluator, Given, NamesRead};
+use evaluator::{Evaluator, Given, NamesRead, TooBig};
+use links::{Link, Links};
 pub(crate) use products::Product;
 use products::{Step, Steps};
 use targets::Target;
@@ -34,7 +36,7 @@ use walk::Walk;
 use crate::conditions::{Condition, Conditions, Configuration, Unknown, UnknownId, When};
 use crate::files::Files;
 use crate::hash::{HashMap, HashSet};
-use crate::text::{Text, Word, are_same, has_unknown};
+use crate::text::{Text, Word, are_same, can_be_same, has_unknown};
 use crate::{NotRead, Place};
 
 /// The names of a Makefile in a folder, the first one that Make reads first.
@@ -51,6 +53,12 @@ const BUILD_FOLDER: &str = "build";
 
 /// Beyond this, the Makefiles start each other in too many different ways.
 const MAX_STARTS: usize = 4000;
+
+/// How many shared files can be left out, because their conditions take too much memory.
+const MOST_TOO_BIG: usize = 4;
+
+/// How many times the Makefiles that create links are read: a link can lead to what the next one needs.
+const MAX_ROUNDS: usize = 5;
 
 /// How many times the same script is read, with different arguments.
 const MOST_OF_SCRIPT: usize = 64;
@@ -75,6 +83,8 @@ struct Start {
     /// For one that is read again as if it was started from a build folder: only what it does in these
     /// configurations is kept.
     limit: Option<When>,
+    /// What its rules make with a command that can create a link, from the folder of the project.
+    linked: Vec<Rc<str>>,
     /// The number of the same one, read from its own folder.
     from_own: Option<usize>,
 }
@@ -88,7 +98,12 @@ fn is_makefile(path: &str) -> bool {
 
 /// What a Makefile does.
 struct Read {
+    /// See [`Evaluator::growth`].
+    growth: HashMap<Box<str>, usize>,
     included: HashSet<Box<str>>,
+    missing: HashSet<Box<str>>,
+    not_included: HashSet<Box<str>>,
+    linked: Vec<Rc<str>>,
     done: Done,
     exported: Vec<Given>,
     refused: When,
@@ -121,44 +136,251 @@ impl Found {
 
 /// `wants_targets` is for [`Found::targets`].
 pub(crate) fn read(conditions: &mut Conditions, files: &Files, wants_targets: bool) -> Found {
+    let mut too_big = TooBig::default();
+    loop {
+        match read_without(conditions, files, wants_targets, &too_big) {
+            Ok(found) => return found,
+            Err(file) => {
+                let text = files.text(&file).unwrap_or_default();
+                too_big.add(file, &text);
+            }
+        }
+        // Everything is read again without it: nothing stays of these conditions.
+        *conditions = conditions.with_same_names();
+    }
+}
+
+/// Reads them without some shared files. The error is another one that has to be left out: a Makefile takes all the memory because
+/// of it, and the others would not be read.
+fn read_without(
+    conditions: &mut Conditions,
+    files: &Files,
+    wants_targets: bool,
+    too_big: &TooBig,
+) -> Result<Found, Box<str>> {
+    let too_big = Rc::new(too_big.clone());
     let root = conditions.unknown(Unknown::Text("the folder of the project".into()));
-    let mut all = Makefiles {
-        conditions,
-        files,
-        root,
-        starts: Vec::new(),
-        not_read: Vec::new(),
-        names_read: Rc::default(),
-        configured: HashMap::default(),
-        included: HashSet::default(),
-        targets: Vec::new(),
-        with_targets: wants_targets.then(HashSet::default),
+    let mut all = Makefiles::new(conditions, files, root, Links::default(), wants_targets);
+    all.too_big = too_big.clone();
+    all.read_all();
+    if let Some(file) = all.new_too_big() {
+        return Err(file);
+    }
+    let missing = std::mem::take(&mut all.missing);
+    let makers = all.link_makers(&missing);
+    let scripts = all.scripts_with_links();
+    if makers.is_empty() && scripts.is_empty() {
+        return Ok(all.finish());
+    }
+    let list = find_links(all.conditions, files, root, &makers, &scripts);
+    let links = Links::new(all.conditions, files, list);
+    let mut missing = missing.iter();
+    if !missing.any(|path| !links.follow(all.conditions, files, path).is_empty()) {
+        return Ok(all.finish());
+    }
+    drop(all);
+    let mut all = Makefiles::new(conditions, files, root, links, wants_targets);
+    all.too_big = too_big;
+    all.read_all();
+    Ok(all.finish())
+}
+
+/// The links that some Makefiles and some scripts create. A link can lead to the file that says how to create another one, so
+/// they are read until nothing new is found.
+fn find_links(
+    conditions: &mut Conditions,
+    files: &Files,
+    root: UnknownId,
+    makers: &HashSet<Rc<str>>,
+    scripts: &[Rc<str>],
+) -> Vec<Link> {
+    // Their conditions are not kept: they would take a lot of memory for nothing.
+    let mut own = conditions.with_same_names();
+    let mut list: Vec<Link> = Vec::new();
+    let add = |list: &mut Vec<Link>, found: Vec<Link>| {
+        let before = list.len();
+        for link in found {
+            if !list.contains(&link) {
+                list.push(link);
+            }
+        }
+        list.len() > before
     };
-    all.find();
-    let mut next = 0;
-    let mut has_tried = false;
-    while next < all.starts.len() {
-        if all.conditions.are_many() {
-            all.leave_rest(next);
+    let mut reader = Makefiles::new(&mut own, files, root, Links::default(), false);
+    for path in scripts {
+        let found = reader.links_of_script(path);
+        add(&mut list, found);
+    }
+    drop(reader);
+    for _ in 0..MAX_ROUNDS {
+        let links = Links::new(&mut own, files, list.clone());
+        let mut reader = Makefiles::new(&mut own, files, root, links, false);
+        reader.only = Some(makers.clone());
+        reader.read_all();
+        let found = std::mem::take(&mut reader.found_links);
+        if !add(&mut list, found) {
             break;
         }
-        if !all.is_part(next) {
-            all.read(next);
-        }
-        next += 1;
-        if next == all.starts.len() && !has_tried {
-            has_tried = true;
-            all.try_build_folders();
+    }
+    conditions.add_names_of(&own);
+    list
+}
+
+impl<'p, 'c> Makefiles<'p, 'c> {
+    fn new(
+        conditions: &'p mut Conditions<'c>,
+        files: &'p Files<'p>,
+        root: UnknownId,
+        links: Links,
+        wants_targets: bool,
+    ) -> Self {
+        Self {
+            conditions,
+            files,
+            root,
+            links: Rc::new(links),
+            found_links: Vec::new(),
+            missing: HashSet::default(),
+            not_included: HashSet::default(),
+            only: None,
+            too_big: Rc::default(),
+            growth: None,
+            starts: Vec::new(),
+            not_read: Vec::new(),
+            names_read: Rc::default(),
+            configured: HashMap::default(),
+            included: HashSet::default(),
+            targets: Vec::new(),
+            with_targets: wants_targets.then(HashSet::default),
         }
     }
-    all.conditions.end_lines();
-    all.finish()
+
+    fn read_all(&mut self) {
+        let all = self;
+        all.find();
+        let mut next = 0;
+        let mut has_tried = false;
+        while next < all.starts.len() {
+            if all.conditions.are_many() {
+                all.leave_rest(next);
+                break;
+            }
+            if !all.is_part(next) {
+                all.read(next);
+            }
+            next += 1;
+            if next == all.starts.len() && !has_tried {
+                has_tried = true;
+                all.try_build_folders();
+            }
+        }
+        all.conditions.end_lines();
+    }
+
+    /// The shared file that makes one Makefile take most of the memory, when there is not enough left for the others.
+    fn new_too_big(&self) -> Option<Box<str>> {
+        if !self.conditions.are_many() || self.too_big.files.len() >= MOST_TOO_BIG {
+            return None;
+        }
+        let (most, growth) = self.growth.as_ref()?;
+        // Without it, the others would still not have enough.
+        if most * 2 < self.conditions.size() {
+            return None;
+        }
+        // Of those that have nearly all of it, the most outside: what is in it would be too big too. But not a file that only a few
+        // Makefiles need, around the one that all of them include: `Makefile.include`.
+        let files = growth.iter().filter(|(_, grown)| **grown * 5 >= most * 4);
+        let mut files: Vec<_> = files.collect();
+        files.sort_by(|one, other| (other.1, one.0).cmp(&(one.1, other.0)));
+        let mut files = files
+            .into_iter()
+            .map(|(file, _)| (file, self.users_of(file)));
+        let first = files.next()?;
+        let (file, _) = files.fold(first, |best, other| match other.1 > best.1 * 4 {
+            true => other,
+            false => best,
+        });
+        Some(file.clone())
+    }
+
+    /// How many Makefiles include a file, from its name.
+    fn users_of(&self, file: &str) -> usize {
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let is_include = |line: &str| {
+            let mut words = line.split_whitespace();
+            matches!(words.next(), Some("include" | "-include" | "sinclude"))
+                && words.any(|word| word.rsplit('/').next() == Some(name))
+        };
+        let texts = self.files.paths().filter(|path| is_makefile(path));
+        let texts = texts.filter_map(|path| self.files.text(path));
+        texts.filter(|text| text.lines().any(is_include)).count()
+    }
+
+    /// The Makefiles with a rule that makes a missing file, or a folder around it, with a command that can create a link.
+    fn link_makers(&self, missing: &HashSet<Box<str>>) -> HashSet<Rc<str>> {
+        let can_be = |place: &str| {
+            missing.iter().any(|path| {
+                let mut names = path.split('/');
+                place.split('/').all(|wanted| {
+                    names.next().is_some_and(|name| {
+                        wanted == name
+                            || (has_unknown(wanted) || has_unknown(name))
+                                && can_be_same(wanted, name)
+                    })
+                })
+            })
+        };
+        let makers = self.starts.iter().filter(|start| {
+            let mut places = start.linked.iter();
+            places.any(|place| can_be(place))
+        });
+        makers.map(|start| start.file.clone()).collect()
+    }
+
+    /// The scripts that can make a file that the Makefiles include, when nothing starts them: `./configure.sh board`.
+    fn scripts_with_links(&self) -> Vec<Rc<str>> {
+        let names = self.not_included.iter();
+        let names = names.map(|path| path.rsplit('/').next().unwrap_or(path));
+        let names: HashSet<&str> = names.filter(|name| !has_unknown(name)).collect();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let scripts = self.files.paths().filter(|path| {
+            script::is_script(path) && {
+                let text = self.files.text(path).unwrap_or_default();
+                let mut links = text.lines().filter(|line| line.contains("ln -"));
+                links.next().is_some() && names.iter().any(|name| text.contains(name))
+            }
+        });
+        scripts.map(Rc::from).collect()
+    }
+
+    fn links_of_script(&mut self, path: &str) -> Vec<Link> {
+        let mut all = Evaluator::new(self.conditions, self.files, "", path, self.root);
+        let (mut known, mut done) = (Known::default(), Done::default());
+        for ran in script::read(&mut all, path) {
+            commands::read(&mut all, ran, &mut known, &mut done);
+        }
+        done.links
+    }
 }
 
 struct Makefiles<'p, 'c> {
     conditions: &'p mut Conditions<'c>,
     files: &'p Files<'p>,
     root: UnknownId,
+    /// The links that the build creates, from the readings before this one.
+    links: Rc<Links>,
+    found_links: Vec<Link>,
+    /// What is asked and not in the project.
+    missing: HashSet<Box<str>>,
+    not_included: HashSet<Box<str>>,
+    /// When only some Makefiles are read, with the scripts that they start.
+    only: Option<HashSet<Rc<str>>>,
+    /// The files that are not read, because their conditions take too much memory.
+    too_big: Rc<TooBig>,
+    /// For the Makefile whose conditions grow the most: how much, and how much with each file that it includes.
+    growth: Option<(usize, HashMap<Box<str>, usize>)>,
     starts: Vec<Start>,
     not_read: Vec<NotRead>,
     /// The names of the variables that they read.
@@ -199,13 +421,33 @@ impl Makefiles<'_, '_> {
         }));
         self.starts.sort_by(|one, other| one.file.cmp(&other.file));
         let texts = self.files.paths().filter(|path| is_makefile(path));
-        let texts = texts.filter_map(|path| self.files.text(path));
         let mut names = BTreeSet::new();
-        for text in texts {
+        // Whether each one is the folder of the project: never when one Makefile says something else.
+        let mut of_project: BTreeMap<Box<str>, bool> = BTreeMap::new();
+        for path in texts {
+            let Some(text) = self.files.text(path) else {
+                continue;
+            };
             names.extend(evaluator::names_read(&text).map(Box::from));
+            for (name, inside) in evaluator::proofs(&text) {
+                let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                let is_there = |folder| {
+                    let path = crate::files::joined(folder, inside);
+                    path.is_some_and(|path| self.files.has(&path))
+                };
+                let is_top = is_there("");
+                if is_top || is_there(folder) {
+                    *of_project.entry(name.into()).or_insert(true) &= is_top;
+                }
+            }
         }
-        self.names_read = Rc::new(NamesRead::new(names));
+        let of_project = of_project.into_iter().filter(|(_, is_top)| *is_top);
+        let of_project = of_project.map(|(name, _)| name).collect();
+        self.names_read = Rc::new(NamesRead::new(names, of_project));
         self.leave_kbuild();
+        if let Some(only) = &self.only {
+            self.starts.retain(|start| only.contains(&start.file));
+        }
         let given = self
             .conditions
             .configuration()
@@ -270,14 +512,26 @@ impl Makefiles<'_, '_> {
     }
 
     fn read(&mut self, number: usize) {
+        let size = self.conditions.size();
         let Read {
+            growth,
             included,
+            missing,
+            not_included,
+            linked,
             mut done,
             exported,
             refused,
             mut not_read,
         } = self.read_from(number);
+        let grown = self.conditions.size() - size;
+        if self.growth.as_ref().is_none_or(|(most, _)| *most < grown) {
+            self.growth = Some((grown, growth));
+        }
         self.included.extend(included);
+        self.missing.extend(missing);
+        self.not_included.extend(not_included);
+        self.found_links.append(&mut done.links);
         if let Some(limit) = self.starts[number].limit {
             // The rest is already known from its own folder. Without any file, it is not the right one.
             let compiled = done.when_compiled(self.conditions);
@@ -304,9 +558,12 @@ impl Makefiles<'_, '_> {
                 if *file == *self.starts[number].file || same.count() >= MOST_OF_SCRIPT {
                     continue;
                 }
+            } else if self.only.is_some() {
+                continue;
             }
             self.start(number, found, &exported);
         }
+        self.starts[number].linked = linked;
         self.starts[number].compiled = done.compiled;
         self.starts[number].steps = done.steps;
         self.starts[number].refused = Some(refused);
@@ -358,6 +615,8 @@ impl Makefiles<'_, '_> {
         let (folder, file) = (start.folder.clone(), start.file.clone());
         let mut all = Evaluator::new(self.conditions, self.files, &folder, &file, self.root);
         all.names_read = self.names_read.clone();
+        all.links = self.links.clone();
+        all.too_big = self.too_big.clone();
         all.read(include_str!("usual.mk"), 1, When::ALWAYS);
         all.end_of_usual();
         let current = Text::literal(all.absolute(&folder));
@@ -377,7 +636,11 @@ impl Makefiles<'_, '_> {
             }
             return Read {
                 exported: all.environment(),
+                growth: HashMap::default(),
                 included: std::mem::take(&mut all.included),
+                missing: std::mem::take(&mut all.missing),
+                not_included: std::mem::take(&mut all.not_included),
+                linked: Vec::new(),
                 done,
                 refused: When::NEVER,
                 not_read: std::mem::take(&mut all.not_read),
@@ -415,7 +678,11 @@ impl Makefiles<'_, '_> {
         }
         let included = std::mem::take(&mut all.included);
         Read {
+            growth: std::mem::take(&mut all.growth),
             included,
+            missing: std::mem::take(&mut all.missing),
+            not_included: std::mem::take(&mut all.not_included),
+            linked: all.linked_targets(),
             done,
             exported,
             refused: all.refused,
@@ -598,6 +865,13 @@ impl Makefiles<'_, '_> {
         }
         let products = steps.products(conditions, self.files);
         let mut not_read = self.not_read;
+        not_read.extend(self.too_big.files.iter().map(|file| NotRead {
+            place: Place {
+                file: file.clone(),
+                line: 0,
+            },
+            reason: "too many options: the Makefiles that include it are read without it".into(),
+        }));
         not_read.sort();
         not_read.dedup();
         Found {
@@ -673,4 +947,39 @@ fn wanted(all: &mut Evaluator, asked: Option<&[Word]>) -> Vec<Word> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shared file that takes too much memory is left out: the others are still read, and what it would give them isn't known.
+    #[test]
+    fn without_a_shared_file() {
+        let read = |path: &str| {
+            let text = match path {
+                "Makefile" => "include big.mk\na.o: a.c\n\tcc $(FLAGS) $(OTHER) -c a.c\n",
+                "big.mk" => "export FLAGS += -Iinclude\n",
+                _ => return None,
+            };
+            Some(text.to_owned())
+        };
+        let files = Files::new(["Makefile", "a.c", "big.mk", "include/a.h"], &read);
+        let mut conditions = Conditions::new(None);
+        let mut too_big = TooBig::default();
+        too_big.add("big.mk".into(), &read("big.mk").expect("it is there"));
+        let found = read_without(&mut conditions, &files, false, &too_big);
+        let found = found.expect("nothing else is too big");
+        let [compiled] = &found.compiled[..] else {
+            panic!("only one file is compiled");
+        };
+        assert!(compiled.folders.is_empty());
+        let unknown = compiled.unknown.iter();
+        let unknown: Vec<_> = unknown
+            .map(|word| crate::text::describe(&conditions, &word.text))
+            .collect();
+        let not_known = crate::conditions::NOT_KNOWN;
+        assert_eq!(unknown, ["$(FLAGS)", not_known, "$(OTHER)"]);
+        assert_eq!(&*found.not_read[0].place.file, "big.mk");
+    }
 }

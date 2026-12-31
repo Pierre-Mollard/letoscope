@@ -14,8 +14,8 @@ use crate::text::Word;
 #[derive(Debug, Default)]
 pub(crate) struct Rules {
     pub all: Vec<Rule>,
-    /// The rules of each target that is written in full.
-    explicit: HashMap<Rc<str>, Vec<usize>>,
+    /// The rules of each target that is written in full, with when it is there in each one.
+    explicit: HashMap<Rc<str>, Vec<(usize, Vec<When>)>>,
     /// Those for a pattern such as `%.o`.
     patterns: Vec<usize>,
     /// `target: CFLAGS += -g`
@@ -127,7 +127,11 @@ impl Rules {
         } else {
             for target in &rule.targets {
                 let rules = self.explicit.entry(target.text.clone()).or_default();
-                rules.push(number);
+                match rules.last_mut() {
+                    // The same one, in other configurations.
+                    Some((last, whens)) if *last == number => whens.push(target.when),
+                    _ => rules.push((number, vec![target.when])),
+                }
             }
             // `../out/prog` can be the first one, not `.config`.
             let first = &rule.targets[0].text;
@@ -208,10 +212,9 @@ impl Rules {
     /// When a file is the target of a rule.
     pub fn target_when(&self, conditions: &mut Conditions, target: &str) -> When {
         let mut when = When::NEVER;
-        for &rule in self.explicit.get(target).into_iter().flatten() {
-            let targets = self.all[rule].targets.iter();
-            for same in targets.filter(|other| *other.text == *target) {
-                when = conditions.or(when, same.when);
+        for (_, whens) in self.explicit.get(target).into_iter().flatten() {
+            for &same in whens {
+                when = conditions.or(when, same);
             }
         }
         when
@@ -220,11 +223,11 @@ impl Rules {
     /// The rules where a target is written in full.
     pub fn explicit(&self, conditions: &mut Conditions, target: &str) -> Vec<Match> {
         let mut found = Vec::new();
-        for &number in self.explicit.get(target).into_iter().flatten() {
-            let rule = &self.all[number];
+        for (number, whens) in self.explicit.get(target).into_iter().flatten() {
+            let rule = &self.all[*number];
             let mut when = When::NEVER;
-            for same in rule.targets.iter().filter(|other| *other.text == *target) {
-                when = conditions.or(when, same.when);
+            for &same in whens {
+                when = conditions.or(when, same);
             }
             let stem = rule.pattern.as_deref().map(|pattern| stem(pattern, target));
             // `a.c: %.o: %.c` says nothing of `a.c`.
@@ -232,7 +235,7 @@ impl Rules {
                 continue;
             };
             found.push(Match {
-                rule: number,
+                rule: *number,
                 when,
                 stem: stem.into(),
                 folder: "".into(),

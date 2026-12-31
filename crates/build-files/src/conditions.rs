@@ -548,6 +548,20 @@ impl<'c> Conditions<'c> {
         conditions
     }
 
+    /// Other conditions, where the unknowns have the same numbers: a text with some of them is right in both.
+    pub fn with_same_names(&self) -> Self {
+        let mut other = Self::new(self.configuration);
+        other.add_names_of(self);
+        other
+    }
+
+    /// Adds the unknowns that only the other ones know, when these ones have found nothing since [`Self::with_same_names`].
+    pub fn add_names_of(&mut self, other: &Self) {
+        for unknown in &other.unknowns[self.unknowns.len()..] {
+            self.unknown(unknown.clone());
+        }
+    }
+
     pub fn unknown(&mut self, unknown: Unknown) -> UnknownId {
         if let Some(&known) = self.unknown_ids.get(&unknown) {
             return known;

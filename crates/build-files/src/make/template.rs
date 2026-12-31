@@ -99,6 +99,14 @@ functions! {
 }
 
 impl Template {
+    /// Whether a text written in it, or the name of one of its variables, is like that.
+    pub fn has(&self, is_text: &impl Fn(&str) -> bool, is_name: &impl Fn(&str) -> bool) -> bool {
+        self.parts.iter().any(|part| match part {
+            Part::Literal(text) => is_text(text),
+            Part::Variable(name) | Part::Replaced { name, .. } => name.has(is_name, is_name),
+            Part::Call { arguments, .. } => arguments.iter().any(|one| one.has(is_text, is_name)),
+        })
+    }
     pub fn read(text: &str) -> Self {
         let mut parts = Vec::new();
         let mut literal = String::new();

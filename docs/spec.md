@@ -222,7 +222,24 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) The programs that a Kbuild build runs, `hostprogs`, and `userprogs`, are given with their own options and folders, never those of the
   kernel (LETO-129). A file that is in the kernel and in such a program is there twice.
 - (+) A line of a Makefile whose conditions take too much is read with simpler ones: "a condition that is too long". When all the Makefiles
-  together take about 2 GB, the rest isn't read, and it is reported (LETO-95). HAProxy, with its 80 options, is read in 1 s. RIOT stops there.
+  together take about 2 GB, the rest isn't read, and it is reported (LETO-95). HAProxy, with its 80 options, is read in 1 s.
+  - (+) When one Makefile takes most of this memory because of a file that it includes, all of them are read again without this file, and it is
+    reported (LETO-128). In RIOT, `Makefile.include` is read by 650 applications, for 300 boards: without it, 1,197 of the 2,724 C files are
+    covered, instead of none. The applications are not.
+  - (+) The variables that such a file sets are not options of the user: nobody knows what they add. When a C file has no other folder for its
+    headers, they are found as if no build file explained it.
+- The links that the build creates are followed (LETO-126): `ln -s`, in a rule or in a script that it starts. When a path isn't in the project and goes
+  through a link, each file or folder that it can be is given, with its condition: `chip/Make.defs` is `src/stm32/Make.defs` when `CHIP = stm32`.
+  - (+) It works for `include`, `VPATH`, `-I`, `make -C` and the compiled files. An `include` also proves which folders the link can be.
+  - (+) A script that nothing starts, such as `./configure.sh board`, is read for its links when a Makefile includes a file that it makes.
+  - (+) With more than 128 possible files, only the lines that three quarters of them say are read, and it is reported.
+  - (+) The condition of the link itself isn't kept: without the link, the build doesn't work.
+  - (+) `$(wildcard .config)`, when the same Makefile includes this file and it isn't in the project, can be there or not.
+- (+) A variable set with `?=` to an extension or to `/`, as `OBJEXT ?= .o`, is not an option.
+- (+) An option that an `include` proves to be the folder of the project is the same one in all the Makefiles, unless one of them proves something else.
+- (+) `-Iarch/$(ARCH)/include` is each folder of the project that it can be, up to 64, when the first folder of the path is known.
+- (+) In a compile command, an unknown text stuck to a folder of the project, `$(INCDIR)$(TOPDIR)/include`, gives a folder of the headers.
+- NuttX goes from 5,922 to 8,538 C files, of 8,739. Of the 201 others, 68 are included by another `.c`. It is read in about 30 s.
 - (+) What the linker does with the folders and the macros is in [c-linker.md](c-linker.md).
 
 ### Meson

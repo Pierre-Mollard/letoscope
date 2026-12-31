@@ -770,6 +770,7 @@ impl Script<'_, '_, '_> {
         let (name, rest) = inside.split_at(end);
         let value = match name {
             "PWD" => self.result_of("pwd"),
+            "0" | "BASH_SOURCE" if rest == "%/*" => return self.result_of("dirname $0"),
             "0" | "BASH_SOURCE" => return self.own_path(),
             _ => format!("$({name})"),
         };
@@ -808,10 +809,12 @@ impl Script<'_, '_, '_> {
 
     /// `$(command)`
     fn result_of(&self, command: &str) -> String {
-        let is_own = command.contains("$0") || command.contains("BASH_SOURCE");
+        // `${0%/*}` is the same as `$(dirname $0)`.
+        let is_folder = command.contains("${0%/*}");
+        let is_own = is_folder || command.contains("$0") || command.contains("BASH_SOURCE");
         let words: Vec<&str> = command.split_whitespace().collect();
         // `$(dirname "$0")`, `$(cd "$(dirname "$0")" && pwd)`
-        if is_own && command.contains("dirname") {
+        if is_own && (is_folder || command.contains("dirname")) {
             let folder = self.path.rsplit_once('/').map_or("", |(folder, _)| folder);
             // `$(dirname "$0")/..` stays outside.
             let is_inside = command.contains("/..");

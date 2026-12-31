@@ -1150,6 +1150,8 @@ fn search_paths<'f, 'b: 'f>(
         // Another configuration can have other folders.
         way.has_unknown_folder |= started.is_of_one_build(&one.file);
         way.is_open |= way.has_unknown_folder;
+        // It says nothing of the headers: they are the closest ones, as without any build file.
+        way.is_unknown |= way.has_unknown_folder && way.folders.is_empty();
         found.entry(&one.file).or_default().push(way);
     }
     found

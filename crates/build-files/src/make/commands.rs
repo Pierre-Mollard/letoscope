@@ -1,16 +1,18 @@
 //! What the commands of a recipe do: compile some files, or start another Make.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::evaluator::{Evaluator, Given, simple_path};
+use super::links::Link;
 use super::products::{self, Step};
 use super::script::is_script;
 use super::shell::{Command, Commands, has_quoted};
 use super::walk::Ran;
-use crate::conditions::{Conditions, When};
+use crate::conditions::{Conditions, NOT_KNOWN, Unknown, When};
 use crate::files::Rivals;
 use crate::hash::HashMap;
-use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown};
+use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown, text_of};
 use crate::{FolderKind, Place};
 
 /// Files compiled together, with the options of the command.
@@ -66,6 +68,7 @@ pub(crate) struct Done {
     pub steps: Vec<Step>,
     /// The folders where `../configure` writes the Makefiles, and the folder of this one.
     pub configured: Vec<(String, String)>,
+    pub links: Vec<Link>,
 }
 
 /// When something is compiled.
@@ -247,6 +250,7 @@ fn one(
             done.configured
                 .extend(source.map(|source| (folder.clone(), source)));
         }
+        done.links.extend(all.link_of(command, when, &folder));
         done.compiled
             .extend(compile(all, command, when, &folder, known));
         products::read(all, command, target, when, &folder, &mut done.steps);
@@ -284,6 +288,9 @@ fn start_script(
     let Some(first) = command.words.first() else {
         return false;
     };
+    if command.words.iter().any(|word| word.when != When::ALWAYS) {
+        return start_scripts(all, command, when, folder, done);
+    }
     let is_shell = matches!(
         &*first.text,
         "sh" | "bash" | "dash" | "/bin/sh" | "/bin/bash" | "exec"
@@ -311,6 +318,92 @@ fn start_script(
         variables: given.collect(),
     });
     true
+}
+
+/// The arguments that are looked at.
+const MOST_ARGUMENTS: usize = 9;
+
+/// What each word of a command can be, by its position: `$(LINK) $(A) b`, where `LINK` and `A` depend on options.
+fn positions(all: &mut Evaluator, words: &[Word]) -> Vec<Vec<Word>> {
+    let mut found: Vec<Vec<Word>> = Vec::new();
+    // When there are 0, 1, 2... words before the next one.
+    let mut counts = vec![When::ALWAYS];
+    for word in words {
+        for at in (0..counts.len().min(MOST_ARGUMENTS + 1)).rev() {
+            let here = all.conditions.and(counts[at], word.when);
+            if here == When::NEVER {
+                continue;
+            }
+            if found.len() <= at {
+                found.resize(at + 1, Vec::new());
+            }
+            found[at].push(Word::new(here, word.text.clone()));
+            counts[at] = all.conditions.without(counts[at], here);
+            if counts.len() <= at + 1 {
+                counts.push(When::NEVER);
+            }
+            counts[at + 1] = all.conditions.or(counts[at + 1], here);
+        }
+    }
+    found
+}
+
+/// The same as [`start_script`] when some words are not always there: `$(LINK) $(FOLDER) chip`, where `LINK` is one of two scripts.
+fn start_scripts(
+    all: &mut Evaluator,
+    command: &Command,
+    when: When,
+    folder: &str,
+    done: &mut Done,
+) -> bool {
+    let script_of = |all: &Evaluator, word: &Word| {
+        let path = all.path_from(folder, &word.text);
+        path.filter(|path| is_script(path) && all.files.has(path))
+    };
+    if !command
+        .words
+        .iter()
+        .any(|word| script_of(all, word).is_some())
+    {
+        return false;
+    }
+    let positions = positions(all, &command.words);
+    let Some((firsts, arguments)) = positions.split_first() else {
+        return false;
+    };
+    let mut is_found = false;
+    for first in firsts {
+        let when = all.conditions.and(when, first.when);
+        let Some(path) = script_of(all, first).filter(|_| when != When::NEVER) else {
+            continue;
+        };
+        is_found = true;
+        let mut variables = Vec::new();
+        for (number, words) in (1..).zip(arguments) {
+            let mut value = Text::default();
+            let mut there = When::NEVER;
+            for word in words {
+                let here = all.conditions.and(word.when, when);
+                value.push(here, word.text.clone());
+                there = all.conditions.or(there, here);
+            }
+            if there != When::NEVER {
+                variables.push(Given {
+                    name: number.to_string().into(),
+                    when: there,
+                    value,
+                });
+            }
+        }
+        done.makes.push(SubMake {
+            when,
+            folder: folder.to_owned(),
+            file: Some(path),
+            targets: Vec::new(),
+            variables,
+        });
+    }
+    is_found
 }
 
 fn sub_make(
@@ -366,6 +459,21 @@ fn sub_make(
                 .targets
                 .push(Word::new(word.when, simple_path(&word.text)));
         }
+    }
+    // `make -C chip`, when `chip` is a link that the build creates.
+    let linked = all.follow_folder("", &found.folder);
+    if found.file.is_none() && !linked.is_empty() {
+        for word in linked.iter() {
+            let when = all.conditions.and(found.when, word.when);
+            if when != When::NEVER {
+                done.makes.push(SubMake {
+                    when,
+                    folder: word.text.to_string(),
+                    ..found.clone()
+                });
+            }
+        }
+        return;
     }
     // A script can start Make in a folder that it chooses: `make -C $dir`.
     if found.folder.contains('$') {
@@ -471,7 +579,8 @@ fn without_files(words: &[Word]) -> Option<(Vec<Word>, Vec<&Word>)> {
             files.push(word);
         }
         // `a.o` in `-o a.o`
-        let is_read = before.is_some_and(is_useful) || is_option || only_unknown(text).is_some();
+        let is_read =
+            before.is_some_and(is_useful) || is_option || text.starts_with(is_unknown) && !is_file;
         same.push(match is_read {
             true => word.clone(),
             false => Word::new(word.when, nothing.clone()),
@@ -496,8 +605,7 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
         for (option, there) in std::mem::take(&mut open) {
             let here = all.conditions.and(left, there);
             if here != When::NEVER {
-                let path = || all.path_from(folder, &word.text);
-                add_option(all.conditions, &mut found, option, &word.text, here, path);
+                add_folder(all, &mut found, option, &word.text, here, folder);
                 left = all.conditions.without(left, here);
             }
         }
@@ -506,10 +614,22 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
         }
         let text = &*word.text;
         if !text.starts_with('-') {
-            if only_unknown(text).is_some() {
+            if let Some(unknown) = only_unknown(text) {
                 found.unknown.push(Word::new(left, text));
+                // Its value is in a file that isn't read: it can have folders of the headers.
+                let is_missing = matches!(
+                    all.conditions.get(unknown),
+                    Unknown::Option(name) if all.too_big.names.contains(name)
+                );
+                if is_missing {
+                    let reason = all.conditions.unknown(Unknown::Text(NOT_KNOWN.into()));
+                    let reason = text_of(all.conditions, reason);
+                    found.unknown.push(Word::new(left, reason));
+                }
             } else if is_source(text) {
                 add_sources(all, &mut found, text, left, folder);
+            } else if let Some(glued) = glued_folder(all, text, folder) {
+                add_folder(all, &mut found, "-I", &glued, left, folder);
             }
         } else if let Some(option) = WITH_VALUE.iter().find(|option| **option == text) {
             open.push((option, left));
@@ -519,11 +639,71 @@ pub(crate) fn options(all: &mut Evaluator, words: &[Word], folder: &str) -> Comp
             .find(|option| text.starts_with(**option))
         {
             let value = &text[option.len()..];
-            let path = || all.path_from(folder, value);
-            add_option(all.conditions, &mut found, option, value, left, path);
+            add_folder(all, &mut found, option, value, left, folder);
         }
     }
     found
+}
+
+/// The build for Windows can write the same path as `src\a`.
+fn with_slashes(path: &str) -> Cow<'_, str> {
+    match path.contains('\\') {
+        true => path.replace('\\', "/").into(),
+        false => path.into(),
+    }
+}
+
+/// `$(INCDIR_PREFIX)$(TOPDIR)/include`, where a program of the project prints the first part: something stuck before a folder of the
+/// project, in the command of a compiler, is the option that gives this folder.
+fn glued_folder(all: &mut Evaluator, text: &str, folder: &str) -> Option<String> {
+    let text = &*with_slashes(text);
+    let starts = text.char_indices().skip(1);
+    for (at, _) in starts.take_while(|(at, _)| text[..*at].chars().all(is_unknown)) {
+        let rest = &text[at..];
+        if !rest.starts_with(is_unknown) {
+            return None;
+        }
+        // It starts from the folder of the project, not from anywhere.
+        let Some(path) = all.made_path(folder, rest) else {
+            continue;
+        };
+        if all.files.has_folder(&path) || !all.follow_folder(folder, rest).is_empty() {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+/// The same as [`add_option`], for a folder that can be a link that the build creates.
+fn add_folder(
+    all: &mut Evaluator,
+    found: &mut Compile,
+    option: &str,
+    value: &str,
+    when: When,
+    folder: &str,
+) {
+    let slashes = with_slashes(value);
+    let value = match folder_kind(option) {
+        Some(_) => &*slashes,
+        None => value,
+    };
+    let mut left = when;
+    if folder_kind(option).is_some() {
+        for word in all.follow_folder(folder, value) {
+            let when = all.conditions.and(left, word.when);
+            if when != When::NEVER {
+                left = all.conditions.without(left, when);
+                let path = || Some(word.text.to_string());
+                add_option(all.conditions, found, option, value, when, path);
+            }
+        }
+        if left != when {
+            return;
+        }
+    }
+    let path = || all.path_from(folder, value);
+    add_option(all.conditions, found, option, value, left, path);
 }
 
 impl Compile {
@@ -817,13 +997,20 @@ pub(crate) fn folder_kind(option: &str) -> Option<FolderKind> {
 }
 
 fn add_sources(all: &mut Evaluator, found: &mut Compile, text: &str, when: When, folder: &str) {
-    let Some(path) = all.path_from(folder, text) else {
+    let Some(path) = all.path_from(folder, &with_slashes(text)) else {
         return all.report_path(
             "a compiled file whose path is not known",
             text,
             When::ALWAYS,
         );
     };
+    let linked = all.follow_from("", &path);
+    for word in linked.iter() {
+        let when = all.conditions.and(when, word.when);
+        if when != When::NEVER {
+            found.files.push(Word::new(when, word.text.clone()));
+        }
+    }
     // The shell replaces `*.c`.
     for file in all.files.matching(&path) {
         found.files.push(Word::new(when, file));

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use super::automake::Configured;
 use super::inherited::{Inherited, Names};
 use super::lines::{Line, joined as joined_lines, lines};
+use super::links::{Links, common};
 use super::rules::{Recipe, Rule, Rules, TargetVariable};
 use super::template::{Part, Template, find_outside};
 use super::variables::{Body, Origin, Raw, Stored, Variable};
@@ -28,6 +29,9 @@ const MAX_FILES: usize = 5000;
 
 /// The variables that one line can use, with all those that they use.
 const MAX_WORK: usize = 1_000_000;
+
+/// How many files an `include` can be, through a link. With more, only what most of them say is read.
+const MAX_LINKED: usize = 128;
 
 /// How many lists can have the same start: `OBJS-yes`, `OBJS-no`...
 const MAX_LISTS: usize = 64;
@@ -102,6 +106,17 @@ pub(crate) struct Evaluator<'p, 'c> {
     sources: HashMap<UnknownId, Rc<str>>,
     /// What the targets give to those that they need, and what is read of it.
     pub inherited: Inherited,
+    /// The links that the build creates.
+    pub links: Rc<Links>,
+    /// The files and the folders that are asked and not in the project, from its folder. A link can lead to them.
+    pub missing: HashSet<Box<str>>,
+    pub too_big: Rc<TooBig>,
+    /// How much the conditions grow with each file that is included, those inside it too.
+    pub growth: HashMap<Box<str>, usize>,
+    /// The configurations where the links lead to what the `include`s need: `include chip/Make.defs` says which folders `chip` can be.
+    pub linked: When,
+    /// Those of an `include`.
+    pub not_included: HashSet<Box<str>>,
     /// The values already found for the recipes, by name.
     values: HashMap<Rc<str>, Vec<KnownValue>>,
 }
@@ -115,6 +130,22 @@ struct KnownValue {
     value: Text,
     /// How many variables it needs.
     work: usize,
+}
+
+/// The shared files that are not read, because their conditions take too much memory.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TooBig {
+    pub files: HashSet<Box<str>>,
+    /// The variables that they set. Without these files, they look like options that the user doesn't give.
+    pub names: HashSet<Box<str>>,
+}
+
+impl TooBig {
+    pub fn add(&mut self, path: Box<str>, text: &str) {
+        let found = text.lines().filter_map(|line| assignment(line.trim()));
+        self.names.extend(found.map(|found| found.name.into()));
+        self.files.insert(path);
+    }
 }
 
 /// See [`Evaluator::in_names`].
@@ -218,6 +249,12 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             assigned: HashMap::default(),
             sources: HashMap::default(),
             inherited: Inherited::default(),
+            links: Rc::default(),
+            missing: HashSet::default(),
+            not_included: HashSet::default(),
+            linked: When::ALWAYS,
+            too_big: Rc::default(),
+            growth: HashMap::default(),
             values: HashMap::default(),
         }
     }
@@ -255,7 +292,12 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let Some(text) = self.files.text(path) else {
             return false;
         };
+        if self.too_big.files.contains(path) {
+            self.included.insert(path.into());
+            return true;
+        }
         self.count += 1;
+        let size = self.conditions.size();
         if self.reading.iter().any(|other| **other == *path) || self.count > MAX_FILES {
             // `include *.mk` in one of them.
             self.report(format!("a file that includes itself: {path}"));
@@ -285,10 +327,15 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             },
         );
         self.close_rules(when);
+        self.find_sources_in(&text);
         self.read(&text, 1, when);
         self.close_rules(when);
         self.place = around;
         self.reading.pop();
+        if !self.reading.is_empty() {
+            let grown = self.conditions.size() - size;
+            *self.growth.entry(path.into()).or_default() += grown;
+        }
         true
     }
 
@@ -718,10 +765,11 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             Assign::Default => {
                 let missing = self.conditions.without(when, variable.defined.0);
                 let option = self.option_id(name);
-                let given = match self.in_names {
-                    // The options are known: it isn't one.
-                    Some(_) => When::NEVER,
-                    None => self.conditions.is_set(option),
+                // With known options, it isn't one.
+                let is_option = self.in_names.is_none() && !self.is_part_of_names(value, missing);
+                let given = match is_option {
+                    true => self.conditions.is_set(option),
+                    false => When::NEVER,
                 };
                 let without = self.conditions.without(missing, given);
                 let given = self.conditions.and(missing, given);
@@ -738,6 +786,24 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         } else {
             self.variables.insert(name.clone(), variable);
         }
+    }
+
+    /// `OBJEXT ?= .o`, `DELIM ?= /`: an extension or a separator is a part of the names that the Makefiles write. Nobody gives
+    /// another one, and each path would have one more form.
+    fn is_part_of_names(&mut self, value: &str, when: When) -> bool {
+        if value.trim().is_empty() || value.len() > 40 {
+            return false;
+        }
+        let value = self.expand(&Template::read(value), when).always();
+        value.is_some_and(|value| {
+            let value = value.trim();
+            let extension = value.strip_prefix('.');
+            matches!(value, "/" | "\\")
+                || extension.is_some_and(|name| {
+                    let is_short = (1..=4).contains(&name.len());
+                    is_short && name.bytes().all(|one| one.is_ascii_alphanumeric())
+                })
+        })
     }
 
     /// Whether a variable is only set when the user doesn't give it: `ifndef A`, then `A = 1`, is the
@@ -964,10 +1030,50 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 // `./configure` can make it.
                 self.read_file(&path, when) || self.read_file(&format!("{path}.in"), when)
             });
+            if !is_found && self.include_linked(&name.text, is_needed, when) {
+                continue;
+            }
             if !is_found && is_needed {
                 self.report_path("a file that is not in the project", &name.text, when);
             }
         }
+    }
+
+    /// `include chip/Make.defs`, when `chip` is a link that the build creates.
+    fn include_linked(&mut self, name: &str, is_needed: bool, when: When) -> bool {
+        let folder = self.folder.clone();
+        let found = self.follow_from(&folder, name);
+        if found.is_empty()
+            && let Some(path) = self.made_path(&folder, name)
+        {
+            self.not_included.insert(path.into());
+        }
+        if is_needed && (1..=MAX_LINKED).contains(&found.len()) {
+            let mut there = self.conditions.not(when);
+            for word in found.iter() {
+                there = self.conditions.or(there, word.when);
+            }
+            self.linked = self.conditions.and(self.linked, there);
+        }
+        if found.len() <= MAX_LINKED {
+            let mut is_found = false;
+            for word in found.iter() {
+                let when = self.conditions.and(when, word.when);
+                is_found |= when != When::NEVER && self.read_file(&word.text, when);
+            }
+            return is_found;
+        }
+        let texts: Vec<_> = found
+            .iter()
+            .filter_map(|word| self.files.text(&word.text))
+            .collect();
+        self.report(format!(
+            "a link to one of {} files: only what most of them say is read: {}",
+            texts.len(),
+            describe(self.conditions, name)
+        ));
+        self.read(&common(&texts), 0, when);
+        true
     }
 
     /// `include $(SRC_PATH)/ffbuild/common.mak`: when this file is in the project, the option is the folder of
@@ -995,6 +1101,26 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         };
         if let Some(folder) = folders.find(is_there) {
             self.sources.insert(unknown, folder);
+        }
+    }
+
+    /// The same for all the lines of a file: an `include` can prove what the one before it needs.
+    fn find_sources_in(&mut self, text: &str) {
+        for (name, inside) in proofs(text) {
+            if self.find(name).is_none() {
+                let option = self.option_id(name);
+                let path = format!("{}/{inside}", mark(option));
+                self.find_sources(&path);
+            }
+        }
+        // The other Makefiles use the same name for the same thing.
+        if self.reading.len() == 1 {
+            for name in self.names_read.clone().of_project.iter() {
+                if self.find(name).is_none() {
+                    let option = self.option_id(name);
+                    self.sources.entry(option).or_insert_with(|| "".into());
+                }
+            }
         }
     }
 
@@ -1107,7 +1233,8 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             None => (None, rest),
         };
         let pattern = pattern.map(|pattern| self.expand(&Template::read(pattern), now));
-        let pattern = pattern.and_then(|pattern| self.words(&pattern).into_iter().next());
+        // `$(OBJECTS): %$(EXT): %.c`, where `EXT` can be several things: one rule for each of them.
+        let patterns = pattern.map(|pattern| self.words(&pattern));
         let prerequisites = self.expand(&Template::read(rest), now);
         let mut usual = Vec::new();
         let mut is_order_only = false;
@@ -1143,17 +1270,35 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 text: Rc::new(Template::read(command.trim_start())),
             });
         }
-        let rule = Rule {
-            place: self.place.clone(),
-            targets,
-            pattern: pattern.map(|pattern| simple_path(&pattern.text)),
-            prerequisites: usual,
-            recipe,
-            is_double,
-            is_usual: false,
+        let patterns: Vec<_> = match patterns.unwrap_or_default() {
+            patterns if patterns.is_empty() => vec![None],
+            patterns => patterns.into_iter().map(Some).collect(),
         };
-        let number = self.rules.add(rule);
-        self.open.push((when, number));
+        let has_one = patterns.len() == 1;
+        for pattern in patterns {
+            let mut targets = targets.clone();
+            let mut when = when;
+            if let Some(pattern) = pattern.as_ref().filter(|_| !has_one) {
+                when = self.conditions.and(when, pattern.when);
+                for target in &mut targets {
+                    target.when = self.conditions.and(target.when, pattern.when);
+                }
+                targets.retain(|target| target.when != When::NEVER);
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            let number = self.rules.add(Rule {
+                place: self.place.clone(),
+                targets,
+                pattern: pattern.map(|pattern| simple_path(&pattern.text)),
+                prerequisites: usual.clone(),
+                recipe: recipe.clone(),
+                is_double,
+                is_usual: false,
+            });
+            self.open.push((when, number));
+        }
     }
 
     /// The words of a list. When there are too many different ones, it is only one unknown.
@@ -1454,14 +1599,17 @@ type Values = Rc<[Box<str>]>;
 #[derive(Debug, Default)]
 pub(crate) struct NamesRead {
     names: BTreeSet<Box<str>>,
+    /// Those that are the folder of the project, as an `include` of one of them proves: `include $(TOPDIR)/tools/a.mk`.
+    of_project: Vec<Box<str>>,
     /// What was already asked.
     values: RefCell<HashMap<Box<str>, Values>>,
 }
 
 impl NamesRead {
-    pub fn new(names: BTreeSet<Box<str>>) -> Self {
+    pub fn new(names: BTreeSet<Box<str>>, of_project: Vec<Box<str>>) -> Self {
         Self {
             names,
+            of_project,
             values: RefCell::default(),
         }
     }
@@ -1507,6 +1655,21 @@ pub(crate) fn names_read(text: &str) -> impl Iterator<Item = &str> {
         let end = inside.find(|one| !is_letter(one))?;
         let is_name = end > 0 && inside[end..].starts_with([')', '}', ':']);
         is_name.then_some(&inside[..end])
+    })
+}
+
+/// The `include`s that can say which folder an option is: `TOPDIR` and `tools/a.mk` for `include $(TOPDIR)/tools/a.mk`.
+pub(crate) fn proofs(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        let is_include = matches!(words.next(), Some("include" | "-include" | "sinclude"));
+        let path = words.next().filter(|_| is_include)?;
+        let (name, inside) = path.strip_prefix("$(")?.split_once(")/")?;
+        let is_name = name
+            .chars()
+            .all(|one| one.is_ascii_alphanumeric() || one == '_');
+        let is_right = is_name && !is_installed(name);
+        (is_right && inside.contains('/') && !inside.contains('$')).then_some((name, inside))
     })
 }
 

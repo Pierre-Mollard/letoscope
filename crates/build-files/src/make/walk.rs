@@ -40,6 +40,8 @@ pub(crate) struct Walk<'e, 'p, 'c> {
     ignored: usize,
     /// Where `vpath` looks for the files, once it is known.
     folders: Option<Rc<[Searched]>>,
+    /// Where the files that are asked are found.
+    places: HashMap<Rc<str>, Rc<[Word]>>,
 }
 
 /// A line that gives a variable to a target, and when.
@@ -98,6 +100,7 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             open: HashMap::default(),
             ignored: usize::MAX,
             folders: None,
+            places: HashMap::default(),
         }
     }
 
@@ -335,10 +338,28 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             return When::ALWAYS;
         }
         let mut when = self.all.rules.target_when(self.all.conditions, name);
-        for place in self.elsewhere(name) {
+        for place in self.found_elsewhere(name).iter() {
             when = self.all.conditions.or(when, place.when);
         }
         when
+    }
+
+    /// Where a link that the build creates leads: `chip/a.c`.
+    fn linked(&mut self, name: &str) -> Vec<Word> {
+        let folder = self.all.folder.clone();
+        self.all.follow_links(&folder, name)
+    }
+
+    /// Where a file that isn't at its place is found. The rules ask it many times for the same ones.
+    fn found_elsewhere(&mut self, name: &str) -> Rc<[Word]> {
+        if let Some(known) = self.places.get(name) {
+            return known.clone();
+        }
+        let mut found = self.linked(name);
+        found.extend(self.elsewhere(name));
+        let found: Rc<[Word]> = found.into();
+        self.places.insert(name.into(), found.clone());
+        found
     }
 
     /// Where `vpath` finds a file.
@@ -376,7 +397,24 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
                 folders.push(("%".into(), Word::new(word.when, folder)));
             }
         }
-        folders
+        // `VPATH = chip`, when `chip` is a link that the build creates.
+        let mut found = Vec::with_capacity(folders.len());
+        for (pattern, word) in folders {
+            let own = self.all.folder.clone();
+            let linked = self.all.follow_folder(&own, &word.text);
+            if linked.is_empty() {
+                found.push((pattern, word));
+                continue;
+            }
+            for other in linked {
+                let when = self.all.conditions.and(word.when, other.when);
+                if when != When::NEVER {
+                    let folder = self.all.absolute(&other.text);
+                    found.push((pattern.clone(), Word::new(when, folder)));
+                }
+            }
+        }
+        found
     }
 
     /// The path of a prerequisite, as the recipe sees it.
@@ -388,11 +426,11 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         }
         let mut found = Vec::new();
         let mut left = word.when;
-        for place in self.elsewhere(&word.text) {
+        for place in self.found_elsewhere(&word.text).iter() {
             let when = self.all.conditions.and(left, place.when);
             if when != When::NEVER {
                 left = self.all.conditions.without(left, when);
-                found.push(Word::new(when, place.text));
+                found.push(Word::new(when, place.text.clone()));
             }
         }
         if left != When::NEVER {
@@ -479,6 +517,10 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
         self.all.work = 0;
         self.all.conditions.start_line();
         let text = self.all.expand(&line.text, when);
+        if only_deletes(&text) {
+            self.all.place = around;
+            return;
+        }
         match shell::commands(self.all.conditions, &text) {
             Some(commands) => self.found.push(Ran {
                 target: target.clone(),
@@ -554,6 +596,18 @@ impl<'e, 'p, 'c> Walk<'e, 'p, 'c> {
             .map(|(name, text)| (name.into(), Variable::done(text)))
             .collect()
     }
+}
+
+/// Whether a line deletes many files, one by one: `if exist a.o (del a.o) & if exist b.o (del b.o)`. There can be thousands of
+/// them in `make clean`, each one with its condition.
+fn only_deletes(text: &Text) -> bool {
+    const MANY: usize = 64;
+    let is_deletion = |text: &str| text.contains("del /") || text.contains("rm -");
+    let pieces = text.pieces.iter();
+    pieces
+        .filter(|piece| is_deletion(&piece.text))
+        .nth(MANY)
+        .is_some()
 }
 
 /// `src/a` for `src/a.o`, when the suffix is one of those that Make knows by itself.
