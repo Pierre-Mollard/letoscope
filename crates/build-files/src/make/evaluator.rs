@@ -12,7 +12,7 @@ use super::lines::{Line, joined as joined_lines, lines};
 use super::links::{Links, common};
 use super::rules::{Recipe, Rule, Rules, TargetVariable};
 use super::template::{Part, Template, find_outside};
-use super::variables::{Body, Origin, Raw, Stored, Variable};
+use super::variables::{Body, Origin, Stored, Variable};
 use crate::conditions::{Conditions, Test, Unknown, UnknownId, When};
 use crate::files::{Files, joined};
 use crate::hash::{HashMap, HashSet};
@@ -127,6 +127,7 @@ pub(crate) struct Evaluator<'p, 'c> {
 
 /// The value of a variable in a recipe. The variables don't change any more there, so it is the same for all
 /// the targets, unless it uses the name of the target, or something else that a target gives.
+#[derive(Clone)]
 struct KnownValue {
     now: When,
     recipe: usize,
@@ -209,6 +210,80 @@ pub(crate) struct Assignment<'t> {
     pub value: &'t str,
     pub is_override: bool,
     pub is_exported: bool,
+}
+
+/// The name of each field of an [`Evaluator`], besides what it shares with the other ones. The compiler refuses a field that is
+/// forgotten.
+macro_rules! saved {
+    ($($field:ident: $kind:ty,)*) => {
+        /// What a Makefile says once it is read, before any target is made.
+        pub(crate) struct Saved {
+            $($field: $kind,)*
+        }
+
+        impl<'p, 'c> Evaluator<'p, 'c> {
+            pub fn save(&self) -> Saved {
+                let Self { conditions: _, files: _, $($field,)* } = self;
+                Saved { $($field: $field.clone(),)* }
+            }
+
+            /// The same Makefile again, without reading it.
+            pub fn saved(
+                conditions: &'p mut Conditions<'c>,
+                files: &'p Files<'p>,
+                saved: &Saved,
+            ) -> Self {
+                Self { conditions, files, $($field: saved.$field.clone(),)* }
+            }
+        }
+    };
+}
+
+saved! {
+    folder: Rc<str>,
+    file: Box<str>,
+    root: UnknownId,
+    variables: HashMap<Rc<str>, Variable>,
+    scopes: Vec<Rc<Scope>>,
+    given: HashMap<Rc<str>, When>,
+    exported: HashMap<Rc<str>, When>,
+    exports_all: When,
+    unexported: HashMap<Rc<str>, When>,
+    rules: Rules,
+    refused: When,
+    not_read: Vec<NotRead>,
+    open: Vec<(When, usize)>,
+    place: Place,
+    depth: usize,
+    reading: Vec<Box<str>>,
+    count: usize,
+    included: HashSet<Box<str>>,
+    expanding: Vec<Rc<str>>,
+    work: usize,
+    is_recipe: bool,
+    in_names: Option<InNames>,
+    up_to_date: &'static [&'static str],
+    names_read: Rc<NamesRead>,
+    doubts: Option<Vec<(When, NotRead)>>,
+    is_name: bool,
+    recipe: Option<usize>,
+    uses_target: Cell<bool>,
+    problems: usize,
+    configured_from: Option<Rc<str>>,
+    configured: Option<Rc<Configured>>,
+    is_automake: bool,
+    assigned: HashMap<Rc<str>, Place>,
+    sources: HashMap<UnknownId, Rc<str>>,
+    inherited: Inherited,
+    links: Rc<Links>,
+    missing: HashSet<Box<str>>,
+    too_big: Rc<TooBig>,
+    is_usual: bool,
+    needs_usual: bool,
+    growth: HashMap<Box<str>, usize>,
+    linked: When,
+    not_included: HashSet<Box<str>>,
+    values: HashMap<Rc<str>, Vec<KnownValue>>,
 }
 
 impl<'p, 'c> Evaluator<'p, 'c> {
@@ -318,7 +393,8 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             self.included.insert(path.into());
         }
         self.reading.push(path.into());
-        let text = if path.ends_with(".in") || self.is_automake {
+        let is_as_written = !path.ends_with(".in") && !self.is_automake;
+        let text = if !is_as_written {
             let configured = self.configured.clone();
             with_configured(self.conditions, configured.as_deref(), &text).into()
         } else {
@@ -338,8 +414,17 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             },
         );
         self.close_rules(when);
-        self.find_sources_in(&text);
-        self.read(&text, 1, when);
+        match is_as_written {
+            true => {
+                let cut = self.files.cut(path, &text);
+                self.find_sources_in(&cut.proofs());
+                self.read_lines(&mut cut.lines(), false, when);
+            }
+            false => {
+                self.find_sources_in(&proofs(&text).collect::<Vec<_>>());
+                self.read(&text, 1, when);
+            }
+        }
         self.close_rules(when);
         self.place = around;
         self.reading.pop();
@@ -352,13 +437,20 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     /// Reads some lines. The first one has this number.
     pub fn read(&mut self, text: &str, first: usize, when: When) {
+        self.read_lines(&mut lines(text, first.max(1)), first == 0, when);
+    }
+
+    fn read_lines<'t>(
+        &mut self,
+        mut all: &mut dyn Iterator<Item = Line<'t>>,
+        is_eval: bool,
+        when: When,
+    ) {
         if self.depth > MAX_DEPTH {
             return self.report("too many files or calls inside each other");
         }
         self.depth += 1;
-        let is_eval = first == 0;
         let mut ifs: Vec<OpenIf> = Vec::new();
-        let mut all = lines(text, first.max(1));
         while let Some(line) = all.next() {
             if self.conditions.are_many() {
                 ifs.clear();
@@ -452,7 +544,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         }
         let is_true = match word {
             "ifdef" | "ifndef" => {
-                let name = self.expand_name(&Template::read(rest), now);
+                let name = self.expand_name(&self.files.known(rest).template, now);
                 let mut found = When::NEVER;
                 for name in self.words(&name) {
                     let when = self.conditions.and(name.when, now);
@@ -469,8 +561,8 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                     self.report(format!("a test that is not understood: {word} {rest}"));
                     return self.conditions.test(Test::Other(rest.into()));
                 };
-                let mut one = self.expand(&Template::read(one), now);
-                let mut other = self.expand(&Template::read(other), now);
+                let mut one = self.expand(&self.files.known(one).template, now);
+                let mut other = self.expand(&self.files.known(other).template, now);
                 if self.in_names.is_some() {
                     // `ifeq ($(CONFIG_CPU),"armv8")`: here, the text of an option has no quotes.
                     for piece in one.pieces.iter_mut().chain(&mut other.pieces) {
@@ -531,7 +623,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             }
             "vpath" => return self.vpath(rest, now),
             "undefine" => {
-                let name = self.expand(&Template::read(rest), now).always();
+                let name = self.expand(&self.files.known(rest).template, now).always();
                 if let Some(name) = name
                     && let Some(known) = self.variables.get_mut(name.trim())
                 {
@@ -548,7 +640,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                         false => self.conditions.without(all, now),
                     };
                 }
-                let names = self.expand(&Template::read(rest), now);
+                let names = self.expand(&self.files.known(rest).template, now);
                 for name in self.words(&names) {
                     let when = self.conditions.and(name.when, now);
                     let hidden = self.unexported.entry(name.text.clone());
@@ -579,7 +671,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             return self.rule(code, colon, raw.trim(), now);
         }
         // `$(call make_rule,a)` can give a whole line.
-        let text = self.expand(&Template::read(code), now);
+        let text = self.expand(&self.files.known(code).template, now);
         let filled = text.is_filled(self.conditions);
         if self.conditions.and(filled, now) == When::NEVER {
             return;
@@ -593,7 +685,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     fn assign_line(&mut self, found: &Assignment, now: When) {
-        let name = self.expand_name(&Template::read(found.name), now);
+        let name = self.expand_name(&self.files.known(found.name).template, now);
         let names = self.words(&name);
         let names = names
             .into_iter()
@@ -614,6 +706,19 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             if when != When::NEVER {
                 self.assign(&name.text, found.how, found.value, when, false);
             }
+        }
+    }
+
+    /// Gives the same value to many evaluations, from what another Makefile exports. `known` is the variable that it becomes.
+    pub fn give_again(&mut self, given: &Given, known: &mut Option<Variable>) {
+        let is_new = !self.variables.contains_key(&given.name);
+        if let Some(known) = known.as_ref().filter(|_| is_new) {
+            self.variables.insert(given.name.clone(), known.clone());
+            return;
+        }
+        self.give(given, false);
+        if is_new {
+            *known = self.variables.get(&given.name).cloned();
         }
     }
 
@@ -738,7 +843,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         match how {
             Assign::Later => {
                 variable.clear(self.conditions, when);
-                variable.add(when, Body::Raw(Raw::new(value)));
+                variable.add(when, Body::Raw(self.files.known(value)));
                 variable.define(self.conditions, when, false);
                 variable.is_assigned |= !self.is_default(name, when);
             }
@@ -747,7 +852,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 if !in_scope {
                     self.variables.insert(name.clone(), variable.clone());
                 }
-                let mut text = self.expand(&Template::read(value), when);
+                let mut text = self.expand(&self.files.known(value).template, when);
                 if how == Assign::Shell {
                     text = self.shell(&text, value);
                 }
@@ -773,10 +878,10 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                     if !in_scope {
                         self.variables.insert(name.clone(), variable.clone());
                     }
-                    let text = self.expand(&Template::read(value), now);
+                    let text = self.expand(&self.files.known(value).template, now);
                     variable.add_text(self.conditions, now, text);
                 }
-                variable.add(later, Body::Raw(Raw::new(value)));
+                variable.add(later, Body::Raw(self.files.known(value)));
             }
             Assign::Default => {
                 let missing = self.conditions.without(when, variable.defined.0);
@@ -791,7 +896,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
                 };
                 let without = self.conditions.without(missing, given);
                 let given = self.conditions.and(missing, given);
-                variable.add(without, Body::Raw(Raw::new(value)));
+                variable.add(without, Body::Raw(self.files.known(value)));
                 if given != When::NEVER {
                     variable.add(given, Body::Done(text_of(self.conditions, option).into()));
                     variable.origins.push((given, Origin::User));
@@ -812,7 +917,9 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         if value.trim().is_empty() || value.len() > 40 {
             return false;
         }
-        let value = self.expand(&Template::read(value), when).always();
+        let value = self
+            .expand(&self.files.known(value).template, when)
+            .always();
         value.is_some_and(|value| {
             let value = value.trim();
             let extension = value.strip_prefix('.');
@@ -1030,7 +1137,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     fn include(&mut self, names: &str, is_needed: bool, now: When) {
-        let names = self.expand(&Template::read(names), now);
+        let names = self.expand(&self.files.known(names).template, now);
         for name in self.words(&names) {
             let when = self.conditions.and(name.when, now);
             if when == When::NEVER {
@@ -1126,8 +1233,8 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     /// The same for all the lines of a file: an `include` can prove what the one before it needs.
-    fn find_sources_in(&mut self, text: &str) {
-        for (name, inside) in proofs(text) {
+    fn find_sources_in(&mut self, proofs: &[(&str, &str)]) {
+        for &(name, inside) in proofs {
             if self.find(name).is_none() {
                 let option = self.option_id(name);
                 let path = format!("{}/{inside}", mark(option));
@@ -1166,7 +1273,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
 
     /// `vpath %.c src lib`
     fn vpath(&mut self, rest: &str, now: When) {
-        let text = self.expand(&Template::read(rest), now);
+        let text = self.expand(&self.files.known(rest).template, now);
         let mut words = self.words(&text).into_iter();
         let Some(pattern) = words.next() else {
             return self.rules.forget_folders(self.conditions, now, None);
@@ -1199,15 +1306,17 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     }
 
     fn add_command(&mut self, line: &Line, now: When) {
-        let command = Rc::new(Template::read(&line.command()));
+        let command = self.files.known(&line.command()).template.clone();
         for (when, rule) in &self.open {
             let when = self.conditions.and(*when, now);
             if when != When::NEVER {
-                self.rules.all[*rule].recipe.push(Recipe {
-                    when,
-                    place: self.place.clone(),
-                    text: command.clone(),
-                });
+                Rc::make_mut(&mut self.rules.all[*rule])
+                    .recipe
+                    .push(Recipe {
+                        when,
+                        place: self.place.clone(),
+                        text: command.clone(),
+                    });
             }
         }
     }
@@ -1218,7 +1327,10 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         let (targets, rest) = code.split_at(colon);
         let is_double = rest.starts_with("::");
         let rest = rest.trim_start_matches(':');
-        let targets = self.expand(&Template::read(targets.trim_end_matches('&')), now);
+        let targets = self.expand(
+            &self.files.known(targets.trim_end_matches('&')).template,
+            now,
+        );
         let targets = self.words(&targets);
         let mut words = Vec::with_capacity(targets.len());
         for mut target in targets {
@@ -1253,10 +1365,10 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
             None => (None, rest),
         };
-        let pattern = pattern.map(|pattern| self.expand(&Template::read(pattern), now));
+        let pattern = pattern.map(|pattern| self.expand(&self.files.known(pattern).template, now));
         // `$(OBJECTS): %$(EXT): %.c`, where `EXT` can be several things: one rule for each of them.
         let patterns = pattern.map(|pattern| self.words(&pattern));
-        let prerequisites = self.expand(&Template::read(rest), now);
+        let prerequisites = self.expand(&self.files.known(rest).template, now);
         let mut usual = Vec::new();
         let mut is_order_only = false;
         for mut word in self.words(&prerequisites) {
@@ -1288,7 +1400,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
             recipe.push(Recipe {
                 when,
                 place: self.place.clone(),
-                text: Rc::new(Template::read(command.trim_start())),
+                text: self.files.known(command.trim_start()).template.clone(),
             });
         }
         let patterns: Vec<_> = match patterns.unwrap_or_default() {
@@ -1389,7 +1501,7 @@ impl<'p, 'c> Evaluator<'p, 'c> {
     fn has_text(&mut self, name: &str, now: When) -> When {
         let known = self.find(name).cloned().unwrap_or_default();
         let mut filled = When::NEVER;
-        for part in &known.parts {
+        for part in known.parts.iter() {
             let inside = match &part.body {
                 Body::Raw(raw) if raw.text.trim().is_empty() => When::NEVER,
                 Body::Raw(_) => When::ALWAYS,
@@ -1576,13 +1688,13 @@ impl<'p, 'c> Evaluator<'p, 'c> {
         }
         self.depth += 1;
         let mut found = Text::default();
-        for part in parts {
+        for part in parts.iter() {
             let when = self.conditions.and(part.when, now);
             if when == When::NEVER {
                 continue;
             }
-            match part.body {
-                Body::Done(text) => found.push(part.when, text),
+            match &part.body {
+                Body::Done(text) => found.push(part.when, text.clone()),
                 Body::Raw(raw) => {
                     let text = self.expand(&raw.template, when);
                     let text = text.when(self.conditions, part.when);

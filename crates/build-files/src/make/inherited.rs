@@ -14,7 +14,7 @@ use crate::hash::HashMap;
 pub(crate) type Names = u128;
 
 /// What the targets give to those that they need.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Inherited {
     /// The number of each name that a target of the Makefile gives.
     names: HashMap<Rc<str>, usize>,
@@ -27,7 +27,7 @@ pub(crate) struct Inherited {
 }
 
 /// All that makes a variable different from another one.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Value {
     parts: Vec<(When, bool, Rc<str>)>,
     defined: When,

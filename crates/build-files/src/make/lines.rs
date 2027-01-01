@@ -1,6 +1,12 @@
 //! Cuts a Makefile into its lines: those that end with a backslash are joined, and the comments are
 //! removed.
 
+use std::borrow::Cow;
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::evaluator::proofs;
+
 /// A line, once joined with the next ones when it continues.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Line<'t> {
@@ -8,6 +14,54 @@ pub(crate) struct Line<'t> {
     pub number: usize,
     /// As it is written, without the end of the line.
     pub raw: &'t str,
+    /// What [`Line::code`] gives, when it is already known.
+    known: Option<&'t str>,
+}
+
+/// The lines of a file, for all those that include it.
+#[derive(Debug)]
+pub(crate) struct Cut {
+    text: Rc<str>,
+    /// The number of each line, where it is, and its code.
+    lines: Vec<(usize, Range<usize>, Box<str>)>,
+    /// See [`proofs`].
+    proofs: Vec<[Range<usize>; 2]>,
+}
+
+/// Where a part of a text is in it.
+fn place_in(text: &str, part: &str) -> Range<usize> {
+    let start = part.as_ptr() as usize - text.as_ptr() as usize;
+    start..start + part.len()
+}
+
+impl Cut {
+    pub fn new(text: Rc<str>) -> Self {
+        let all = lines(&text, 1).map(|line| {
+            let code = line.code().into_owned().into();
+            (line.number, place_in(&text, line.raw), code)
+        });
+        let proofs =
+            proofs(&text).map(|(name, inside)| [name, inside].map(|one| place_in(&text, one)));
+        Self {
+            lines: all.collect(),
+            proofs: proofs.collect(),
+            text: text.clone(),
+        }
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = Line<'_>> {
+        self.lines.iter().map(|(number, raw, code)| Line {
+            number: *number,
+            raw: &self.text[raw.clone()],
+            known: Some(code),
+        })
+    }
+
+    pub fn proofs(&self) -> Vec<(&str, &str)> {
+        let all = self.proofs.iter();
+        all.map(|[name, inside]| (&self.text[name.clone()], &self.text[inside.clone()]))
+            .collect()
+    }
 }
 
 /// The lines of a text. The first one has this number.
@@ -28,7 +82,11 @@ pub(crate) fn lines(text: &str, first: usize) -> impl Iterator<Item = Line<'_>> 
             end = line.map_or(rest.len(), |line| line + 1);
             if !is_continued || end == rest.len() {
                 let raw = rest[..line_end].trim_end_matches('\r');
-                let line = Line { number, raw };
+                let line = Line {
+                    number,
+                    raw,
+                    known: None,
+                };
                 number += count;
                 rest = &rest[end..];
                 return Some(line);
@@ -44,11 +102,14 @@ fn is_odd(line: &str) -> bool {
     backslashes.count() % 2 == 1
 }
 
-impl Line<'_> {
+impl<'t> Line<'t> {
     /// The line for Make: a backslash at the end of a line and the spaces around it are only one
     /// space, and what is after a `#` is a comment.
-    pub fn code(&self) -> String {
-        without_comment(&joined(self.raw))
+    pub fn code(&self) -> Cow<'t, str> {
+        match self.known {
+            Some(known) => known.into(),
+            None => without_comment(&joined(self.raw)).into(),
+        }
     }
 
     /// A line of a recipe, for the shell: only the first tab is removed.

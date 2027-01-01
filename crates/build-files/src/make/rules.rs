@@ -11,9 +11,9 @@ use crate::conditions::{Conditions, When};
 use crate::hash::HashMap;
 use crate::text::Word;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Rules {
-    pub all: Vec<Rule>,
+    pub all: Vec<Rc<Rule>>,
     /// The rules of each target that is written in full, with when it is there in each one.
     explicit: HashMap<Rc<str>, Vec<(usize, Vec<When>)>>,
     /// Those for a pattern such as `%.o`.
@@ -33,7 +33,7 @@ pub(crate) struct Rules {
     pub first: Vec<Word>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Rule {
     pub place: Place,
     pub targets: Vec<Word>,
@@ -56,7 +56,7 @@ pub(crate) struct Recipe {
     pub text: Rc<Template>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TargetVariable {
     pub target: Word,
     /// The same for all the targets of a line.
@@ -98,7 +98,7 @@ impl Rules {
     /// Says that the rules read until now are those that Make knows by itself.
     pub fn end_of_usual(&mut self) {
         for rule in &mut self.all {
-            rule.is_usual = true;
+            Rc::make_mut(rule).is_usual = true;
         }
     }
 
@@ -139,7 +139,7 @@ impl Rules {
                 self.first.push(rule.targets[0].clone());
             }
         }
-        self.all.push(rule);
+        self.all.push(Rc::new(rule));
         number
     }
 

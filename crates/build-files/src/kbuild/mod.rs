@@ -19,7 +19,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::make::evaluator::{Evaluator, Given, InNames, relative};
 use crate::make::shell;
 use crate::make::template::Template;
-use crate::make::variables::Body;
+use crate::make::variables::{Body, Variable};
 use crate::make::{Compile, FolderOption, MacroOption, Product, options};
 use crate::text::{Text, Word, describe, has_unknown, is_unknown, only_unknown, unknown_of};
 use crate::{FolderKind, KbuildMacro, NotRead, Place};
@@ -215,7 +215,8 @@ struct Kbuild<'k, 'p, 'c> {
     top: &'k str,
     root: UnknownId,
     /// What the top Makefile and the one of the architecture give to all the folders.
-    environment: Vec<Given>,
+    /// With the variable that each one becomes, once it is known: some have thousands of parts.
+    environment: Vec<(Given, Option<Variable>)>,
     folders: BTreeMap<Rc<str>, Folder>,
     not_read: Vec<NotRead>,
     /// The folders with a Makefile, from the top one.
@@ -381,7 +382,8 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
             let name = format!("{settings}{GOAL}config");
             given.push(Word::new(When::ALWAYS, name));
         }
-        self.environment = all.environment();
+        let environment = all.environment().into_iter();
+        self.environment = environment.map(|given| (given, None)).collect();
         self.given = given;
         self.program = program;
     }
@@ -471,14 +473,14 @@ impl<'p, 'c> Kbuild<'_, 'p, 'c> {
         }
         found.file = file.as_str().into();
         let architecture = self.architecture.clone();
-        let environment = std::mem::take(&mut self.environment);
+        let mut environment = std::mem::take(&mut self.environment);
         let mut usual = self.common.take();
         let includes = ["scripts/Kbuild.include", "scripts/Makefile.compiler"];
         let includes = includes.map(|name| format!("{}{name}", self.top));
         let (flags, options) = self.flags.clone();
         let mut all = self.evaluator(&file);
-        for given in &environment {
-            all.give(given, false);
+        for (given, known) in &mut environment {
+            all.give_again(given, known);
         }
         let here = if folder.is_empty() { "." } else { folder };
         let start = format!("{LISTS}src := {here}\nsrctree := .\nobjtree := .\n");

@@ -351,11 +351,11 @@ impl Evaluator<'_, '_> {
         let name = name.always().unwrap_or_default();
         let known = self.find(name.trim()).cloned().unwrap_or_default();
         let mut found = Text::default();
-        for part in known.parts {
+        for part in known.parts.iter() {
             if self.conditions.and(part.when, now) != When::NEVER {
-                match part.body {
+                match &part.body {
                     Body::Raw(raw) => found.push(part.when, raw.text.clone()),
-                    Body::Done(text) => found.push(part.when, text),
+                    Body::Done(text) => found.push(part.when, text.clone()),
                 }
             }
         }

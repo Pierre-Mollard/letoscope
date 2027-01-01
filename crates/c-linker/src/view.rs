@@ -588,11 +588,10 @@ impl<'p> View<'p> {
         if !headers.has_search_path(&self.file.includes) {
             return false;
         }
-        let mut all = self.project.replaced_headers().iter();
+        let mut all = self.project.replaced_headers(header).iter();
         all.any(|one| {
             let from = &self.project.file(one.file).includes;
-            one.same_name.binary_search(&header).is_ok()
-                && (one.file == self.id || self.sees_in_all_builds(one.file))
+            (one.file == self.id || self.sees_in_all_builds(one.file))
                 && headers.is_outside(&self.file.includes, from, &one.include)
         })
     }

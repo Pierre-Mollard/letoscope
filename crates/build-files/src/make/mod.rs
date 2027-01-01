@@ -5,7 +5,7 @@ mod commands;
 pub(crate) mod evaluator;
 mod functions;
 mod inherited;
-mod lines;
+pub(crate) mod lines;
 pub(crate) mod links;
 mod products;
 pub(crate) mod rules;
@@ -25,7 +25,7 @@ pub(crate) use commands::{
 };
 use commands::{Done, Known, SubMake};
 pub(crate) use evaluator::relative;
-use evaluator::{Evaluator, Given, NamesRead, TooBig};
+use evaluator::{Evaluator, Given, NamesRead, Saved, TooBig};
 use links::{Link, Links};
 pub(crate) use products::Product;
 use products::{Step, Steps};
@@ -293,6 +293,7 @@ impl<'p, 'c> Makefiles<'p, 'c> {
             configured: HashMap::default(),
             included: HashSet::default(),
             targets: Vec::new(),
+            known: HashMap::default(),
             with_targets: wants_targets.then(HashSet::default),
         }
     }
@@ -407,6 +408,23 @@ impl<'p, 'c> Makefiles<'p, 'c> {
     }
 }
 
+/// What is the same for all the Makefiles.
+struct Shared {
+    root: UnknownId,
+    names_read: Rc<NamesRead>,
+    links: Rc<Links>,
+    too_big: Rc<TooBig>,
+}
+
+/// A Makefile that is already read, and what it was started with.
+struct KnownStart {
+    variables: Vec<Given>,
+    environment: Vec<Given>,
+    is_usual: bool,
+    configured_from: Option<Rc<str>>,
+    saved: Saved,
+}
+
 struct Makefiles<'p, 'c> {
     conditions: &'p mut Conditions<'c>,
     files: &'p Files<'p>,
@@ -432,11 +450,13 @@ struct Makefiles<'p, 'c> {
     /// The files that those that were read include.
     included: HashSet<Box<str>>,
     targets: Vec<Target>,
+    /// What was read of each Makefile, by its file and its folder: a project often starts the same one for many targets.
+    known: HashMap<(Rc<str>, Rc<str>), Vec<KnownStart>>,
     /// The Makefiles whose targets are known. `None` when nobody wants them.
     with_targets: Option<HashSet<Rc<str>>>,
 }
 
-impl Makefiles<'_, '_> {
+impl<'c> Makefiles<'_, 'c> {
     /// Each Makefile is read from its own folder: the first one can start the others from a script.
     fn find(&mut self) {
         let mut known = HashSet::default();
@@ -684,18 +704,31 @@ impl Makefiles<'_, '_> {
         }
     }
 
-    /// Reads a Makefile, from the folder where it is started.
-    fn read_from(&mut self, number: usize) -> Read {
-        let start = &self.starts[number];
-        let (folder, file) = (start.folder.clone(), start.file.clone());
-        let mut all = Evaluator::new(self.conditions, self.files, &folder, &file, self.root);
-        all.names_read = self.names_read.clone();
-        all.links = self.links.clone();
-        all.too_big = self.too_big.clone();
+    fn shared(&self) -> Shared {
+        Shared {
+            root: self.root,
+            names_read: self.names_read.clone(),
+            links: self.links.clone(),
+            too_big: self.too_big.clone(),
+        }
+    }
+
+    /// What a Makefile or a script gets before it is read.
+    fn evaluator<'e>(
+        conditions: &'e mut Conditions<'c>,
+        files: &'e Files<'e>,
+        shared: &Shared,
+        start: &Start,
+    ) -> Evaluator<'e, 'c> {
+        let (folder, file) = (&start.folder, &start.file);
+        let mut all = Evaluator::new(conditions, files, folder, file, shared.root);
+        all.names_read = shared.names_read.clone();
+        all.links = shared.links.clone();
+        all.too_big = shared.too_big.clone();
         all.is_usual = start.usual.is_some();
         all.read(include_str!("usual.mk"), 1, When::ALWAYS);
         all.end_of_usual();
-        let current = Text::literal(all.absolute(&folder));
+        let current = Text::literal(all.absolute(folder));
         all.variables
             .insert("CURDIR".into(), Variable::done(current));
         for given in &start.environment {
@@ -706,39 +739,79 @@ impl Makefiles<'_, '_> {
         for given in &start.variables {
             all.give(given, true);
         }
+        all
+    }
+
+    fn read_script(&mut self, number: usize) -> Read {
+        let file = self.starts[number].file.clone();
+        let (shared, start) = (self.shared(), &self.starts[number]);
+        let mut all = Self::evaluator(self.conditions, self.files, &shared, start);
+        let mut done = Done::default();
+        let mut known = Known::default();
+        for ran in script::read(&mut all, &file) {
+            commands::read(&mut all, ran, &mut known, &mut done);
+        }
+        Read {
+            exported: all.environment(),
+            needs_usual: false,
+            choice: "".into(),
+            growth: HashMap::default(),
+            included: std::mem::take(&mut all.included),
+            missing: std::mem::take(&mut all.missing),
+            not_included: std::mem::take(&mut all.not_included),
+            linked: Vec::new(),
+            done,
+            refused: When::NEVER,
+            not_read: std::mem::take(&mut all.not_read),
+        }
+    }
+
+    /// Reads a Makefile, from the folder where it is started.
+    fn read_from(&mut self, number: usize) -> Read {
+        let start = &self.starts[number];
+        let (folder, file) = (start.folder.clone(), start.file.clone());
         if script::is_script(&file) {
-            let mut done = Done::default();
-            let mut known = Known::default();
-            for ran in script::read(&mut all, &file) {
-                commands::read(&mut all, ran, &mut known, &mut done);
+            return self.read_script(number);
+        }
+        let shared = self.shared();
+        let configured_from = self.configured.get(&folder).cloned();
+        let key = (file.clone(), folder.clone());
+        let is_same = |known: &&KnownStart| {
+            known.is_usual == start.usual.is_some()
+                && known.configured_from == configured_from
+                && known.variables == start.variables
+                && known.environment == start.environment
+        };
+        let same = self.known.entry(key).or_default();
+        let mut all = match same.iter().find(is_same) {
+            Some(known) => Evaluator::saved(self.conditions, self.files, &known.saved),
+            None => {
+                let mut all = Self::evaluator(self.conditions, self.files, &shared, start);
+                all.configured_from = configured_from.clone();
+                let source = configured_from.as_deref().unwrap_or(&folder);
+                all.configured = Configured::find(all.files, source).map(Rc::new);
+                all.is_automake = file.ends_with(automake::NAME);
+                if all.is_automake {
+                    automake::start(&mut all);
+                }
+                all.read_file(&file, When::ALWAYS);
+                if all.is_automake {
+                    automake::finish(&mut all);
+                }
+                automake::add_links(&mut all);
+                // The one that nothing starts is read only once.
+                if start.targets.is_some() {
+                    same.push(KnownStart {
+                        variables: start.variables.clone(),
+                        environment: start.environment.clone(),
+                        is_usual: start.usual.is_some(),
+                        configured_from,
+                        saved: all.save(),
+                    });
+                }
+                all
             }
-            return Read {
-                exported: all.environment(),
-                needs_usual: false,
-                choice: "".into(),
-                growth: HashMap::default(),
-                included: std::mem::take(&mut all.included),
-                missing: std::mem::take(&mut all.missing),
-                not_included: std::mem::take(&mut all.not_included),
-                linked: Vec::new(),
-                done,
-                refused: When::NEVER,
-                not_read: std::mem::take(&mut all.not_read),
-            };
-        }
-        all.configured_from = self.configured.get(&folder).cloned();
-        let source = all.configured_from.clone();
-        let configured = Configured::find(self.files, source.as_deref().unwrap_or(&folder));
-        all.configured = configured.map(Rc::new);
-        all.is_automake = file.ends_with(automake::NAME);
-        if all.is_automake {
-            automake::start(&mut all);
-        }
-        all.read_file(&file, When::ALWAYS);
-        if all.is_automake {
-            automake::finish(&mut all);
-        }
-        automake::add_links(&mut all);
+        };
         if let Some(known) = &mut self.with_targets
             && known.insert(file.clone())
         {

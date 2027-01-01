@@ -2188,9 +2188,13 @@ impl Links {
     fn find(&self, path: &str) -> Option<HeaderId> {
         let path = header_name(path);
         let name = names(path).next_back().unwrap_or_default();
+        // Most files are not a header, and stop here.
+        let same_name = self.by_name.get(*self.names.get(name)? as usize)?;
+        if same_name.is_empty() {
+            return None;
+        }
         let folders = names(path).rev().skip(1);
         let folders: Vec<_> = folders.map(|name| self.names.get(name).copied()).collect();
-        let same_name = self.by_name.get(*self.names.get(name)? as usize)?;
         let mut same_name = same_name.iter().copied();
         same_name.find(|&id| {
             let own = self.names_from(self.folder_of[id as usize]);

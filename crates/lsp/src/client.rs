@@ -167,7 +167,15 @@ impl Client {
     }
 
     pub fn answer(&self, id: RequestId, result: impl Serialize) {
-        self.respond(Response::new_ok(id, json(result)));
+        self.give(id, json(result));
+    }
+
+    /// The same when it is already in JSON: with thousands of places, turning it into JSON again takes a second.
+    pub fn give(&self, id: RequestId, result: Value) {
+        self.respond(Response {
+            id,
+            response_result: Ok(result),
+        });
     }
 
     pub fn fail(&self, id: RequestId, code: ErrorCode, error: impl Display) {

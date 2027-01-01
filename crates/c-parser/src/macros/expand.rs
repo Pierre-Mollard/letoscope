@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, LazyCell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::definition::{Arguments, Definition};
@@ -16,13 +17,13 @@ use super::lookup::{Known, Lookup};
 use super::shape::Shape;
 use super::summary::{ARGUMENT, Alias, Effects, Role, Summary};
 use super::text::{Item, Origin, Piece};
-use crate::hash::HashMap;
+use crate::hash::{HashMap, NameHasher};
 use crate::mark::Mark;
 use crate::token::TokenKind;
 use crate::uses::UseKind;
 
 /// What becomes longer than this, in tokens, is left as it is written.
-const MAX_LENGTH: usize = 100_000;
+const MAX_LENGTH: usize = 30_000;
 /// Macros inside macros.
 const MAX_DEPTH: usize = 40;
 /// The definitions that change the syntax, for one macro.
@@ -48,9 +49,9 @@ pub(super) struct Run<'r, 'l> {
     hidden_at: RefCell<HashMap<Hidden<'l>, u32>>,
     /// The name that each argument becomes, if it becomes one: see [`Self::name_from_macro`]. An argument is copied as it is written, so
     /// a deep macro asks it for the same one hundreds of times.
-    names: RefCell<HashMap<Vec<Piece<'l>>, Option<Piece<'l>>>>,
+    names: RefCell<KnownArguments<'l, Option<Piece<'l>>>>,
     /// The arguments that each argument becomes, if there are several: see [`Self::list`].
-    lists: RefCell<HashMap<Vec<Piece<'l>>, Option<Arguments<'l>>>>,
+    lists: RefCell<KnownArguments<'l, Option<Arguments<'l>>>>,
     /// The macros of the file that are not in the result, and how each one is used.
     replaced: RefCell<Vec<(usize, UseKind)>>,
     length: Cell<usize>,
@@ -72,6 +73,44 @@ pub(super) struct Run<'r, 'l> {
 /// times, and macros that paste names are deep: searching each one again would take twice the
 /// time at each level.
 pub(super) type Names<'l> = RefCell<Vec<(usize, Option<Piece<'l>>)>>;
+
+/// What some arguments become. There can be thousands of tokens in one: they are found without a copy.
+struct KnownArguments<'l, T>(HashMap<u64, Vec<KnownArgument<'l, T>>>);
+
+/// An argument, and what it becomes.
+type KnownArgument<'l, T> = (Box<[Piece<'l>]>, T);
+
+impl<T> Default for KnownArguments<'_, T> {
+    fn default() -> Self {
+        Self(HashMap::default())
+    }
+}
+
+impl<'l, T: Clone> KnownArguments<'l, T> {
+    /// Only some of the tokens are in it.
+    fn hash(argument: &[Piece<'l>]) -> u64 {
+        const MOST: usize = 16;
+        let mut state = NameHasher::default();
+        argument.len().hash(&mut state);
+        let step = argument.len().div_ceil(MOST).max(1);
+        for piece in argument.iter().step_by(step) {
+            piece.text.hash(&mut state);
+            piece.hidden.hash(&mut state);
+        }
+        state.finish()
+    }
+
+    fn get(&self, argument: &[Piece<'l>]) -> Option<T> {
+        let same = self.0.get(&Self::hash(argument))?;
+        let found = same.iter().find(|(known, _)| **known == *argument);
+        found.map(|(_, known)| known.clone())
+    }
+
+    fn insert(&mut self, argument: &[Piece<'l>], becomes: T) {
+        let same = self.0.entry(Self::hash(argument)).or_default();
+        same.push((argument.into(), becomes));
+    }
+}
 
 /// `NAME(a, b)`
 pub(super) struct Call<'l> {
@@ -145,9 +184,20 @@ impl<'l> Run<'_, 'l> {
     /// open around it.
     pub fn pieces(
         &self,
+        input: Vec<Piece<'l>>,
+        brackets: isize,
+        depth: usize,
+    ) -> Result<Vec<Item<'l>>, TooLong> {
+        self.first_pieces(input, brackets, depth, usize::MAX)
+    }
+
+    /// The same, but it can stop once there are more than `most` of them.
+    fn first_pieces(
+        &self,
         mut input: Vec<Piece<'l>>,
         mut brackets: isize,
         depth: usize,
+        most: usize,
     ) -> Result<Vec<Item<'l>>, TooLong> {
         if depth > MAX_DEPTH {
             return Err(TooLong);
@@ -155,7 +205,9 @@ impl<'l> Run<'_, 'l> {
         // The next one is at the end.
         input.reverse();
         let mut out: Vec<Item> = Vec::new();
-        while let Some(piece) = input.pop() {
+        while out.len() <= most
+            && let Some(piece) = input.pop()
+        {
             self.length.set(self.length.get() + 1);
             if self.length.get() > MAX_LENGTH || input.len() > MAX_LENGTH {
                 return Err(TooLong);
@@ -289,9 +341,10 @@ impl<'l> Run<'_, 'l> {
             return None;
         }
         if let Some(name) = self.names.borrow().get(argument) {
-            return name.clone();
+            return name;
         }
-        let items = self.pieces(argument.to_vec(), 0, MAX_DEPTH / 2);
+        // With two of them, it isn't a name any more.
+        let items = self.first_pieces(argument.to_vec(), 0, MAX_DEPTH / 2, 1);
         let name = match items.as_deref() {
             Ok([Item::Piece(name)]) if name.is_word() || name.kind == TokenKind::Number => {
                 Some(name.clone())
@@ -299,7 +352,7 @@ impl<'l> Run<'_, 'l> {
             _ => None,
         };
         let mut names = self.names.borrow_mut();
-        names.insert(argument.to_vec(), name.clone());
+        names.insert(argument, name.clone());
         name
     }
 
@@ -624,11 +677,11 @@ impl<'l> Run<'_, 'l> {
             return None;
         };
         if let Some(list) = self.lists.borrow().get(argument) {
-            return list.clone();
+            return list;
         }
         let list = self.find_list(name, definition, rest);
         let mut lists = self.lists.borrow_mut();
-        lists.insert(argument.to_vec(), list.clone());
+        lists.insert(argument, list.clone());
         list
     }
 

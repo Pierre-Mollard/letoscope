@@ -93,7 +93,7 @@ pub struct Project {
     /// See [`Self::system_headers`].
     system_headers: OnceLock<Vec<(FileId, Vec<FileId>)>>,
     /// See [`Self::replaced_headers`].
-    replaced_headers: OnceLock<Vec<Replaced>>,
+    replaced_headers: OnceLock<HashMap<FileId, Vec<Replaced>>>,
     /// What the files in other languages include.
     pub(crate) others: Vec<Includes>,
     /// The names of the headers that have a template, when nothing includes them.
@@ -120,8 +120,6 @@ pub struct Project {
 pub(crate) struct Replaced {
     pub file: FileId,
     pub include: IncludedPath,
-    /// The headers of the project, in order.
-    pub same_name: Vec<FileId>,
 }
 
 #[derive(Debug)]
@@ -688,25 +686,24 @@ impl Project {
 
     /// The `#include`s of system headers that are there in all the builds, when the project also has
     /// headers with this name. The project makes its own `stdint.h` for the systems without it: it
-    /// declares the same names.
-    pub(crate) fn replaced_headers(&self) -> &[Replaced] {
-        self.replaced_headers.get_or_init(|| {
+    /// declares the same names. `header` is one of these headers.
+    pub(crate) fn replaced_headers(&self, header: FileId) -> &[Replaced] {
+        let all = self.replaced_headers.get_or_init(|| {
             let mut known = HashMap::new();
-            let mut found = Vec::new();
+            let mut found: HashMap<FileId, Vec<Replaced>> = HashMap::new();
             for (file, content) in self.files().zip(&self.files) {
                 for include in content.always_from_system() {
-                    let same_name = self.with_same_name(include, &mut known);
-                    if !same_name.is_empty() {
-                        found.push(Replaced {
+                    for &header in self.with_same_name(include, &mut known) {
+                        found.entry(header).or_default().push(Replaced {
                             file,
                             include: include.clone(),
-                            same_name: same_name.to_vec(),
                         });
                     }
                 }
             }
             found
-        })
+        });
+        all.get(&header).map_or(&[], Vec::as_slice)
     }
 
     /// In order.

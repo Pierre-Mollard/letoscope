@@ -10,7 +10,7 @@ use crate::text::Text;
 /// there, in order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Variable {
-    pub parts: Vec<Stored>,
+    pub parts: Rc<Vec<Stored>>,
     /// When it has a value, even an empty one.
     pub defined: Defined,
     /// When it comes from `:=`: what is added is then replaced at once.
@@ -59,14 +59,14 @@ pub(crate) enum Body {
 #[derive(Debug)]
 pub(crate) struct Raw {
     pub text: Rc<str>,
-    pub template: Template,
+    pub template: Rc<Template>,
 }
 
 impl Raw {
     pub fn new(text: &str) -> Rc<Self> {
         Rc::new(Self {
             text: text.into(),
-            template: Template::read(text),
+            template: Rc::new(Template::read(text)),
         })
     }
 }
@@ -79,7 +79,7 @@ impl Variable {
             body: Body::Done(piece.text),
         });
         Self {
-            parts: parts.collect(),
+            parts: Rc::new(parts.collect()),
             defined: Defined(When::ALWAYS),
             simple: Defined(When::ALWAYS),
             is_assigned: true,
@@ -98,12 +98,13 @@ impl Variable {
     /// Removes the value that it has in some configurations.
     pub fn clear(&mut self, conditions: &mut Conditions, when: When) {
         if when == When::ALWAYS {
-            self.parts.clear();
+            self.parts = Rc::default();
         } else {
-            for part in &mut self.parts {
+            let parts = Rc::make_mut(&mut self.parts);
+            for part in parts.iter_mut() {
                 part.when = conditions.without(part.when, when);
             }
-            self.parts.retain(|part| part.when != When::NEVER);
+            parts.retain(|part| part.when != When::NEVER);
         }
         self.is_from_makefile(conditions, when);
         self.defined.0 = conditions.without(self.defined.0, when);
@@ -120,14 +121,21 @@ impl Variable {
 
     pub fn add(&mut self, when: When, body: Body) {
         if when != When::NEVER {
-            self.parts.push(Stored { when, body });
+            Rc::make_mut(&mut self.parts).push(Stored { when, body });
         }
     }
 
     pub fn add_text(&mut self, conditions: &mut Conditions, when: When, text: Text) {
+        let parts = Rc::make_mut(&mut self.parts);
+        parts.reserve(text.pieces.len());
         for piece in text.pieces {
             let when = conditions.and(when, piece.when);
-            self.add(when, Body::Done(piece.text));
+            if when != When::NEVER {
+                parts.push(Stored {
+                    when,
+                    body: Body::Done(piece.text),
+                });
+            }
         }
     }
 

@@ -2129,7 +2129,7 @@ impl Owner {
                     Some(choice) => self.editor.client.offer(id, choice),
                     None => {
                         let places = reply.result.as_array().map_or(0, Vec::len);
-                        self.editor.client.answer(id, reply.result);
+                        self.editor.client.give(id, reply.result);
                         if places > MANY_PLACES {
                             give_memory_back();
                         }
@@ -3428,7 +3428,7 @@ impl Owner {
             places.extend(self.locations(&others));
         }
         // The list can't show the doubt.
-        Ok(Reply::new(places).with(count.doubt(&search.name)))
+        Ok(Reply::of_places(&places).with(count.doubt(&search.name)))
     }
 
     fn all_uses(
@@ -3997,6 +3997,21 @@ impl Reply {
             choice: None,
             refusal: None,
         }
+    }
+
+    /// The same for a list that can be very long: several threads turn it into JSON.
+    fn of_places(places: &[Location]) -> Self {
+        const PART: usize = 2000;
+        let parts: Vec<&[Location]> = places.chunks(PART).collect();
+        let found = in_parallel(&parts, |part| {
+            Ok(part.iter().map(to_value).collect::<Vec<Value>>())
+        });
+        let found = found.expect("no error is given").into_iter().flatten();
+        Self::new(None::<()>).with_result(Value::Array(found.collect()))
+    }
+
+    fn with_result(self, result: Value) -> Self {
+        Self { result, ..self }
     }
 
     fn refused(reason: String) -> Self {

@@ -6,19 +6,30 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::hash::{HashMap, HashSet};
+use crate::make::lines::Cut;
+use crate::make::variables::Raw;
 
 pub(crate) struct Files<'f> {
     paths: BTreeSet<&'f str>,
     folders: HashSet<&'f str>,
     read: &'f dyn Fn(&str) -> Option<String>,
     texts: RefCell<HashMap<Box<str>, Option<Rc<str>>>>,
+    /// What was already read of some texts, or found: the same file can be included thousands of times.
+    cuts: RefCell<HashMap<Box<str>, Rc<Cut>>>,
+    known: RefCell<HashMap<Rc<str>, Rc<Raw>>>,
+    matching: RefCell<HashMap<Box<str>, Vec<Box<str>>>>,
     /// The headers with each name, found when somebody asks for the rivals of a folder.
     headers: OnceCell<HashMap<Box<str>, Vec<Box<str>>>>,
     rivals: RefCell<HashMap<Box<str>, Rivals>>,
+    /// The only file with each name. `None` when there are several.
+    names: OnceCell<HashMap<Box<str>, Option<Box<str>>>>,
 }
 
 /// Some folders, from the one of the project, in order.
 pub(crate) type Rivals = Rc<[Box<str>]>;
+
+/// The texts that are remembered take memory: those that come later are often made for only one Makefile.
+const MOST_KNOWN: usize = 50_000;
 
 /// The files that a compiler searches in its folders.
 const HEADERS: [&str; 5] = [".h", ".hpp", ".hh", ".hxx", ".inc"];
@@ -44,8 +55,12 @@ impl<'f> Files<'f> {
             folders,
             read,
             texts: RefCell::default(),
+            cuts: RefCell::default(),
+            known: RefCell::default(),
+            matching: RefCell::default(),
             headers: OnceCell::new(),
             rivals: RefCell::default(),
+            names: OnceCell::new(),
         }
     }
 
@@ -104,9 +119,18 @@ impl<'f> Files<'f> {
 
     /// The path of the only file with this name, in any folder. `None` when there are several.
     pub fn only_one(&self, name: &str) -> Option<&'f str> {
-        let is_it = |path: &&str| path.rsplit('/').next() == Some(name);
-        let mut found = self.paths().filter(is_it);
-        found.next().filter(|_| found.next().is_none())
+        let names = self.names.get_or_init(|| {
+            let mut found: HashMap<Box<str>, Option<Box<str>>> = HashMap::default();
+            for path in self.paths() {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let same = found.entry(name.into());
+                same.and_modify(|other| *other = None)
+                    .or_insert_with(|| Some(path.into()));
+            }
+            found
+        });
+        let path = names.get(name)?.as_deref()?;
+        self.paths.get(path).copied()
     }
 
     /// The `CMakeLists.txt` below a folder, the most outside first.
@@ -134,8 +158,45 @@ impl<'f> Files<'f> {
         text
     }
 
+    /// The lines of a Makefile, from its path and its text.
+    pub fn cut(&self, path: &str, text: &Rc<str>) -> Rc<Cut> {
+        if let Some(known) = self.cuts.borrow().get(path) {
+            return known.clone();
+        }
+        let cut = Rc::new(Cut::new(text.clone()));
+        self.cuts.borrow_mut().insert(path.into(), cut.clone());
+        cut
+    }
+
+    /// A part of a Makefile, with its variables.
+    pub fn known(&self, text: &str) -> Rc<Raw> {
+        if let Some(known) = self.known.borrow().get(text) {
+            return known.clone();
+        }
+        let raw = Raw::new(text);
+        let mut known = self.known.borrow_mut();
+        if known.len() < MOST_KNOWN {
+            known.insert(raw.text.clone(), raw.clone());
+        }
+        raw
+    }
+
     /// The files and the folders that a pattern such as `src/*.c` gives, in order.
     pub fn matching(&self, pattern: &str) -> Vec<&'f str> {
+        if let Some(known) = self.matching.borrow().get(pattern) {
+            let own = |path: &str| {
+                let file = self.paths.get(path).copied();
+                file.or_else(|| self.folders.get(path).copied())
+            };
+            return known.iter().filter_map(|path| own(path)).collect();
+        }
+        let found = self.find_matching(pattern);
+        let known = found.iter().map(|path| Box::from(*path)).collect();
+        self.matching.borrow_mut().insert(pattern.into(), known);
+        found
+    }
+
+    fn find_matching(&self, pattern: &str) -> Vec<&'f str> {
         let start = pattern.find(['*', '?', '[']);
         let Some(start) = start else {
             let file = self.paths.get(pattern).copied();
