@@ -268,3 +268,17 @@ fn code_that_is_not_finished() {
         locals(code);
     }
 }
+
+/// Nothing says what `OF` is: it hides the parameters from old compilers.
+#[test]
+fn parameters_in_a_macro() {
+    check("int f OF((a_t *b, int [[a]]))\n{\n    return «a»;\n}");
+    check("int EXPORT f OF((a_t [[a]], int b))\n{\n    return «a»;\n}");
+    check("void g OF((FILE *a, int b));\nint f OF((int [[a]])) { return «a»; }");
+}
+
+#[test]
+fn constant_pointers_to_functions() {
+    check("void f(void) { b_t (*const [[a]])(c_t *d) = g; «a»(1); }");
+    check("void f(void) { b_t *(*const [[a]])(c_t d) = g; «a»(1); }");
+}

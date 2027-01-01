@@ -606,6 +606,8 @@ struct Owner {
     built: Option<Built>,
     /// The texts of the last commit, for the files that were asked.
     committed: Mutex<HashMap<String, Option<Arc<[u8]>>>>,
+    /// The files that are not the same as in the last commit, once something needs them.
+    differing: Mutex<Option<Arc<[String]>>>,
     /// What is on the disk for this project, out of its folder.
     index: Option<IndexFile>,
     /// Waits for it, when the project was read faster.
@@ -677,6 +679,7 @@ impl Shared {
             ways: Arc::default(),
             built: None,
             committed: Mutex::default(),
+            differing: Mutex::default(),
             index: None,
             late: None,
             options: OnceLock::new(),
@@ -1195,6 +1198,32 @@ impl Owner {
         known.entry(path.to_owned()).or_insert_with(find).clone()
     }
 
+    /// Whether another file had a name in the last commit, and doesn't have it any more: what still uses it is wrong.
+    fn is_gone(&self, project: &Project, path: &str, name: &str) -> bool {
+        /// With more files than this, it takes too long to ask git for each one.
+        const MOST: usize = 50;
+        let mut known = self.differing.lock().expect(NO_CRASH);
+        let find = || changed_files(&self.folder).unwrap_or_default().into();
+        let changed = known.get_or_insert_with(find).clone();
+        drop(known);
+        // What is not saved yet.
+        let others = self.editor.open.keys().filter(|one| !changed.contains(one));
+        let others = changed.iter().chain(others);
+        let others = others.filter(|one| *one != path);
+        let others = others.filter(|one| project.find_file(one).is_some() || is_code(one));
+        let others: Vec<&String> = others.take(MOST + 1).collect();
+        let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        let has = |text: &[u8]| {
+            let mut words = text.split(|byte| !is_letter(byte));
+            words.any(|word| word == name.as_bytes())
+        };
+        others.len() <= MOST
+            && others.into_iter().any(|one| {
+                self.committed(one).is_some_and(|old| has(&old))
+                    && !self.text(one).is_some_and(|new| has(new.bytes()))
+            })
+    }
+
     /// The `#include`s of a header that nothing needs. `None` once `is_cancelled`.
     fn useless_in(
         &self,
@@ -1223,7 +1252,14 @@ impl Owner {
     fn wrong_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_queries::Diagnostic> {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let found = without_crash(|| Ok(c_queries::diagnostics(&code, path, text.bytes())));
+        let old = self.committed(path);
+        let is_gone = |name: &str| self.is_gone(project, path, name);
+        let commit = old.as_deref().map(|text| c_queries::Commit {
+            text,
+            is_gone: &is_gone,
+        });
+        let find = || c_queries::diagnostics_since(&code, path, text.bytes(), commit);
+        let found = without_crash(|| Ok(find()));
         found.unwrap_or_else(|error| {
             eprintln!("letoscope: errors of {path}: {error}");
             Vec::new()
@@ -1556,6 +1592,7 @@ impl Owner {
         self.disk.is_looking = true;
         // It can be a commit.
         self.committed = Mutex::default();
+        self.differing = Mutex::default();
         self.check_all();
         let number = self.disk.number;
         let (folder, open) = (self.folder.clone(), self.texts());
@@ -1796,6 +1833,8 @@ impl Owner {
             }
             match without_crash(|| update(project, &reader, &path)) {
                 Ok(Some(count)) => {
+                    let differing = self.differing.get_mut().expect(NO_CRASH);
+                    differing.take_if(|known| !known.contains(&path));
                     let system = self.system.as_ref();
                     needs_more |=
                         system.is_some_and(|Headers(system)| system.needs_more(project, &path));

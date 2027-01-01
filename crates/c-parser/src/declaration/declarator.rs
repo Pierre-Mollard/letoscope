@@ -152,10 +152,18 @@ impl Classifier<'_, '_> {
         {
             return self.code.is_upper(*macro_name);
         }
+        let is_number = |node: &Node| {
+            matches!(node, Node::Other(index)
+                if self.code.tokens[*index].kind == TokenKind::Number)
+        };
+        // `printflike(1, 2) f(...)`: no parameter is a number.
+        let has_number = inside.iter().any(is_number)
+            && matches!(after, [Node::Word(_), Node::Round(_, arguments, _), ..]
+                if self.are_arguments(arguments));
         before
             .words
             .last()
-            .is_some_and(|&word| self.code.is_macro_like(word))
+            .is_some_and(|&word| has_number || self.code.is_macro_like(word))
             && !self.looks_like_arguments(inside)
             && match after.first() {
                 Some(Node::Word(word)) if !self.code.is_macro_like(*word) => after

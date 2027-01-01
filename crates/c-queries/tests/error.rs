@@ -2,7 +2,9 @@
 
 mod common;
 
-use c_queries::{Diagnostic, DiagnosticKind, diagnostics, useless_in_header};
+use c_queries::{
+    Commit, Diagnostic, DiagnosticKind, diagnostics, diagnostics_since, useless_in_header,
+};
 
 use common::{World, read};
 
@@ -236,8 +238,6 @@ void b(void) { push(1); }";
         "void push(int);\nvoid a(void) { push(2); }",
         "void a(void) { extern void push(int); push(2); }",
         "void a(void (*push)(int)) { push(2); }",
-        // Nobody knows where it is declared.
-        "void a(void) { hide(); }",
     ] {
         assert_eq!(beside(files, right), [""; 0], "{right}");
     }
@@ -291,6 +291,115 @@ long b(void) { return strlen(\"b\") + strcoll(\"c\") + true; }";
     }
     // A word of C23.
     assert_eq!(beside(files, "int a(void) { return true; }"), [""; 0]);
+}
+
+/// What another file does with the same name.
+#[test]
+fn names_that_are_also_somewhere_else() {
+    let code = "int a(void) { return len; }";
+    let wrong = ["`len` is not declared anywhere + "];
+    for files in [
+        // A parameter, a local variable, or the text of a macro.
+        "// file: /usr/include/string.h\nlong strlen(const char *len);\n// file: b.c\n#include <string.h>",
+        "// file: b.c\nint b(void) { int len = 1; return len; }",
+        "// file: b.h\n#define END (len + 1)\n// file: b.c\n#include \"b.h\"",
+    ] {
+        assert_eq!(beside(files, code), wrong, "{files}");
+    }
+    // Something gives it to this one.
+    let files = "// file: b.c\nint b(void) { return len; }";
+    assert_eq!(beside(files, code), [""; 0]);
+}
+
+#[test]
+fn names_that_a_macro_makes() {
+    for code in [
+        "#define GET(name) int tsd_##name##_get(void) { return 1; }\nGET(size)\nint a(void) { return tsd_size_get(); }",
+        "#define LIST(ITEM) ITEM(E_ONE) ITEM(E_TWO)\n#define VALUE(a) a,\nenum e { LIST(VALUE) };\nint a(void) { return E_TWO; }",
+    ] {
+        assert_eq!(beside("", code), [""; 0], "{code}");
+    }
+    // Nothing says what these macros are.
+    for code in [
+        "int a(void) { IF_BIG(long long) int b = 0; return b; }",
+        "int a(void) { IF_BIG(char *b;) return *b; }",
+    ] {
+        let found = beside("", code);
+        assert!(!found.iter().any(|one| one.contains("`b`")), "{found:?}");
+    }
+    let other = "#define GET(name) int tsd_##name##_get(void);\nGET(size)\nint a(void) { return tsd_len_get(); }";
+    assert_eq!(beside("", other).len(), 1);
+}
+
+/// What is said of the unknown names, once `old` is committed.
+fn since(old: &str, code: &str, gone: &str) -> Vec<String> {
+    since_with("", old, code, gone)
+}
+
+fn since_with(others: &str, old: &str, code: &str, gone: &str) -> Vec<String> {
+    let files = read(&format!("{others}\n// file: a.c\n{code}\n"));
+    let last = files.last().unwrap();
+    let found = World::new(&files).ask(|asked| {
+        let commit = Commit {
+            text: old.as_bytes(),
+            is_gone: &|name| name == gone,
+        };
+        diagnostics_since(asked, "a.c", last.code.as_bytes(), Some(commit))
+    });
+    let found = found.into_iter();
+    let found = found.filter(|one| one.kind == DiagnosticKind::UnknownName);
+    found.map(|one| last.code[one.range].to_owned()).collect()
+}
+
+#[test]
+fn names_since_the_last_commit() {
+    let code = |inside: &str| format!("#include \"made.h\"\nint a(void) {{ {inside} }}");
+    let old = code("return lib_open();");
+    let look = |inside: &str| since(&old, &code(inside), "");
+    // The header isn't there: it gives the names of the commit.
+    assert_eq!(look("return lib_open();"), [""; 0]);
+    assert_eq!(look("return lib_open() + conter;"), ["conter"]);
+    // It can give this one too.
+    assert_eq!(look("return lib_open() + lib_close();"), [""; 0]);
+    // Many mistakes at the same time.
+    let many = look("lib_open(); return one + two + three + four + five + six;");
+    assert_eq!(many.len(), 6);
+    // Without its declaration.
+    let declared = "int a(void) { int b = 1; return b; }";
+    assert_eq!(since(declared, "int a(void) { return b; }", ""), ["b"]);
+    let defined = "static int b;\nint a(void) { return b; }";
+    assert_eq!(since(defined, "int a(void) { return b; }", ""), ["b"]);
+    // Another file had it.
+    let used = "int a(void) { return b; }";
+    assert_eq!(since(used, used, ""), [""; 0]);
+    assert_eq!(since(used, used, "b"), ["b"]);
+}
+
+/// Nothing can see them from here.
+#[test]
+fn names_of_another_file() {
+    let other = "// file: b.c\nstatic int hide(void) { return 1; }\nenum { ONE };\nint b(void) { return hide() + ONE; }";
+    let old = "int a(void) { return 1; }";
+    let look = |code: &str| since_with(other, old, code, "");
+    assert_eq!(look("int a(void) { return hide(); }"), ["hide"]);
+    assert_eq!(look("int a(void) { return ONE; }"), ["ONE"]);
+    assert_eq!(look("int b(void);\nint a(void) { return b(); }"), [""; 0]);
+    // Another file has it from somewhere else.
+    let more = format!("{other}\n// file: c.c\nint c(void) {{ return ONE; }}");
+    let found = since_with(&more, old, "int a(void) { return ONE; }", "");
+    assert_eq!(found, [""; 0]);
+}
+
+/// A header that is missing on all the sides of an `#if`.
+#[test]
+fn headers_that_are_always_missing() {
+    let code = |other: &str| {
+        format!(
+            "#ifdef NEW\n#include <one.h>\n#else\n{other}\n#endif\nint a(void) {{ return zz; }}"
+        )
+    };
+    assert_eq!(beside("", &code("#include <two.h>")), [""; 0]);
+    assert_eq!(beside("", &code("int b;")).len(), 1);
 }
 
 #[test]

@@ -346,6 +346,9 @@ missing after this, when `defined(CONFIG_SMP)`".
 | a pointer for a number, a number for a pointer, or a pointer to something else | `wrong-pointer` |
 | a structure for something else. It is an error | `wrong-type` |
 | `->` on a structure, `.` on a pointer, `*` or `[ ]` on a number. It is an error | `not-a-pointer` |
+| `5 = a`, `f() = a`, `5++`: something that can't receive a value. It is an error | `not-a-place` |
+| a calculation or a comparison on a structure. It is an error | `not-a-number` |
+| `a(1)`, when `a` is a number or a structure. It is an error | `not-a-function` |
 | a pointer to something `const` that goes in one that could change it | `const-removed` |
 | a change of something `const`. It is an error | `const-written` |
 | a constant that is too big for where it goes: `unsigned char a = 300;`. Nothing is said for `-1` in a type without a sign, nor for `0xff` in a `char` | `too-big` |

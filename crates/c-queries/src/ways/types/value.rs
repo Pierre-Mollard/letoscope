@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use c_linker::Kind;
 use c_parser::TokenKind;
 
 use super::names::Called;
@@ -111,6 +112,10 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
     /// Whether the user wrote it, and not a macro.
     pub fn is_written(&self, at: usize) -> bool {
         self.code.get(at).is_some_and(|piece| piece.at.is_some())
+    }
+
+    fn is_all_written(&self, span: &Range<usize>) -> bool {
+        span.clone().all(|at| self.is_written(at))
     }
 
     /// The offsets of some pieces: those of the macro for the ones that come from it.
@@ -295,6 +300,15 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         let Some(kind) = place.kind.as_ref().and_then(|kind| self.walk.plain(kind)) else {
             return;
         };
+        // A macro can be something else in another build.
+        if !place.is_place && self.is_all_written(&place.span) && !self.can_be_variable(&place.span)
+        {
+            let message = match &*self.shown(&place.span) {
+                "" => "this is only a value: nothing can be written in it".to_owned(),
+                name => format!("`{name}` is only a value: nothing can be written in it"),
+            };
+            self.report(&place.span, DiagnosticKind::NotAPlace, message);
+        }
         if place.is_place && (place.is_const || kind.is_const()) {
             let name = self.shown(&place.span);
             let message = match &*name {
@@ -440,6 +454,8 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
 
     fn apply(&self, sign: &str, place: usize, left: Operand, right: Operand) -> Operand {
         let (left, right) = (self.decayed(left), self.decayed(right));
+        self.calculated(sign, place, &left);
+        self.calculated(sign, place, &right);
         if matches!(sign, "&&" | "||") {
             let is_or = sign == "||";
             let decides = |value: Option<i128>| value.map(|value| (value != 0) == is_or);
@@ -542,6 +558,57 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         }
     }
 
+    /// Whether its type is the same in all the builds: a `typedef` can also be a macro, or something else on another side.
+    fn has_one_type(&self, operand: &Operand) -> bool {
+        let Some(kind) = &operand.kind else {
+            return false;
+        };
+        let shown = super::convert::shown(kind);
+        if shown.split(' ').any(|word| self.walk.types.is_macro(word)) {
+            return false;
+        }
+        let Base::Name(name) = &kind.base else {
+            return true;
+        };
+        let project = self.walk.types.known.code.project;
+        let id = project.find_name(name);
+        let all = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+        let count = all.filter(|place| project.declared(**place).kind == Kind::Typedef);
+        // `WNDPROC`, from another system, is often written as an `int`.
+        let is_loud = !name.contains(|one: char| one.is_ascii_lowercase());
+        match count.count() {
+            0 => true,
+            1 => !is_loud,
+            _ => false,
+        }
+    }
+
+    /// The value of an `enum` that is a variable, or a macro, on another side.
+    fn can_be_variable(&self, span: &Range<usize>) -> bool {
+        let [piece] = self.pieces(span) else {
+            return false;
+        };
+        let project = self.walk.types.known.code.project;
+        let id = project.find_name(&piece.text);
+        let mut all = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+        all.any(|&place| project.declared(place).kind != Kind::EnumValue)
+    }
+
+    /// A structure can only be copied.
+    fn calculated(&self, sign: &str, place: usize, operand: &Operand) {
+        if self.is_written(place)
+            && self.is_all_written(&operand.span)
+            && matches!(self.class_of(operand), Some(Class::Group(_)))
+            && self.has_one_type(operand)
+        {
+            let message = format!(
+                "`{sign}` needs a number, and this is {}",
+                self.name_of(operand)
+            );
+            self.report(&operand.span, DiagnosticKind::NotANumber, message);
+        }
+    }
+
     /// With what is before it: `-a`, `(int)a`, `sizeof a`.
     fn one(&mut self) -> Option<Operand> {
         self.deep += 1;
@@ -565,6 +632,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             "+" | "-" | "~" => {
                 self.at += 1;
                 let inside = self.one()?;
+                self.calculated(sign, place, &inside);
                 let Some((number, _)) = self.as_number(&inside) else {
                     return Some(self.unknown());
                 };
@@ -579,6 +647,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             "!" => {
                 self.at += 1;
                 let inside = self.one()?;
+                self.calculated(sign, place, &inside);
                 Some(self.truth(inside.value.map(|value| value == 0)))
             }
             "++" | "--" => {
@@ -903,6 +972,30 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                 kind: called.result.clone().map(Type::without_const),
                 ..Operand::default()
             });
+        }
+        let is_other = matches!(
+            self.class_of(&operand),
+            Some(Class::Number(_) | Class::Enum | Class::Group(_))
+        );
+        // `#define max(a, b)`, and a variable with the same name. `int f OF((a_t));` isn't always read as a function.
+        let project = self.walk.types.known.code.project;
+        let can_be_called = |at: usize| {
+            let piece = &self.code[at];
+            let id = project.find_name(&piece.text);
+            let mut all = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+            piece.kind == TokenKind::Word
+                && ((self.walk.function.effect)(&piece.text).is_macro
+                    || !self.is_local(at)
+                        && all.any(|&place| project.declared(place).kind == Kind::Function))
+        };
+        if is_other
+            && self.has_one_type(&operand)
+            && self.is_all_written(&start)
+            && !start.clone().any(can_be_called)
+        {
+            let message = format!("this is {}, and not a function", self.name_of(&operand));
+            self.report(&start, DiagnosticKind::NotAFunction, message);
+            return Some(self.unknown());
         }
         // Through a pointer.
         let kind = operand.kind.and_then(|kind| self.walk.plain(&kind));

@@ -75,7 +75,9 @@ pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
 pub use definition::{Definitions, Place, Sure, declaration, definition};
 pub use doc::{Described, Doc};
 pub use elsewhere::{declaration_of, definition_from, uses_from};
-pub use error::{Diagnostic, DiagnosticKind, Fix, diagnostics, useless_in_header};
+pub use error::{
+    Commit, Diagnostic, DiagnosticKind, Fix, diagnostics, diagnostics_since, useless_in_header,
+};
 pub use expand::{MacroSteps, Step, macro_steps};
 pub use extract::{Extracted, extract_function, extract_variable};
 pub use field::fields_of_file;

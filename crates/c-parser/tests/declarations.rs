@@ -463,6 +463,15 @@ fn names_that_look_like_macros() {
     check("typedef int __b(2, 3) (*a)(int);", &["typedef a"]);
     check("typedef MAP(int, x) a;", &["typedef a"]);
     check("static __b u64 __a;", &["variable __a"]);
+    // No parameter is a number.
+    check(
+        "static void printflike(1, 0)\nf(const char *a, int b) { }",
+        &["function f"],
+    );
+    check(
+        "void printflike(1, 2) f(const char *a, ...);",
+        &["function f declared"],
+    );
     check("typedef t (CDECL * a) (int);", &["typedef a"]);
 }
 

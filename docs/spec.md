@@ -567,8 +567,18 @@ Proposed, and already done, to be reviewed by Pierre:
   or `{`, are left out until they are. Saving the file reads them as they are, and so does a question about them.
 - The most common errors are shown while typing: code that isn't C, a wrong number of arguments, a field or a name that doesn't
   exist, an `#include` that leads nowhere. (+) They come after a pause of 0.3 s. An error on some `#if` sides only is a warning,
-  and says when. (+) A name is unknown only when no other file uses it, and when all that the file includes is known. A name whose
+  and says when. (+) A name is unknown only when the code of no other file takes it from somewhere else, and when all that the file includes is known.
+  A local variable with this name, a parameter in a header, or the text of a macro doesn't count. A name whose
   header isn't included, of the project or of the system, is shown when the other files that use it include this header.
+- The unknown names are compared with the last commit of git (LETO-135). One that the file already had is something that letoscope doesn't
+  understand: nothing is said, unless another file had it and doesn't any more, or an `#include` is gone. A new one is probably a mistake: it
+  is shown even when a header is missing, and however many there are. (+) When a header is missing, a new name that looks like one of the
+  unknown names of the file is left out: with the same start, `curl_`, or with upper case letters as they have. (+) Without a commit, more
+  than 4 different unknown names in a file are all hidden. (+) With more than 50 files that changed, nobody looks for what is gone.
+- (+) A name that a macro can make is never unknown: `tsd_size_get` with `tsd_##name##_get`, or the `NAME` of `ITEM(NAME)`.
+  (+) So is one that is written like a declaration, when a macro hides the rest: `IF_BIG(long) int a = 0;`.
+- A name that only another `.c` file declares is shown, with this file. (+) Only when git has the file: without the last commit, nearly all
+  of them were another build or a macro.
 - On a call through a field, the functions that can be called are listed: those that are stored in this field of this structure.
   The callers of a function include the calls through a pointer that can be for it, marked "possible", also when it goes through a variable or
   a parameter. (+) It is never said to be
@@ -644,7 +654,8 @@ Proposed, and already done, to be reviewed by Pierre:
   them came from the build or from another system.
 - The errors on types and values are shown too (LETO-114): the arguments of `printf`, a pointer for a number or for another pointer, `->` on
   a structure, a `const` that changes, an index after the end of an array, a division by zero, a shift that is too long, `sizeof` of a
-  pointer in `memset`, the address of a local variable that is returned, an unknown `\q` in a text. When a type isn't sure, nothing is said.
+  pointer in `memset`, the address of a local variable that is returned, an unknown `\q` in a text, something written in what is only a
+  value (`5 = a`), a calculation on a structure, a call of something that isn't a function (LETO-135). When a type isn't sure, nothing is said.
   (+) A pointer that only differs by the sign, such as `unsigned char *` for `char *`, isn't shown: many projects do it on purpose.
   (+) The comparison of a signed number with an unsigned one is off, unless `letoscope.toml` has `sign-compared = true`: 101 of them in
   226 files of git, that work. (+) Without a selected build, the sizes are those of 64 bits.

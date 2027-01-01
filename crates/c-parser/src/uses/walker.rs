@@ -484,6 +484,15 @@ impl<'s, 'a> Walker<'s, 'a> {
         let kind = match std::mem::replace(&mut state.expected, Expected::Nothing) {
             Expected::Parentheses(kind) => kind,
             _ => match state.mode() {
+                // `OF((int a))`: an old macro, that hides the parameters from old compilers.
+                Mode::Start
+                    if matches!(state.kind(), Kind::Parameters { .. })
+                        && state
+                            .previous
+                            .is_some_and(|previous| self.is_open_round(previous)) =>
+                {
+                    state.kind()
+                }
                 Mode::AfterName if after_declared_name => Kind::Parameters {
                     has_code: std::mem::take(&mut state.has_code),
                 },
@@ -583,7 +592,9 @@ impl<'s, 'a> Walker<'s, 'a> {
         if kind == (Kind::Parameters { has_code: true }) {
             // `int (*f(int a))(int b) { }`
             let before = state.frames[..at].iter().rev();
-            let around = before.take_while(|frame| frame.kind == Kind::Declarator);
+            let around = before.take_while(|frame| {
+                matches!(frame.kind, Kind::Declarator | Kind::Parameters { .. })
+            });
             let depth = at - around.count();
             // Those of a function inside another one disappear at its end.
             let is_inner = matches!(state.kind_at(depth - 1), Kind::Block | Kind::Arguments(_));
@@ -1253,7 +1264,24 @@ impl<'s, 'a> Walker<'s, 'a> {
             && self.is_declarator(state, place);
         if self.next_is(place, &["("]) && !is_attribute {
             self.found(state, index, UseKind::Call);
-            state.expected = Expected::Parentheses(Kind::Arguments(Callee::Any));
+            // `int f OF((int a));`, when nothing says what this macro is.
+            let declared = state.previous.and_then(|name| self.declared(name));
+            let has_parameters = state.after_declared_name
+                && state.kind() == Kind::File
+                && declared == Some(DeclarationKind::Function)
+                && self
+                    .after(place)
+                    .take(2)
+                    .filter(|&next| self.is_open_round(next))
+                    .count()
+                    == 2;
+            state.expected = Expected::Parentheses(if has_parameters {
+                Kind::Parameters {
+                    has_code: std::mem::take(&mut state.has_code),
+                }
+            } else {
+                Kind::Arguments(Callee::Any)
+            });
         } else {
             self.found(state, index, UseKind::Macro);
         }

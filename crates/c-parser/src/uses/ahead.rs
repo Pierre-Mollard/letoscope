@@ -125,10 +125,18 @@ impl<'a> Walker<'_, 'a> {
 
     /// Whether a name at the start of a statement starts a declaration: `foo_t a`, `foo_t *a`.
     pub fn starts_declaration(&self, state: &State, place: Place, word: usize) -> bool {
-        let next = self.without_attributes(place, 12);
+        let mut next = self.without_attributes(place, 12).to_vec();
         let Some(&first) = next.first() else {
             return false;
         };
+        // `foo_t (*const a)(int);`
+        let mut is_after_star = false;
+        next.retain(|&index| {
+            let is_qualifier = self.code.is_word(index) && self.word(index) == Word::Qualifier;
+            let is_kept = !(is_after_star && is_qualifier);
+            is_after_star = self.is_star(index) || !is_kept;
+            is_kept
+        });
         if let Some(local) = self.local(state, &self.code.text(word)) {
             // Two names never follow each other in a value: this one is not really a variable.
             let is_before_name = self.is_name(first)

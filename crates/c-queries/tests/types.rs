@@ -241,6 +241,60 @@ fn fields_and_pointers() {
         ],
     );
     wrong(
+        DiagnosticKind::NotAPlace,
+        &[
+            (
+                "5 = 3;",
+                "5: `5` is only a value: nothing can be written in it",
+            ),
+            (
+                "n + 1 = 2;",
+                "n + 1: `n + 1` is only a value: nothing can be written in it",
+            ),
+            (
+                "add(it, 1) = 2;",
+                "add(it, 1): `add(it, 1)` is only a value: nothing can be written in it",
+            ),
+            (
+                "ON++;",
+                "ON: `ON` is only a value: nothing can be written in it",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::NotANumber,
+        &[
+            (
+                "n = s + 1;",
+                "s: `+` needs a number, and this is a `struct item`",
+            ),
+            (
+                "n = 1 == s;",
+                "s: `==` needs a number, and this is a `struct item`",
+            ),
+            (
+                "n = !*it;",
+                "*it: `!` needs a number, and this is a `struct item`",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::NotAFunction,
+        &[
+            ("n(3);", "n: this is an `int`, and not a function"),
+            (
+                "n = it->id(3);",
+                "it->id: this is an `int`, and not a function",
+            ),
+            ("s(3);", "s: this is a `struct item`, and not a function"),
+        ],
+    );
+    right(&[
+        "(n) = 1; *c = 1; c[1] = 2; (*p).x = 3; it->list[0]++; s = *it; (*it->run)(it); it->run(it);",
+        "r2 = 1; COUNT = 2; MISSING(n) = 3; int LOG = 1; LOG(\"a\");",
+        "point_t q = (point_t){ 1, 2 }; (point_t){ 1, 2 }.x = 1; *find(1) = s; find(1)->id = 2;",
+    ]);
+    wrong(
         DiagnosticKind::ConstWritten,
         &[
             ("*k = 1;", "*k: `*k` is `const`: nothing can change it"),

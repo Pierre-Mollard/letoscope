@@ -4,6 +4,7 @@
 
 mod attributes;
 mod declared;
+mod doubt;
 mod escapes;
 mod names;
 mod similar;
@@ -23,6 +24,7 @@ use c_parser::{
 use crate::Code;
 use crate::definition::shown_condition;
 use crate::known::Known;
+pub use doubt::Commit;
 use names::Names;
 use sure::Sure;
 
@@ -98,6 +100,12 @@ pub enum DiagnosticKind {
     WrongPointer,
     /// `a->b` on a structure, `a.b` on a pointer, `*a` on a number.
     NotAPointer,
+    /// `5 = a`
+    NotAPlace,
+    /// A calculation on a structure.
+    NotANumber,
+    /// `a(1)`, when `a` is an `int`.
+    NotAFunction,
     /// A pointer to something `const` that becomes one that can change it.
     ConstRemoved,
     ConstWritten,
@@ -132,6 +140,9 @@ impl DiagnosticKind {
             | Self::Different
             | Self::WrongType
             | Self::NotAPointer
+            | Self::NotAPlace
+            | Self::NotANumber
+            | Self::NotAFunction
             | Self::ConstWritten => true,
             Self::BrokenGuard
             | Self::UselessInclude
@@ -174,6 +185,16 @@ pub struct Fix {
 
 /// `text` is the one of the editor. In order, and nothing for a header of the system.
 pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
+    diagnostics_since(code, path, text, None)
+}
+
+/// The same, with the last commit: what was already there tells what letoscope doesn't understand from a mistake.
+pub fn diagnostics_since(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    commit: Option<Commit>,
+) -> Vec<Diagnostic> {
     let Some(file) = code.project.find_file(path) else {
         return Vec::new();
     };
@@ -227,6 +248,7 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
         known: &known,
         file,
         text,
+        commit,
     };
     // A line that isn't finished is not in the project.
     let others = if code.project.has_text(file, text) {

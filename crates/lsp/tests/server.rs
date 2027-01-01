@@ -753,7 +753,8 @@ fn errors_while_typing() {
 /// The other side of an `#if` still has the code that was changed since the last commit.
 #[test]
 fn forgotten_version() {
-    let code = "#ifdef FAST\nint size(int a) { return compute(a); }\n#else\nint size(int a) { return compute(a); }\n#endif\n";
+    // Nothing declares `missing`: the commit has it, so nothing is said.
+    let code = "#ifdef FAST\nint size(int a) { return compute(a); }\n#else\nint size(int a) { return compute(a); }\n#endif\nint more(void) { return missing(1); }\n";
     let editor = Editor::new(&[("a.c", code)]);
     let git = |arguments: &[&str]| {
         let mut git = Command::new("git");
@@ -785,6 +786,8 @@ fn forgotten_version() {
     wait(&mut editor, &[said]);
     editor.change("a.c", 3, (33, 34), "a + 1");
     wait(&mut editor, &[]);
+    editor.change("a.c", 5, (32, 33), "conter");
+    wait(&mut editor, &["5: `conter` is not declared anywhere"]);
 }
 
 #[test]

@@ -3,17 +3,18 @@
 //! A project that compiles has none of them. But what the project knows isn't complete: a header that the build makes, a
 //! library that isn't installed here... So a name is only reported when no other file uses it, or when its header is known.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use c_linker::{Declared, FileId, Kind, LinkKind, NameId, Place, Project, Used, View};
+use c_linker::{Declared, FileId, Kind, LinkKind, NameId, Place, Project, Used, View, can_be_true};
 use c_parser::{
     Condition, Directives, Field, FieldOf, IncludedPath, Locals, Source, Token, TokenKind, UseKind,
     is_header,
 };
 
+use super::doubt::{Commit, Made, Old, are_alike, is_declared_in_macro, is_declaring, is_loud};
 use super::similar::Best;
 use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::definition::Sure;
@@ -28,6 +29,18 @@ pub struct Names<'c, 'p, 't> {
     pub known: &'c Known<'p>,
     pub file: FileId,
     pub text: &'t [u8],
+    /// `None` when git doesn't have the file.
+    pub commit: Option<Commit<'t>>,
+}
+
+/// What is read of a file only once a name isn't declared.
+struct Doubts<'n, 'c, 'p, 't> {
+    names: &'n Names<'c, 'p, 't>,
+    is_complete: OnceCell<bool>,
+    old: OnceCell<Option<Old>>,
+    made: OnceCell<Made>,
+    /// The names that nothing declares.
+    unknown: OnceCell<HashSet<NameId>>,
 }
 
 /// How many arguments a function takes.
@@ -116,10 +129,15 @@ impl<'p> Names<'_, 'p, '_> {
             // `#include LUA_USER_H`
             let is_always = |at: usize| *project.condition_at(file, at) == Condition::Always;
             let has_computed = view.file().computed_includes().any(|(at, _)| is_always(at));
-            let is_known = |include: &IncludedPath| {
-                !is_always(include.start) || self.leads_somewhere(&view, include)
-            };
-            !has_computed && view.file().includes().iter().all(is_known)
+            let includes = view.file().includes();
+            let missing = includes.iter();
+            let missing = missing.filter(|include| !self.leads_somewhere(&view, include));
+            let missing: Vec<&Condition> = missing
+                .map(|include| project.condition_at(file, include.start))
+                .filter(|when| value(when) != Some(false))
+                .collect();
+            // `#ifdef A`, a header, `#else`, another one: when none of them is there, something is always missing.
+            !has_computed && (missing.is_empty() || can_be_true(&[], &missing))
         })
     }
 
@@ -160,7 +178,7 @@ impl<'p> Names<'_, 'p, '_> {
         if !self.is_alone() {
             return found;
         }
-        let is_complete = Cell::new(None);
+        let doubts = Doubts::new(self);
         let inside = OnceCell::new();
         let (mut searched, mut is_lost) = (0, false);
         for used in view.file().uses() {
@@ -168,7 +186,7 @@ impl<'p> Names<'_, 'p, '_> {
                 continue;
             }
             let verdict = verdicts.entry((used.name(), used.kind));
-            let verdict = verdict.or_insert_with(|| self.unknown(&view, used, &is_complete));
+            let verdict = verdict.or_insert_with(|| self.unknown(&view, used, &doubts));
             let Some(unknown) = verdict else {
                 continue;
             };
@@ -182,6 +200,10 @@ impl<'p> Names<'_, 'p, '_> {
             if self.text.get(used.word()) != Some(name.as_bytes()) {
                 continue;
             }
+            // The commit had it, so it is the project that isn't understood.
+            if doubts.is_old(name) || unknown.header.is_none() && doubts.can_be_declared(used) {
+                continue;
+            }
             let when = project.condition_at(self.file, used.start());
             // The code for another system, whose names nobody can know here.
             let is_known = match &unknown.header {
@@ -191,11 +213,15 @@ impl<'p> Names<'_, 'p, '_> {
             if !is_known {
                 continue;
             }
-            let message = match &unknown.header {
-                Some(header) => {
+            let message = match (&unknown.header, unknown.only_in) {
+                (Some(header), _) => {
                     format!("`{name}` is not declared here: `{}` gives it", header.path)
                 }
-                None => format!("`{name}` is not declared anywhere"),
+                (None, Some(other)) => {
+                    let other = project.file(other).path();
+                    format!("`{name}` is not declared here: only `{other}` has it")
+                }
+                (None, None) => format!("`{name}` is not declared anywhere"),
             };
             // `gchar` can come from a header that isn't there, but `conter` is `counter` when this one is just above.
             let can_be_similar = unknown.is_sure
@@ -238,7 +264,10 @@ impl<'p> Names<'_, 'p, '_> {
         let (mut found, others): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|one| !one.message.contains("not declared anywhere"));
-        if !is_lost {
+        if self.commit.is_some() {
+            // They are all new.
+            found.extend(others);
+        } else if !is_lost {
             found.extend(only_some(others, self.text));
         }
         found
@@ -262,12 +291,7 @@ impl<'p> Names<'_, 'p, '_> {
     }
 
     /// `None` when something can declare it.
-    fn unknown(
-        &self,
-        view: &View,
-        used: &Used,
-        is_complete: &Cell<Option<bool>>,
-    ) -> Option<Unknown> {
+    fn unknown(&self, view: &View, used: &Used, doubts: &Doubts) -> Option<Unknown> {
         let project = self.project();
         let name = project.name(used.name());
         // Kconfig, or the build, gives the options.
@@ -298,20 +322,15 @@ impl<'p> Names<'_, 'p, '_> {
             return None;
         }
         let system = self.known.code.system?;
-        let is_all_known = || {
-            let found = is_complete.get().unwrap_or_else(|| self.is_complete());
-            is_complete.set(Some(found));
-            found
-        };
-        if system.project.find_name(name).is_some() {
+        let is_all_known = || doubts.is_complete();
+        if is_declared(system.project, name) {
             let is_only_there = places.is_empty() && is_all_known();
             return is_only_there.then(|| self.unknown_in_system(&system, used))?;
         }
         if places.is_empty() {
-            let can_be_known =
-                links.kind != LinkKind::Outside || project.used_in(used.name()).len() > 1;
+            let can_be_known = links.kind != LinkKind::Outside || self.is_used_elsewhere(used);
             return (!can_be_known).then(|| Unknown {
-                is_sure: is_all_known(),
+                is_sure: is_all_known() || doubts.is_new(used),
                 ..Unknown::default()
             });
         }
@@ -321,6 +340,12 @@ impl<'p> Names<'_, 'p, '_> {
             is_header(project.file(place.file).path()) && !declared.is_static()
         };
         let headers: Vec<Place> = places.iter().filter(is_reachable).copied().collect();
+        if headers.is_empty() {
+            let found = self.unknown_in_other(used, all);
+            // Without a commit, it is more often a macro, or another build, that isn't understood.
+            return found
+                .filter(|_| self.commit.is_some() && (is_all_known() || doubts.is_new(used)));
+        }
         // The other files that use it all include one of its headers: this one should too.
         let sees = |user: FileId| headers.iter().any(|place| project.sees(user, place.file));
         let mut users = self.other_users(used.name());
@@ -334,9 +359,51 @@ impl<'p> Names<'_, 'p, '_> {
         let header = includer.for_project(*headers.first()?)?;
         Some(Unknown {
             header: Some(header),
-            is_of_system: false,
             is_sure: true,
+            ..Unknown::default()
         })
+    }
+
+    /// A name that only other `.c` files declare, so that nothing here can see it.
+    fn unknown_in_other(&self, used: &Used, all: &[Place]) -> Option<Unknown> {
+        let project = self.project();
+        // `struct a *b;` needs nothing else.
+        if matches!(used.kind, UseKind::Struct | UseKind::Union | UseKind::Enum) {
+            return None;
+        }
+        let is_of_code = |place: &Place| project.file(place.file).path().ends_with(".c");
+        let has_it = |user: FileId| {
+            let mut all = all.iter();
+            all.any(|place| user == place.file || project.sees(user, place.file))
+        };
+        // Otherwise, something else gives it to them.
+        let is_hidden =
+            all.iter().all(is_of_code) && self.real_users(used).all(has_it) && !has_it(self.file);
+        is_hidden.then(|| Unknown {
+            only_in: all.first().map(|place| place.file),
+            is_sure: true,
+            ..Unknown::default()
+        })
+    }
+
+    /// The other files whose code takes this name from somewhere else. A local variable and the text of a macro say nothing.
+    fn real_users(&self, used: &Used) -> impl Iterator<Item = FileId> {
+        let project = self.project();
+        let name = used.name();
+        let is_loud = is_loud(project.name(name));
+        let users = project.used_in(name).iter().copied();
+        users.filter(move |&user| {
+            // `#if ENABLE_A`: the build gives the options.
+            let is_real = |one: &Used| {
+                let is_code = !one.is_local() && (is_loud || !one.is_in_macro());
+                one.name() == name && (one.is_test() || is_code && is_name(one.kind))
+            };
+            user != self.file && project.file(user).uses().iter().any(is_real)
+        })
+    }
+
+    fn is_used_elsewhere(&self, used: &Used) -> bool {
+        self.real_users(used).next().is_some()
     }
 
     /// Whether the file includes a header with the same name as the one of a place: `"evsel.h"`, when the project has
@@ -386,6 +453,7 @@ impl<'p> Names<'_, 'p, '_> {
             header: Some(header),
             is_of_system: true,
             is_sure: true,
+            ..Unknown::default()
         })
     }
 
@@ -706,6 +774,8 @@ impl<'p> Names<'_, 'p, '_> {
 struct Unknown {
     /// What to include to have it.
     header: Option<AddedInclude>,
+    /// The `.c` file that keeps it for itself.
+    only_in: Option<FileId>,
     /// It is a header of the compiler or of the C library.
     is_of_system: bool,
     /// Everything that the file includes is known. Otherwise, only a name that is close to another one is a mistake.
@@ -731,7 +801,106 @@ fn only_some(found: Vec<Diagnostic>, text: &[u8]) -> Vec<Diagnostic> {
     }
 }
 
-fn is_name(kind: UseKind) -> bool {
+impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
+    fn new(names: &'n Names<'c, 'p, 't>) -> Self {
+        Self {
+            names,
+            is_complete: OnceCell::new(),
+            old: OnceCell::new(),
+            made: OnceCell::new(),
+            unknown: OnceCell::new(),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        *self.is_complete.get_or_init(|| self.names.is_complete())
+    }
+
+    /// Whether the last commit already had this name, without any declaration.
+    fn is_old(&self, name: &str) -> bool {
+        let Names { text, commit, .. } = self.names;
+        let project = self.names.project();
+        let path = project.file(self.names.file).path();
+        let read = |commit: &Commit| Old::read(path, commit.text, text, project.macros());
+        let old = self.old.get_or_init(|| commit.as_ref().map(read));
+        let is_gone = || commit.is_some_and(|commit| (commit.is_gone)(name));
+        old.as_ref().is_some_and(|old| old.has(name)) && !is_gone()
+    }
+
+    /// Whether a name is a mistake even when a header is missing: it comes after the last commit, and no other name of the
+    /// file that isn't known looks like it, such as those of the library of this header.
+    fn is_new(&self, used: &Used) -> bool {
+        let names = self.names;
+        let project = names.project();
+        let name = project.name(used.name());
+        let is_type = matches!(used.kind, UseKind::Struct | UseKind::Union | UseKind::Enum);
+        if names.commit.is_none() || is_type || self.is_old(name) {
+            return false;
+        }
+        // `_wcsdup`: only a compiler or a library starts its names like this.
+        if name.starts_with('_') {
+            return false;
+        }
+        let mut others = self.unknown().iter().map(|&other| project.name(other));
+        !others.any(|other| other != name && are_alike(name, other))
+    }
+
+    fn unknown(&self) -> &HashSet<NameId> {
+        self.unknown.get_or_init(|| {
+            let project = self.names.project();
+            let system = self.names.known.code.system;
+            let used = project.file(self.names.file).uses().iter();
+            let used = used.filter(|one| !one.is_local() && is_name(one.kind));
+            let all: HashSet<NameId> = used.map(Used::name).collect();
+            let is_unknown = |one: &NameId| {
+                let name = project.name(*one);
+                project.declared_as(*one).is_empty()
+                    && !system.is_some_and(|system| is_declared(system.project, name))
+            };
+            all.into_iter().filter(is_unknown).collect()
+        })
+    }
+
+    /// Whether a macro can declare it, or something in the file that isn't understood.
+    fn can_be_declared(&self, used: &Used) -> bool {
+        let Names {
+            known, file, text, ..
+        } = self.names;
+        let project = self.names.project();
+        let name = project.name(used.name());
+        let mut same = project.file(*file).uses().iter();
+        // `struct a` says what it is.
+        let is_type = matches!(used.kind, UseKind::Struct | UseKind::Union | UseKind::Enum);
+        let is_declared = |one: &Used| {
+            let word = one.word();
+            one.name() == used.name()
+                && !one.is_in_macro()
+                && !one.is_test()
+                && text.get(word.clone()) == Some(name.as_bytes())
+                && is_declaring(text, &word)
+        };
+        if !is_type && (same.any(is_declared) || is_declared_in_macro(text, name)) {
+            return true;
+        }
+        let made = self.made.get_or_init(|| Made::read(known, *file, text));
+        made.has(known, text, name)
+    }
+}
+
+/// Whether something has this name. It can also be only the one of a parameter, such as `len`.
+fn is_declared(project: &Project, name: &str) -> bool {
+    let Some(name) = project.find_name(name) else {
+        return false;
+    };
+    // `#define uInt z_uInt`, before the declaration of `uInt`.
+    let is_new_name = |file: &FileId| {
+        let mut uses = project.file(*file).uses().iter();
+        uses.any(|used| used.name() == name && used.is_whole_value())
+    };
+    !project.declared_as(name).is_empty() || project.used_in(name).iter().any(is_new_name)
+}
+
+pub fn is_name(kind: UseKind) -> bool {
     use UseKind::*;
     matches!(
         kind,
