@@ -450,6 +450,21 @@ All the Neovim of a project, and the coding agents, use one server: on Linux, th
   `.log` file beside it.
 - The long questions are answered one after the other. In the meantime, the short ones of the same editor are answered at once.
 
+## The first start
+
+When the build files take more than about 1 s to read, the server doesn't wait for them: it reads the code alone, and answers. Then it reads
+everything again in the background with the build files, and the line of the progress says "reading the build files".
+
+| | First answers | With the build files |
+|---|---|---|
+| PostgreSQL | 1.5 s | 8 s |
+| MicroPython | 1.2 s | 16 s |
+| NuttX | 2.3 s | 28 s |
+| RIOT | 2.3 s | 36 s |
+
+With 8 threads, on 2027-01-01. In the meantime, a name can have more places, an `#include` can be another header, and no mistake is shown. A
+renaming and the choice of a build say to ask again later. A coding agent waits.
+
 ## The second start
 
 What was read is written on the disk, in `~/.cache/letoscope` or in `$XDG_CACHE_HOME/letoscope`. The next time, only what has
@@ -463,7 +478,7 @@ changed since is read, and the answers are the same as after a complete reading.
 
 With 4 threads, and the files already in the memory of the computer.
 
-- A project with less than 500 C files has no index: reading it takes less than a second.
+- A project with less than 500 C files has no index, unless its build files are long to read: reading it takes less than a second.
 - A file isn't read when it has the same size and the same dates as the last time.
 - The build files (Makefiles, CMake, Kconfig...) are read after the first answers: 3 to 4 s later in these projects. Until then, `gd` can
   show some definitions that are never in the same build. A renaming, a selected build and a coding agent wait for it. When one of
@@ -887,6 +902,8 @@ A copy of the whole project inside its folder, such as a worktree of git, isn't 
 | a file that a program adds, removes or replaces, as `git checkout` and `git pull` do | 1 to 2 s later, plus the time to read what has changed |
 | `.config`, the `CMakeLists.txt`, the Makefiles and the Kconfig files, by any program | 2 to 3 s later, plus this time |
 | a file that a program writes in place | when an answer reads this file, or the next time that files come or go in its folder |
+
+In a Makefile, a file of CMake or a `meson.build`, a new line of comment changes nothing: nothing is read again.
 
 Nobody has to restart the server for that. It reads what has changed on the side, and answers with the version of
 before in the meantime. The line of the progress says "reading what has changed". A new file is not known at once, and the

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use build_files::without_comments;
 use c_linker::TextHash;
 use c_parser::{Includes, Saved, is_template, saved_struct};
 
@@ -117,13 +118,15 @@ pub type Stamps = HashMap<String, Option<Stamp>>;
 pub struct BuildFile {
     stamp: Option<Stamp>,
     text: Option<TextHash>,
+    /// Without its comments.
+    code: Option<TextHash>,
 }
 
 /// All the files that were read to know how a project is built, from its folder. Those that are not there count too: a
 /// build can make them later, such as `.config`.
 pub type BuildFiles = HashMap<String, BuildFile>;
 
-saved_struct!(BuildFile { stamp, text });
+saved_struct!(BuildFile { stamp, text, code });
 
 impl BuildFile {
     /// The same for an index, that is read much later than this moment.
@@ -140,22 +143,44 @@ impl BuildFile {
         let stamp = Stamp::of(path);
         let bytes = fs::read(path).ok();
         let text = bytes.as_deref().map(TextHash::new);
-        (Self { stamp, text }, bytes)
+        let code = bytes
+            .as_deref()
+            .map(|bytes| match std::str::from_utf8(bytes) {
+                Ok(text) => {
+                    TextHash::new(without_comments(&path.to_string_lossy(), text).as_bytes())
+                }
+                Err(_) => TextHash::new(bytes),
+            });
+        (Self { stamp, text, code }, bytes)
     }
 }
 
-/// Whether one of these files has another text since the last time. A build often writes the same one again.
-pub fn is_built_otherwise(folder: &Path, files: &mut BuildFiles) -> bool {
-    let mut has_changed = false;
+/// What has changed in the files that say how a project is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildChange {
+    /// A build often writes the same text again.
+    Nothing,
+    /// Only comments: the build is the same, but what is written in these files can be on another line.
+    Comments,
+    Build,
+}
+
+/// What has changed in these files since the last time.
+pub fn build_change(folder: &Path, files: &mut BuildFiles) -> BuildChange {
+    let mut change = BuildChange::Nothing;
     for (path, file) in files {
         let path = folder.join(path);
         if Stamp::of(&path) != file.stamp {
             let (now, _) = BuildFile::read(&path);
-            has_changed |= now.text != file.text;
+            change = change.max(match () {
+                _ if now.code != file.code => BuildChange::Build,
+                _ if now.text != file.text => BuildChange::Comments,
+                _ => BuildChange::Nothing,
+            });
             *file = now;
         }
     }
-    has_changed
+    change
 }
 
 /// The texts of the files that say how a project is built. It remembers which ones were asked.
@@ -343,7 +368,7 @@ pub fn difference(
     let is_same_list = *second == *old_second
         && stamps.len() == old.len()
         && stamps.keys().all(|path| old.contains_key(path));
-    if !is_same_list || is_built_otherwise(folder, build) {
+    if !is_same_list || build_change(folder, build) == BuildChange::Build {
         return Ok((Difference::More, stamps, folders));
     }
     let changed = stamps.iter().filter(|(path, stamp)| old[*path] != **stamp);

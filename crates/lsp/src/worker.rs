@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 use build_files::{OptionIndex, OptionPlace, has_options, options_in};
 use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_project::{
-    BuildFiles, Built, Dates, Difference, Explained, Folders, IndexFile, Late, Leftovers, Modes,
-    Old, Prepared, Reader, SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways,
-    builds, configurations, difference, in_parallel, is_built_otherwise, other_file, read_old,
-    read_project, read_with_index, update,
+    BuildChange, BuildFiles, Built, Dates, Difference, Explained, Folders, IndexFile, Leftovers,
+    Modes, Old, Prepared, Reader, SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders,
+    UnreadBuild, Ways, build_change, builds, configurations, difference, in_parallel, other_file,
+    read_old, read_project, read_with_index, update,
 };
 use c_queries::files::{is_code, is_elsewhere, is_unit};
 use c_queries::options::{self, OptionChange};
@@ -109,6 +109,9 @@ const TICK: Duration = Duration::from_secs(1);
 /// The time between two looks at the files of the build, at least.
 const BUILD_PAUSE: Duration = Duration::from_secs(2);
 
+/// How long the first answers wait for the build files. When they take less time, nothing is read twice.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 /// The time before the disk is looked at again, when it could not be read.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
@@ -116,6 +119,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(10);
 const TOO_LATE: Duration = Duration::from_secs(2);
 
 const NO_CRASH: &str = "no thread stops here";
+
+const NO_BUILD_YET: &str = "the build files are still being read: ask again soon";
 
 /// The one of the first thread, on Linux.
 const STACK: usize = 8 << 20;
@@ -395,6 +400,16 @@ impl Opened {
     }
 }
 
+/// What was not known yet when the project was ready.
+enum Later {
+    Settled(Box<Settled>),
+    /// The project was read again, with the build files and the texts of the editor at this moment.
+    Read(
+        io::Result<Box<c_project::Found>>,
+        HashMap<String, Arc<Text>>,
+    ),
+}
+
 /// What is known of the disk.
 #[derive(Default)]
 struct Disk {
@@ -404,6 +419,8 @@ struct Disk {
     next_look: Option<Instant>,
     /// They say something else now: the project has to be read again, but its answers are still good in the meantime.
     is_build_new: bool,
+    /// What they say is the same, but not always on the same line.
+    has_other_lines: bool,
     /// The files that are open and that are not in the project, even after looking for them.
     unknown: HashSet<String>,
     /// Its folders, when to look at them, and what their dates were just before now, since when.
@@ -456,7 +473,9 @@ impl Disk {
         if self.is_looking || self.next_look.is_some_and(|next| start < next) {
             return false;
         }
-        let is_new = is_built_otherwise(folder, &mut self.build);
+        let change = build_change(folder, &mut self.build);
+        let is_new = change == BuildChange::Build;
+        self.has_other_lines |= change == BuildChange::Comments;
         // There can be thousands of them: it must not cost anything when nothing happens.
         let pause = (start.elapsed() * 1000).max(BUILD_PAUSE);
         self.next_look = Some(Instant::now() + pause);
@@ -610,7 +629,9 @@ struct Owner {
     /// What is on the disk for this project, out of its folder.
     index: Option<IndexFile>,
     /// Waits for it, when the project was read faster.
-    late: Option<JoinHandle<Settled>>,
+    late: Option<JoinHandle<Later>>,
+    /// Whether the build files are being read: it can take a minute, so nothing waits for it in this thread.
+    is_without_build: bool,
     /// The options of Kconfig, once something needs them.
     options: OnceLock<OptionIndex>,
     /// What the last questions have read.
@@ -680,6 +701,7 @@ impl Shared {
             before: HashMap::new(),
             index: None,
             late: None,
+            is_without_build: false,
             options: OnceLock::new(),
             cache: Cache::default(),
             ready: Instant::now(),
@@ -900,6 +922,9 @@ impl Owner {
             self.follow_build();
             if self.disk.has_new_files() || self.disk.has_new_build(&self.folder) {
                 self.look();
+            }
+            if std::mem::take(&mut self.disk.has_other_lines) {
+                self.options = OnceLock::new();
             }
             if !self.is_renewed() {
                 continue;
@@ -1379,6 +1404,7 @@ impl Owner {
         let progress = client.start("reading the project");
         self.disk.start();
         self.disk.is_looking = false;
+        self.is_without_build = false;
         (self.disk.is_behind, self.disk.is_build_new) = (false, false);
         let open = self.texts();
         let index = match self.editor.first.index.as_deref() {
@@ -1398,6 +1424,7 @@ impl Owner {
                 self.reading.percentage.store(percentage, Ordering::Relaxed);
                 progress.report(percentage);
             },
+            patience: Some(PATIENCE),
         };
         let found = without_crash(|| match &index {
             Some(index) => read_with_index(&reader, Modes::default(), index),
@@ -1417,7 +1444,8 @@ impl Owner {
                 let count = project.files().count();
                 let is_long =
                     found.is_index_old || found.count >= INDEXED.max(count / INDEXED_PART);
-                match index.filter(|_| is_long) {
+                // It is not the whole truth yet.
+                match index.filter(|_| is_long && found.unread.is_none()) {
                     Some(index) => index.save(&project, found.for_index, give_memory_back),
                     None => give_memory_back(),
                 }
@@ -1427,7 +1455,11 @@ impl Owner {
                 self.options = OnceLock::new();
                 (self.ways, self.built) = (found.ways, found.built);
                 self.late = None;
-                self.late = found.late.map(|late| self.wait_for(late));
+                let late = found.late;
+                let late =
+                    late.map(|late| self.wait_for(move || Later::Settled(Box::new(late.wait()))));
+                let unread = found.unread;
+                self.late = late.or_else(|| Some(self.read_build(unread?, &open, &leftovers)));
                 self.select_again();
                 Some(done)
             }
@@ -1448,23 +1480,98 @@ impl Owner {
         self.show_again();
     }
 
-    fn wait_for(&self, late: Late) -> JoinHandle<Settled> {
+    fn wait_for(&self, work: impl FnOnce() -> Later + Send + 'static) -> JoinHandle<Later> {
         let tasks = self.tasks.clone();
-        thread::spawn(move || {
-            let settled = late.wait();
+        let thread = thread::Builder::new().stack_size(STACK).spawn(move || {
+            let later = work();
             // Nobody listens when the server stops.
             let _ = tasks.send((0, Task::Settled));
-            settled
+            later
+        });
+        thread.expect("the computer has room for a thread")
+    }
+
+    /// Waits for the build files, when the project was read without them.
+    fn read_build(
+        &mut self,
+        unread: UnreadBuild,
+        open: &HashMap<String, Arc<Text>>,
+        leftovers: &Leftovers,
+    ) -> JoinHandle<Later> {
+        // What changes on the disk is read after that.
+        self.disk.is_looking = true;
+        self.is_without_build = true;
+        let (folder, include) = (self.folder.clone(), self.include());
+        let (open, leftovers) = (open.clone(), leftovers.clone());
+        let client = self.editor.client.clone();
+        self.wait_for(move || {
+            let progress = client.start("reading the build files");
+            let reader = Reader {
+                include: &include,
+                leftovers: &leftovers,
+                open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
+                ..Reader::new(&folder)
+            };
+            // The first project is not used again: it has to answer in the meantime.
+            let found = without_crash(|| {
+                let prepared = unread.prepare(&reader, Modes::default())?;
+                prepared.finish(&reader, Old::Nothing)
+            });
+            progress.end(None);
+            Later::Read(found.map(Box::new), open)
         })
     }
 
-    /// Gives to the project what Kbuild says, and waits for it if needed.
+    /// Takes the project that was read again with the build files.
+    fn take_build(
+        &mut self,
+        found: io::Result<Box<c_project::Found>>,
+        open: HashMap<String, Arc<Text>>,
+    ) {
+        self.disk.is_looking = false;
+        match found {
+            Ok(mut found) => {
+                let others = std::mem::take(&mut found.for_index);
+                if let Some(index) = self.index.clone() {
+                    index.save(&found.project, others, give_memory_back);
+                }
+                let first = self.project.take();
+                // It is long for a huge project, and nobody has to wait for it.
+                let _ = thread::Builder::new().spawn(move || drop(first));
+                self.take(*found, open);
+            }
+            Err(error) => {
+                eprintln!("letoscope: the build files can't be read: {error}");
+                self.check_all();
+            }
+        }
+        if std::mem::take(&mut self.disk.is_asked_again) {
+            self.look();
+        }
+        self.follow_leftovers();
+    }
+
+    /// Whether the build files are still being read, for the first time.
+    fn waits_for_build(&self) -> bool {
+        let late = self.late.as_ref();
+        self.is_without_build && late.is_some_and(|late| !late.is_finished())
+    }
+
+    /// Gives to the project what the build files say, and waits for it if needed.
     fn settle(&mut self) {
-        let (Some(late), Some(project)) = (self.late.take(), &mut self.project) else {
+        let Some(late) = self.late.take() else {
             return;
         };
-        let Ok(settled) = late.join() else {
-            eprintln!("letoscope: a mistake while reading Kbuild");
+        self.is_without_build = false;
+        let settled = match late.join() {
+            Ok(Later::Settled(settled)) => settled,
+            Ok(Later::Read(found, open)) => return self.take_build(found, open),
+            Err(_) => {
+                eprintln!("letoscope: a mistake while reading the build files");
+                return;
+            }
+        };
+        let Some(project) = &mut self.project else {
             return;
         };
         let applied = settled.apply(project);
@@ -1652,6 +1759,11 @@ impl Owner {
                 return self.read();
             }
         };
+        self.take(found, open);
+    }
+
+    /// Takes a new version of the project.
+    fn take(&mut self, found: c_project::Found, open: HashMap<String, Arc<Text>>) {
         let is_right = |Headers(system): &Headers| {
             system.folders == found.system && !system.needs_other(&found.project)
         };
@@ -1830,7 +1942,12 @@ impl Owner {
             return;
         }
         let needs_build = matches!(question.asked, Asked::Rename(_) | Asked::Needs);
-        if needs_build || self.editor.client.abilities.is_agent || self.editor.selected.is_some() {
+        if self.waits_for_build() {
+            // An agent waits for the end below.
+            if needs_build && !self.is_agent() {
+                return self.give_up(question, NO_BUILD_YET);
+            }
+        } else if needs_build || self.is_agent() || self.editor.selected.is_some() {
             self.settle();
         }
         /// Another program can change files all the time.
@@ -2265,6 +2382,13 @@ impl Owner {
 
     /// Changes the build that is looked at. An empty name is for all of them, and without any, the user picks one.
     fn select(&mut self, id: RequestId, name: Option<String>) {
+        if self.waits_for_build() {
+            if self.is_agent() {
+                return self.wait_with(Task::Select(id, name));
+            }
+            let client = &self.editor.client;
+            return client.refuse(id, MessageType::Info, NO_BUILD_YET);
+        }
         self.settle();
         if self.is_agent() && self.project.is_none() {
             return self
@@ -3177,34 +3301,46 @@ impl Owner {
         let Some(project) = &self.project else {
             return reply;
         };
-        let locations: Vec<Location> = match serde_json::from_value(reply.result.clone()) {
-            Ok(locations) => locations,
-            Err(_) => return reply,
+        let locations: Vec<Location> = match reply.places {
+            Some(places) => places,
+            None => match serde_json::from_value(reply.result.clone()) {
+                Ok(locations) => locations,
+                Err(_) => return reply,
+            },
         };
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let found = in_parallel(&locations, |one| {
-            let path = uri::to_path(&one.uri);
+        // Each file is only read once.
+        let files: Vec<&[Location]> = locations
+            .chunk_by(|one, next| one.uri == next.uri)
+            .collect();
+        let found = in_parallel(&files, |places| {
+            let path = uri::to_path(&places[0].uri);
             let path = path.map(|path| {
                 let own = path.strip_prefix(&self.folder).unwrap_or(&path);
                 own.to_string_lossy().into_owned()
             });
-            let found = path.and_then(|path| {
-                let text = self.text(&path)?;
+            let file = path.and_then(|path| Some((self.text(&path)?, path)));
+            let found = places.iter().map(|one| {
+                let Some((text, path)) = &file else {
+                    return to_value(own::Place::new(one.clone(), &[], None));
+                };
                 let start = text.offset(one.range.start, self.editor.encoding);
-                let about = c_queries::about_place(&code, &path, start);
+                let about = c_queries::about_place(&code, path, start);
                 let mut place = own::Place::new(one.clone(), text.line_at(start), about);
                 if !place.is_use() {
                     let end = text.offset(one.range.end, self.editor.encoding);
                     let name = text.bytes().get(start..end).unwrap_or_default();
                     place.name = Some(String::from_utf8_lossy(name).into_owned());
                 }
-                Some(place)
+                to_value(place)
             });
-            Ok(found.unwrap_or_else(|| own::Place::new(one.clone(), &[], None)))
+            Ok(found.collect::<Vec<Value>>())
         });
+        let found = found.map(|found| found.into_iter().flatten().collect());
         Reply {
-            result: found.map_or(Value::Null, to_value),
+            result: found.map_or(Value::Null, Value::Array),
+            places: None,
             ..reply
         }
     }
@@ -3428,7 +3564,14 @@ impl Owner {
             places.extend(self.locations(&others));
         }
         // The list can't show the doubt.
-        Ok(Reply::of_places(&places).with(count.doubt(&search.name)))
+        let reply = match question.is_described {
+            true => Reply {
+                places: Some(places),
+                ..Reply::new(None::<()>)
+            },
+            false => Reply::of_places(&places),
+        };
+        Ok(reply.with(count.doubt(&search.name)))
     }
 
     fn all_uses(
@@ -3458,8 +3601,11 @@ impl Owner {
             count.unsure = list.iter().filter(|one| !one.is_sure).count();
             let through = list.iter().filter_map(|one| one.through.clone());
             count.through = through.collect();
-            let places = list.iter();
-            let places = places.map(|one| self.location(path, &text, &one.word));
+            let uri = uri::from_path(&self.folder.join(path));
+            let places = list.iter().map(|one| Location {
+                uri: uri.clone(),
+                range: text.range(&one.word, self.editor.encoding),
+            });
             Ok((places.collect(), count))
         })?;
         let (mut places, mut count) = (Vec::new(), Count::default());
@@ -3981,6 +4127,8 @@ type FileChange = (String, Vec<(Range<usize>, String)>);
 /// What to send to the editor.
 struct Reply {
     result: Value,
+    /// Instead of a result, when [`Owner::described`] has more to say of them.
+    places: Option<Vec<Location>>,
     /// For the user.
     message: Option<(MessageType, String)>,
     /// The user picks the result.
@@ -3993,6 +4141,7 @@ impl Reply {
     fn new(result: impl Serialize) -> Self {
         Self {
             result: to_value(result),
+            places: None,
             message: None,
             choice: None,
             refusal: None,

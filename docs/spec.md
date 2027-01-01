@@ -585,7 +585,8 @@ Proposed, and already done, to be reviewed by Pierre:
   and the answer is made again. So a jump never leads to the wrong line. A use that is added to a file by another
   program can still be missing from the list, until something else changes in its folder.
 - (+) The dates of the build files are looked at every 2 s, or less often when there are thousands of them. Nothing is
-  read again when a build writes the same text.
+  read again when a build writes the same text, or when only whole lines of comments or empty lines are different in a
+  Makefile, in a file of CMake or in a `meson.build`.
 - (+) When a macro changes in a header, the files that use it are read again once the file is saved, or after 2 s without
   any message, in small groups, the open files first. A question first reads those that contain its name. When there are
   more than 200 of them, or when nothing is found, a message says that some files are not read yet.
@@ -637,6 +638,9 @@ Proposed, and already done, to be reviewed by Pierre:
 - (+) From its second start, the server answers before it reads the build files again, when neither these files nor the list of the files
   have changed. Some seconds later, the answers know the builds again. What changes the code, a selected build and the coding agents
   wait for it.
+- Decided by Pierre on 2027-01-01: the first time too, it doesn't wait for build files that are long to read. (+) After 1 s, the project
+  is read as if it had none: a name can have more places, and an `#include` can be another header. Then it is read again with them, in the
+  background, and the line of the progress says "reading the build files". The same things wait for it, and no mistake is shown before.
 - A name is changed everywhere at once: on all the `#if` sides, in the assembly, in the linker scripts and in the comments. An option of
   Kconfig changes there, in the Makefiles and in the C code together. When some places are not sure, the user picks before anything
   changes: only the sure ones, all of them, or nothing. (+) It is refused when the new name is already used where it goes, or when a file

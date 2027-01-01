@@ -93,7 +93,7 @@ struct Start {
 }
 
 /// Whether a file is a Makefile, or a part of one, from its name.
-fn is_makefile(path: &str) -> bool {
+pub(crate) fn is_makefile(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ends = [".mk", ".mak", ".make"];
     name.to_ascii_lowercase().contains("makefile") || ends.iter().any(|end| name.ends_with(end))

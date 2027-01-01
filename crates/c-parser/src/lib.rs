@@ -23,6 +23,7 @@ mod search_path;
 mod source;
 mod system;
 mod template;
+mod threads;
 mod token;
 mod types;
 mod uses;

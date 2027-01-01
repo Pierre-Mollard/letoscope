@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use c_linker::{LinkKind, View};
 
@@ -411,6 +412,9 @@ fn what_is_different_on_the_disk() {
     // A build often writes the same thing again.
     let again = || fs::write(folder.0.join("Makefile"), "\n\n").unwrap();
     assert_eq!(difference_after(&folder, again), code(&[]));
+    // Nor is a comment something new.
+    let comment = || fs::write(folder.0.join("Makefile"), "\n# One.\n\n").unwrap();
+    assert_eq!(difference_after(&folder, comment), code(&[]));
     let remove = || fs::remove_file(folder.0.join("a.c")).unwrap();
     assert_eq!(difference_after(&folder, remove), Difference::More);
 }
@@ -646,6 +650,36 @@ fn start_before_the_build_files() {
     write("c.c", "int h(void) { return 1; }\n");
     let found = start();
     assert!(found.late.is_none() && found.project.find_name("h").is_some());
+}
+
+/// The first time, the project doesn't wait for build files that are long to read.
+#[test]
+fn start_without_the_build_files() {
+    let files = [
+        ("Makefile", "main: main.c\n\tcc -Ifar/inc -o main main.c\n"),
+        ("near/size.h", "#define SIZE 1\n"),
+        ("far/inc/size.h", "#define SIZE 2\n"),
+        ("main.c", "#include <size.h>\nint a = SIZE;\n"),
+    ];
+    let folder = Folder::new("unread", &files);
+    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
+    let whole = read_project(&reader, modes).unwrap();
+    assert!(whole.unread.is_none());
+    assert_eq!(first_include(&whole, "main.c"), ["far/inc/size.h"]);
+    let names = |found: &Found| found.ways.names().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(names(&whole), ["main.c"]);
+    let in_a_hurry = Reader {
+        patience: Some(Duration::ZERO),
+        ..Reader::new(&folder.0)
+    };
+    let first = read_project(&in_a_hurry, modes).unwrap();
+    assert_eq!(first_include(&first, "main.c"), ["near/size.h"]);
+    assert!(names(&first).is_empty() && first.build.is_empty());
+    let prepared = first.unread.unwrap().prepare(&reader, modes).unwrap();
+    let second = prepared.finish(&reader, Old::Nothing).unwrap();
+    assert!(second.unread.is_none() && second.build == whole.build);
+    assert_eq!(names(&second), ["main.c"]);
+    assert_eq!(first_include(&second, "main.c"), ["far/inc/size.h"]);
 }
 
 /// A project of a tool that is not read, and what its build left behind.

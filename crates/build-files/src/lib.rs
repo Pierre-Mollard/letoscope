@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod cmake;
+mod comments;
 mod conditions;
 mod configurations;
 mod files;
@@ -27,6 +28,7 @@ use kconfig::{Case, Kconfig, can_be_together};
 use make::FolderOption;
 use text::{Word, describe, unknown_of};
 
+pub use comments::without_comments;
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
 pub use configurations::configurations;
 pub use made::Made;

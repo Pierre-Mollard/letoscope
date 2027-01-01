@@ -25,10 +25,12 @@ local grouping = "condition"
 
 local function count(number, word) return ("%d %s%s"):format(number, word, number == 1 and "" or "s") end
 
-local function byte_column(place, encoding)
+--- `buffer_of` gives the buffer of a file that is open.
+local function byte_column(place, encoding, buffer_of)
   local start = place.range.start
-  local buffer = vim.uri_to_bufnr(place.uri)
-  if encoding == "utf-8" or not vim.api.nvim_buf_is_loaded(buffer) then return start.character end
+  if encoding == "utf-8" then return start.character end
+  local buffer = buffer_of(place.uri)
+  if not buffer then return start.character end
   local line = vim.api.nvim_buf_get_lines(buffer, start.line, start.line + 1, false)[1] or ""
   return vim.str_byteindex(line, encoding, start.character, false)
 end
@@ -46,11 +48,32 @@ local function short(condition) return (condition:gsub("defined%(([%w_]+)%)", "%
 ---@field is_use boolean and not the declaration of what is asked
 ---@field code string
 
+--- Keeps what a function gives for each text: there can be 300,000 places, in far fewer files.
+local function remembered(find)
+  local known = {}
+  return function(text)
+    local found = known[text]
+    if found == nil then
+      found = find(text)
+      known[text] = found
+    end
+    return found
+  end
+end
+
 ---@return letoscope.Row[]
 local function rows_of(places, client, what)
   local root = client.root_dir and vim.fs.normalize(client.root_dir) .. "/"
+  local file_of = remembered(vim.uri_to_fname)
+  local path_of = remembered(function(file) return root and vim.startswith(file, root) and file:sub(#root + 1) or file end)
+  local short_of = remembered(short)
+  local buffers = {}
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buffer) then buffers[vim.api.nvim_buf_get_name(buffer)] = buffer end
+  end
+  local function buffer_of(uri) return buffers[file_of(uri)] end
   return vim.tbl_map(function(place)
-    local file = vim.uri_to_fname(place.uri)
+    local file = file_of(place.uri)
     local inside = place.inside
     if place.kind and place.kind ~= "use" then
       -- Each function of a field has its name.
@@ -59,10 +82,10 @@ local function rows_of(places, client, what)
     if place.doubt then inside = ("%s (%s)"):format(inside or "", place.doubt) end
     return {
       file = file,
-      path = root and vim.startswith(file, root) and file:sub(#root + 1) or file,
+      path = path_of(file),
       line = place.range.start.line + 1,
-      column = byte_column(place, client.offset_encoding),
-      when = place.when and short(place.when),
+      column = byte_column(place, client.offset_encoding, buffer_of),
+      when = place.when and short_of(place.when),
       inside = inside or "",
       is_use = place.kind == nil or place.kind == "use",
       code = place.text,
@@ -75,7 +98,8 @@ local function common_folder(rows)
   if #rows < 2 then return "" end
   local folder = rows[1].path:match("^(.*/)") or ""
   for _, row in ipairs(rows) do
-    while not vim.startswith(row.path, folder) do
+    if folder == "" then return "" end
+    while row.path:sub(1, #folder) ~= folder do
       folder = folder:sub(1, -2):match("^(.*/)") or ""
     end
   end
@@ -104,14 +128,20 @@ local function groups_of(rows, by)
   return groups
 end
 
+--- The columns that a text takes. Nearly all of them are simple.
+local function width_of(text) return text:find("[^ -~]") and vim.api.nvim_strwidth(text) or #text end
+
 local function widest(rows, most, text)
   local width = 0
-  for _, row in ipairs(rows) do width = math.max(width, vim.api.nvim_strwidth(text(row))) end
-  return math.min(width, most)
+  for _, row in ipairs(rows) do
+    width = math.max(width, width_of(text(row)))
+    if width >= most then return most end
+  end
+  return width
 end
 
 local function padded(text, width)
-  local own = vim.api.nvim_strwidth(text)
+  local own = width_of(text)
   if own <= width then return text .. (" "):rep(width - own) end
   return vim.fn.strcharpart(text, 0, width - 1) .. "…"
 end
@@ -126,15 +156,19 @@ local function items_of(rows, by)
   local is_same = #rows > 1 and rows[1].inside:match("^%l+$") and vim.iter(rows):all(function(row) return not row.is_use and row.inside == rows[1].inside end)
   local second = is_same and 0 or widest(rows, 40, function(row) return row.inside end)
   local third = by_file and widest(rows, 40, function(row) return row.when or "" end) or 0
+  -- Only for the lines that are on the screen.
+  local function columns_of(row)
+    local columns = { { padded(place(row), first), "SnacksPickerFile" } }
+    if second > 0 then table.insert(columns, { padded(row.inside, second), "Function" }) end
+    if third > 0 then table.insert(columns, { padded(row.when or "", third), "SnacksPickerComment" }) end
+    return columns
+  end
   local items = {}
   for _, group in ipairs(groups_of(rows, by)) do
     local header = group.name
       and { header = group.name, count = #group.rows, text = "", file = group.rows[1].file, pos = { group.rows[1].line, group.rows[1].column } }
     if header then table.insert(items, header) end
     for _, row in ipairs(group.rows) do
-      local columns = { { padded(place(row), first), "SnacksPickerFile" } }
-      if second > 0 then table.insert(columns, { padded(row.inside, second), "Function" }) end
-      if third > 0 then table.insert(columns, { padded(row.when or "", third), "SnacksPickerComment" }) end
       table.insert(items, {
         file = row.file,
         pos = { row.line, row.column },
@@ -142,7 +176,7 @@ local function items_of(rows, by)
         row = row,
         parent = header or nil,
         indent = header and "   " or " ",
-        columns = columns,
+        columns_of = columns_of,
         -- What the user types is looked for in all of it.
         text = table.concat({ row.path, row.inside, row.when or ALWAYS, row.code }, " "),
       })
@@ -159,7 +193,7 @@ local function format(item)
     }
   end
   local shown = { { item.indent } }
-  for _, column in ipairs(item.columns) do
+  for _, column in ipairs(item.columns_of(item.row)) do
     table.insert(shown, column)
     table.insert(shown, { "  " })
   end

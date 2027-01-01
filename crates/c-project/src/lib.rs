@@ -28,8 +28,8 @@ mod together;
 
 use commands::Commands;
 pub use disk::{
-    BuildFiles, BuildTexts, Dates, Difference, Folders, Stamp, Stamps, difference, files_with_word,
-    is_built_otherwise,
+    BuildChange, BuildFiles, BuildTexts, Dates, Difference, Folders, Stamp, Stamps, build_change,
+    difference, files_with_word,
 };
 use disk::{Paths, Summary};
 use folders::FolderConditions;
@@ -52,9 +52,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use build_files::{
     Build, Compiled, Condition, Folder, FolderKind, KbuildMacro, KbuildSearches, ProductKind,
@@ -86,6 +87,9 @@ pub struct Reader<'a> {
     pub leftovers: &'a Leftovers,
     /// Called when one more hundredth of the C files is read, with their number out of 100.
     pub progress: &'a (dyn Fn(usize) + Sync),
+    /// How long the build files can be waited for. After that, the project is read without them: see [`Found::unread`]. `None`
+    /// to always wait, and 0 to never do it.
+    pub patience: Option<Duration>,
 }
 
 impl<'a> Reader<'a> {
@@ -97,6 +101,7 @@ impl<'a> Reader<'a> {
             include: &[],
             leftovers: &left::ALL,
             progress: &|_| {},
+            patience: None,
         }
     }
 
@@ -145,6 +150,47 @@ pub struct Found {
     /// What Kbuild says, when it is not known yet. Until then, some answers have too many places. It only happens with
     /// [`read_with_index`].
     pub late: Option<Late>,
+    /// The build files, when they are long to read: the project is as if it had none. It has to be read again with them.
+    pub unread: Option<UnreadBuild>,
+}
+
+/// The build files that are still being read on another thread.
+pub struct UnreadBuild {
+    build: Receiver<Box<StartedBuild>>,
+    texts: BuildTexts,
+    /// The files that they can use.
+    listed: TextHash,
+    /// What is already known of the code.
+    known: ForIndex,
+}
+
+impl UnreadBuild {
+    fn start(texts: &BuildTexts, paths: &Paths, listed: TextHash, modes: Modes) -> Self {
+        let (sender, build) = mpsc::channel();
+        let (own, paths) = (texts.clone(), paths.clone());
+        let read = move || {
+            let started = StartedBuild::read(&own, &paths, modes);
+            // Nobody waits for it when the project is read again in the meantime.
+            let _ = sender.send(Box::new(started));
+        };
+        let thread = thread::Builder::new().stack_size(STACK).spawn(read);
+        thread.expect("the computer has room for a thread");
+        Self {
+            build,
+            texts: texts.clone(),
+            listed,
+            known: ForIndex::default(),
+        }
+    }
+
+    /// Waits for it, then does the first part of the reading of the project with them.
+    pub fn prepare(mut self, reader: &Reader, modes: Modes) -> io::Result<Prepared> {
+        let known = std::mem::take(&mut self.known);
+        let build = self.build.recv();
+        let build = build.map_err(|_| io::Error::other("a mistake in the build files"))?;
+        let ready = Some((build, self.texts, self.listed));
+        Ok(Prepared::after(reader, modes, &known, || None, false, ready)?.wait())
+    }
 }
 
 /// What the build files say, when the project is ready before them.
@@ -421,7 +467,7 @@ pub fn read_with_index(reader: &Reader, modes: Modes, index: &IndexFile) -> io::
             // A mistake there is not worth more than a slow start.
             let saved = || saved.join().ok().flatten();
             let others = index.others().unwrap_or_default();
-            let prepared = Prepared::after(reader, modes, &others, saved, can_continue)?;
+            let prepared = Prepared::after(reader, modes, &others, saved, can_continue, None)?;
             prepared.end(reader, Old::Nothing)
         })
     };
@@ -456,6 +502,7 @@ pub struct Prepared {
     other_files: Vec<OtherFile>,
     unused_templates: Vec<String>,
     build: PreparedBuild,
+    unread: Option<UnreadBuild>,
 }
 
 /// What is known of the build.
@@ -498,17 +545,18 @@ impl BuiltLater {
 
 impl Prepared {
     pub fn read(reader: &Reader, modes: Modes) -> io::Result<Self> {
-        Self::after(reader, modes, &ForIndex::default(), || None, false)
+        Self::after(reader, modes, &ForIndex::default(), || None, false, None)
     }
 
     /// The same after what an index has. `saved` waits for its project, and `can_continue` says whether it can be used as it is when
-    /// only some files have changed: [`Prepared::end`] can then fail.
+    /// only some files have changed: [`Prepared::end`] can then fail. `ready` are the build files, when they are already read.
     fn after(
         reader: &Reader,
         modes: Modes,
         known: &ForIndex,
         saved: impl FnOnce() -> Option<SavedProject>,
         can_continue: bool,
+        ready: Option<(Box<StartedBuild>, BuildTexts, TextHash)>,
     ) -> io::Result<Self> {
         let folder = reader.folder;
         let listing = disk::paths(reader)?;
@@ -536,10 +584,23 @@ impl Prepared {
         let same = same.filter(|_| can_continue).and_then(|build| {
             let mut files: BuildFiles = build.files.iter().cloned().collect();
             let system = SystemFolders::saved(&build.folders)?;
-            (!is_built_otherwise(folder, &mut files)).then_some((files, system))
+            (build_change(folder, &mut files) != BuildChange::Build).then_some((files, system))
         });
-        let started = || StartedBuild::read(&texts_of_build, &listing, modes);
-        let build = same.is_none().then(started);
+        let ready = ready.filter(|(.., for_files)| *for_files == listed);
+        let mut reading = None;
+        let mut build = ready.map(|(started, texts, _)| {
+            texts_of_build = texts;
+            *started
+        });
+        if build.is_none() && same.is_none() {
+            match reader.patience {
+                Some(_) => {
+                    let texts = &texts_of_build;
+                    reading = Some(UnreadBuild::start(texts, &listing, listed, modes));
+                }
+                None => build = Some(StartedBuild::read(&texts_of_build, &listing, modes)),
+            }
+        }
         let read = |path: &str| reader.read(path);
         let code: Vec<_> = paths
             .iter()
@@ -563,6 +624,20 @@ impl Prepared {
         let other_files = in_parallel(&with_names, |path| {
             Ok(read(path).ok().and_then(|bytes| other_file(path, &bytes)))
         })?;
+        let mut unread = None;
+        if let (Some(reading), Some(patience)) = (reading, reader.patience) {
+            let waits = !patience.is_zero();
+            let started = waits.then(|| reading.build.recv_timeout(patience).ok());
+            build = Some(match started.flatten() {
+                Some(started) => *started,
+                None => {
+                    unread = Some(reading);
+                    texts_of_build = BuildTexts::new(folder);
+                    let modes = Modes { build_files: false };
+                    StartedBuild::read(&texts_of_build, &listing, modes)
+                }
+            });
+        }
         let mut lost = HashSet::new();
         let mut summaries = Summaries::default();
         for found in found {
@@ -682,6 +757,7 @@ impl Prepared {
                         system,
                         late,
                     },
+                    unread: None,
                 });
             }
             (saved, changed, _) => (saved, changed),
@@ -691,6 +767,23 @@ impl Prepared {
             given = with_build(&named, &started, all);
             started
         });
+        let macros_of_headers = || {
+            let found = in_parallel(&headers, |path| {
+                let mut macros = Macros::default();
+                macros.add(path, &Source::of_file(path, &read(path)?));
+                Ok(macros)
+            })?;
+            let mut macros = Macros::default();
+            for found in found {
+                macros.join(found);
+            }
+            io::Result::Ok(macros)
+        };
+        // Kbuild takes longer than that, and only one thread.
+        let mut macros = match &saved {
+            None => Some(macros_of_headers()?),
+            Some(_) => None,
+        };
         let mut conditions = FolderConditions::new(&started.build);
         let mut searched = search_paths(&started, all, &mut conditions);
         add_commands(&mut searched, &started.commands, all);
@@ -716,15 +809,7 @@ impl Prepared {
         let base = match (saved, changed) {
             (Some(saved), Some(changed)) => Base::Project(Box::new(saved.into_project()), changed),
             (saved, _) => {
-                let found = in_parallel(&headers, |path| {
-                    let mut macros = Macros::default();
-                    macros.add(path, &Source::of_file(path, &read(path)?));
-                    Ok(macros)
-                })?;
-                let mut macros = Macros::default();
-                for found in found {
-                    macros.join(found);
-                }
+                let mut macros = macros.take().map_or_else(macros_of_headers, Ok)?;
                 macros.set_second(listing.second.clone());
                 macros.set_given_includes(given);
                 macros.set_paths(search);
@@ -756,6 +841,7 @@ impl Prepared {
                 built: BuiltLater::Reading(started.reading),
                 texts: texts_of_build,
             },
+            unread,
         })
     }
 
@@ -867,10 +953,15 @@ impl Prepared {
                     .collect(),
             }
         });
-        let for_index = ForIndex {
+        let mut for_index = ForIndex {
             summaries: self.summaries,
             build: build.filter(|_| !matches!(late, Some(Late::Kbuild { .. }))),
         };
+        let mut unread = self.unread;
+        if let Some(unread) = &mut unread {
+            for_index.build = None;
+            unread.known = std::mem::take(&mut for_index);
+        }
         project.add_others(self.others);
         project.set_other_files(self.other_files);
         project.add_unused_templates(self.unused_templates);
@@ -897,6 +988,7 @@ impl Prepared {
             count,
             is_index_old,
             late,
+            unread,
         }))
     }
 }

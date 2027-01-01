@@ -23,6 +23,7 @@ use crate::search_path::{
 use crate::source::Source;
 use crate::system::is_system_header;
 use crate::template::{header_name, is_template};
+use crate::threads::in_parallel;
 
 /// The number of a header in [`Headers`].
 pub type HeaderId = u32;
@@ -349,6 +350,14 @@ struct Links {
     is_second: Vec<bool>,
     /// All the files that come second, in order.
     second: Arc<[Box<str>]>,
+}
+
+/// What has other `#include`s than in another version.
+#[derive(Clone, Copy, Debug)]
+enum Changed<'c> {
+    Header(HeaderId),
+    /// A compiled file, from its path.
+    File(&'c str),
 }
 
 /// What an `#include` is in each way to compile. Hundreds of ways only give a few different results.
@@ -1287,7 +1296,8 @@ impl Headers {
             return Replaced::default();
         }
         std::mem::swap(&mut self.files[known], &mut includes);
-        let new = Links::new(&self.files, &self.compiled, &self.second);
+        let old = self.links.get().map(|links| (links, Changed::Header(id)));
+        let new = Links::after(&self.files, &self.compiled, &self.second, old);
         std::mem::swap(&mut self.files[known], &mut includes);
         // What a file sees through a header only depends on its folder.
         let links = self.links();
@@ -1296,16 +1306,16 @@ impl Headers {
             folders.insert((links.around_file(path).0, new.around_file(path).0));
         }
         let folders: Vec<_> = folders.into_iter().collect();
-        let before = folders.iter().map(|&(before, _)| self.seen_in(before, id));
-        let before: Vec<_> = before.collect();
+        let before = self.seen_in_all(folders.iter().map(|&(before, _)| before), id);
         let mut others = self.with_other_ways(&new);
         others.retain(|(other, ..)| *other != id);
         self.files[known] = includes;
         self.forget();
         self.links = new.into();
         let mut seen = Seen::with_room_for(self.files.len());
-        for (before, &(_, after)) in before.iter().zip(&folders) {
-            let after = self.seen_in(after, id);
+        let after = self.seen_in_all(folders.iter().map(|&(_, after)| after), id);
+        for (around_before, around_after) in &folders {
+            let (before, after) = (&before[around_before], &after[around_after]);
             let words = seen.0.iter_mut().zip(before.0.iter().zip(&after.0));
             words.for_each(|(changed, (before, after))| *changed |= before ^ after);
         }
@@ -1343,6 +1353,18 @@ impl Headers {
         search.see(header);
         search.follow(|_, _, _| {});
         search.seen
+    }
+
+    /// The same for several folders. For the first questions after a change, nothing is known yet: it is long.
+    fn seen_in_all(
+        &self,
+        folders: impl Iterator<Item = Around>,
+        header: HeaderId,
+    ) -> HashMap<Around, Seen> {
+        let folders: HashSet<Around> = folders.collect();
+        let folders: Vec<_> = folders.into_iter().collect();
+        let seen = in_parallel(&folders, |&folder| self.seen_in(folder, header));
+        folders.into_iter().zip(seen).collect()
     }
 
     fn forget(&mut self) {
@@ -1485,7 +1507,7 @@ impl Headers {
         if let Some(known) = compiled.files.get_mut(&includes.path) {
             known.includes.clone_from(includes);
         }
-        let old = Some((self.links(), &*includes.path));
+        let old = Some((self.links(), Changed::File(&includes.path)));
         let new = Links::after(&self.files, &compiled, &self.second, old);
         let others = self.with_other_ways(&new);
         self.compiled = compiled;
@@ -1756,13 +1778,13 @@ impl Links {
         Self::after(files, compiled, second, None)
     }
 
-    /// The same when only one compiled file has changed since another version, from its path: most of the ways to
-    /// compile still see the same headers.
+    /// The same when only one file has changed since another version: most of the ways to compile still see the same
+    /// headers.
     fn after(
         files: &[Includes],
         compiled: &Compiled,
         second: &Arc<[Box<str>]>,
-        old: Option<(&Self, &str)>,
+        old: Option<(&Self, Changed)>,
     ) -> Self {
         let is_second = files.iter().map(|file| has(second, &file.path));
         let mut links = Self {
@@ -1832,7 +1854,7 @@ impl Links {
     }
 
     /// Finds the ways to compile that each header sees: those of the files that include it.
-    fn add_ways(&mut self, compiled: &Compiled, old: Option<(&Self, &str)>) {
+    fn add_ways(&mut self, compiled: &Compiled, old: Option<(&Self, Changed)>) {
         self.set_of = vec![None; self.folder_of.len()];
         self.ways = compiled.ways.iter().map(|way| self.way(way)).collect();
         let mut files_of = vec![Vec::new(); self.ways.len()];
@@ -1852,26 +1874,10 @@ impl Links {
         let mut guessed = Seen::with_room_for(self.folder_of.len());
         // Those that can really be read there.
         let mut possible = Seen::with_room_for(self.folder_of.len());
-        let changed: Option<Vec<WayId>> = old.map(|(_, path)| {
-            let file = compiled.files.get(path);
-            file.into_iter().flat_map(|file| file.numbers()).collect()
-        });
-        for (way, files) in (0..).zip(files_of) {
-            let number = way as usize;
-            let is_same = changed.as_ref().is_some_and(|ways| !ways.contains(&way));
-            let old = old.filter(|_| is_same);
-            let old = old.and_then(|(old, _)| old.seen_in_ways.get(number));
-            let (is_open, is_unknown) = (self.ways[number].is_open, self.ways[number].is_unknown);
-            let seen = old.cloned().unwrap_or_else(|| {
-                // First only those that are in the folders of this way.
-                self.ways[number].is_open = false;
-                self.ways[number].is_unknown = false;
-                let known = self.seen_with(way, &files);
-                self.ways[number].is_open = is_open;
-                self.ways[number].is_unknown = is_unknown;
-                let is_guess = is_open || is_unknown;
-                (known, is_guess.then(|| self.seen_with(way, &files)))
-            });
+        let seen_in_ways = self.seen_in_ways(compiled, &files_of, old);
+        for (number, seen) in seen_in_ways.into_iter().enumerate() {
+            let way = number as WayId;
+            let is_unknown = self.ways[number].is_unknown;
             let (known, others) = &seen;
             for id in known.iter() {
                 ways_of[id as usize].push(way);
@@ -1949,13 +1955,74 @@ impl Links {
         }
     }
 
-    /// The headers that these files see when they are compiled in this way.
-    fn seen_with(&mut self, way: WayId, files: &[&Includes]) -> Seen {
-        // This way alone, for a time.
-        self.sets.push(vec![way]);
+    /// The headers that the files of each way see: in its folders, and with what can be somewhere else.
+    fn seen_in_ways(
+        &mut self,
+        compiled: &Compiled,
+        files_of: &[Vec<&Includes>],
+        old: Option<(&Self, Changed)>,
+    ) -> Vec<(Seen, Option<Seen>)> {
+        let changed_file = old.and_then(|(_, changed)| match changed {
+            Changed::File(path) => compiled.files.get(path),
+            Changed::Header(_) => None,
+        });
+        let changed: Vec<WayId> = changed_file.map_or(Vec::new(), |file| file.numbers());
+        let still_right = |way: WayId| {
+            let (old, what) = old?;
+            let seen = old.seen_in_ways.get(way as usize)?;
+            let is_changed = match what {
+                Changed::File(_) => changed.contains(&way),
+                Changed::Header(id) => {
+                    let (known, others) = seen;
+                    known.contains(id) || others.as_ref().is_some_and(|seen| seen.contains(id))
+                }
+            };
+            (!is_changed).then(|| seen.clone())
+        };
+        let numbers = 0..files_of.len() as WayId;
+        let mut found: Vec<_> = numbers.clone().map(still_right).collect();
+        let missing = numbers.clone().filter(|&way| found[way as usize].is_none());
+        let missing: Vec<WayId> = missing.collect();
+        // Each way alone, for a time.
+        self.sets = numbers.map(|way| vec![way]).collect();
+        // First only the headers that are in the folders of the way.
+        let flags: Vec<_> = self
+            .ways
+            .iter()
+            .map(|way| (way.is_open, way.is_unknown))
+            .collect();
+        for way in &mut self.ways {
+            (way.is_open, way.is_unknown) = (false, false);
+        }
+        let seen_with = |links: &Self, ways: &[WayId]| {
+            in_parallel(ways, |&way| links.seen_with(way, &files_of[way as usize]))
+        };
+        let known = seen_with(self, &missing);
+        for (way, &(is_open, is_unknown)) in self.ways.iter_mut().zip(&flags) {
+            (way.is_open, way.is_unknown) = (is_open, is_unknown);
+        }
+        for (&way, known) in missing.iter().zip(known) {
+            found[way as usize] = Some((known, None));
+        }
+        let is_guess = |way: &WayId| {
+            let (is_open, is_unknown) = flags[*way as usize];
+            is_open || is_unknown
+        };
+        let guessed: Vec<WayId> = missing.into_iter().filter(is_guess).collect();
+        for (&way, others) in guessed.iter().zip(seen_with(self, &guessed)) {
+            if let Some((_, seen)) = &mut found[way as usize] {
+                *seen = Some(others);
+            }
+        }
+        self.sets.clear();
+        found.into_iter().flatten().collect()
+    }
+
+    /// The headers that these files see when they are compiled in this way. For now, the set of each way is the way alone.
+    fn seen_with(&self, way: WayId, files: &[&Includes]) -> Seen {
         let around = Around {
             folder: ROOT,
-            set: Some(self.sets.len() as SetId - 1),
+            set: Some(way),
             is_second: false,
         };
         let mut search = self.search(around);
@@ -1966,9 +2033,7 @@ impl Links {
             }
         }
         search.follow(|_, _, _| {});
-        let seen = search.seen;
-        self.sets.pop();
-        seen
+        search.seen
     }
 
     fn known_folder(&self, path: &str) -> Option<FolderId> {
@@ -2070,7 +2135,7 @@ impl Links {
         let (mut is_always_sure, mut is_never_there) = (true, true);
         let mut is_never_inside = true;
         found.is_inside = true;
-        for way in self.in_set(set, include, from).results {
+        for way in self.results_in(set, include, from).iter() {
             let inside = &way.inside;
             let mut is_there = !inside.is_empty();
             found.is_inside &= is_there;
@@ -2126,6 +2191,37 @@ impl Links {
         found
     }
 
+    /// The different results of [`Self::in_set`], without the ways of each one.
+    fn results_in(&self, set: SetId, include: &Wanted, from: Option<HeaderId>) -> Vec<InOneWay> {
+        let ways = &self.sets[set as usize];
+        let Some(target) = include.target.filter(|_| ways.len() >= MANY_WAYS) else {
+            return self.in_set(set, include, from).results;
+        };
+        let all = self.in_all_ways(target, include);
+        let mut is_known = vec![false; all.results.len()];
+        let mut left = all.results.len();
+        let mut results = Vec::new();
+        for &way in ways {
+            let result = all.result_of[way as usize] as usize;
+            if !std::mem::replace(&mut is_known[result], true) {
+                results.push(all.results[result].clone());
+                left -= 1;
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        results
+    }
+
+    /// What an `#include` is in all the ways.
+    fn in_all_ways(&self, target: TargetId, include: &Wanted) -> Arc<InWays> {
+        self.in_ways.get((target, include.is_local), || {
+            let roots = self.roots(include, None);
+            InWays::new(self.ways.iter(), &roots, include.is_local)
+        })
+    }
+
     /// What an `#include` is in the ways of a set, in order.
     fn in_set(&self, set: SetId, include: &Wanted, from: Option<HeaderId>) -> InWays {
         let set = &self.sets[set as usize];
@@ -2134,10 +2230,7 @@ impl Links {
             let ways = set.iter().map(|&way| &self.ways[way as usize]);
             return InWays::new(ways, &roots, include.is_local);
         };
-        let all = self.in_ways.get((target, include.is_local), || {
-            let roots = self.roots(include, None);
-            InWays::new(self.ways.iter(), &roots, include.is_local)
-        });
+        let all = self.in_all_ways(target, include);
         // Only the results of this set, with their new numbers.
         let mut numbers = vec![u32::MAX; all.results.len()];
         let mut results = Vec::new();
