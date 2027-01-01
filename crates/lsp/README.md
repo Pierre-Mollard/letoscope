@@ -318,7 +318,7 @@ missing after this, when `defined(CONFIG_SMP)`".
 | code that isn't C: a `;`, a bracket, a comma or a value that is missing, a brace that is never closed, an `#if` without its `#endif` | `syntax` |
 | a call with too many arguments, or not enough | `arguments` |
 | a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
-| a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter` | `unknown-name` |
+| a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter`. Also a local variable that is used outside of its block, or before its declaration | `unknown-name` |
 | an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
 | the same variable twice in a block, the same function or type twice in a file, the same `case` or label twice | `repeated` |
 | a function that isn't the same as in its header: its result, or its parameters | `different-declaration` |

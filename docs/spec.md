@@ -575,6 +575,13 @@ Proposed, and already done, to be reviewed by Pierre:
   is shown even when a header is missing, and however many there are. (+) When a header is missing, a new name that looks like one of the
   unknown names of the file is left out: with the same start, `curl_`, or with upper case letters as they have. (+) Without a commit, more
   than 4 different unknown names in a file are all hidden. (+) With more than 50 files that changed, nobody looks for what is gone.
+- A local variable that is used outside of its block, such as `i` after its `for`, or before its declaration, is shown even when a header is
+  missing: its function declares it. The message says at which line.
+- An unknown name under an `#if` is a warning, with its condition, and only when it is new since the last commit. (+) Nothing is said when
+  something else can explain it: a missing header under the same test, an older unknown name there, or a test that has this name
+  (`HAVE_GETRANDOM`) or the one of another system.
+- The code of the functions of a header is checked too, for the new names that nothing declares in the whole project. (+) Not when a file
+  includes this header inside a function, and not for the names that are given to a macro.
 - (+) A name that a macro can make is never unknown: `tsd_size_get` with `tsd_##name##_get`, or the `NAME` of `ITEM(NAME)`.
   (+) So is one that is written like a declaration, when a macro hides the rest: `IF_BIG(long) int a = 0;`.
 - A name that only another `.c` file declares is shown, with this file. (+) Only when git has the file: without the last commit, nearly all

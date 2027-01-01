@@ -34,9 +34,9 @@ pub struct Names<'c, 'p, 't> {
 }
 
 /// What is read of a file only once a name isn't declared.
-struct Doubts<'n, 'c, 'p, 't> {
+pub(super) struct Doubts<'n, 'c, 'p, 't> {
     names: &'n Names<'c, 'p, 't>,
-    is_complete: OnceCell<bool>,
+    missing: OnceCell<Option<Vec<Vec<&'p Condition>>>>,
     old: OnceCell<Option<Old>>,
     made: OnceCell<Made>,
     /// The names that nothing declares.
@@ -52,7 +52,7 @@ struct Count {
 }
 
 impl<'p> Names<'_, 'p, '_> {
-    fn project(&self) -> &'p Project {
+    pub(super) fn project(&self) -> &'p Project {
         self.known.code.project
     }
 
@@ -120,25 +120,28 @@ impl<'p> Names<'_, 'p, '_> {
         best.map(|one| one.path.to_string())
     }
 
-    /// Whether everything that the file includes is known, so that a name that nothing declares is a mistake.
-    fn is_complete(&self) -> bool {
+    /// The conditions of what the file includes, and that isn't there, in each of its headers. `None` when a macro gives the
+    /// name of a header.
+    fn missing(&self) -> Option<Vec<Vec<&'p Condition>>> {
         let project = self.project();
-        let mut files = project.headers_of(self.file).chain([self.file]);
-        files.all(|file| {
+        let files = project.headers_of(self.file).chain([self.file]);
+        let missing = files.map(|file| {
             let view = View::new(project, file);
             // `#include LUA_USER_H`
             let is_always = |at: usize| *project.condition_at(file, at) == Condition::Always;
-            let has_computed = view.file().computed_includes().any(|(at, _)| is_always(at));
-            let includes = view.file().includes();
-            let missing = includes.iter();
+            if view.file().computed_includes().any(|(at, _)| is_always(at)) {
+                return None;
+            }
+            let missing = view.file().includes().iter();
             let missing = missing.filter(|include| !self.leads_somewhere(&view, include));
-            let missing: Vec<&Condition> = missing
-                .map(|include| project.condition_at(file, include.start))
-                .filter(|when| value(when) != Some(false))
-                .collect();
-            // `#ifdef A`, a header, `#else`, another one: when none of them is there, something is always missing.
-            !has_computed && (missing.is_empty() || can_be_true(&[], &missing))
-        })
+            let conditions = missing.map(|include| project.condition_at(file, include.start));
+            Some(
+                conditions
+                    .filter(|when| value(when) != Some(false))
+                    .collect(),
+            )
+        });
+        missing.collect()
     }
 
     /// Whether it is compiled alone: what a header needs can come from the file that includes it.
@@ -175,10 +178,14 @@ impl<'p> Names<'_, 'p, '_> {
         let view = View::new(project, self.file);
         let mut verdicts: HashMap<(NameId, UseKind), Option<Unknown>> = HashMap::new();
         let mut found = Vec::new();
-        if !self.is_alone() {
+        let is_alone = self.is_alone();
+        // Without a commit, nobody knows what the files that include it give.
+        let can_be_read = is_alone || self.commit.is_some() && self.is_plain_header();
+        if !can_be_read {
             return found;
         }
         let doubts = Doubts::new(self);
+        let scopes = self.scopes(&doubts);
         let inside = OnceCell::new();
         let (mut searched, mut is_lost) = (0, false);
         for used in view.file().uses() {
@@ -200,6 +207,19 @@ impl<'p> Names<'_, 'p, '_> {
             if self.text.get(used.word()) != Some(name.as_bytes()) {
                 continue;
             }
+            if scopes.iter().any(|one| one.range == used.word()) {
+                continue;
+            }
+            // What is declared somewhere can come from the files that include this header.
+            let is_nowhere = unknown.header.is_none() && unknown.only_in.is_none();
+            let is_right_place =
+                is_alone || is_nowhere && doubts.is_new(used) && self.is_sure_in_header(used);
+            if !is_right_place {
+                continue;
+            }
+            if self.is_field_in_macro(used.start()) {
+                continue;
+            }
             // The commit had it, so it is the project that isn't understood.
             if doubts.is_old(name) || unknown.header.is_none() && doubts.can_be_declared(used) {
                 continue;
@@ -207,7 +227,7 @@ impl<'p> Names<'_, 'p, '_> {
             let when = project.condition_at(self.file, used.start());
             // The code for another system, whose names nobody can know here.
             let is_known = match &unknown.header {
-                None => *when == Condition::Always,
+                None => *when == Condition::Always || doubts.is_new_when(used, when),
                 Some(_) => !unknown.is_of_system || value(when) == Some(true),
             };
             if !is_known {
@@ -270,7 +290,56 @@ impl<'p> Names<'_, 'p, '_> {
         } else if !is_lost {
             found.extend(only_some(others, self.text));
         }
+        found.extend(scopes);
         found
+    }
+
+    /// Many macros of the headers write a field: `PRIVATE(size);`. What is in the code of a function can't be one.
+    fn is_sure_in_header(&self, used: &Used) -> bool {
+        let file = self.project().file(self.file);
+        let mut functions = file.declared().iter();
+        let is_in_code = functions.any(|one| {
+            one.kind == Kind::Function
+                && one.is_defined()
+                && one.range().contains(&used.start())
+                && used.start() > one.word().end
+        });
+        is_in_code && !self.is_in_macro_call(used.start())
+    }
+
+    /// `a->PRIVATE(size)`
+    fn is_field_in_macro(&self, at: usize) -> bool {
+        let before = self.text[..at].trim_ascii_end();
+        let Some(before) = before.strip_suffix(b"(") else {
+            return false;
+        };
+        let is_letter = |byte: &&u8| byte.is_ascii_alphanumeric() || **byte == b'_';
+        let before = before.trim_ascii_end();
+        let count = before.iter().rev().take_while(is_letter).count();
+        let before = before[..before.len() - count].trim_ascii_end();
+        count > 0 && (before.ends_with(b"->") || before.ends_with(b"."))
+    }
+
+    /// Whether it is a header that is only included between the functions: the code around it gives it no local variable.
+    fn is_plain_header(&self) -> bool {
+        let project = self.project();
+        // Not `config.h.in`, that the build changes.
+        if !project.file(self.file).path().ends_with(".h") || self.is_fragment() {
+            return false;
+        }
+        project.included_from(self.file).all(|user| {
+            let view = View::new(project, user);
+            let includes = view.file().includes().iter();
+            let own = includes.filter(|include| {
+                let found = view.include_at(include.start);
+                found.is_some_and(|(_, files)| files.iter().any(|(file, _)| *file == self.file))
+            });
+            let is_inside = |at: usize| {
+                let mut declared = view.file().declared().iter();
+                declared.any(|one| one.kind != Kind::Macro && one.range().contains(&at))
+            };
+            own.into_iter().all(|include| !is_inside(include.start))
+        })
     }
 
     fn count_words(&self, name: &str) -> usize {
@@ -566,7 +635,7 @@ impl<'p> Names<'_, 'p, '_> {
     }
 
     /// Whether a place is in the arguments of a macro, that can forget them.
-    fn is_in_macro_call(&self, at: usize) -> bool {
+    pub(super) fn is_in_macro_call(&self, at: usize) -> bool {
         const FAR: usize = 2000;
         let project = self.project();
         let text = &self.text[at.saturating_sub(FAR)..at];
@@ -805,19 +874,68 @@ impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
     fn new(names: &'n Names<'c, 'p, 't>) -> Self {
         Self {
             names,
-            is_complete: OnceCell::new(),
+            missing: OnceCell::new(),
             old: OnceCell::new(),
             made: OnceCell::new(),
             unknown: OnceCell::new(),
         }
     }
 
+    fn missing(&self) -> Option<&[Vec<&'p Condition>]> {
+        self.missing.get_or_init(|| self.names.missing()).as_deref()
+    }
+
+    /// Whether everything that the file includes is known, so that a name that nothing declares is a mistake.
     fn is_complete(&self) -> bool {
-        *self.is_complete.get_or_init(|| self.names.is_complete())
+        // `#ifdef A`, a header, `#else`, another one: when none of them is there, something is always missing.
+        let is_enough = |missing: &Vec<&Condition>| missing.is_empty() || can_be_true(&[], missing);
+        self.missing()
+            .is_some_and(|missing| missing.iter().all(is_enough))
+    }
+
+    /// The same as `is_new` under an `#if`, when no header is missing for the same reason: `#ifdef HAVE_EPOLL` is often
+    /// around an `#include` and around the code that needs it.
+    fn is_new_when(&self, used: &Used, when: &Condition) -> bool {
+        let mut reasons = HashSet::new();
+        add_tested(when, &mut reasons);
+        // `#ifdef HAVE_GETRANDOM`, or the name of a system that isn't this one.
+        let name = self.names.project().name(used.name()).to_ascii_uppercase();
+        let is_for_it = |word: &&str| {
+            word.to_ascii_uppercase().contains(&name)
+                || word.starts_with("__") && value(when) != Some(true)
+        };
+        if reasons.iter().any(is_for_it) {
+            return false;
+        }
+        let is_same_reason = |missing: &&Condition| {
+            let mut own = HashSet::new();
+            add_tested(missing, &mut own);
+            !own.is_disjoint(&reasons) && can_be_true(&[missing, when], &[])
+        };
+        value(when) != Some(false)
+            && self.is_new(used)
+            && !self.has_old_beside(&reasons)
+            && self
+                .missing()
+                .is_some_and(|missing| !missing.iter().flatten().any(is_same_reason))
+    }
+
+    /// Whether the commit already had some other names, in the code with the same reasons, that nothing declares.
+    fn has_old_beside(&self, reasons: &HashSet<&str>) -> bool {
+        let project = self.names.project();
+        let unknown = self.unknown();
+        let mut used = project.file(self.names.file).uses().iter();
+        used.any(|one| {
+            !one.is_local() && !one.is_test() && unknown.contains(&one.name()) && {
+                let mut own = HashSet::new();
+                add_tested(project.condition_at(self.names.file, one.start()), &mut own);
+                !own.is_disjoint(reasons) && self.is_old(project.name(one.name()))
+            }
+        })
     }
 
     /// Whether the last commit already had this name, without any declaration.
-    fn is_old(&self, name: &str) -> bool {
+    pub(super) fn is_old(&self, name: &str) -> bool {
         let Names { text, commit, .. } = self.names;
         let project = self.names.project();
         let path = project.file(self.names.file).path();
@@ -862,7 +980,7 @@ impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
     }
 
     /// Whether a macro can declare it, or something in the file that isn't understood.
-    fn can_be_declared(&self, used: &Used) -> bool {
+    pub(super) fn can_be_declared(&self, used: &Used) -> bool {
         let Names {
             known, file, text, ..
         } = self.names;
@@ -887,8 +1005,26 @@ impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
     }
 }
 
+/// The words of the tests of a condition.
+fn add_tested<'w>(when: &'w Condition, words: &mut HashSet<&'w str>) {
+    match when {
+        Condition::Always | Condition::Never => {}
+        Condition::Defined(name) => {
+            words.insert(name);
+        }
+        Condition::Test(text) => {
+            let all = text.split(|one: char| !one.is_ascii_alphanumeric() && one != '_');
+            words.extend(all.filter(|word| !word.is_empty() && *word != "defined"));
+        }
+        Condition::Not(inner) => add_tested(inner, words),
+        Condition::All(parts) | Condition::Any(parts) => {
+            parts.iter().for_each(|part| add_tested(part, words));
+        }
+    }
+}
+
 /// Whether something has this name. It can also be only the one of a parameter, such as `len`.
-fn is_declared(project: &Project, name: &str) -> bool {
+pub(super) fn is_declared(project: &Project, name: &str) -> bool {
     let Some(name) = project.find_name(name) else {
         return false;
     };

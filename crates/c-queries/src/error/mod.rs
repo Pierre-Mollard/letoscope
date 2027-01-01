@@ -7,6 +7,7 @@ mod declared;
 mod doubt;
 mod escapes;
 mod names;
+mod scopes;
 mod similar;
 mod sure;
 mod unused;

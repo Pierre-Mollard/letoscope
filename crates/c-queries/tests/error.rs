@@ -375,6 +375,89 @@ fn names_since_the_last_commit() {
     assert_eq!(since(used, used, "b"), ["b"]);
 }
 
+/// Their function declares them, so a header that is missing changes nothing.
+#[test]
+fn variables_out_of_their_block() {
+    let look = |code: &str| {
+        let code = format!("#include \"made.h\"\nint a(int c) {{\n{code}\n}}");
+        let found = beside("", &code).into_iter();
+        let found = found.filter(|one| one.contains("not declared"));
+        found.collect::<Vec<_>>()
+    };
+    let other = "`i` is not declared here: the one of line 3 is in another block + ";
+    for code in [
+        "for (int i = 0; i < c; i++) { c--; }\nreturn i;",
+        "for (int i = 0; i < c; i++) c--;\nreturn i;",
+        "if (c) { int i = 1; c = i; }\nreturn i;",
+        "#ifdef A\n#endif\nreturn 0;\n{ int b = c; }\n",
+    ] {
+        let expected: &[&str] = if code.contains("return i") {
+            &[other]
+        } else {
+            &[]
+        };
+        assert_eq!(look(code), expected, "{code}");
+    }
+    assert_eq!(
+        look("i = 1;\nint i;\nreturn i;"),
+        ["`i` is not declared yet: its declaration is at line 4 + "]
+    );
+    for right in [
+        "int i; for (i = 0; i < c; i++) { int i = 2; c = i; } return i;",
+        "#ifdef A\nint i;\n#else\nlong i;\n#endif\nreturn i;",
+        "for (int i = 0; i < c; i++) for (int j = i; j; j--) c += i + j;\nreturn c;",
+        "for (int i = 0; i < c; i++) if (c) { c--; } else { c = i; }\nreturn c;",
+        "switch (c) { case 1:; int i = 2; c = i; break; case 2: i = 1; return i; }\nreturn c;",
+    ] {
+        assert_eq!(look(right), [""; 0], "{right}");
+    }
+}
+
+#[test]
+fn names_under_an_if() {
+    let old = "#ifdef HAVE_POLL\n#include <none/poll.h>\n#endif\n";
+    let look = |when: &str, name: &str| {
+        let code = format!("{old}#{when}\nint a(void) {{ return {name}; }}\n#endif");
+        since(old, &code, "")
+    };
+    assert_eq!(look("ifdef FAST", "conter"), ["conter"]);
+    assert_eq!(look("ifndef FAST", "conter"), ["conter"]);
+    // The header that is missing for the same reason can give it.
+    assert_eq!(look("ifdef HAVE_POLL", "conter"), [""; 0]);
+    assert_eq!(look("ifdef HAVE_CONTER", "conter"), [""; 0]);
+    assert_eq!(look("ifdef _WIN32", "conter"), [""; 0]);
+    assert_eq!(look("ifdef __other_system", "conter"), [""; 0]);
+}
+
+#[test]
+fn names_in_a_header() {
+    let look = |users: &str, code: &str| {
+        let files = read(&format!("// file: a.h\n{code}\n{users}"));
+        let text = &files[0].code;
+        let found = World::new(&files).ask(|asked| {
+            let commit = Commit {
+                text: b"",
+                is_gone: &|_| false,
+            };
+            diagnostics_since(asked, "a.h", text.as_bytes(), Some(commit))
+        });
+        let found = found.into_iter();
+        let found = found.filter(|one| one.kind == DiagnosticKind::UnknownName);
+        found
+            .map(|one| text[one.range].to_owned())
+            .collect::<Vec<_>>()
+    };
+    let user = "// file: b.c\n#include \"a.h\"\nint b(void) { return a(); }";
+    let code = "static inline int a(void) { return conter; }";
+    assert_eq!(look(user, code), ["conter"]);
+    // What includes it can give it.
+    let gives = "// file: b.c\nstatic int conter;\n#include \"a.h\"";
+    assert_eq!(look(gives, code), [""; 0]);
+    let inside = "// file: b.c\nvoid b(void) {\nint conter;\n#include \"a.h\"\n}";
+    assert_eq!(look(inside, code), [""; 0]);
+    assert_eq!(look(user, "struct s { PRIVATE(size); };"), [""; 0]);
+}
+
 /// Nothing can see them from here.
 #[test]
 fn names_of_another_file() {
