@@ -14,6 +14,10 @@ Usage:
   letoscope lsp --alone              a server for this editor only. Also for mcp
   letoscope lsp --record <file>      the same, and all the messages are written in this file, with the code in them";
 
+/// Reading a project asks for a lot of small pieces of memory, in several threads: it is faster than the one of the system.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// In minutes.
 const STAY: u64 = 10;
 

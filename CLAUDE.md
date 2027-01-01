@@ -108,4 +108,6 @@ Approved for it: `wgpu`, `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-
 Approved for `lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `serde_json`, and `toml`
 for `letoscope.toml`, the settings of a project. The tests of `letoscope` also use `lsp-server` and `serde_json`, to talk with the server.
 
+Approved for `letoscope`, and only there: `mimalloc`, to ask for memory faster.
+
 Everything else, other dependencies included, is still to be decided.

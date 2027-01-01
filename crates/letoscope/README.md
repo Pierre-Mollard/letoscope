@@ -13,3 +13,5 @@ an agent, and on real projects. The README of `lsp` explains them.
 ```bash
 cargo build --release -p letoscope
 ```
+
+Building it needs a C compiler, such as GCC or clang, for `mimalloc`, which gives the memory faster than the system. Using it doesn't.

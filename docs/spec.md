@@ -474,6 +474,8 @@ Decided:
 - There is one program, `letoscope`, in its own crate, with commands: `letoscope lsp` starts the server, and `letoscope mcp` the
   tools of the coding agents. The map will be there too.
 - It uses `lsp-server`, `gen-lsp-types`, `serde` and `serde_json`, only in `lsp`.
+- The program takes its memory with `mimalloc`, only in the crate `letoscope`: the starts are faster, for some more memory in
+  some projects. It is written in C: building letoscope needs a C compiler, using it doesn't.
 - Accepting a name whose header isn't included also adds the `#include`, but only when the header is clear. In doubt,
   only the name is inserted, and the list says that the header is missing.
 - A certain definition is opened at once. Several possible ones are given as a list, the best first.
