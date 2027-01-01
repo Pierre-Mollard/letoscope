@@ -123,9 +123,10 @@ impl Owner {
         }
         let short = without_prefix(&settling.name).to_owned();
         let is_option = short != settling.name;
-        let all = || self.disk.stamps.keys().cloned().collect();
-        let mut paths: Vec<String> =
-            files_with_word(&self.folder, &settling.name).unwrap_or_else(all);
+        // A build makes the others again.
+        let all = self.disk.stamps.keys().filter(|path| !self.is_second(path));
+        let all: Vec<String> = all.cloned().collect();
+        let mut paths = files_with_word(&self.folder, &all, &settling.name);
         // What is not saved yet.
         paths.extend(
             self.editor
@@ -136,13 +137,7 @@ impl Owner {
         );
         // Kconfig writes it without `CONFIG_`.
         if is_option {
-            paths.extend(
-                self.disk
-                    .stamps
-                    .keys()
-                    .filter(|path| has_options(path))
-                    .cloned(),
-            );
+            paths.extend(all.iter().filter(|path| has_options(path)).cloned());
         }
         paths.sort();
         paths.dedup();

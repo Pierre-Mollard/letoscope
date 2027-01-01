@@ -157,9 +157,8 @@ Decided:
   of Redis only calls a shell script. The results are then joined by the paths of the libraries.
 - `$(shell ...)` is never run. It becomes an unknown with a name, and what depends on it gets a
   condition, such as "the system is Linux".
-- What a build left behind is ignored, with the two exceptions of [Selected build](#selected-build): a leftover `.make-settings` silently sets the options of
-  Redis. It is what git doesn't track. Without git, all the files are read, except the headers and the
-  Makefiles that `./configure` made from a template of the project.
+- The build files that a build left behind are ignored, with the two exceptions of [Selected build](#selected-build): a leftover `.make-settings`
+  silently sets the options of Redis. See [Which files are read](#which-files-are-read) for what says it.
 - The include folders (`-I`) and the macros (`-D`) of each file are given too.
 - The conditions are simplified before they are shown.
 - One crate, `build-files`, with one part for each tool and no dependency. Nothing else has to know
@@ -173,8 +172,6 @@ Decided:
 
 Plain Makefiles are written (LETO-34). The precisions added while writing it, to be reviewed:
 
-- (+) A file that git doesn't track is not seen, even when it isn't ignored: a new file appears after
-  `git add`.
 - (+) A Makefile started by another one gets its variables. What it compiles is then only given with
   them, not also as if it was started alone.
 - (+) `$(MAKE)` in its own folder is not followed: it is another way to start the same thing.
@@ -209,7 +206,7 @@ Plain Makefiles are written (LETO-34). The precisions added while writing it, to
 - (+) A target that is not in `.PHONY` is still a name, not a file, when its commands never say it: `clean`.
 - (+) A target that is needed under more than 64 different conditions, such as a header that all the files need, is needed under all of them.
 - (+) The `config.mak` or `config.mk` that `./configure` writes describes a build, that can be selected. What it doesn't give is not given.
-  Without git, it is not read with the Makefiles: it is only one of the builds.
+  It is not read with the Makefiles: it is only one of the builds.
 - Autoconf and Automake are read (LETO-95), decided by Pierre on 2026-12-30. Coverage means: every C file that a real build compiles is covered,
   and the others are listed with the reason.
   - `Makefile.am` is read as a Makefile, with the rules that Automake writes for `bin_PROGRAMS`, `prog_SOURCES`, `lib_LTLIBRARIES`...
@@ -317,13 +314,40 @@ What these rules can't cover is reported. A rule for one project only is never a
 Compared by hand with a real `meson setup`: all the C files that it compiles are covered, with the same folders, in dav1d (64), PipeWire (364), GLib (808),
 systemd (1,337) and QEMU (2,677, without what it downloads).
 
+### Which files are read
+
+Decided by Pierre on 2027-01-01 (LETO-134). What has a (+) was proposed by Claude, to be reviewed.
+
+- letoscope never runs another program, except itself, and never needs one. It doesn't need git, and reads nothing in `.git`: it only looks at
+  whether a folder has one. A test checks it.
+- Nothing says that a file is not a part of the project: all the files of its folder are read. But some of them come second: they only answer
+  when no other file does, and the answer says where it comes from. In doubt, a file comes first.
+- These ones come second:
+  - what a build made. Each tool leaves something that says it: `CMakeCache.txt` and `config.status` say where the sources are, Meson has a folder
+    `meson-private`, and Kbuild has its `.config`, `include/generated/` and a `.a.h.cmd` beside each `a.h` that it makes;
+  - what a `.gitignore` names, such as a downloaded library. It is read as a text.
+- (+) A header or a Makefile that is made from a template of the project is not read: the template shows all the paths. So is what only repeats a
+  `.config`, such as `autoconf.h`: Kconfig says more.
+- (+) A file that a rule of a Makefile makes is not recognized without a `.gitignore`: too many files that people wrote also have a rule.
+- (+) For a file that comes second, all the files are the same: the code of a library is followed as the rest.
+- (+) When only the guess of a header in another file could answer, the headers that the file includes come before, even if they come second.
+- (+) A renaming, or any other change of several files, never writes in a file that comes second, unless it starts from one of them. It says which
+  ones are left. What is defined there can't be renamed from the project.
+- (+) A copy of the project in its own folder, such as a worktree of git, is not read: most of its C files are at the same place, with the same size.
+- (+) The folders of headers that `letoscope.toml` gives win over them.
+- (+) What an editor and a compiler write all the time, as `a.o` and `.a.c.swp`, doesn't count as a change.
+
+Measured on 24 projects, most of them built: in `esp32-timer-device`, whose libraries are downloaded, 344 more links out of 5,321 are sure, and
+none is worse. In neovim, 29,015 out of 205,240, since its dependencies are read. About 0.5 % of the links or less are not as sure as with git,
+except in nginx (4 %): its `auto/configure` writes `objs/`, that no `.gitignore` names, so these headers come first.
+
 ### Generated build files
 
 Decided by Pierre on 2026-12-30, and written (LETO-132). What has a (+) was proposed by Claude, to be reviewed.
 
-- The build files that a project writes itself, when it is configured, are read for the C files that no build file of git explains.
+- The build files that a project writes itself, when it is configured, are read for the C files that no build file of the project explains.
 - (+) They never change what is known of the other files. In a project made with Kbuild, they are read with the other files of Kbuild.
-- (+) Such a file is a `Makefile`, a `Kbuild` or a `*.mk` that git doesn't track and whose first lines say "generated". Those that repeat the
+- (+) Such a file is a `Makefile`, a `Kbuild` or a `*.mk` that comes second and whose first lines say "generated". Those that repeat the
   project are left out: the ones made from a `Makefile.in` or a `Makefile.am`, and those of CMake.
 - (+) `compile_commands.json` comes first: it is exact, and gives the headers that the build made. The generated files are for what is left.
 - What comes from them is probably only the path of compilation that the user chose, and not all of them. (+) `<leader>cw` says it, with the
@@ -336,7 +360,7 @@ Decided by Pierre on 2026-12-30, and written (LETO-132). What has a (+) was prop
   - (+) A `defconfig`, a preset or some values have no such file: nothing was built.
   - (+) The project is only read again when these files explain something.
   - (+) Several editors share one project: the files of all the builds that they look at are used.
-- (+) Without git, the generated files can't be told apart: they are read with the project, as before.
+- (+) When nothing says that a build made them, they are read with the project.
 
 Measured on configured copies: CPython goes from 1 to 307 C files, and BusyBox from 8 to 615.
 
@@ -455,11 +479,11 @@ Decided:
 - A certain definition is opened at once. Several possible ones are given as a list, the best first.
   Neovim then sorts it by the name of the file: another order needs a plugin.
   The user is never sent to a wrong place without being told.
-- Only the files that git tracks are read, with one exception: a C file opened in the editor, in the folder of the
-  project and that git doesn't ignore, is known as soon as it is saved.
-- The server follows git: `git add`, `git checkout`, `git pull`. It looks at the date of `.git/index`, so no other
-  dependency is needed. A file that another program changes without git is not seen before the next change of git.
-- It also follows the build files: `CMakeLists.txt`, Makefiles, Kconfig and `.config`, even when git doesn't track them.
+- All the files of the folder are read: see [Which files are read](#which-files-are-read). A new C file is known as soon as it is saved.
+- The server follows what other programs do, such as `git checkout` and `git pull`. It looks at the dates of the folders, so no other
+  dependency is needed: a file that is added, removed or replaced changes the one of its folder. (+) A file that is written in place is not
+  seen before an answer reads it, or before something else changes in its folder.
+- It also follows the build files: `CMakeLists.txt`, Makefiles, Kconfig and `.config`, wherever they are.
 
 Proposed, and already done, to be reviewed by Pierre:
 
@@ -553,11 +577,11 @@ Proposed, and already done, to be reviewed by Pierre:
   sides of an `#if` are there, each with its condition, unless they have the same parameters.
 - (+) While the project is being read, or when something is wrong, the completion says nothing: it is asked at each
   letter.
-- (+) After a change of git, the server still answers with the project of before until the new one is ready: 0.5 s for
+- (+) After such a change, the server still answers with the project of before until the new one is ready: 0.5 s for
   a project such as Redis, 5 to 10 s for ESP-IDF or Linux. Only the files whose meaning can have changed are read again.
 - (+) A file that another program has changed is also seen when an answer reads it: the change is taken into account,
   and the answer is made again. So a jump never leads to the wrong line. A use that is added to a file by another
-  program can still be missing from the list, until the next change of git.
+  program can still be missing from the list, until something else changes in its folder.
 - (+) The dates of the build files are looked at every 2 s, or less often when there are thousands of them. Nothing is
   read again when a build writes the same text.
 - (+) When a macro changes in a header, the files that use it are read again once the file is saved, or after 2 s without
@@ -570,22 +594,24 @@ Proposed, and already done, to be reviewed by Pierre:
   and says when. (+) A name is unknown only when the code of no other file takes it from somewhere else, and when all that the file includes is known.
   A local variable with this name, a parameter in a header, or the text of a macro doesn't count. A name whose
   header isn't included, of the project or of the system, is shown when the other files that use it include this header.
-- The unknown names are compared with the last commit of git (LETO-135). One that the file already had is something that letoscope doesn't
-  understand: nothing is said, unless another file had it and doesn't any more, or an `#include` is gone. A new one is probably a mistake: it
-  is shown even when a header is missing, and however many there are. (+) When a header is missing, a new name that looks like one of the
-  unknown names of the file is left out: with the same start, `curl_`, or with upper case letters as they have. (+) Without a commit, more
-  than 4 different unknown names in a file are all hidden. (+) With more than 50 files that changed, nobody looks for what is gone.
+- The unknown names are compared with the text that the file had when it was opened (LETO-135, then LETO-134). When a header is missing, one
+  that was already there is something that letoscope doesn't understand: nothing is said, unless another file that was opened had it and
+  doesn't any more, or an `#include` is gone. A new one is probably a mistake: it is shown even when a header is missing, and however many
+  there are. (+) When a header is missing, a new name that looks like one of the unknown names of the file is left out: with the same start,
+  `curl_`, or with upper case letters as they have. (+) When nothing is missing, a name that was already there is shown too, up to 4 of them
+  in a file, except a `struct`: a pointer to it doesn't need its declaration. The limit is a mistake that is saved, closed and opened again:
+  it counts as already there.
 - A local variable that is used outside of its block, such as `i` after its `for`, or before its declaration, is shown even when a header is
   missing: its function declares it. The message says at which line.
-- An unknown name under an `#if` is a warning, with its condition, and only when it is new since the last commit. (+) Nothing is said when
+- An unknown name under an `#if` is a warning, with its condition, and only when it is new since the file was opened. (+) Nothing is said when
   something else can explain it: a missing header under the same test, an older unknown name there, or a test that has this name
   (`HAVE_GETRANDOM`) or the one of another system.
 - The code of the functions of a header is checked too, for the new names that nothing declares in the whole project. (+) Not when a file
   includes this header inside a function, and not for the names that are given to a macro.
 - (+) A name that a macro can make is never unknown: `tsd_size_get` with `tsd_##name##_get`, or the `NAME` of `ITEM(NAME)`.
   (+) So is one that is written like a declaration, when a macro hides the rest: `IF_BIG(long) int a = 0;`.
-- A name that only another `.c` file declares is shown, with this file. (+) Only when git has the file: without the last commit, nearly all
-  of them were another build or a macro.
+- A name that only another `.c` file declares is shown, with this file. (+) Only when it is new: nearly all the others were another build or a
+  macro.
 - On a call through a field, the functions that can be called are listed: those that are stored in this field of this structure.
   The callers of a function include the calls through a pointer that can be for it, marked "possible", also when it goes through a variable or
   a parameter. (+) It is never said to be
@@ -674,13 +700,8 @@ Proposed, and already done, to be reviewed by Pierre:
 - A code action writes the declaration of a function in the header, or its empty definition in the `.c` file, when it is nowhere. The
   condition is kept. (+) It goes beside the function that is before it, and nothing is offered when the functions around it have their
   halves in two files. (+) An editor that asks for one kind of action, for example when it saves, only gets this kind.
-- A command says what the changes since the last commit of git touch: for each function, macro, type or variable that changed, how many places
-  use it, in which files, and under which conditions. The calls through a pointer are apart, as "possible". What is gone and still used is
-  there, and what nothing uses any more. (+) What only moves is left out. (+) The answer is a text, that an editor shows in a window.
-- When a function was changed since the last commit of git, and another version of it still has the code that was changed, a hint says
-  where. The other version is on another side of an `#if`, or in another file. Saying it each time that the other version isn't
-  changed would be 20 times more often, nearly always for nothing. (+) Nothing is said for a function that more than 4 files define: it
-  is the start of several programs. It can be turned off.
+- Removed by Pierre on 2027-01-01 (LETO-134): what the changes since the last commit touch, and the hint about another version of a function
+  that was forgotten. Both needed the last commit of git.
 - A coding agent can use the server: `editors/claude-code` is a plugin for Claude Code. (+) It says that it is an agent when it
   starts the server. Its questions then wait until the project is read, and a missing answer is an error with its reason, as
   an agent doesn't see the messages.
@@ -702,8 +723,8 @@ Proposed, and already done, to be reviewed by Pierre:
   that isn't clear doesn't change, and is listed. (+) A macro that is always on has no known value, except `CONFIG_X`, that is 1. (+) The files
   that are not compiled any more are not deleted.
 - When the user changes the parameters of a function, an action changes its calls and its declarations on all the `#if` sides, and asks the
-  value of the new ones. Every place is shown before the change, with its lines before and after. (+) What was there before comes from the
-  last commit. (+) When the parameters only change places, a call that is not in the last commit isn't sure. (+) The places where the function
+  value of the new ones. Every place is shown before the change, with its lines before and after. (+) What was there before is the
+  text that the file had when it was opened. (+) When the parameters only change places, a call that wasn't there then isn't sure. (+) The places where the function
   is stored in a pointer are listed, and don't change.
 - The editor shows how the program arrives at a function: the calls from its start down to there, also through the pointers. (+) Up to 6
   paths, each one through another caller, and the shortest one each time: a call through a pointer counts for three. (+) A path starts from

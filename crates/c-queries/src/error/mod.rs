@@ -25,7 +25,7 @@ use c_parser::{
 use crate::Code;
 use crate::definition::shown_condition;
 use crate::known::Known;
-pub use doubt::Commit;
+pub use doubt::Before;
 use names::Names;
 use sure::Sure;
 
@@ -63,8 +63,6 @@ pub enum DiagnosticKind {
     Unused,
     /// A parameter of a function that only its file calls.
     UnusedParameter,
-    /// It changed, and another version of it still has the old code.
-    ForgottenTwin,
     /// Its attribute says that something else should be used.
     Old,
     /// The result of a function that must be used, and isn't.
@@ -150,7 +148,6 @@ impl DiagnosticKind {
             | Self::NeverTrue
             | Self::Unused
             | Self::UnusedParameter
-            | Self::ForgottenTwin
             | Self::Old
             | Self::IgnoredResult
             | Self::MissingReturn
@@ -189,12 +186,13 @@ pub fn diagnostics(code: &Code, path: &str, text: &[u8]) -> Vec<Diagnostic> {
     diagnostics_since(code, path, text, None)
 }
 
-/// The same, with the last commit: what was already there tells what letoscope doesn't understand from a mistake.
+/// The same, with the text that the file had when it was opened: what was already there can be something that letoscope doesn't
+/// understand, and what is new is probably a mistake.
 pub fn diagnostics_since(
     code: &Code,
     path: &str,
     text: &[u8],
-    commit: Option<Commit>,
+    before: Option<Before>,
 ) -> Vec<Diagnostic> {
     let Some(file) = code.project.find_file(path) else {
         return Vec::new();
@@ -249,7 +247,7 @@ pub fn diagnostics_since(
         known: &known,
         file,
         text,
-        commit,
+        before,
     };
     // A line that isn't finished is not in the project.
     let others = if code.project.has_text(file, text) {

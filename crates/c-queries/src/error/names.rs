@@ -14,7 +14,7 @@ use c_parser::{
     is_header,
 };
 
-use super::doubt::{Commit, Made, Old, are_alike, is_declared_in_macro, is_declaring, is_loud};
+use super::doubt::{Before, Made, Old, are_alike, is_declared_in_macro, is_declaring, is_loud};
 use super::similar::Best;
 use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::definition::Sure;
@@ -29,8 +29,8 @@ pub struct Names<'c, 'p, 't> {
     pub known: &'c Known<'p>,
     pub file: FileId,
     pub text: &'t [u8],
-    /// `None` when git doesn't have the file.
-    pub commit: Option<Commit<'t>>,
+    /// `None` when nobody has opened the file.
+    pub before: Option<Before<'t>>,
 }
 
 /// What is read of a file only once a name isn't declared.
@@ -177,10 +177,10 @@ impl<'p> Names<'_, 'p, '_> {
         let project = self.project();
         let view = View::new(project, self.file);
         let mut verdicts: HashMap<(NameId, UseKind), Option<Unknown>> = HashMap::new();
-        let mut found = Vec::new();
+        let (mut found, mut others) = (Vec::new(), Vec::new());
         let is_alone = self.is_alone();
-        // Without a commit, nobody knows what the files that include it give.
-        let can_be_read = is_alone || self.commit.is_some() && self.is_plain_header();
+        // Without an older text, nobody knows what the files that include it give.
+        let can_be_read = is_alone || self.before.is_some() && self.is_plain_header();
         if !can_be_read {
             return found;
         }
@@ -220,8 +220,13 @@ impl<'p> Names<'_, 'p, '_> {
             if self.is_field_in_macro(used.start()) {
                 continue;
             }
-            // The commit had it, so it is the project that isn't understood.
-            if doubts.is_old(name) || unknown.header.is_none() && doubts.can_be_declared(used) {
+            // It was already there: when something is missing, it is often the project that isn't understood. And a pointer to a
+            // structure doesn't need its declaration.
+            let is_old = doubts.is_old(name);
+            let is_type = matches!(used.kind, UseKind::Struct | UseKind::Union | UseKind::Enum);
+            if is_old && (is_type || !doubts.is_complete())
+                || unknown.header.is_none() && doubts.can_be_declared(used)
+            {
                 continue;
             }
             let when = project.condition_at(self.file, used.start());
@@ -272,22 +277,21 @@ impl<'p> Names<'_, 'p, '_> {
                 title: format!("include `{}`", header.path),
                 edits: vec![(header.at..header.at, header.text.clone())],
             });
-            found.push(Diagnostic {
+            let one = Diagnostic {
                 range: used.word(),
                 kind: DiagnosticKind::UnknownName,
                 message: with_condition(message, when),
                 is_always: *when == Condition::Always,
                 other: None,
                 fix: include.or_else(|| similar.map(|similar| written_as(used.word(), similar))),
-            });
+            };
+            // All the new ones are shown.
+            match is_nowhere && (is_old || self.before.is_none()) {
+                true => others.push(one),
+                false => found.push(one),
+            }
         }
-        let (mut found, others): (Vec<_>, Vec<_>) = found
-            .into_iter()
-            .partition(|one| !one.message.contains("not declared anywhere"));
-        if self.commit.is_some() {
-            // They are all new.
-            found.extend(others);
-        } else if !is_lost {
+        if !is_lost {
             found.extend(only_some(others, self.text));
         }
         found.extend(scopes);
@@ -411,9 +415,9 @@ impl<'p> Names<'_, 'p, '_> {
         let headers: Vec<Place> = places.iter().filter(is_reachable).copied().collect();
         if headers.is_empty() {
             let found = self.unknown_in_other(used, all);
-            // Without a commit, it is more often a macro, or another build, that isn't understood.
-            return found
-                .filter(|_| self.commit.is_some() && (is_all_known() || doubts.is_new(used)));
+            // When it was already there, it is more often a macro, or another build, that isn't understood.
+            let can_be_new = || self.before.is_some() && !doubts.is_old(name);
+            return found.filter(|_| can_be_new() && (is_all_known() || doubts.is_new(used)));
         }
         // The other files that use it all include one of its headers: this one should too.
         let sees = |user: FileId| headers.iter().any(|place| project.sees(user, place.file));
@@ -920,7 +924,7 @@ impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
                 .is_some_and(|missing| !missing.iter().flatten().any(is_same_reason))
     }
 
-    /// Whether the commit already had some other names, in the code with the same reasons, that nothing declares.
+    /// Whether the file already had some other names, in the code with the same reasons, that nothing declares.
     fn has_old_beside(&self, reasons: &HashSet<&str>) -> bool {
         let project = self.names.project();
         let unknown = self.unknown();
@@ -934,25 +938,25 @@ impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
         })
     }
 
-    /// Whether the last commit already had this name, without any declaration.
+    /// Whether the file already had this name when it was opened, without any declaration.
     pub(super) fn is_old(&self, name: &str) -> bool {
-        let Names { text, commit, .. } = self.names;
+        let Names { text, before, .. } = self.names;
         let project = self.names.project();
         let path = project.file(self.names.file).path();
-        let read = |commit: &Commit| Old::read(path, commit.text, text, project.macros());
-        let old = self.old.get_or_init(|| commit.as_ref().map(read));
-        let is_gone = || commit.is_some_and(|commit| (commit.is_gone)(name));
+        let read = |before: &Before| Old::read(path, before.text, text, project.macros());
+        let old = self.old.get_or_init(|| before.as_ref().map(read));
+        let is_gone = || before.is_some_and(|before| (before.is_gone)(name));
         old.as_ref().is_some_and(|old| old.has(name)) && !is_gone()
     }
 
-    /// Whether a name is a mistake even when a header is missing: it comes after the last commit, and no other name of the
+    /// Whether a name is a mistake even when a header is missing: it wasn't there before, and no other name of the
     /// file that isn't known looks like it, such as those of the library of this header.
     fn is_new(&self, used: &Used) -> bool {
         let names = self.names;
         let project = names.project();
         let name = project.name(used.name());
         let is_type = matches!(used.kind, UseKind::Struct | UseKind::Union | UseKind::Enum);
-        if names.commit.is_none() || is_type || self.is_old(name) {
+        if names.before.is_none() || is_type || self.is_old(name) {
             return false;
         }
         // `_wcsdup`: only a compiler or a library starts its names like this.

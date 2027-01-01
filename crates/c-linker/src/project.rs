@@ -98,6 +98,8 @@ pub struct Project {
     pub(crate) others: Vec<Includes>,
     /// The names of the headers that have a template, when nothing includes them.
     unused_templates: HashSet<Box<str>>,
+    /// See [`Self::is_second`]. Empty when no file comes second.
+    second: Vec<bool>,
     /// See [`Self::old_files`].
     old: BTreeSet<FileId>,
     /// The headers that they see.
@@ -270,6 +272,13 @@ impl Project {
         }
         let count = files.len();
         let (folders, folder_of) = find_folders(&files);
+        let second = match headers.second().is_empty() {
+            true => Vec::new(),
+            false => files
+                .iter()
+                .map(|file| headers.is_second(file.path()))
+                .collect(),
+        };
         let mut project = Self {
             macros,
             names,
@@ -302,6 +311,7 @@ impl Project {
             replaced_headers: OnceLock::new(),
             others: Vec::new(),
             unused_templates: HashSet::new(),
+            second,
             old: BTreeSet::new(),
             seen_by_others: OnceLock::new(),
             given: Given::default(),
@@ -729,6 +739,12 @@ impl Project {
 
     pub fn file(&self, id: FileId) -> &File {
         &self.files[id.index()]
+    }
+
+    /// Whether a file only answers when nothing else does, because a build made it, or because the people of the project
+    /// don't keep it with their files. See [`Macros::set_second`].
+    pub fn is_second(&self, file: FileId) -> bool {
+        self.second.get(file.index()) == Some(&true)
     }
 
     /// Whether this is the text of a file when it was read.

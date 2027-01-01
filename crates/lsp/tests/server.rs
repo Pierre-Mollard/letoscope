@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -80,15 +79,6 @@ impl Editor {
         Self::new(files).ready_with(encodings)
     }
 
-    /// The same, for a project in git.
-    fn ready_in_git(files: &[(&str, &str)]) -> Self {
-        let editor = Self::new(files);
-        editor.git(&["init", "--quiet"]);
-        editor.git(&["add", "."]);
-        editor.git(&["commit", "--quiet", "--message", "first"]);
-        editor.ready_with(&["utf-8"])
-    }
-
     fn ready_with(self, encodings: &[&str]) -> Self {
         let mut editor = self;
         let folder = editor.uri("");
@@ -122,15 +112,6 @@ impl Editor {
         let result = self.ask("initialize", params).response_result.unwrap();
         self.tell("initialized", json!({}));
         result
-    }
-
-    fn git(&self, arguments: &[&str]) {
-        let mut git = Command::new("git");
-        git.current_dir(&self.folder)
-            .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
-            .args(arguments)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
-        assert!(git.status().unwrap().success(), "git {arguments:?}");
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -471,8 +452,6 @@ fn headers_of_a_build() {
     let root = editor.folder.canonicalize().unwrap();
     let text = text.replace("ROOT", root.to_str().unwrap());
     editor.write("build/compile_commands.json", &text);
-    editor.git(&["init", "--quiet"]);
-    editor.git(&["add", "."]);
     editor.write("letoscope.toml", "[build]\ninclude = [\"sdk\"]\n");
     let mut editor = editor.ready_with(&["utf-8"]);
     editor.open("src/a.c", code);
@@ -480,7 +459,7 @@ fn headers_of_a_build() {
     assert!(found[0].ends_with("build/config.h 1:8"), "{found:?}");
     assert_eq!(
         editor.message(),
-        "MADE: in build/config.h, made by the build"
+        "MADE: in build/config.h, made by a build, or left out by a .gitignore"
     );
     let at = editor.at("src/a.c", 3, 9);
     let hover = editor
@@ -489,7 +468,7 @@ fn headers_of_a_build() {
         .unwrap();
     let hover = hover["contents"]["value"].as_str().unwrap().to_owned();
     assert!(
-        hover.contains("`build/config.h:2`, made by the build"),
+        hover.contains("`build/config.h:2`, made by a build, or left out by a .gitignore"),
         "{hover}"
     );
     let found = editor.definition("src/a.c", 3, 17);
@@ -750,23 +729,11 @@ fn errors_while_typing() {
     assert!(editor.said.is_empty(), "{:?}", editor.said);
 }
 
-/// The other side of an `#if` still has the code that was changed since the last commit.
+/// A header is missing: what the file already had can come from it, and not what is new.
 #[test]
-fn forgotten_version() {
-    // Nothing declares `missing`: the commit has it, so nothing is said.
-    let code = "#ifdef FAST\nint size(int a) { return compute(a); }\n#else\nint size(int a) { return compute(a); }\n#endif\nint more(void) { return missing(1); }\n";
-    let editor = Editor::new(&[("a.c", code)]);
-    let git = |arguments: &[&str]| {
-        let mut git = Command::new("git");
-        git.arg("-C")
-            .arg(&editor.folder)
-            .args(["-c", "user.name=a", "-c", "user.email=a"]);
-        assert!(git.args(arguments).output().unwrap().status.success());
-    };
-    git(&["init", "--quiet"]);
-    git(&["add", "."]);
-    git(&["commit", "--quiet", "-m", "a"]);
-    let mut editor = editor.ready_with(&["utf-8"]);
+fn names_since_the_file_was_opened() {
+    let code = "#include \"made.h\"\nint more(void) { return missing(1); }\n";
+    let mut editor = Editor::ready(&[("a.c", code)], &["utf-8"]);
     editor.open("a.c", code);
     let wait = |editor: &mut Editor, expected: &[&str]| {
         let start = Instant::now();
@@ -777,17 +744,12 @@ fn forgotten_version() {
         {
             assert!(start.elapsed() < MOST, "{:?}", editor.wrong);
             thread::sleep(Duration::from_millis(400));
-            editor.ask("workspace/symbol", json!({ "query": "size" }));
+            editor.ask("workspace/symbol", json!({ "query": "more" }));
         }
     };
     wait(&mut editor, &[]);
-    editor.change("a.c", 1, (33, 34), "a + 1");
-    let said = "1: another version of `size` still has the code that changed here: a.c:4";
-    wait(&mut editor, &[said]);
-    editor.change("a.c", 3, (33, 34), "a + 1");
-    wait(&mut editor, &[]);
-    editor.change("a.c", 5, (32, 33), "conter");
-    wait(&mut editor, &["5: `conter` is not declared anywhere"]);
+    editor.change("a.c", 1, (32, 33), "conter");
+    wait(&mut editor, &["1: `conter` is not declared anywhere"]);
 }
 
 #[test]
@@ -809,80 +771,6 @@ fn everything_that_can_be_built() {
     );
 }
 
-/// What is not the same as in the last commit, with its uses.
-#[test]
-fn changes_since_the_last_commit() {
-    let files = [
-        (
-            "queue.h",
-            "void push(int a);\nvoid pop(void);\n#define SIZE 1\n",
-        ),
-        (
-            "queue.c",
-            "#include \"queue.h\"\nstatic void help(void) { }\nvoid push(int a) { help(); }\nvoid pop(void) { }\n",
-        ),
-        (
-            "main.c",
-            "#include \"queue.h\"\nstruct ops { void (*run)(int a); };\nstruct ops ops = { push };\nvoid call(struct ops *a) { a->run(1); }\nint main(void) {\n    push(1);\n#ifdef FAST\n    push(SIZE);\n#endif\n    pop();\n}\n",
-        ),
-    ];
-    let editor = Editor::new(&files);
-    let git = |arguments: &[&str]| {
-        let mut git = Command::new("git");
-        git.arg("-C")
-            .arg(&editor.folder)
-            .args(["-c", "user.name=a", "-c", "user.email=a"]);
-        git.args(arguments).output().unwrap().status.success()
-    };
-    git(&["init", "--quiet"]);
-    let mut editor = editor.ready_with(&["utf-8"]);
-    let params = json!({ "command": "letoscope.changes" });
-    let refused = editor
-        .ask("workspace/executeCommand", params.clone())
-        .response_result;
-    assert_eq!(
-        refused.unwrap_err().message,
-        "there is no commit of git to compare with"
-    );
-    let git = |arguments: &[&str]| {
-        let mut git = Command::new("git");
-        git.arg("-C")
-            .arg(&editor.folder)
-            .args(["-c", "user.name=a", "-c", "user.email=a"]);
-        assert!(git.args(arguments).output().unwrap().status.success());
-    };
-    git(&["add", "."]);
-    git(&["commit", "--quiet", "-m", "a"]);
-    let ask = |editor: &mut Editor| {
-        let answer = editor
-            .ask("workspace/executeCommand", params.clone())
-            .response_result;
-        answer.unwrap().as_str().unwrap().to_owned()
-    };
-    assert_eq!(
-        ask(&mut editor),
-        "Nothing has changed in the C code since the last commit."
-    );
-    // Not saved.
-    editor.open("queue.c", files[1].1);
-    editor.change("queue.c", 2, (19, 26), " a++; ");
-    editor.open("queue.h", files[0].1);
-    editor.change("queue.h", 1, (0, 15), "");
-    editor.change("queue.c", 3, (0, 18), "");
-    let expected = "\
-Since the last commit: 2 functions, used at 3 places, in 1 file.
-
-`queue.c`
-- `push`, line 3, changed: 3 uses in `main.c`; 1 only when `defined(FAST)`; possibly called through `ops.run` (1 call)
-- `pop` is gone: still used in `main.c:10`
-
-Nothing uses these any more:
-- `help`, `queue.c:2`
-";
-    let found = ask(&mut editor);
-    assert_eq!(found, expected, "{found}");
-}
-
 /// Without our plugin, a question comes before the change.
 #[test]
 fn parameters_that_change() {
@@ -895,9 +783,9 @@ fn parameters_that_change() {
         ),
         ("main.c", main),
     ];
-    let mut editor = Editor::ready_in_git(&files);
-    let new = files[1].1.replace("(int a)", "(int a, char *name)");
-    editor.open("queue.c", &new);
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("queue.c", files[1].1);
+    editor.change("queue.c", 1, (14, 14), ", char *name");
     let place = json!({ "line": 1, "character": 5 });
     let params = json!({
         "textDocument": { "uri": editor.uri("queue.c") },
@@ -951,7 +839,7 @@ fn function_that_moves() {
             "#include \"sum.h\"\nint sum(int a) { return a; }\n",
         ),
     ];
-    let mut editor = Editor::ready_in_git(&files);
+    let mut editor = Editor::ready(&files, &["utf-8"]);
     editor.open("queue.c", queue);
     let place = json!({ "line": 1, "character": 12 });
     let params = json!({
@@ -2176,8 +2064,6 @@ fn build_that_was_left_behind() {
     let text = r#"[{"directory": "ROOT/build", "file": "../src/a.c", "command": "cc -I../far/inc -c ../src/a.c"}]"#;
     let text = text.replace("ROOT", root.to_str().unwrap());
     editor.write("build/compile_commands.json", &text);
-    editor.git(&["init", "--quiet"]);
-    editor.git(&["add", "."]);
     let mut editor = editor.ready_with(&["utf-8"]);
     editor.open("src/a.c", code);
     let needs = |editor: &mut Editor| {
@@ -2858,26 +2744,32 @@ fn change_that_needs_the_whole_project() {
     assert_eq!(editor.definition("main.c", 3, 18), ["src/queue.c 1:5"]);
 }
 
+/// Nobody tells the server, as after `git checkout`.
 #[test]
-fn files_that_git_brings() {
-    let mut editor = Editor::ready_in_git(&FILES);
+fn files_that_another_program_brings() {
+    let mut editor = Editor::ready(&FILES, &["utf-8"]);
     let code = "#include \"queue.h\"\nint more(void);\nint a(void) { push(1); return more(); }\n";
-    editor.git(&["checkout", "--quiet", "-b", "other"]);
-    editor.write("more.c", "int more(void) { return 2; }\n");
-    editor.write("main.c", code);
-    fs::rename(
-        editor.folder.join("src/queue.c"),
-        editor.folder.join("queue.c"),
-    )
-    .unwrap();
-    editor.write("queue.c", "#include \"queue.h\"\n\nvoid push(int a) { }\n");
+    let replace = |editor: &Editor, path: &str, text: &str| {
+        editor.write("new~", text);
+        fs::rename(editor.folder.join("new~"), editor.folder.join(path)).unwrap();
+    };
+    replace(&editor, "more.c", "int more(void) { return 2; }\n");
+    replace(&editor, "main.c", code);
+    replace(
+        &editor,
+        "queue.c",
+        "#include \"queue.h\"\n\nvoid push(int a) { }\n",
+    );
+    editor.remove("src/queue.c");
     editor.open("main.c", code);
-    editor.git(&["add", "--all"]);
-    editor.git(&["commit", "--quiet", "--message", "second"]);
     editor.wait_for_definition(("main.c", 2, 31), &["more.c 0:4"]);
     assert_eq!(editor.definition("main.c", 2, 14), ["queue.c 2:5"]);
     // Back to the first version, with this text still in the editor.
-    editor.git(&["checkout", "--quiet", "-"]);
+    for (path, text) in FILES {
+        replace(&editor, path, text);
+    }
+    editor.remove("more.c");
+    editor.remove("queue.c");
     editor.wait_for_definition(("main.c", 2, 14), &["src/queue.c 1:5"]);
     assert_eq!(editor.definition("main.c", 2, 31), ["main.c 1:4"]);
     // Then the editor reads it again.
@@ -2889,10 +2781,10 @@ fn files_that_git_brings() {
 }
 
 #[test]
-fn file_that_is_not_in_git_yet() {
+fn new_file() {
     let mut files = FILES.to_vec();
     files.push((".gitignore", "made.c\n"));
-    let mut editor = Editor::ready_in_git(&files);
+    let mut editor = Editor::ready(&files, &["utf-8"]);
     editor.open("main.c", FILES[2].1);
     let code = "#include \"queue.h\"\nint a(void) { push(1); return 0; }\n";
     editor.open("new.c", code);
@@ -2903,28 +2795,65 @@ fn file_that_is_not_in_git_yet() {
     editor.wait_for_definition(("new.c", 1, 14), &["src/queue.c 1:5"]);
     let uses = editor.uses(("main.c", 1, 18), false);
     assert_eq!(uses, ["main.c 1:17", "new.c 1:14"]);
-    // The changes of the build are not the ones of the user.
-    editor.said.clear();
-    editor.write("made.c", code);
-    editor.open("made.c", code);
+    // A `.gitignore` names this one: it is read too, but it isn't where a name is defined.
+    let made = "#include \"queue.h\"\nvoid push(int a) { }\nint b(void) { push(1); return 0; }\n";
+    editor.write("made.c", made);
+    editor.open("made.c", made);
     editor.save("made.c");
-    assert!(editor.definition("made.c", 1, 14).is_empty());
-    assert!(editor.message().contains("not ignored by git"));
-    // Nothing changes when git knows it.
-    editor.git(&["add", "new.c"]);
-    thread::sleep(Duration::from_secs(2));
-    let uses = editor.uses(("main.c", 1, 18), false);
-    assert_eq!(uses, ["main.c 1:17", "new.c 1:14"]);
+    editor.wait_for_definition(("made.c", 2, 14), &["made.c 1:5"]);
+    assert_eq!(editor.definition("main.c", 1, 18), ["src/queue.c 1:5"]);
     editor.remove("new.c");
     editor.close("new.c");
     let start = Instant::now();
-    while editor.uses(("main.c", 1, 18), false) != ["main.c 1:17"] {
+    while editor
+        .uses(("main.c", 1, 18), false)
+        .concat()
+        .contains("new.c")
+    {
         assert!(start.elapsed() < MOST);
         thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Without git, nothing says that another program has changed a file: an answer sees it when it reads the file.
+/// A build writes them again, and a library has its own people.
+#[test]
+fn files_that_a_rename_leaves() {
+    let files = [
+        (".gitignore", "sdk\n"),
+        (
+            "a.c",
+            "#include \"sdk/sdk.h\"\nint own(int a) { return a; }\nint b(void) { return own(1) + sdk_open(2); }\n",
+        ),
+        ("sdk/sdk.h", "int own(int a);\nint sdk_open(int a);\n"),
+        (
+            "sdk/sdk.c",
+            "#include \"sdk.h\"\nint sdk_open(int a) { return own(a); }\n",
+        ),
+    ];
+    let mut editor = Editor::ready(&files, &["utf-8"]);
+    editor.open("a.c", files[1].1);
+    let rename = |editor: &mut Editor, line: u32, character: u32| {
+        let mut params = editor.at("a.c", line, character);
+        params["newName"] = json!("other");
+        editor.ask("textDocument/rename", params).response_result
+    };
+    let edit = rename(&mut editor, 1, 4).unwrap();
+    let changed: Vec<&String> = edit["changes"].as_object().unwrap().keys().collect();
+    assert_eq!(changed, [&editor.uri("a.c")]);
+    let said = editor.message();
+    assert!(
+        said.starts_with("sdk/sdk.c and 1 others are not changed"),
+        "{said}"
+    );
+    // Its definition would keep the old name.
+    let refused = rename(&mut editor, 2, 31).unwrap_err().message;
+    assert!(
+        refused.starts_with("its definition is in sdk/sdk.c"),
+        "{refused}"
+    );
+}
+
+/// When a program writes in a file, nothing says it: an answer sees it when it reads the file.
 #[test]
 fn file_changed_by_another_program() {
     let mut editor = Editor::ready(&FILES, &["utf-8"]);

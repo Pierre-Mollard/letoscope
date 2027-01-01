@@ -14,9 +14,6 @@ pub const SELECT: &str = "letoscope.selectBuild";
 /// To know what a line needs to be compiled. Its argument is a place, as for a definition.
 pub const NEEDS: &str = "letoscope.needs";
 
-/// What changed since the last commit, and what uses it. The answer is a text in Markdown.
-pub const CHANGES: &str = "letoscope.changes";
-
 /// How the program arrives at the function under the cursor.
 pub const PATHS: &str = "letoscope.paths";
 

@@ -41,7 +41,7 @@ use crate::hints;
 use crate::lens;
 use crate::own;
 use crate::selected::{
-    CHANGES, DELETE, KINDS, MARKS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
+    DELETE, KINDS, MARKS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
 };
 use crate::signature;
 use crate::text::{Encoding, Text};
@@ -143,13 +143,10 @@ fn talk(
             .and_then(|options| options.get(name)?.as_str())
             .map(str::to_owned)
     };
-    let is_off =
-        |name: &str| options.and_then(|options| options.get(name)?.as_bool()) == Some(false);
     let first = First {
         build: text_of("build"),
         index: text_of("index"),
         is_beside: text_of("beside").as_deref() == Some(OTHER),
-        is_without_twins: is_off("twins"),
     };
     // Neovim warns when two servers of a file count in another way, and clangd often only has this one.
     let encoding = if first.is_beside {
@@ -239,7 +236,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         type_definition_provider: Some(true.into()),
         execute_command_provider: Some(ExecuteCommandOptions {
             commands: [
-                SELECT, NEEDS, CHANGES, PATHS, PARAMETERS, SETTLE, DELETE, NAME, TARGETS,
+                SELECT, NEEDS, PATHS, PARAMETERS, SETTLE, DELETE, NAME, TARGETS,
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -533,12 +530,6 @@ impl Server {
                 SELECT => {
                     let name = argument.as_ref().and_then(|name| name.as_str());
                     return self.select(id, name.map(str::to_owned));
-                }
-                CHANGES => {
-                    return match &self.work {
-                        Some(work) => work.worker.changes(id),
-                        None => self.client.answer(id, None::<()>),
-                    };
                 }
                 TARGETS => {
                     return match &self.work {

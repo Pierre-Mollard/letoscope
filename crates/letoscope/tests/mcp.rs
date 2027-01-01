@@ -26,7 +26,7 @@ impl Agent {
         }
         fs::create_dir_all(folder.join(".git")).unwrap();
         fs::create_dir_all(folder.join("deep/er")).unwrap();
-        // The root is the one of git.
+        // The root has a `.git`.
         let mut program = Command::new(env!("CARGO_BIN_EXE_letoscope"))
             .args(["mcp", "--alone"])
             .current_dir(folder.join("deep/er"))
@@ -207,7 +207,7 @@ From `main`, in 2 calls, 1 of them possible:
     let (said, is_error) = agent.call("read_code", json!({}));
     assert_eq!((&*said, is_error), ("the argument name is needed", true));
     let (said, is_error) = agent.call("change_impact", json!({}));
-    assert!(is_error && said.contains("no commit"), "{said}");
+    assert_eq!((&*said, is_error), ("the argument name is needed", true));
     // What isn't right doesn't stop it.
     assert_eq!(agent.send("{")["error"]["code"], -32700);
     assert_eq!(

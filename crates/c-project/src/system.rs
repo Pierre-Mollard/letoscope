@@ -303,14 +303,24 @@ impl SystemFolders {
     }
 }
 
+/// Says something of a file of the disk.
+type IsOne<'f> = &'f dyn Fn(&Path) -> bool;
+
 /// Whether a file of the disk is one of a project, that is read with it.
 fn is_ours(project: &Project, root: &Path) -> impl Fn(&Path) -> bool {
-    move |file| {
-        let inside = file.strip_prefix(root).ok().and_then(Path::to_str);
-        // Without a folder, each path starts with it.
-        let inside = inside.filter(|_| !root.as_os_str().is_empty());
-        inside.is_some_and(|path| project.find_file(path).is_some())
-    }
+    move |file| file_of(project, root, file).is_some()
+}
+
+/// The same for the files that people wrote: the compiler can be in the folder of the project too.
+fn is_written(project: &Project, root: &Path) -> impl Fn(&Path) -> bool {
+    move |file| file_of(project, root, file).is_some_and(|file| !project.is_second(file))
+}
+
+fn file_of(project: &Project, root: &Path, file: &Path) -> Option<FileId> {
+    let inside = file.strip_prefix(root).ok().and_then(Path::to_str);
+    // Without a folder, each path starts with it.
+    let inside = inside.filter(|_| !root.as_os_str().is_empty());
+    project.find_file(inside?)
 }
 
 impl System {
@@ -332,14 +342,20 @@ impl System {
             .files()
             .flat_map(|file| project.file(file).includes())
         {
-            let same_name = || project.headers().with_same_name(include);
+            let headers = project.headers();
+            let has_none = || {
+                let same_name = headers.with_same_name(include);
+                let mut paths = same_name.iter().map(|&header| headers.path(header));
+                paths.all(|path| headers.is_second(path))
+            };
             let is_missing = is_missing.entry(&include.path);
-            if include.is_from_system() || *is_missing.or_insert_with(|| same_name().is_empty()) {
+            if include.is_from_system() || *is_missing.or_insert_with(has_none) {
                 asked.insert(include.path.clone());
             }
         }
         let root = folders.root.clone();
-        Self::of_headers(asked, folders, &is_ours(project, &root))
+        let (is_ours, is_written) = (is_ours(project, &root), is_written(project, &root));
+        Self::of_headers(asked, folders, (&is_ours, &is_written))
     }
 
     /// The same after a change.
@@ -372,7 +388,7 @@ impl System {
     fn of_headers(
         asked: BTreeSet<Box<str>>,
         folders: SystemFolders,
-        is_ours: &dyn Fn(&Path) -> bool,
+        (is_ours, is_written): (IsOne, IsOne),
     ) -> io::Result<Self> {
         let mut headers = HashMap::new();
         let mut main = String::new();
@@ -390,7 +406,7 @@ impl System {
         let mut texts: Vec<(String, Vec<u8>)> = Vec::new();
         while let Some(file) = left.pop() {
             // One that the build made can include those of the project, that are already there.
-            if !known.insert(file.clone()) || is_ours(&file) {
+            if !known.insert(file.clone()) || is_written(&file) {
                 continue;
             }
             let Ok(code) = fs::read(&file) else {

@@ -235,6 +235,8 @@ pub struct Headers {
     given: GivenIncludes,
     /// The files whose folders are known.
     compiled: Compiled,
+    /// The files that come second, in order: see [`Headers::is_second`].
+    second: Arc<[Box<str>]>,
     links: OnceLock<Links>,
     /// What each header can see.
     seen: Cache<HeaderId, Seen>,
@@ -255,6 +257,11 @@ pub(crate) struct Replaced {
     pub moved: Vec<HeaderId>,
 }
 
+/// Whether a list of paths, in order, has one of them.
+fn has(list: &[Box<str>], path: &str) -> bool {
+    list.binary_search_by(|one| (**one).cmp(path)).is_ok()
+}
+
 fn has_same_includes(one: &Includes, other: &Includes) -> bool {
     let mut pairs = one.list.iter().zip(&other.list);
     one.list.len() == other.list.len()
@@ -268,6 +275,8 @@ struct Around {
     folder: FolderId,
     /// The folders where the compiler looks, when they are known.
     set: Option<SetId>,
+    /// Whether the file comes second: what is beside it is then as good as the rest.
+    is_second: bool,
 }
 
 /// What a file always includes, whatever each `#include` on the way really is.
@@ -336,6 +345,10 @@ struct Links {
     /// The same, for the headers.
     rejected: HashSet<(TargetId, HeaderId)>,
     chosen: HashMap<(HeaderId, TargetId), HeaderId>,
+    /// Whether each header comes second.
+    is_second: Vec<bool>,
+    /// All the files that come second, in order.
+    second: Arc<[Box<str>]>,
 }
 
 /// What an `#include` is in each way to compile. Hundreds of ways only give a few different results.
@@ -382,6 +395,8 @@ const MANY_WAYS: usize = 4;
 struct Root {
     folder: FolderId,
     header: HeaderId,
+    /// See [`Headers::is_second`].
+    is_second: bool,
 }
 
 /// What an `#include` asks for.
@@ -444,8 +459,9 @@ impl Way {
             let places = places.take_while(|(folder, _)| *folder == root.folder);
             inside.extend(places.map(|&(_, place)| (place, root)));
         }
-        // In the same folder, the first candidate is the good one.
-        inside.sort_by_key(|(place, _)| *place);
+        // In the same folder, the first candidate is the good one. A build can copy a header in a folder that comes before the
+        // one of the project.
+        inside.sort_by_key(|(place, root)| (root.is_second, *place));
         inside.dedup_by_key(|(place, _)| *place);
         let mut found = Vec::new();
         for (place, root) in inside {
@@ -716,7 +732,7 @@ impl Search<'_> {
                         }
                         let candidates = links.candidates.get(target);
                         let kind = links.target_kinds[target as usize];
-                        let found = links.closest(candidates, kind, self.folder.folder, Some(from));
+                        let found = links.closest(candidates, kind, self.folder, Some(from));
                         found.iter().for_each(|&header| self.see(header));
                         add(id, Some(included), &found);
                         self.followed.insert((target, from), found);
@@ -1271,7 +1287,7 @@ impl Headers {
             return Replaced::default();
         }
         std::mem::swap(&mut self.files[known], &mut includes);
-        let new = Links::new(&self.files, &self.compiled);
+        let new = Links::new(&self.files, &self.compiled, &self.second);
         std::mem::swap(&mut self.files[known], &mut includes);
         // What a file sees through a header only depends on its folder.
         let links = self.links();
@@ -1344,7 +1360,7 @@ impl Headers {
 
     fn links(&self) -> &Links {
         self.links
-            .get_or_init(|| Links::new(&self.files, &self.compiled))
+            .get_or_init(|| Links::new(&self.files, &self.compiled, &self.second))
     }
 
     /// Says where the compiler looks for the headers of some files, from the build files, and what
@@ -1352,6 +1368,21 @@ impl Headers {
     pub(crate) fn set_search_paths(&mut self, paths: SearchPaths) {
         self.compiled = paths.0;
         self.forget();
+    }
+
+    /// Says which files only answer when nothing else does, `.c` files included, in order.
+    pub(crate) fn set_second(&mut self, second: Arc<[Box<str>]>) {
+        self.second = second;
+        self.forget();
+    }
+
+    /// Whether a file only answers when nothing else does, such as one that a build made.
+    pub fn is_second(&self, path: &str) -> bool {
+        has(&self.second, path)
+    }
+
+    pub fn second(&self) -> &Arc<[Box<str>]> {
+        &self.second
     }
 
     pub(crate) fn set_choices(&mut self, choices: PathChoices) {
@@ -1455,7 +1486,7 @@ impl Headers {
             known.includes.clone_from(includes);
         }
         let old = Some((self.links(), &*includes.path));
-        let new = Links::after(&self.files, &compiled, old);
+        let new = Links::after(&self.files, &compiled, &self.second, old);
         let others = self.with_other_ways(&new);
         self.compiled = compiled;
         self.forget();
@@ -1689,7 +1720,7 @@ impl Headers {
         }
         let mut folder = ROOT;
         loop {
-            let around = Around { folder, set: None };
+            let around = Around { folder, ..around };
             let core = self.cores.get(around, || self.links().core(hub, around));
             let mut inner = folders.iter().rev();
             match inner.find(|inner| core.folders.binary_search(inner).is_ok()) {
@@ -1721,14 +1752,24 @@ impl Headers {
 }
 
 impl Links {
-    fn new(files: &[Includes], compiled: &Compiled) -> Self {
-        Self::after(files, compiled, None)
+    fn new(files: &[Includes], compiled: &Compiled, second: &Arc<[Box<str>]>) -> Self {
+        Self::after(files, compiled, second, None)
     }
 
     /// The same when only one compiled file has changed since another version, from its path: most of the ways to
     /// compile still see the same headers.
-    fn after(files: &[Includes], compiled: &Compiled, old: Option<(&Self, &str)>) -> Self {
-        let mut links = Self::default();
+    fn after(
+        files: &[Includes],
+        compiled: &Compiled,
+        second: &Arc<[Box<str>]>,
+        old: Option<(&Self, &str)>,
+    ) -> Self {
+        let is_second = files.iter().map(|file| has(second, &file.path));
+        let mut links = Self {
+            is_second: is_second.collect(),
+            second: second.clone(),
+            ..Self::default()
+        };
         let has_folders = !compiled.files.is_empty();
         links.folders.push(Folder {
             name: NameId::MAX,
@@ -1915,6 +1956,7 @@ impl Links {
         let around = Around {
             folder: ROOT,
             set: Some(self.sets.len() as SetId - 1),
+            is_second: false,
         };
         let mut search = self.search(around);
         for file in files {
@@ -1989,18 +2031,20 @@ impl Links {
         let set = self.set_of_file.get(path).copied();
         let header = || self.find(path).and_then(|id| self.set_of[id as usize]);
         let set = set.or_else(|| header().filter(|_| !self.sets.is_empty()));
-        (self.around(folder, set), folders)
+        (self.around(folder, set, has(&self.second, path)), folders)
     }
 
     fn around_header(&self, id: HeaderId) -> Around {
-        self.around(self.folder_of[id as usize], self.set_of[id as usize])
+        let id = id as usize;
+        self.around(self.folder_of[id], self.set_of[id], self.is_second[id])
     }
 
-    fn around(&self, folder: FolderId, set: Option<SetId>) -> Around {
+    fn around(&self, folder: FolderId, set: Option<SetId>, is_second: bool) -> Around {
         let is_known = set.is_some_and(|set| !self.is_open(set));
         Around {
             folder: if is_known { ROOT } else { folder },
             set,
+            is_second,
         }
     }
 
@@ -2044,7 +2088,7 @@ impl Links {
             if !is_there && (way.is_open || way.is_unknown) {
                 let mut others = candidates.to_vec();
                 others.retain(|id| Some(*id) != from);
-                let closest = self.closest(&others, kind, around.folder, folder_of);
+                let closest = self.closest(&others, kind, around, folder_of);
                 is_there = way.is_unknown && !closest.is_empty();
                 is_sure = is_there && closest.iter().all(is_usual);
                 for id in closest {
@@ -2126,6 +2170,7 @@ impl Links {
             Root {
                 folder: (0..include.kind.depth).fold(folder, parent),
                 header: id,
+                is_second: self.is_second[id as usize],
             }
         });
         roots.collect()
@@ -2161,7 +2206,6 @@ impl Links {
         if let Some(set) = around.set {
             return self.known(include, file, set, around).headers;
         }
-        let folder = around.folder;
         let candidates = self.with_path(&include.path);
         let kind = self.kind(include);
         let own_name = names(header_name(&file.path)).next_back();
@@ -2169,9 +2213,9 @@ impl Links {
         if has_same_name && let Some(own) = self.find(&file.path) {
             let mut others = candidates.into_owned();
             others.retain(|&header| header != own);
-            return self.closest(&others, kind, folder, None);
+            return self.closest(&others, kind, around, None);
         }
-        self.closest(&candidates, kind, folder, None)
+        self.closest(&candidates, kind, around, None)
     }
 
     /// The same, from the folders where the compiler looks.
@@ -2362,19 +2406,20 @@ impl Links {
                 Possible::Target(target) => targets[target as usize] += 1,
             }
         }
+        let around = Around {
+            folder: ROOT,
+            set: None,
+            is_second: false,
+        };
         for (target, count) in (0..).zip(targets) {
             let kind = self.target_kinds[target as usize];
-            for header in self.closest(self.candidates.get(target), kind, ROOT, None) {
+            for header in self.closest(self.candidates.get(target), kind, around, None) {
                 counts[header as usize] += count;
             }
         }
         let mut most_included: Vec<_> = (0..counts.len() as HeaderId).collect();
         most_included.sort_by_key(|&id| std::cmp::Reverse(counts[id as usize]));
         most_included.truncate(TRIED);
-        let around = Around {
-            folder: ROOT,
-            set: None,
-        };
         let size = |&id: &HeaderId| self.core(id, around).headers.len();
         most_included.into_iter().max_by_key(size)
     }
@@ -2440,13 +2485,16 @@ impl Links {
     ///
     /// What counts is where the path starts: in `crypto/a.c` of Linux, `<crypto/hash.h>` is
     /// `include/crypto/hash.h`, and not `crypto/hash.h`.
+    ///
+    /// Before all that, a header that comes second is only there when there is no other one.
     fn closest(
         &self,
         candidates: &[HeaderId],
         kind: TargetKind,
-        folder: FolderId,
+        around: Around,
         from: Option<FolderId>,
     ) -> Vec<HeaderId> {
+        let folder = around.folder;
         let near = |own: FolderId, folder: FolderId| {
             let around = self.common(folder, own);
             self.folders[around as usize].depth
@@ -2468,6 +2516,7 @@ impl Links {
             let is_possible = !kind.is_from_system || is_for_file;
             let near_from = |own| from.map(|from| near(own, from));
             is_possible.then_some((
+                around.is_second || !self.is_second[id as usize],
                 is_same_copy,
                 (near(start, folder), near_from(start)),
                 kind.is_from_system && start != ROOT,
@@ -2716,6 +2765,7 @@ impl Saved for Headers {
         self.files.save(out);
         self.given.save(out);
         self.compiled.save(out);
+        self.second.save(out);
     }
 
     fn load(from: &mut &[u8]) -> Option<Self> {
@@ -2723,6 +2773,7 @@ impl Saved for Headers {
             files: Vec::load(from)?,
             given: GivenIncludes::load(from)?,
             compiled: Compiled::load(from)?,
+            second: Arc::load(from)?,
             ..Self::default()
         })
     }

@@ -1,7 +1,6 @@
 #![doc = include_str!("../README.md")]
 
 mod calls;
-mod changes;
 mod client;
 mod completion;
 mod diagnostics;

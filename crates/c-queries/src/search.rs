@@ -21,6 +21,9 @@ const MOST_PLACES: usize = 100;
 /// How much a field counts, beside the other kinds.
 const FIELD: f32 = 0.7;
 
+/// The same for what is only in a file that a build made, or in a library that the project doesn't keep.
+const SECOND: f32 = 0.6;
+
 /// The names of the fields that are looked for, for each search.
 const MOST_FIELDS: usize = 40;
 
@@ -110,7 +113,13 @@ impl NameSearch<'_> {
             }
             let quality = self.typed.quality(name)?;
             let kinds = places.iter().take(MOST_PLACES);
-            let kinds = kinds.map(|&place| weight(self.project.declared(place).kind));
+            let kinds = kinds.map(|&place| {
+                let of_file = match self.project.is_second(place.file) {
+                    true => SECOND,
+                    false => 1.0,
+                };
+                of_file * weight(self.project.declared(place).kind)
+            });
             let is_all = if name == self.typed.text() { 2.0 } else { 1.0 };
             Some(Match {
                 name: id,

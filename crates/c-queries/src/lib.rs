@@ -10,7 +10,6 @@ mod branch;
 mod cache;
 mod calls;
 mod cases;
-mod changed;
 mod complete;
 mod definition;
 mod doc;
@@ -68,15 +67,12 @@ pub use calls::{
     Address, Call, Callable, CallerSearch, Calls, FileCalls, callables, callers, calls, users,
 };
 pub use cases::{AddedCases, missing_cases};
-pub use changed::{
-    Changed, FileVersions, How, Thing, Touched, Version, forgotten, names_left, touched,
-};
 pub use complete::{Proposal, ProposalKind, ProposalPlace, Proposals, complete};
 pub use definition::{Definitions, Place, Sure, declaration, definition};
 pub use doc::{Described, Doc};
 pub use elsewhere::{declaration_of, definition_from, uses_from};
 pub use error::{
-    Commit, Diagnostic, DiagnosticKind, Fix, diagnostics, diagnostics_since, useless_in_header,
+    Before, Diagnostic, DiagnosticKind, Fix, diagnostics, diagnostics_since, useless_in_header,
 };
 pub use expand::{MacroSteps, Step, macro_steps};
 pub use extract::{Extracted, extract_function, extract_variable};
@@ -102,7 +98,7 @@ pub use parameters::{AddedParameter, ChangedLists, ParameterChange, changed_para
 pub use partner::partners;
 pub use paths::{Path, PathStep, Paths, Threads, paths};
 pub use pointers::{PointerCalls, PointerSearch, as_definitions, stored, with_same_name};
-pub use reach::{FileReach, Left, ReachSearch, left_of, reach, unused};
+pub use reach::{FileReach, ReachSearch, reach};
 pub use rename::{Renamed, Renaming, renamable, rename, renamed_text};
 pub use rewrite::{Rewrite, rewrites};
 pub use search::{FoundName, Match, NameSearch, search};

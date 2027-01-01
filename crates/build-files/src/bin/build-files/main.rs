@@ -1,5 +1,7 @@
 //! Commands to try the reading of the build files by hand.
 
+// `c-project` uses the rest.
+#[allow(dead_code)]
 mod files;
 mod left;
 
@@ -148,16 +150,20 @@ impl Configuration for Values {
     }
 }
 
+/// What a build left behind only shows one configuration.
 fn paths_of(folder: &Path) -> io::Result<Vec<String>> {
-    let (mut paths, is_tracked) = files::of_project(folder, true)?;
-    if !is_tracked {
-        files::remove_configured(folder, &mut paths);
-    }
-    Ok(paths)
+    Ok(files::of_project(folder)?.first)
 }
 
 fn read(folder: &Path, values: &[&str]) -> io::Result<(Vec<String>, Build)> {
-    let paths = paths_of(folder)?;
+    read_files(folder, paths_of(folder)?, values)
+}
+
+fn read_files(
+    folder: &Path,
+    paths: Vec<String>,
+    values: &[&str],
+) -> io::Result<(Vec<String>, Build)> {
     let read = |path: &str| {
         let bytes = std::fs::read(folder.join(path)).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -242,9 +248,11 @@ fn every_file(folder: &Path, values: &[&str]) -> io::Result<String> {
 }
 
 fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
-    let (paths, build) = read(folder, values)?;
+    let files::Listed { first, second, .. } = files::of_project(folder)?;
+    let (paths, build) = read_files(folder, first, values)?;
     let mut out = String::new();
     let is_source = |path: &&String| path.ends_with(".c");
+    let left = second.iter().filter(is_source).count();
     let sources: Vec<_> = paths.iter().filter(is_source).collect();
     let is_compiled = |path: &&&String| {
         let found = build
@@ -258,6 +266,13 @@ fn check(folder: &Path, values: &[&str]) -> io::Result<String> {
         out,
         "{compiled} C files are compiled by a Makefile or by CMake"
     );
+    if left > 0 {
+        let _ = writeln!(
+            out,
+            "{} that a build made or that a .gitignore names, and not counted here",
+            count(left, "C file")
+        );
+    }
     let _ = writeln!(out, "{} ways to compile a file", build.compiled.len());
     let _ = writeln!(out, "{} programs and libraries", build.products.len());
     let others = sources.iter().filter(|path| !is_compiled(path));

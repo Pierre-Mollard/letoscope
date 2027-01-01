@@ -72,7 +72,7 @@ With the values that they have without anything:
 opts = {
   -- `keys = false` for none of them. `{ uses = false }` leaves the one of LazyVim, `{ macro = "gM" }` takes another one.
   keys = { definition = "gd", uses = "gr", declaration = "gD", type = "gy", implementation = "gI", callers = "gC", header = "gH",
-    rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", changes = "<leader>cg", versions = "<leader>cv", paths = "<leader>cp",
+    rename = "<leader>cr", build = "<leader>cb", needs = "<leader>cw", macro = "<leader>ce", versions = "<leader>cv", paths = "<leader>cp",
     targets = "<leader>ct", format = "<leader>cf",
     search = "<leader>sS", symbols = "<leader>ss" },
   hints = true,         -- the names of the parameters, the types of `auto`, and the condition after a far `#endif`
@@ -84,7 +84,6 @@ opts = {
   beside = nil,         -- "clangd" when clangd is there too: the plugin also does what is needed in clangd
   build = nil,          -- "build/.config"
   index = nil,          -- "none", or a folder
-  twins = nil,          -- false: nothing on the other versions of a function
 }
 ```
 

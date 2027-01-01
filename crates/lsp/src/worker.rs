@@ -9,7 +9,7 @@ mod preview;
 mod settle;
 mod tools;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::iter;
@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 use build_files::{OptionIndex, OptionPlace, has_options, options_in};
 use c_linker::{FileId, GivenBuild, OtherName, Project};
 use c_project::{
-    BuildFiles, Built, Difference, Explained, IndexFile, Late, Leftovers, Modes, Old, Prepared,
-    Reader, SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways, builds,
-    changed_files, committed, configurations, difference, in_parallel, index_of,
-    is_built_otherwise, is_ignored, other_file, read_old, read_project, read_with_index, update,
+    BuildFiles, Built, Dates, Difference, Explained, Folders, IndexFile, Late, Leftovers, Modes,
+    Old, Prepared, Reader, SelectedBuild, Settled, Stamp, Stamps, System, SystemFolders, Ways,
+    builds, configurations, difference, in_parallel, is_built_otherwise, other_file, read_old,
+    read_project, read_with_index, update,
 };
 use c_queries::files::{is_code, is_elsewhere, is_unit};
 use c_queries::options::{self, OptionChange};
@@ -47,7 +47,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::calls;
-use crate::changes;
 use crate::client::{Abilities, Choice, Client, Then};
 use crate::completion;
 use crate::diagnostics;
@@ -87,6 +86,9 @@ const GROUP: usize = 32;
 /// A question first reads those that contain its name, up to this number.
 const MOST_NEEDED: usize = 200;
 
+/// Why a file is never changed with the others.
+const NOT_KEPT: &str = "a build made it, or a .gitignore names it";
+
 /// The most names that a search gives.
 const MOST_FOUND: usize = 200;
 
@@ -106,6 +108,9 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// The time between two looks at the files of the build, at least.
 const BUILD_PAUSE: Duration = Duration::from_secs(2);
+
+/// The time before the disk is looked at again, when it could not be read.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
 
 /// An answer that comes later than this could move the cursor when the user is doing something else.
 const TOO_LATE: Duration = Duration::from_secs(2);
@@ -148,8 +153,6 @@ enum Task {
     Answer(Question),
     /// The details of a name that is proposed.
     Detail(RequestId, Box<CompletionItem>),
-    /// What changed since the last commit, and what uses it.
-    Changes(RequestId),
     Targets(RequestId),
     /// A change of the whole project.
     ChangeAll(RequestId, own::WholeChange),
@@ -295,7 +298,6 @@ impl Task {
             self,
             Self::Answer(_)
                 | Self::Detail(..)
-                | Self::Changes(_)
                 | Self::Targets(_)
                 | Self::Tool(..)
                 | Self::Count(..)
@@ -402,16 +404,12 @@ struct Disk {
     next_look: Option<Instant>,
     /// They say something else now: the project has to be read again, but its answers are still good in the meantime.
     is_build_new: bool,
-    /// The files that the user opened, and that git doesn't track.
-    added: Vec<String>,
-    /// Those that git leaves out.
-    ignored: HashSet<String>,
-    /// What git writes at each change. `None` when the project isn't in git.
-    index: Option<PathBuf>,
-    /// What it was the last time that all the files were looked at.
-    seen: Option<Stamp>,
-    /// What it was just before now, and since when.
-    last: Option<(Option<Stamp>, Instant)>,
+    /// The files that are open and that are not in the project, even after looking for them.
+    unknown: HashSet<String>,
+    /// Its folders, when to look at them, and what their dates were just before now, since when.
+    folders: Folders,
+    next_dates: Option<Instant>,
+    last: Option<(Dates, Instant)>,
     /// The builds whose files can be used: for the project, then for what another thread reads.
     leftovers: Leftovers,
     asked_leftovers: Leftovers,
@@ -429,22 +427,27 @@ impl Disk {
     /// The files are looked at from now.
     fn start(&mut self) {
         self.number += 1;
-        self.seen = self.index.as_deref().and_then(Stamp::of);
     }
 
-    /// Whether git has changed something, and is done.
-    fn has_new_index(&mut self) -> bool {
-        let Some(index) = &self.index else {
+    /// Whether files were added, removed or replaced, and whoever does it is done.
+    fn has_new_files(&mut self) -> bool {
+        let start = Instant::now();
+        if self.is_looking || self.next_dates.is_some_and(|next| start < next) {
             return false;
-        };
-        let now = Stamp::of(index);
+        }
+        let now = self.folders.dates_now();
         let is_same = self.last.is_some_and(|(last, _)| last == now);
         if !is_same {
-            self.last = Some((now, Instant::now()));
+            self.last = Some((now, start));
         }
-        // A `git rebase` writes it many times.
+        // A build, or `git checkout`, changes them many times.
         let is_quiet = self.last.is_some_and(|(_, since)| since.elapsed() >= PAUSE);
-        now != self.seen && is_quiet && !index.with_extension("lock").exists()
+        let has_other_dates = now != self.folders.dates();
+        let is_new = has_other_dates && is_quiet && self.folders.have_changed(&self.stamps);
+        // There can be thousands of folders: it must not cost anything when nothing happens.
+        let pause = (start.elapsed() * 100).max(if has_other_dates { PAUSE } else { TICK });
+        self.next_dates = Some(Instant::now() + pause);
+        is_new
     }
 
     /// Whether something has changed how the project is built, such as `idf.py menuconfig`.
@@ -479,7 +482,7 @@ struct Renewal {
 
 enum Found {
     /// Only the content of these files has changed.
-    Code(Vec<String>, Stamps),
+    Code(Vec<String>, Stamps, Folders),
     /// The first part of a new reading, with the texts of the editor at this moment.
     More(Box<Prepared>, HashMap<String, Arc<Text>>),
 }
@@ -493,8 +496,6 @@ pub struct First {
     pub index: Option<String>,
     /// Another server answers for the same files: only what it can't say is shown.
     pub is_beside: bool,
-    /// Nothing is said of the other versions of the functions that change.
-    pub is_without_twins: bool,
 }
 
 /// The build that is selected.
@@ -604,10 +605,8 @@ struct Owner {
     /// What the build files say of each file.
     ways: Arc<Ways>,
     built: Option<Built>,
-    /// The texts of the last commit, for the files that were asked.
-    committed: Mutex<HashMap<String, Option<Arc<[u8]>>>>,
-    /// The files that are not the same as in the last commit, once something needs them.
-    differing: Mutex<Option<Arc<[String]>>>,
+    /// The text that each file had when it was opened for the last time, even if it is closed since.
+    before: HashMap<String, Arc<Text>>,
     /// What is on the disk for this project, out of its folder.
     index: Option<IndexFile>,
     /// Waits for it, when the project was read faster.
@@ -678,8 +677,7 @@ impl Shared {
             system: None,
             ways: Arc::default(),
             built: None,
-            committed: Mutex::default(),
-            differing: Mutex::default(),
+            before: HashMap::new(),
             index: None,
             late: None,
             options: OnceLock::new(),
@@ -765,10 +763,6 @@ impl Worker {
         self.send(Task::Tool(id, call));
     }
 
-    pub fn changes(&self, id: RequestId) {
-        self.send(Task::Changes(id));
-    }
-
     pub fn targets(&self, id: RequestId) {
         self.send(Task::Targets(id));
     }
@@ -784,7 +778,6 @@ impl Worker {
 
 impl Owner {
     fn run(mut self) {
-        self.disk.index = index_of(&self.folder);
         // The first editor sees how much is read.
         let first = self.inbox.receiver.get_mut().expect(NO_CRASH).recv().ok();
         match first {
@@ -850,7 +843,6 @@ impl Owner {
                 }
                 Ok(Task::Search(id, typed)) => self.search(id, &typed),
                 Ok(Task::Select(id, name)) => self.select(id, name),
-                Ok(Task::Changes(id)) => self.list_changes(id),
                 Ok(Task::Targets(id)) => self.list_targets(id),
                 Ok(Task::ChangeAll(id, asked)) => self.change_all(id, asked),
                 Ok(Task::Tool(id, call)) => self.use_tool(id, call),
@@ -863,7 +855,11 @@ impl Owner {
                 Ok(Task::Save(path)) => {
                     self.editor.is_saved = true;
                     self.accept(&path);
-                    self.disk.ignored.remove(&path);
+                    // Its text is the one that is known: nobody has to look at the disk for it.
+                    if let Some(stamp) = self.disk.stamps.get_mut(&path) {
+                        *stamp = Stamp::of(&self.folder.join(&path));
+                    }
+                    self.disk.unknown.remove(&path);
                     self.add(path);
                     // It is there for the others now.
                     for editor in &mut self.others {
@@ -902,7 +898,7 @@ impl Owner {
             }
             self.has_stale();
             self.follow_build();
-            if self.disk.has_new_index() || self.disk.has_new_build(&self.folder) {
+            if self.disk.has_new_files() || self.disk.has_new_build(&self.folder) {
                 self.look();
             }
             if !self.is_renewed() {
@@ -967,10 +963,16 @@ impl Owner {
         folders.collect()
     }
 
-    /// The path in the project of a header that its build made.
-    fn made(&self, path: &str) -> Option<String> {
+    /// The path in the project of a file that people didn't write there, and what to say of it.
+    fn made(&self, path: &str) -> Option<(String, &'static str)> {
+        if self.is_second(path) {
+            return Some((
+                path.to_owned(),
+                "made by a build, or left out by a .gitignore",
+            ));
+        }
         let Headers(system) = self.system.as_ref()?;
-        system.folders.made(path)
+        Some((system.folders.made(path)?, "made by the build"))
     }
 
     fn formats_on_save(&self) -> bool {
@@ -1137,10 +1139,9 @@ impl Owner {
                     })
                 }
             };
-            let twins = self.forgotten_in(project, &path, &opened.text);
-            (found, useless, twins)
+            (found, useless)
         };
-        let (mut found, useless, twins) = self.beside(look);
+        let (mut found, useless) = self.beside(look);
         if useless.is_none() {
             self.editor.unchecked_headers.insert(path.clone());
             // The rest is already shown.
@@ -1149,7 +1150,6 @@ impl Owner {
             }
         }
         found.extend(useless.iter().flatten().cloned());
-        found.extend(twins);
         self.settings.keep(&path, opened.text.bytes(), &mut found);
         let found = found.iter();
         let found = found.filter(|one| match (self.editor.first.is_beside, self.is_agent()) {
@@ -1169,59 +1169,25 @@ impl Owner {
         true
     }
 
-    /// The functions that changed since the last commit, and not in their other version.
-    fn forgotten_in(
-        &self,
-        project: &Project,
-        path: &str,
-        text: &Text,
-    ) -> Vec<c_queries::Diagnostic> {
-        if self.editor.first.is_without_twins || self.is_agent() {
-            return Vec::new();
-        }
-        let Some(old) = self.committed(path) else {
-            return Vec::new();
-        };
-        let read = |path: &str| Some(self.text(path)?.shared());
-        let code = self.code(project, &read);
-        let found = without_crash(|| Ok(c_queries::forgotten(&code, path, &old, text.bytes())));
-        found.unwrap_or_else(|error| {
-            eprintln!("letoscope: the other versions of {path}: {error}");
-            Vec::new()
-        })
+    /// The text that a file had when it was opened. `None` when nobody has opened it.
+    fn before(&self, path: &str) -> Option<&Arc<Text>> {
+        self.before.get(path)
     }
 
-    /// The text of a file in the last commit. `None` when git doesn't have it.
-    fn committed(&self, path: &str) -> Option<Arc<[u8]>> {
-        let mut known = self.committed.lock().expect(NO_CRASH);
-        let find = || committed(&self.folder, path).map(Into::into);
-        known.entry(path.to_owned()).or_insert_with(find).clone()
-    }
-
-    /// Whether another file had a name in the last commit, and doesn't have it any more: what still uses it is wrong.
-    fn is_gone(&self, project: &Project, path: &str, name: &str) -> bool {
-        /// With more files than this, it takes too long to ask git for each one.
-        const MOST: usize = 50;
-        let mut known = self.differing.lock().expect(NO_CRASH);
-        let find = || changed_files(&self.folder).unwrap_or_default().into();
-        let changed = known.get_or_insert_with(find).clone();
-        drop(known);
-        // What is not saved yet.
-        let others = self.editor.open.keys().filter(|one| !changed.contains(one));
-        let others = changed.iter().chain(others);
-        let others = others.filter(|one| *one != path);
-        let others = others.filter(|one| project.find_file(one).is_some() || is_code(one));
-        let others: Vec<&String> = others.take(MOST + 1).collect();
+    /// Whether another file that was opened had a name, and doesn't have it any more: what still uses it is wrong.
+    fn is_gone(&self, path: &str, name: &str) -> bool {
         let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
         let has = |text: &[u8]| {
             let mut words = text.split(|byte| !is_letter(byte));
             words.any(|word| word == name.as_bytes())
         };
-        others.len() <= MOST
-            && others.into_iter().any(|one| {
-                self.committed(one).is_some_and(|old| has(&old))
-                    && !self.text(one).is_some_and(|new| has(new.bytes()))
-            })
+        let mut others = self.before.iter();
+        others.any(|(one, old)| {
+            one != path
+                && is_code(one)
+                && has(old.bytes())
+                && !self.text(one).is_some_and(|new| has(new.bytes()))
+        })
     }
 
     /// The `#include`s of a header that nothing needs. `None` once `is_cancelled`.
@@ -1252,13 +1218,12 @@ impl Owner {
     fn wrong_in(&self, project: &Project, path: &str, text: &Text) -> Vec<c_queries::Diagnostic> {
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        let old = self.committed(path);
-        let is_gone = |name: &str| self.is_gone(project, path, name);
-        let commit = old.as_deref().map(|text| c_queries::Commit {
-            text,
+        let is_gone = |name: &str| self.is_gone(path, name);
+        let before = self.before(path).map(|text| c_queries::Before {
+            text: text.bytes(),
             is_gone: &is_gone,
         });
-        let find = || c_queries::diagnostics_since(&code, path, text.bytes(), commit);
+        let find = || c_queries::diagnostics_since(&code, path, text.bytes(), before);
         let found = without_crash(|| Ok(find()));
         found.unwrap_or_else(|error| {
             eprintln!("letoscope: errors of {path}: {error}");
@@ -1425,7 +1390,6 @@ impl Owner {
         let include = self.include();
         let leftovers = self.first_leftovers(index.as_ref());
         let reader = Reader {
-            added: &self.disk.added,
             include: &include,
             leftovers: &leftovers,
             folder: &self.folder,
@@ -1449,6 +1413,7 @@ impl Owner {
                     read_system(&project, found.system)
                 });
                 (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
+                self.disk.folders = found.folders;
                 let count = project.files().count();
                 let is_long =
                     found.is_index_old || found.count >= INDEXED.max(count / INDEXED_PART);
@@ -1536,6 +1501,7 @@ impl Owner {
         match self.editor.open.get_mut(&path) {
             Some(opened) => opened.change(text),
             None => {
+                self.before.insert(path.clone(), text.clone());
                 self.editor
                     .open
                     .insert(path.clone(), Opened::new(uri, text));
@@ -1562,24 +1528,19 @@ impl Owner {
         texts.collect()
     }
 
-    /// A C file that the user writes is one of the project before `git add`, once it is on the disk.
+    /// Reads a C file that the user writes at once, when it is new on the disk.
     fn add(&mut self, path: String) {
         let is_known = |project: &Project| project.find_file(&path).is_some();
-        if !is_code(&path)
-            || path.starts_with('/')
-            || self.disk.added.contains(&path)
-            || self.disk.ignored.contains(&path)
-            || self.project.as_ref().is_none_or(is_known)
-            || !self.folder.join(&path).is_file()
+        if is_code(&path)
+            && !path.starts_with('/')
+            && !self.disk.unknown.contains(&path)
+            && !self.project.as_ref().is_none_or(is_known)
+            && self.folder.join(&path).is_file()
         {
-            return;
+            // Once is enough: it can be in a copy of the project, for example.
+            self.disk.unknown.insert(path);
+            self.look();
         }
-        if is_ignored(&self.folder, &path) {
-            self.disk.ignored.insert(path);
-            return;
-        }
-        self.disk.added.push(path);
-        self.look();
     }
 
     /// Looks at the disk on another thread, and maybe reads what has changed there. The project can still answer.
@@ -1590,13 +1551,13 @@ impl Owner {
         }
         self.disk.start();
         self.disk.is_looking = true;
-        // It can be a commit.
-        self.committed = Mutex::default();
-        self.differing = Mutex::default();
         self.check_all();
         let number = self.disk.number;
         let (folder, open) = (self.folder.clone(), self.texts());
-        let (added, stamps) = (self.disk.added.clone(), self.disk.stamps.clone());
+        let stamps = self.disk.stamps.clone();
+        let second = self.project.as_ref();
+        let second = second.map(|project| project.macros().headers().second().clone());
+        let second = second.unwrap_or_default();
         let (mut build, known) = (self.disk.build.clone(), self.known.clone());
         let (client, tasks) = (self.editor.client.clone(), self.tasks.clone());
         let needs_all = self.disk.is_behind || self.disk.is_build_new;
@@ -1611,23 +1572,21 @@ impl Owner {
                     fs::read(folder.join(path)).is_ok_and(|now| now == known.bytes())
                 })
             };
-            let modes = Modes::default();
-            let found = difference(&folder, &added, modes, (&stamps, &mut build), is_known);
-            let found = found.map_err(|error| error.to_string())?;
-            if let (Difference::Code(paths), stamps) = found
-                && !needs_all
-            {
-                return Ok(Found::Code(paths, stamps));
-            }
-            let progress = client.start("reading what has changed");
             let reader = Reader {
-                added: &added,
                 include: &include,
                 leftovers: &leftovers,
                 open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
                 ..Reader::new(&folder)
             };
-            let prepared = Prepared::read(&reader, modes).map(Prepared::wait);
+            let found = difference(&reader, (&stamps, &second), &mut build, is_known);
+            let found = found.map_err(|error| error.to_string())?;
+            if let (Difference::Code(paths), stamps, folders) = found
+                && !needs_all
+            {
+                return Ok(Found::Code(paths, stamps, folders));
+            }
+            let progress = client.start("reading what has changed");
+            let prepared = Prepared::read(&reader, Modes::default()).map(Prepared::wait);
             progress.end(None);
             let prepared = prepared.map_err(|error| error.to_string())?;
             Ok(Found::More(Box::new(prepared), open))
@@ -1649,8 +1608,8 @@ impl Owner {
         }
         self.disk.is_looking = false;
         match renewal.found {
-            Ok(Found::Code(paths, stamps)) => {
-                self.disk.stamps = stamps;
+            Ok(Found::Code(paths, stamps, folders)) => {
+                (self.disk.stamps, self.disk.folders) = (stamps, folders);
                 self.options = OnceLock::new();
                 let others = paths
                     .into_iter()
@@ -1664,6 +1623,8 @@ impl Owner {
             Err(error) => {
                 self.disk.leftovers = self.disk.asked_leftovers.clone();
                 eprintln!("letoscope: the changes of the disk can't be read: {error}");
+                // It would be the same at once.
+                self.disk.next_dates = Some(Instant::now() + LONGEST_WAIT);
                 if self.disk.is_behind {
                     self.read();
                 }
@@ -1679,7 +1640,6 @@ impl Owner {
     /// Replaces the project by a new version. `open` are the texts of the editor that it has.
     fn replace(&mut self, prepared: Prepared, open: HashMap<String, Arc<Text>>) {
         let reader = Reader {
-            added: &self.disk.added,
             open: &|path| open.get(path).map(|text| text.bytes().to_vec()),
             ..Reader::new(&self.folder)
         };
@@ -1707,6 +1667,7 @@ impl Owner {
         self.select_again();
         self.forget_builds();
         (self.disk.stamps, self.disk.build) = (found.stamps, found.build);
+        self.disk.folders = found.folders;
         (self.disk.is_behind, self.disk.is_build_new) = (false, false);
         // What was typed in the meantime.
         let is_newer = |(path, opened): &(&String, &Opened)| open.get(*path) != Some(opened.read());
@@ -1833,8 +1794,6 @@ impl Owner {
             }
             match without_crash(|| update(project, &reader, &path)) {
                 Ok(Some(count)) => {
-                    let differing = self.differing.get_mut().expect(NO_CRASH);
-                    differing.take_if(|known| !known.contains(&path));
                     let system = self.system.as_ref();
                     needs_more |=
                         system.is_some_and(|Headers(system)| system.needs_more(project, &path));
@@ -2198,7 +2157,7 @@ impl Owner {
         let path = &question.path;
         let read = |path: &str| Some(self.text(path)?.shared());
         let code = self.code(project, &read);
-        if !code.has_file(path) && self.disk.added.contains(path) {
+        if !code.has_file(path) && self.disk.is_looking {
             let message = format!("{path} is new, and is still being read: ask again soon");
             return Ok(Reply::nothing(MessageType::Info, message));
         }
@@ -2206,7 +2165,7 @@ impl Owner {
             let help = if path.starts_with('/') {
                 "nor a header that it needs from the system"
             } else {
-                "yet: it has to be saved, and not ignored by git"
+                "yet: it has to be saved"
             };
             let message = format!("{path} is not a file of the project, {help}");
             return Ok(Reply::nothing(MessageType::Warning, message));
@@ -2913,8 +2872,8 @@ impl Owner {
         // The build can write it again: a change there is lost.
         let made = |found: &Definitions| match &found.places[..] {
             [place] => {
-                let path = self.made(&place.path)?;
-                Some(format!("{}: in {path}, made by the build", found.name))
+                let (path, why) = self.made(&place.path)?;
+                Some(format!("{}: in {path}, {why}", found.name))
             }
             _ => None,
         };
@@ -2947,6 +2906,18 @@ impl Owner {
             Ok(renaming) => renaming,
             Err(reason) => return Ok(Reply::refused(reason)),
         };
+        // Only its uses would change.
+        let defined = c_queries::definition(code, path, text, offset);
+        let defined = defined.map(|found| found.places).unwrap_or_default();
+        if !self.is_second(path)
+            && let Some(first) = defined.first()
+            && defined.iter().all(|place| self.is_second(&place.path))
+        {
+            return Ok(Reply::refused(format!(
+                "its definition is in {}, that letoscope doesn't change: {NOT_KEPT}",
+                first.path
+            )));
+        }
         let files: Vec<usize> = (0..renaming.count()).collect();
         // With those that are not sure, or without them.
         let find = |all: bool| {
@@ -2978,13 +2949,13 @@ impl Owner {
         let (sure, unsure) = (changes_of(&found, true), changes_of(&found, false));
         let sure = [sure, mentions.clone()].concat();
         if unsure.iter().all(|(_, places)| places.is_empty()) {
-            return Ok(self.offer_change(name, sure, unsure, 0, None));
+            return Ok(self.offer_change((path, name), sure, unsure, 0, None));
         }
         // The code must still mean the same thing with them.
         let all = find(true)?.ok();
         let all = all.map(|all| [changes_of(&all, true), mentions].concat());
         let in_comments = found.iter().map(|file| file.in_comments).sum();
-        Ok(self.offer_change(name, sure, unsure, in_comments, all))
+        Ok(self.offer_change((path, name), sure, unsure, in_comments, all))
     }
 
     /// The comments of the files that don't use the name.
@@ -2994,7 +2965,7 @@ impl Owner {
             .disk
             .stamps
             .keys()
-            .filter(|path| is_code(path) && !own.contains(&***path));
+            .filter(|path| is_code(path) && !own.contains(&***path) && !self.is_second(path));
         let mut paths: Vec<&String> = paths.collect();
         paths.sort();
         let found = in_parallel(&paths, |path| {
@@ -3006,15 +2977,50 @@ impl Owner {
         Ok(found)
     }
 
-    /// Changes everything at once when it is sure. Otherwise, the user picks, before anything changes.
+    /// Whether a file only answers when nothing else does.
+    fn is_second(&self, path: &str) -> bool {
+        let project = self.project.as_ref();
+        project.is_some_and(|project| project.macros().headers().is_second(path))
+    }
+
+    /// Leaves out what changes in the files that come second: a build writes them again, and a library has its own people.
+    /// Gives these files. When the change starts from one of them, `from`, they are what the user works on.
+    fn leave_second(&self, from: &str, changes: &mut Vec<FileChange>) -> Vec<String> {
+        if self.is_second(from) {
+            return Vec::new();
+        }
+        let is_left = |(path, places): &FileChange| !places.is_empty() && self.is_second(path);
+        let left = changes.iter().filter(|change| is_left(change));
+        let left = left.map(|(path, _)| path.clone()).collect();
+        changes.retain(|change| !is_left(change));
+        left
+    }
+
+    /// Changes everything at once when it is sure. Otherwise, the user picks, before anything changes. `from` is the file where
+    /// the user asks it.
     fn offer_change(
         &self,
-        new: &str,
-        sure: Vec<FileChange>,
-        unsure: Vec<FileChange>,
+        (from, new): (&str, &str),
+        mut sure: Vec<FileChange>,
+        mut unsure: Vec<FileChange>,
         in_comments: usize,
-        all: Option<Vec<FileChange>>,
+        mut all: Option<Vec<FileChange>>,
     ) -> Reply {
+        let mut left = self.leave_second(from, &mut sure);
+        self.leave_second(from, &mut unsure);
+        if let Some(all) = &mut all {
+            left.extend(self.leave_second(from, all));
+        }
+        left.sort();
+        left.dedup();
+        let left = match &left[..] {
+            [] => None,
+            [only] => Some(format!("{only} is not changed: {NOT_KEPT}")),
+            [first, others @ ..] => Some(format!(
+                "{first} and {} others are not changed: {NOT_KEPT}",
+                others.len()
+            )),
+        };
         const SHOWN: usize = 5;
         let count =
             |files: &[FileChange]| files.iter().map(|(_, places)| places.len()).sum::<usize>();
@@ -3022,6 +3028,10 @@ impl Owner {
         let (edit, message) = match self.edit(sure) {
             Ok(done) => done,
             Err(reason) => return Reply::refused(reason),
+        };
+        let message = match (message, left) {
+            (Some(message), Some(left)) => Some(format!("{message}. {left}")),
+            (message, left) => message.or(left),
         };
         let place = |path: &str, word: &Range<usize>| {
             let line = self
@@ -3102,7 +3112,8 @@ impl Owner {
         if is_used || !index.definitions(new).is_empty() || !index.uses(new).is_empty() {
             return Ok(Reply::refused(format!("`{new}` already exists")));
         }
-        let mut paths: Vec<&String> = self.disk.stamps.keys().collect();
+        let paths = self.disk.stamps.keys();
+        let mut paths: Vec<&String> = paths.filter(|path| !self.is_second(path)).collect();
         paths.sort();
         let found = in_parallel(&paths, |path| {
             let text = self.text(path);
@@ -3117,7 +3128,7 @@ impl Owner {
             sure.push((path.clone(), change.sure));
             unsure.push((path, change.unsure));
         }
-        Ok(self.offer_change(new, sure, unsure, 0, Some(all)))
+        Ok(self.offer_change(("", new), sure, unsure, 0, Some(all)))
     }
 
     /// What the editor has to change, with a message when several files are touched.
@@ -3320,24 +3331,13 @@ impl Owner {
         Ok(Reply::new(found))
     }
 
-    /// What changed since the last commit, and what uses it.
-    fn list_changes(&mut self, id: RequestId) {
-        self.settle();
-        self.follow();
-        if self.is_agent() && !self.is_renewed() {
-            return self.wait_with(Task::Changes(id));
-        }
-        let reply = self.beside(|| without_crash(|| self.changes(&id)));
-        self.send(id, reply);
-    }
-
     /// Everything that the project can build. The build files are read again, in another thread: it can take ten seconds, and
     /// the other questions don't wait.
     fn list_targets(&self, id: RequestId) {
         let client = self.editor.client.clone();
         let folder = self.folder.clone();
         let work = move || {
-            let read = || c_project::targets(&folder, Modes::default());
+            let read = || c_project::targets(&folder);
             let found = catch_unwind(AssertUnwindSafe(read));
             match found {
                 _ if !client.is_waiting(&id) => {}
@@ -3350,136 +3350,22 @@ impl Owner {
         thread.expect("the computer has room for a thread");
     }
 
-    fn changes(&self, id: &RequestId) -> io::Result<Reply> {
-        let Some(project) = &self.project else {
-            return Ok(Reply::refused("the project could not be read".into()));
-        };
-        let Some(mut paths) = changed_files(&self.folder) else {
-            return Ok(Reply::refused(
-                "there is no commit of git to compare with".into(),
-            ));
-        };
-        // What is not saved yet.
-        paths.extend(self.editor.open.keys().cloned());
-        paths.sort();
-        paths.dedup();
-        let macros = project.macros();
-        let files = in_parallel(&paths, |path| {
-            let old = self.committed(path);
-            let new = self
-                .text(path)
-                .filter(|_| project.find_file(path).is_some());
-            let is_c = project.find_file(path).is_some() || is_code(path);
-            let old = old.filter(|_| is_c);
-            if old.as_deref() == new.as_ref().map(|new| new.bytes()) {
-                return Ok(None);
-            }
-            let read = |text: &[u8]| c_queries::Version::read(path, text, macros);
-            Ok(Some(c_queries::FileVersions {
-                path: path.clone(),
-                old: old.map(|old| read(&old)).unwrap_or_default(),
-                new: new.map(|new| read(new.bytes())).unwrap_or_default(),
-            }))
-        })?;
-        let files: Vec<_> = files.into_iter().flatten().collect();
-        let read = |path: &str| Some(self.text(path)?.shared());
-        let code = self.code(project, &read);
-        let mut all = Vec::new();
-        for touched in c_queries::touched(&files) {
-            if !self.editor.client.is_waiting(id) {
-                return Err(io::Error::other("cancelled by the editor"));
-            }
-            let start = touched.thing.word.start;
-            let line = self.text(&touched.path).map_or(0, |text| {
-                text.position(start, self.editor.encoding).line as usize + 1
-            });
-            let reach = match touched.how {
-                c_queries::How::Gone => Some(self.reach_of_gone(&code, &touched.thing.name)),
-                _ => self.reach(&code, &touched.path, start, id),
-            };
-            all.push(changes::One {
-                touched,
-                line,
-                reach: reach.unwrap_or_default(),
-            });
-        }
-        let left = c_queries::names_left(&files)
-            .into_iter()
-            .filter_map(|name| {
-                let is_new = all.iter().any(|one| one.touched.thing.name == name);
-                let (path, start) = c_queries::unused(&code, name).filter(|_| !is_new)?;
-                let line = self.text(&path)?.position(start, self.editor.encoding).line + 1;
-                Some((name.to_owned(), format!("{path}:{line}")))
-            });
-        let left: Vec<_> = left.collect();
-        Ok(Reply::new(changes::to_markdown(&all, &left)))
-    }
-
-    /// Where something is used, from the place of its name.
-    fn reach(
-        &self,
-        code: &Code,
-        path: &str,
-        start: usize,
-        id: &RequestId,
-    ) -> Option<changes::Reach> {
+    /// How many uses of something are only there under each condition, from the place of its name.
+    fn conditions_of(&self, code: &Code, path: &str, start: usize) -> BTreeMap<String, usize> {
         /// With more files than this, counting takes too long.
         const MOST_FILES: usize = 1000;
-        let text = self.text(path)?;
-        let search = c_queries::reach(code, path, text.bytes(), start)?;
-        let mut reach = changes::Reach::default();
-        if search.count() > MOST_FILES {
-            reach.is_far = Some(search.count());
-            return Some(reach);
-        }
+        let mut conditions = BTreeMap::new();
+        let text = self.text(path);
+        let search = text.and_then(|text| c_queries::reach(code, path, text.bytes(), start));
+        let Some(search) = search.filter(|search| search.count() <= MOST_FILES) else {
+            return conditions;
+        };
         let files: Vec<usize> = (0..search.count()).collect();
-        let found = in_parallel(&files, |&number| Ok(search.in_file(number))).ok()?;
-        for one in found.into_iter().filter(|one| one.uses > 0) {
-            reach.files.insert(one.path, one.uses);
-            for when in one.conditions {
-                *reach.conditions.entry(when).or_default() += 1;
-            }
+        let found = in_parallel(&files, |&number| Ok(search.in_file(number).conditions));
+        for when in found.unwrap_or_default().into_iter().flatten() {
+            *conditions.entry(when).or_default() += 1;
         }
-        if let Some(callers) = c_queries::callers(code, path, text.bytes(), start) {
-            let files: Vec<usize> = (0..callers.count()).collect();
-            let found = in_parallel(&files, |&number| Ok(callers.in_file(number).addresses));
-            let mut addresses = found.ok()?.concat();
-            addresses.truncate(MOST_ADDRESSES);
-            let through = callers.through_pointers(&addresses);
-            let is_far = through.count() > MOST_FILES;
-            for name in through.names() {
-                reach
-                    .fields
-                    .insert(name.to_string(), (!is_far).then_some(0));
-            }
-            let calls = match is_far {
-                true => Vec::new(),
-                false => self.through_pointers(through, id).ok()?,
-            };
-            for call in calls {
-                let name = call.through.unwrap_or_default().to_string();
-                if let Some(count) = reach.fields.entry(name).or_insert(Some(0)) {
-                    *count += call.places.len();
-                }
-            }
-        }
-        Some(reach)
-    }
-
-    /// The places that still use something that is gone.
-    fn reach_of_gone(&self, code: &Code, name: &str) -> changes::Reach {
-        let left = c_queries::left_of(code, name);
-        let places = left.places.iter().filter_map(|(path, start)| {
-            let line = self.text(path)?.position(*start, self.editor.encoding).line + 1;
-            Some(format!("{path}:{line}"))
-        });
-        let mut places: Vec<String> = places.collect();
-        places.dedup();
-        changes::Reach {
-            places,
-            has_other: left.has_other,
-            ..changes::Reach::default()
-        }
+        conditions
     }
 
     fn describe(&self, code: &Code, question: &Question) -> Reply {
@@ -4201,7 +4087,7 @@ impl Moved {
 fn is_only_ours(kind: DiagnosticKind) -> bool {
     matches!(
         kind,
-        DiagnosticKind::BrokenGuard | DiagnosticKind::NeverTrue | DiagnosticKind::ForgottenTwin
+        DiagnosticKind::BrokenGuard | DiagnosticKind::NeverTrue
     )
 }
 

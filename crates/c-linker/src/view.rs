@@ -786,6 +786,50 @@ impl<'p> View<'p> {
         offset: Option<usize>,
         around: ConditionId,
     ) -> Links {
+        let project = self.project;
+        let all = project.declared_as(name);
+        let (second, first): (Vec<Place>, Vec<Place>) = match project.is_second(self.id) {
+            // For such a file, all of them are the same.
+            true => Default::default(),
+            false => all.iter().partition(|place| project.is_second(place.file)),
+        };
+        if second.is_empty() {
+            return self.find_among(all, name, kind, ways, offset, around);
+        }
+        let links = self.find_among(&first, name, kind, ways, offset, around);
+        let is_found = !links.list.is_empty() || !links.elsewhere.is_empty();
+        // What the file includes says more than a guess.
+        let is_seen = || second.iter().any(|place| self.sees(place.file));
+        if is_found && (links.kind != LinkKind::CantTell || !is_seen()) {
+            return links;
+        }
+        let mut with_second = self.find_among(all, name, kind, ways, offset, around);
+        if with_second.kind == LinkKind::CantTell {
+            // A macro or a type of a header that the file doesn't include is only noise.
+            let is_possible = |place: Place| {
+                let kind = project.declared(place).kind;
+                matches!(kind, Kind::Function | Kind::Variable) || self.sees(place.file)
+            };
+            let is_kept =
+                |link: &Link| !project.is_second(link.place.file) || is_possible(link.place);
+            with_second.list.retain(is_kept);
+        }
+        match with_second.list.is_empty() {
+            true => links,
+            false => with_second,
+        }
+    }
+
+    /// The same when the name can only be one of these places, in the order of the files.
+    fn find_among(
+        &self,
+        places: &[Place],
+        name: NameId,
+        kind: UseKind,
+        ways: &[Accept],
+        offset: Option<usize>,
+        around: ConditionId,
+    ) -> Links {
         let is_for_c = self.project.is_for_c(around);
         let mut around = self.project.global_condition(around, self.id);
         let given = || self.project.always_given(self.id);
@@ -795,8 +839,7 @@ impl<'p> View<'p> {
         }
         let mut last = None;
         for &way in ways {
-            let all = self.project.declared_as(name).iter().copied();
-            let accepted = all.filter(|&place| {
+            let accepted = places.iter().copied().filter(|&place| {
                 let declared = self.project.declared(place);
                 accepts(kind, declared, way)
             });

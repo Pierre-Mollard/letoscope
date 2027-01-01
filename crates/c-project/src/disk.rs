@@ -1,18 +1,19 @@
 //! Which files of a project have changed on the disk since it was read, without reading them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use c_linker::TextHash;
 use c_parser::{Includes, Saved, is_template, saved_struct};
 
-use super::left::Leftovers;
-use super::{Modes, files, has_other_names, in_parallel, is_c_file, is_other};
+use super::left::{self, Leftovers};
+use super::selected::is_made_by_configure;
+use super::{Reader, files, has_other_names, in_parallel, is_c_file, is_other};
 
 /// Says whether a file of the disk has changed, without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,118 +205,148 @@ pub enum Difference {
     More,
 }
 
-/// Runs git in a folder. `None` when it fails.
-fn git(folder: &Path, arguments: &[&str]) -> Option<String> {
-    let mut git = Command::new("git");
-    let output = git.arg("-C").arg(folder).args(arguments).output().ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    output.status.success().then_some(text)
+/// The files of a project, each list in order.
+#[derive(Clone, Debug, Default)]
+pub struct Paths {
+    /// All those that are read, or that a build file can look for.
+    pub all: Vec<String>,
+    /// Without those that only answer when nothing else does.
+    pub first: Vec<String>,
+    /// These ones.
+    pub second: Arc<[Box<str>]>,
+    /// The folders of the builds that made some files, even those that are left out.
+    pub builds: BTreeSet<String>,
+    pub folders: Folders,
 }
 
-/// The files that git doesn't track, without those that it leaves out.
-pub fn untracked_files(folder: &Path) -> Vec<String> {
-    let found = git(
-        folder,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    );
-    let found = found.unwrap_or_default();
-    let found = found.split('\0').filter(|path| !path.is_empty());
-    found.map(str::to_owned).collect()
+/// The folders of a project, to see whether a file was added, removed or replaced without reading them again. A file that is
+/// written in place doesn't count: nothing says it.
+#[derive(Clone, Debug, Default)]
+pub struct Folders {
+    all: Vec<files::Folder>,
+    dates: Dates,
 }
 
-/// The files that git doesn't track and that match one of these patterns, even those that it leaves out.
-pub fn untracked(folder: &Path, patterns: &[&str]) -> Vec<String> {
-    let mut arguments = vec!["ls-files", "--others", "-z", "--"];
-    arguments.extend(patterns);
-    let found = git(folder, &arguments).unwrap_or_default();
-    let found = found.split('\0').filter(|path| !path.is_empty());
-    found.map(str::to_owned).collect()
-}
+/// The dates of all the folders of a project, as one number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dates(u64);
 
-/// The files with a whole word, those that git doesn't track included. `None` when the folder isn't in git.
-pub fn files_with_word(folder: &Path, word: &str) -> Option<Vec<String>> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(folder);
-    command.args(["grep", "--untracked", "-lwIzF", "-e", word]);
-    let output = command.output().ok()?;
-    // 1 is for no file at all.
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        return None;
+impl Dates {
+    fn new(dates: impl Iterator<Item = Option<SystemTime>>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        dates.for_each(|date| date.hash(&mut hasher));
+        Self(hasher.finish())
     }
-    let found = String::from_utf8_lossy(&output.stdout).into_owned();
-    let found = found.split('\0').filter(|path| !path.is_empty());
-    Some(found.map(str::to_owned).collect())
 }
 
-/// The files that are not the same as in the last commit: those that changed, those that are gone, and those that git doesn't track
-/// yet. `None` when the folder isn't in git, or when there is no commit.
-pub fn changed_files(folder: &Path) -> Option<Vec<String>> {
-    let changed = git(
-        folder,
-        &[
-            "diff",
-            "--name-only",
-            "--relative",
-            "--no-renames",
-            "-z",
-            "HEAD",
-            "--",
-        ],
-    )?;
-    let changed = changed.split('\0').filter(|path| !path.is_empty());
-    let mut all: Vec<String> = changed.map(str::to_owned).collect();
-    all.extend(untracked_files(folder));
-    all.sort();
-    all.dedup();
-    Some(all)
+impl Folders {
+    fn new(all: Vec<files::Folder>) -> Self {
+        Self {
+            dates: Dates::new(all.iter().map(|one| one.date)),
+            all,
+        }
+    }
+
+    /// When their files were listed.
+    pub fn dates(&self) -> Dates {
+        self.dates
+    }
+
+    /// A new folder is in one that has another date, so the same ones are enough.
+    pub fn dates_now(&self) -> Dates {
+        Dates::new(self.all.iter().map(|one| files::date_of(&one.path)))
+    }
+
+    /// Whether something that counts is different in the folders that have another date: an editor and a build also write files
+    /// that nobody reads. `stamps` are the files that are known. The folders where nothing is different are then as new.
+    pub fn have_changed(&mut self, stamps: &Stamps) -> bool {
+        for folder in &mut self.all {
+            let date = files::date_of(&folder.path);
+            if date == folder.date {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&folder.path) else {
+                return true;
+            };
+            let mut names = files::Names::default();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                names.add(&name);
+                let known = stamps.get(&format!("{}{name}", folder.inside));
+                if known.is_some_and(|known| *known != Stamp::of(&entry.path())) {
+                    return true;
+                }
+            }
+            if names.end() != folder.names {
+                return true;
+            }
+            folder.date = date;
+        }
+        self.dates = Dates::new(self.all.iter().map(|one| one.date));
+        false
+    }
 }
 
-/// The text of a file in the last commit. `None` when git doesn't have it.
-pub fn committed(folder: &Path, path: &str) -> Option<Vec<u8>> {
-    let mut git = Command::new("git");
-    let place = format!("HEAD:./{path}");
-    let output = git
-        .arg("-C")
-        .arg(folder)
-        .args(["cat-file", "blob", &place])
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+/// The files with a whole word, among these ones of a project.
+pub fn files_with_word(folder: &Path, paths: &[String], word: &str) -> Vec<String> {
+    let is_letter = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let found = in_parallel(paths, |path| {
+        let bytes = fs::read(folder.join(path)).unwrap_or_default();
+        let (word, mut start) = (word.as_bytes(), 0);
+        while let Some(at) = find(&bytes[start..], word) {
+            let (first, end) = (start + at, start + at + word.len());
+            let is_inside = first > 0 && is_letter(bytes[first - 1])
+                || bytes.get(end).is_some_and(|byte| is_letter(*byte));
+            if !is_inside {
+                // As a picture, or a library.
+                return Ok(!bytes.iter().take(8000).any(|byte| *byte == 0));
+            }
+            start = first + 1;
+        }
+        Ok(false)
+    });
+    let found = found.expect("no error is given");
+    let found = paths.iter().zip(found).filter(|(_, has_word)| *has_word);
+    found.map(|(path, _)| path.clone()).collect()
 }
 
-/// The file that git writes each time that it adds, removes or replaces files. `None` when the folder isn't in git.
-pub fn index_of(folder: &Path) -> Option<PathBuf> {
-    let path = git(folder, &["rev-parse", "--git-path", "index"])?;
-    Some(folder.join(path.trim_end_matches('\n')))
+/// Where a text has another one.
+fn find(text: &[u8], other: &[u8]) -> Option<usize> {
+    let &first = other.first()?;
+    let mut start = 0;
+    loop {
+        let at = start + text[start..].iter().position(|byte| *byte == first)?;
+        if text[at..].starts_with(other) {
+            return Some(at);
+        }
+        start = at + 1;
+    }
 }
 
-/// Whether git leaves a file out: what a build makes.
-pub fn is_ignored(folder: &Path, path: &str) -> bool {
-    git(folder, &["check-ignore", "--quiet", "--", path]).is_some()
-}
-
-/// Looks at all the files. `added` are the ones that git doesn't track. `is_known` says whether a file that has changed
-/// has a content that the project already has.
+/// Looks at all the files. `is_known` says whether a file that has changed has a content that the project already has.
 pub fn difference(
-    folder: &Path,
-    added: &[String],
-    modes: Modes,
-    (old, build): (&Stamps, &mut BuildFiles),
+    reader: &Reader,
+    (old, old_second): (&Stamps, &[Box<str>]),
+    build: &mut BuildFiles,
     is_known: impl Fn(&str) -> bool,
-) -> io::Result<(Difference, Stamps)> {
-    let paths = paths(folder, added, modes)?;
-    let stamps = in_parallel(&paths, |path| Ok(Stamp::of(&folder.join(path))))?;
-    let stamps: Stamps = paths.into_iter().zip(stamps).collect();
-    let is_same_list =
-        stamps.len() == old.len() && stamps.keys().all(|path| old.contains_key(path));
+) -> io::Result<(Difference, Stamps, Folders)> {
+    let Paths {
+        all,
+        second,
+        folders,
+        ..
+    } = paths(reader)?;
+    let folder = reader.folder;
+    let stamps = in_parallel(&all, |path| Ok(Stamp::of(&folder.join(path))))?;
+    let stamps: Stamps = all.into_iter().zip(stamps).collect();
+    let is_same_list = *second == *old_second
+        && stamps.len() == old.len()
+        && stamps.keys().all(|path| old.contains_key(path));
     if !is_same_list || is_built_otherwise(folder, build) {
-        return Ok((Difference::More, stamps));
+        return Ok((Difference::More, stamps, folders));
     }
     let changed = stamps.iter().filter(|(path, stamp)| old[*path] != **stamp);
-    // Nobody reads the others, such as a documentation.
-    let is_read = |path: &str| {
-        is_c_file(path) || is_template(path) || is_other(path) || has_other_names(path)
-    };
     let changed = changed.filter(|(path, _)| is_read(path) && !is_known(path));
     let mut changed: Vec<String> = changed.map(|(path, _)| path.clone()).collect();
     changed.sort();
@@ -330,20 +361,61 @@ pub fn difference(
         true => Difference::Code(changed),
         false => Difference::More,
     };
-    Ok((found, stamps))
+    Ok((found, stamps, folders))
 }
 
-/// The files of a project, in order.
-pub fn paths(folder: &Path, added: &[String], modes: Modes) -> io::Result<Vec<String>> {
-    let (mut paths, is_tracked) = files::of_project(folder, modes.only_tracked)?;
-    let added = added.iter().filter(|path| folder.join(path).is_file());
-    paths.extend(added.cloned());
-    paths.sort();
-    paths.dedup();
-    if modes.templates_first && !is_tracked {
-        files::remove_configured(folder, &mut paths);
-        // It is one build, among all of them.
-        paths.retain(|path| !crate::selected::is_made_by_configure(folder, path));
-    }
-    Ok(paths)
+/// The files of a project on the disk. What another build made is left out, and so are the folders of headers that the user gives:
+/// they are read with the headers of the system.
+pub fn paths(reader: &Reader) -> io::Result<Paths> {
+    let (folder, leftovers) = (reader.folder, reader.leftovers);
+    let given = reader.include.iter();
+    let given = given.filter_map(|path| path.strip_prefix(folder).ok()?.to_str());
+    let given: Vec<&str> = given.filter(|path| !path.is_empty()).collect();
+    // `lib.h` for `sdk/lib.h`, when the user gives `sdk`.
+    let in_given = |path: &str| {
+        let mut folders = given.iter();
+        folders.find_map(|folder| Some(path.strip_prefix(folder)?.strip_prefix('/')?.to_owned()))
+    };
+    let files::Listed {
+        mut first,
+        mut second,
+        made,
+        folders,
+    } = files::of_project(folder)?;
+    let builds = left::folders_of_builds(first.iter().chain(&second));
+    let mut others = BTreeSet::new();
+    let headers = second.iter().filter(|path| path.ends_with(".h"));
+    let of_user: HashSet<String> = headers.filter_map(|path| in_given(path)).collect();
+    second.retain(|path| {
+        // Another file with the same path would only be a guess.
+        let mut ends = path.match_indices('/').map(|(at, _)| &path[at + 1..]);
+        if !of_user.is_empty() && ends.any(|end| of_user.contains(end)) {
+            return false;
+        }
+        // Nothing says it of a library that is only left out by a `.gitignore`.
+        let build = left::around(&builds, path);
+        let build = build.or(made.has(path).then_some(""));
+        let is_kept = build.is_none_or(|build| leftovers.has(build));
+        others.extend(build.map(str::to_owned));
+        is_kept
+    });
+    // `config.mak` is one build, among all of them.
+    first.retain(|path| !is_made_by_configure(folder, path));
+    // A build file there only says what one build does.
+    second.retain(|path| is_read(path) || left::can_be_generated(path));
+    let mut all = first.clone();
+    all.extend(second.iter().cloned());
+    all.sort();
+    Ok(Paths {
+        all,
+        first,
+        second: second.into_iter().map(Into::into).collect(),
+        folders: Folders::new(folders),
+        builds: others,
+    })
+}
+
+/// Whether something of a file is read for the links. Nobody reads the others, such as a documentation.
+fn is_read(path: &str) -> bool {
+    is_c_file(path) || is_template(path) || is_other(path) || has_other_names(path)
 }

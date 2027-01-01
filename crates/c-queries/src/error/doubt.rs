@@ -1,5 +1,5 @@
-//! What can declare a name that nothing seems to declare: a macro that makes it, or a header that isn't there. The last
-//! commit tells them from a mistake: what it already had is something that isn't understood, and not a mistake.
+//! What can declare a name that nothing seems to declare: a macro that makes it, or a header that isn't there. The text
+//! that the file had when it was opened tells them from a mistake: what it already had is often something that isn't understood.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -11,15 +11,15 @@ use c_parser::{CFile, DirectiveKind, Includes, Macros, Source, Token, TokenKind}
 use super::names::is_name;
 use crate::known::Known;
 
-/// The file in the last commit.
+/// The file before the user changed it.
 #[derive(Clone, Copy)]
-pub struct Commit<'c> {
+pub struct Before<'c> {
     pub text: &'c [u8],
-    /// Whether a name was in another file of the commit, and isn't there any more.
+    /// Whether a name was in another file that the user has changed, and isn't there any more.
     pub is_gone: &'c (dyn Fn(&str) -> bool + Sync),
 }
 
-/// What is needed of the text of the last commit.
+/// What is needed of this text.
 pub struct Old {
     /// The names that it takes from somewhere else.
     used: HashSet<Box<str>>,
@@ -65,7 +65,7 @@ impl Old {
         }
     }
 
-    /// Whether the commit already had this name without any declaration.
+    /// Whether it already had this name without any declaration.
     pub fn has(&self, name: &str) -> bool {
         !self.has_lost_includes && self.used.contains(name)
     }

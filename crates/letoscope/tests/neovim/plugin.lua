@@ -106,12 +106,6 @@ local ok, wrong = pcall(function()
   wait(function() return require("letoscope").status():find("build: .config", 1, true) ~= nil end, "the status doesn't have the build")
   vim.cmd("Letoscope all-builds")
   wait(function() return require("letoscope").status() == "" end, "the status still has a build")
-  -- The changes: there is no commit here, so it says why.
-  local said
-  vim.notify = function(text) said = text end
-  vim.cmd("Letoscope changes")
-  -- The message of the build can come after.
-  wait(function() return said ~= nil and said:find("no commit", 1, true) ~= nil end, "nothing is said about the commit")
 end)
 if not ok then io.stderr:write(tostring(wrong) .. "\n") end
 vim.cmd(ok and "qa!" or "cquit!")

@@ -200,37 +200,6 @@ Some of the others are on purpose:
 These stay as they are: `asm`, the code inside a macro, and the spaces before the value of a `#define` when nothing asks to align them. The
 first time, a message says all the settings of your `.clang-format` that are not followed.
 
-## What a change touches
-
-The command `letoscope.changes` compares the files with the last commit of git, even those that are not saved, and says what uses each
-thing that changed:
-
-```text
-Since the last commit: 2 functions, used at 3 places, in 1 file.
-
-`src/queue.c`
-- `push`, line 3, changed: 3 uses in `src/main.c`; 1 only when `defined(FAST)`; possibly called through `ops.run` (1 call)
-- `pop` is gone: still used in `src/main.c:10`
-
-Nothing uses these any more:
-- `help`, `src/queue.c:2`
-```
-
-The functions, the macros, the types and the global variables are looked at. A change of the spaces, of the comments or of the order is not a
-change. In Neovim, this opens the answer in a window, where `gF` goes to a place:
-
-```lua
-vim.api.nvim_create_user_command("Changes", function()
-  local client = vim.lsp.get_clients({ name = "letoscope" })[1]
-  client:request("workspace/executeCommand", { command = "letoscope.changes" }, function(failed, text)
-    if failed then return vim.notify(failed.message) end
-    vim.cmd("new")
-    vim.bo.buftype, vim.bo.bufhidden, vim.bo.filetype = "nofile", "wipe", "markdown"
-    vim.api.nvim_buf_set_lines(0, 0, -1, true, vim.split(text, "\n"))
-  end)
-end, {})
-```
-
 ## Everything that the project can build
 
 The command `letoscope.targets`, `<leader>ct` in Neovim, lists the targets of the Makefiles, and the programs, the libraries, the images and
@@ -414,17 +383,9 @@ local variable is close enough to be sure, and the other names that nothing decl
 In a header that a big part of the project includes, the useless `#include`s come after the rest: up to 3 s later in Linux. The server still
 answers in the meantime. When more than 500 files include it, nothing is said: not all of them are looked at.
 
-**A version that was forgotten.** A function often exists twice: under `#ifdef BOARD_A` and in the `#else`, or in the file of another board.
-When you change one since the last commit of git, and the other one still has the lines that you changed, a hint says it, with the code
-`forgotten-twin`:
-
-```text
-another version of `size` still has the code that changed here: x86/size.c:12
-```
-
-It goes away once the other one is changed in the same way, or with the commit. It speaks rarely: in the last 4,000 commits of curl, for
-13 of the 2,391 that change some C code. In 3 of these 13, somebody repaired the other version later, from 4 to 370 commits after. To turn
-it off: `init_options = { twins = false }`.
+**A name that is unknown.** The text that the file had when you opened it helps: when a header is missing, a name that was already there can
+come from it, and nothing is said. A new one is probably a mistake, and is shown. So a mistake that you save, close and open again can be
+left out then. When nothing is missing, it is always shown.
 
 **What it doesn't show.** Some mistakes on types: the arguments of a call through a pointer, the first values of a global variable or of a
 structure, too many values for an array, `a == "b"`, a test that is always true. And what can come
@@ -563,7 +524,7 @@ What isn't sure is never greyed out: a macro of the compiler, or one that a gene
 this line needs CONFIG_SMP && !CONFIG_NUMA. it is not in .config, without CONFIG_SMP
 ```
 
-When git has no build file for the C file, it also says where the answers come from: `only build/Makefile, written 2 days ago, says how the
+When the project has no build file for the C file, it also says where the answers come from: `only build/Makefile, written 2 days ago, says how the
 file is compiled: probably one configuration among others`, or `nothing says how the file is compiled`. The first case is for the projects
 that write their own Makefiles, as CPython and BusyBox: once they are configured, these files are read. They only count for their build, as
 `compile_commands.json`: when you pick another one, the project is read again without them, and the old answers stay in the meantime.
@@ -688,7 +649,7 @@ Without any, it does the same as `gd`.
 ## The parameters of a function change
 
 Change the first line of the function as usual, then ask for the actions of the line (`<leader>ca` in LazyVim): `change 41 calls and 3
-declarations of push`. What was there before comes from the last commit of git.
+declarations of push`. What was there before is the text that the file had when you opened it.
 
 - A new parameter needs a value in the calls. Our plugin for Neovim asks it, and proposes `false`, `NULL` or `0`. The other editors get this
   value without any question.
@@ -697,7 +658,8 @@ declarations of push`. What was there before comes from the last commit of git.
 - The parameters are found again by their names, whatever their order. One that only has another name, or another type, isn't a new one: only
   the declarations follow.
 - The definitions on the other sides of an `#if` follow too, with their own names.
-- When the parameters only change places, a call that is not in the last commit was maybe already changed: it is "not sure", and needs `a`.
+- When the parameters only change places, a call that wasn't there when you opened its file was maybe already changed: it is "not sure", and
+  needs `a`.
 - What nothing can change is listed: where the function is stored in a pointer, the calls whose arguments come from a macro, and a parameter
   that is gone but that the function still uses.
 
@@ -901,15 +863,30 @@ before:
 
 For all of them, the text that is not saved counts, in all the open files.
 
+## Which files are read
+
+All the files on the disk, in the folder of the project. letoscope never runs another program, and doesn't need git.
+
+Some files only answer when no other one does:
+
+- those that a build made. CMake, Meson, Autoconf and Kbuild leave what says it;
+- those that a `.gitignore` names, such as a downloaded library.
+
+So a copy of a function in `build/` never makes an answer less sure, but `gd` still opens the code of a library in `managed_components/`.
+`K` and a message say when an answer comes from there. Renaming a name, or any other change of several files, never writes in these files,
+unless you start it from one of them. What another build made is left out when you select a build.
+
+A copy of the whole project inside its folder, such as a worktree of git, isn't read.
+
 ## When the files change
 
 | What changes | When it is known |
 |---|---|
 | a text in the editor, saved or not | at once |
-| a new C file, written in the editor | once it is saved, if git doesn't ignore it |
-| `git add`, `git checkout`, `git pull`, `git stash`… | 1 to 2 s later, plus the time to read what has changed |
+| a new C file, written in the editor | once it is saved |
+| a file that a program adds, removes or replaces, as `git checkout` and `git pull` do | 1 to 2 s later, plus the time to read what has changed |
 | `.config`, the `CMakeLists.txt`, the Makefiles and the Kconfig files, by any program | 2 to 3 s later, plus this time |
-| another file that a program changes, without git | when an answer reads this file, or at the next change of git |
+| a file that a program writes in place | when an answer reads this file, or the next time that files come or go in its folder |
 
 Nobody has to restart the server for that. It reads what has changed on the side, and answers with the version of
 before in the meantime. The line of the progress says "reading what has changed". A new file is not known at once, and the
@@ -941,8 +918,6 @@ The memory is higher for this moment: 1.5 GB instead of 0.6 for ESP-IDF.
 
 - The headers of the system are searched in the usual folders of GCC and of clang. A compiler that is somewhere else isn't asked: that would mean running it.
 
-- Without git, a file that another program adds or removes is not seen before a restart, or before a new file is saved in
-  the editor.
 - Adding an `#include` of something else than a `.h` file takes the time of the second table above. The server says it.
 - When the editor gives several folders, only the first one is read.
 - Neovim alone can't show the condition of each place in a list of definitions: LSP has no text for a place. [Our plugin](../../editors/nvim/README.md)
@@ -967,7 +942,7 @@ After a new `#include`, the server is busy for a moment: 0.15 s on ESP-IDF, less
 2. **`worker.rs`** is another thread, that owns the project. It takes the changes and the questions one
    after the other: each answer is about the text that the editor had when it asked. A change is taken
    into account after 0.3 s without any message, or when a question comes. The completion doesn't wait for it: it
-   only needs the text of the file, which comes with the question. When git has changed something, a third thread
+   only needs the text of the file, which comes with the question. When the date of a folder has changed, a third thread
    looks at the dates of all the files, and prepares the new version of the project if it is needed. A long question, such as `gr`, and
    the search of the errors are done in another thread too: until their end, the project doesn't change, the short questions are
    answered, and the others wait.

@@ -27,11 +27,11 @@ mod system;
 mod together;
 
 use commands::Commands;
-use disk::Summary;
 pub use disk::{
-    BuildFiles, BuildTexts, Difference, Stamp, Stamps, changed_files, committed, difference,
-    files_with_word, index_of, is_built_otherwise, is_ignored, untracked_files,
+    BuildFiles, BuildTexts, Dates, Difference, Folders, Stamp, Stamps, difference, files_with_word,
+    is_built_otherwise,
 };
+use disk::{Paths, Summary};
 use folders::FolderConditions;
 pub use hardware_files::text_of;
 pub use index::{ForIndex, IndexFile, SavedBuild, Summaries};
@@ -80,8 +80,6 @@ pub struct Reader<'a> {
     pub folder: &'a Path,
     /// The text of a file that is open in an editor, from its path in the project.
     pub open: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
-    /// The files to read that git doesn't track, from the folder of the project.
-    pub added: &'a [String],
     /// Folders with headers, that the user gives: they come before those of the system.
     pub include: &'a [PathBuf],
     /// The builds whose files can say what the project doesn't.
@@ -96,7 +94,6 @@ impl<'a> Reader<'a> {
         Self {
             folder,
             open: &|_| None,
-            added: &[],
             include: &[],
             leftovers: &left::ALL,
             progress: &|_| {},
@@ -135,6 +132,8 @@ pub struct Found {
     pub system: SystemFolders,
     /// All its files, with those that are not read, and what they were on the disk before the reading.
     pub stamps: Stamps,
+    /// Its folders, as they were then.
+    pub folders: Folders,
     /// The files that say how it is built. Some of them are not files of the project, or don't exist yet.
     pub build: BuildFiles,
     /// What the index needs besides the project: see [`IndexFile::save`].
@@ -160,7 +159,7 @@ pub enum Late {
     All {
         texts: BuildTexts,
         /// All the files, then those that the project has read.
-        paths: Vec<String>,
+        paths: Paths,
         files: Vec<String>,
         modes: Modes,
         include: Vec<PathBuf>,
@@ -211,7 +210,7 @@ impl Late {
                 let started = StartedBuild::read(&texts, &paths, modes);
                 let mut conditions = FolderConditions::new(&started.build);
                 // It gives their numbers to the conditions, that the project already has.
-                search_paths(&started, &paths, &mut conditions);
+                search_paths(&started, &paths.all, &mut conditions);
                 let folders = (&started.commands, &*include);
                 let mut others = FromBuild::new(&started, conditions, &files, folders);
                 Settled {
@@ -250,19 +249,22 @@ struct StartedBuild {
 }
 
 impl StartedBuild {
-    fn read(texts: &BuildTexts, paths: &[String], modes: Modes) -> Self {
+    fn read(texts: &BuildTexts, paths: &Paths, modes: Modes) -> Self {
         // Without them, nothing is known of the build.
-        let made: &[String] = if modes.build_files { paths } else { &[] };
+        let (made, all): (&[String], &[String]) = match modes.build_files {
+            true => (&paths.first, &paths.all),
+            false => (&[], &[]),
+        };
         let has_kbuild = has_kbuild(made);
         let folder = texts.folder();
-        let all = match made {
+        let generated = match made {
             [] => Vec::new(),
-            made => left::generated(folder, made),
+            made => left::generated(folder, made, &paths.second),
         };
-        let (own, others): (Vec<_>, Vec<_>) = all
+        let (own, others): (Vec<_>, Vec<_>) = generated
             .into_iter()
             .partition(|one| texts.leftovers.has(&one.build));
-        let with_own = left::with_tracked(made, &own);
+        let with_own = left::with_written(made, &own);
         let (mut build, with_generated) = thread::scope(|scope| {
             // Kbuild reads them with the rest.
             let is_needed = !own.is_empty() && !has_kbuild;
@@ -271,25 +273,27 @@ impl StartedBuild {
             (build, other.map(|other| other.join().expect(NO_CRASH)))
         });
         let reading = Built::start(texts.clone(), &with_own, &build, &own);
-        let mut commands = Commands::read(texts, made, &build, has_kbuild);
+        let mut commands = Commands::read(texts, all, &build, has_kbuild);
         let known = build.compiled.iter().map(|one| &*one.file);
         let known: HashSet<&str> = known
             .chain(commands.by.keys().map(|path| &**path))
             .collect();
         let mut unexplained = left::unexplained(made, &known);
         let mut left = LeftWays {
+            builds: paths.builds.clone(),
             explained: commands.by.clone(),
             choice: build.choice.clone(),
             ..LeftWays::default()
         };
         // Even when all of them are explained by one build.
         if !unexplained.is_empty() || !commands.by.is_empty() {
-            let mut all: Vec<Left> = others;
-            all.extend(own.iter().cloned());
+            let mut builds: Vec<Left> = others;
+            builds.extend(own.iter().cloned());
             if !has_kbuild {
-                all.extend(left::commands(folder));
+                builds.extend(left::commands(folder));
             }
-            left.builds = all.into_iter().map(|one| one.build).collect();
+            let builds = builds.into_iter().map(|one| one.build);
+            left.builds.extend(builds);
             left::wait_for_them(texts);
         }
         // Only the files that nothing else explains: the rest stays as the project says it.
@@ -309,7 +313,7 @@ impl StartedBuild {
                 .folders
                 .iter()
                 .filter_map(|folder| folder.path.as_deref());
-            let paths = paths.filter(|path| !has_files(made, path));
+            let paths = paths.filter(|path| !has_files(all, path));
             folders.extend(paths.map(PathBuf::from));
         }
         folders.sort();
@@ -438,6 +442,7 @@ pub enum Old {
 pub struct Prepared {
     /// The files of the project, with those that are not read, and what they were on the disk.
     stamps: Stamps,
+    folders: Folders,
     /// All their paths.
     listed: TextHash,
     /// When it has started.
@@ -506,14 +511,21 @@ impl Prepared {
         can_continue: bool,
     ) -> io::Result<Self> {
         let folder = reader.folder;
-        let mut paths = disk::paths(folder, reader.added, modes)?;
+        let listing = disk::paths(reader)?;
+        let mut paths = listing.all.clone();
         let moment = SystemTime::now();
         // Before they are read: a file that changes in the meantime then has another one.
         let stamp = |path: &String| Ok((path.clone(), Stamp::of(&folder.join(path))));
         let stamps: Stamps = in_parallel(&paths, stamp)?.into_iter().collect();
         let mut texts_of_build = BuildTexts::new(folder);
         texts_of_build.leftovers = reader.leftovers.clone();
-        let listed = TextHash::new(paths.join("\n").as_bytes());
+        let listed = {
+            let mut text = listing.first.join("\n");
+            for path in listing.second.iter() {
+                text.extend(["\n\n", path]);
+            }
+            TextHash::new(text.as_bytes())
+        };
         // When nothing has changed there, the build files can wait: the index has what they say of the headers.
         let given = |build: &&SavedBuild| {
             build.paths == listed
@@ -526,7 +538,7 @@ impl Prepared {
             let system = SystemFolders::saved(&build.folders)?;
             (!is_built_otherwise(folder, &mut files)).then_some((files, system))
         });
-        let started = || StartedBuild::read(&texts_of_build, &paths, modes);
+        let started = || StartedBuild::read(&texts_of_build, &listing, modes);
         let build = same.is_none().then(started);
         let read = |path: &str| reader.read(path);
         let code: Vec<_> = paths
@@ -599,7 +611,7 @@ impl Prepared {
         found.into_iter().for_each(|found| included.join(found));
         let is_there = |path: &&String| !lost.contains(*path);
         let headers = included.headers(paths.iter().filter(is_there).cloned());
-        let all = paths.clone();
+        let all = &listing.all;
         paths.retain(|path| {
             let is_read = is_c_file(path) || headers.binary_search(path).is_ok();
             is_read && !lost.contains(path)
@@ -617,8 +629,9 @@ impl Prepared {
             let old = (0..macros.headers().len()).map(|id| macros.headers().path(id));
             let has_same_headers = old.eq(headers.iter().map(String::as_str));
             // Any file can include something else.
-            let is_same =
-                macros.headers().given() == &named.clone().with_build_of(macros.headers().given());
+            let is_same = *macros.headers().second() == listing.second
+                && macros.headers().given()
+                    == &named.clone().with_build_of(macros.headers().given());
             let changed = changed_since(saved, &paths, &texts);
             let changed = changed.filter(|_| has_same_headers && is_same)?;
             let names = by_path::Reading::new(macros.headers(), &read);
@@ -648,12 +661,13 @@ impl Prepared {
                 let late = Late::All {
                     texts: texts_of_build,
                     files: paths.clone(),
-                    paths: all,
+                    paths: listing.clone(),
                     modes,
                     include: reader.include.to_vec(),
                 };
                 return Ok(Self {
                     stamps,
+                    folders: listing.folders,
                     listed,
                     moment,
                     paths,
@@ -673,15 +687,15 @@ impl Prepared {
             (saved, changed, _) => (saved, changed),
         };
         let started = build.unwrap_or_else(|| {
-            let started = StartedBuild::read(&texts_of_build, &all, modes);
-            given = with_build(&named, &started, &all);
+            let started = StartedBuild::read(&texts_of_build, &listing, modes);
+            given = with_build(&named, &started, all);
             started
         });
         let mut conditions = FolderConditions::new(&started.build);
-        let mut searched = search_paths(&started, &all, &mut conditions);
-        add_commands(&mut searched, &started.commands, &all);
+        let mut searched = search_paths(&started, all, &mut conditions);
+        add_commands(&mut searched, &started.commands, all);
         if let Some(reading) = &started.reading {
-            add_kbuild(&mut searched, &reading.searches(), &all);
+            add_kbuild(&mut searched, &reading.searches(), all);
         }
         // What a compiled file includes says who sees each header.
         let compiled = all.iter().filter_map(|path| {
@@ -711,6 +725,7 @@ impl Prepared {
                 for found in found {
                     macros.join(found);
                 }
+                macros.set_second(listing.second.clone());
                 macros.set_given_includes(given);
                 macros.set_paths(search);
                 // Kbuild gives all the folders.
@@ -726,6 +741,7 @@ impl Prepared {
         let from = FromBuild::new(&started, conditions, &paths, folders);
         Ok(Self {
             stamps,
+            folders: listing.folders,
             listed,
             moment,
             paths,
@@ -875,6 +891,7 @@ impl Prepared {
             ways,
             system,
             stamps: self.stamps,
+            folders: self.folders,
             build: files,
             for_index,
             count,
@@ -947,8 +964,8 @@ const STACK: usize = 8 << 20;
 
 /// Everything that a project can build, and the names that can be asked to its build tool, as a text. The files are read
 /// again: it can take some seconds. It needs a stack of 8 MB.
-pub fn targets(folder: &Path, modes: Modes) -> io::Result<String> {
-    let paths = disk::paths(folder, &[], modes)?;
+pub fn targets(folder: &Path) -> io::Result<String> {
+    let paths = disk::paths(&Reader::new(folder))?.first;
     let texts = BuildTexts::new(folder);
     let read = |path: &str| texts.read(path);
     Ok(Targets::read(paths.iter().map(String::as_str), &read).text())

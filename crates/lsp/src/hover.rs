@@ -14,7 +14,7 @@ const MOST_USED: usize = 20;
 pub fn to_markdown(
     found: &Hover,
     line: impl Fn(&Shown) -> Option<usize>,
-    made: impl Fn(&str) -> Option<String>,
+    made: impl Fn(&str) -> Option<(String, &'static str)>,
 ) -> String {
     let mut parts = Vec::new();
     if found.is_left_out {
@@ -64,13 +64,13 @@ pub fn to_markdown(
         }
         out += &measures(&one.measured);
         let made = made(&one.path);
-        let path = made.as_ref().unwrap_or(&one.path);
+        let path = made.as_ref().map_or(&one.path, |(path, _)| path);
         out += &quoted(&match line(one).filter(|_| !one.code.is_empty()) {
             Some(line) => format!("{path}:{line}"),
             None => path.clone(),
         });
-        if made.is_some() {
-            out += ", made by the build";
+        if let Some((_, why)) = made {
+            let _ = write!(out, ", {why}");
         }
         if let Some(inside) = &one.inside {
             let _ = write!(out, ", in {}", quoted(inside));

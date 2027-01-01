@@ -88,9 +88,11 @@ impl Kept {
         let by_path = known.iter().map(|file| (file.path(), file.text));
         let old_texts: HashMap<&str, TextHash> = by_path.collect();
         let texts: HashMap<&str, TextHash> = files.into_iter().collect();
+        let old_headers = old.headers();
         let is_same = |path: &str| {
             let old = old_texts.get(path);
-            old.is_some() && old == texts.get(path)
+            let is_second = [old_headers, macros.headers()].map(|one| one.is_second(path));
+            old.is_some() && old == texts.get(path) && is_second[0] == is_second[1]
         };
         let comparison = macros.compare(old, is_same);
         let mut is_changed = vec![false; names.len()];

@@ -1,6 +1,7 @@
 //! The parameters of a function changed: its calls and its declarations have to follow, on all the `#if` sides.
 //!
-//! The user changes the first line of the function, as usual. What was there before is in the last commit.
+//! The user changes the first line of the function, as usual. What was there before is the text that the file had when it was
+//! opened.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -9,10 +10,9 @@ use std::sync::Arc;
 use c_linker::arguments::{arguments, parameter_name};
 use c_linker::words::words;
 use c_linker::{Kind, Place};
-use c_parser::{CFile, Source, Token};
+use c_parser::{CFile, Condition, DeclarationKind, Macros, Source, Token};
 
 use crate::Code;
-use crate::changed::{Thing, Version};
 use crate::uses::{Search, uses};
 
 /// A parameter, as it is written.
@@ -44,7 +44,7 @@ pub struct AddedParameter {
     pub default: String,
 }
 
-/// How the parameters of a function changed since the last commit.
+/// How the parameters of a function changed since its file was opened.
 pub struct ParameterChange<'p> {
     code: Code<'p>,
     search: Search<'p>,
@@ -163,8 +163,21 @@ fn default_of(one: &Parameter) -> String {
     }
 }
 
-/// How the parameters of the function whose first lines are at an offset changed. `old` is the text of the last commit. `None` when
-/// the calls and the declarations don't have to change.
+/// Where a text defines a function, and when.
+fn defined(path: &str, text: &[u8], macros: &Macros, name: &str) -> Vec<(Range<usize>, Condition)> {
+    let file = CFile::read_with(&Source::of_file(path, text), path, macros);
+    let functions = file.declarations.list.iter();
+    let functions = functions.filter(|one| one.kind == DeclarationKind::Function && one.defined);
+    let found = functions.filter_map(|one| {
+        let word = one.name.as_ref()?;
+        let word = word.start()..word.end();
+        (text.get(word.clone())? == name.as_bytes()).then(|| (word, one.condition.clone()))
+    });
+    found.collect()
+}
+
+/// How the parameters of the function whose first lines are at an offset changed. `old` is the text that the file had
+/// before. `None` when the calls and the declarations don't have to change.
 pub fn changed_parameters<'p>(
     code: &Code<'p>,
     path: &str,
@@ -188,22 +201,19 @@ pub fn changed_parameters<'p>(
     if text.get(one.word()) != Some(name.as_bytes()) {
         return None;
     }
-    let macros = project.macros();
-    let new = Version::read(path, text, macros);
-    let old_version = Version::read(path, old, macros);
-    let is_it =
-        |other: &&Thing| other.name == name && other.is_defined && other.kind == Kind::Function;
-    let own_thing = new.things().iter().filter(is_it);
-    let own_thing = own_thing
-        .clone()
-        .find(|thing| thing.word.start == one.word().start)?;
-    let before: Vec<&Thing> = old_version.things().iter().filter(is_it).collect();
-    let before = match before[..] {
-        [before] => before,
+    let defined = |text: &[u8]| defined(path, text, project.macros(), &name);
+    let before = defined(old);
+    let end_before = match &before[..] {
+        [(before, _)] => before.end,
         // The one of the same side.
-        _ => before.iter().find(|before| before.when == own_thing.when)?,
+        _ => {
+            let now = defined(text).into_iter();
+            let mut now = now.filter(|(word, _)| word.start == one.word().start);
+            let (_, when) = now.next()?;
+            before.iter().find(|(_, before)| *before == when)?.0.end
+        }
     };
-    let old_parameters = parameters(old, before.word.end)?;
+    let old_parameters = parameters(old, end_before)?;
     let new_parameters = parameters(text, one.word().end)?;
     let pieces = match_all(&old_parameters, &new_parameters);
     if old_parameters == new_parameters {
@@ -276,13 +286,13 @@ impl ParameterChange<'_> {
         self.search.count()
     }
 
-    /// What to change in one of the files. `values` is for the parameters that are new, and `committed` is the text of the last
-    /// commit. The errors are sentences for the user.
+    /// What to change in one of the files. `values` is for the parameters that are new, and `before` gives the text that a file
+    /// had before the change. The errors are sentences for the user.
     pub fn in_file(
         &self,
         number: usize,
         values: &[String],
-        committed: &dyn Fn(&str) -> Option<Arc<[u8]>>,
+        before: &dyn Fn(&str) -> Option<Arc<[u8]>>,
     ) -> Result<ChangedLists, String> {
         let project = self.code.project;
         let (path, found) = self.search.in_file(number);
@@ -305,7 +315,7 @@ impl ParameterChange<'_> {
         let is_own_file = project.file(self.own.file).path() == path;
         // With as many parameters as before, nothing in a call says whether it was already changed.
         let is_same_count = self.old.len() == self.new.len();
-        let before = (is_same_count && self.changes_calls()).then(|| committed(path));
+        let before = (is_same_count && self.changes_calls()).then(|| before(path));
         let before = before.flatten().map(|text| self.calls_in(&text));
         let mut lists: Vec<List> = Vec::new();
         for one in found.list {

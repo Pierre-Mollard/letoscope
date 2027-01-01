@@ -21,9 +21,9 @@ impl Owner {
         code: &Code<'p>,
         question: &Question,
     ) -> Option<ParameterChange<'p>> {
-        let old = self.committed(&question.path)?;
+        let old = self.before(&question.path)?;
         let text = question.text.bytes();
-        c_queries::changed_parameters(code, &question.path, text, question.offset, &old)
+        c_queries::changed_parameters(code, &question.path, text, question.offset, old.bytes())
     }
 
     /// Offers to change them, on the first lines of the function.
@@ -74,7 +74,8 @@ impl Owner {
         values: &[String],
     ) -> io::Result<Reply> {
         let Some(change) = self.parameters_of(code, question) else {
-            let message = "the parameters of this function are the ones of the last commit";
+            let message =
+                "the parameters of this function are the ones that it had when its file was opened";
             return Ok(Reply::nothing(MessageType::Info, message));
         };
         let mut values = values.to_vec();
@@ -95,14 +96,22 @@ impl Owner {
         values: &[String],
         question: &Question,
     ) -> io::Result<Result<Preview, String>> {
+        // Nobody has changed the files that were never opened.
+        let before = |path: &str| {
+            let text = self.before(path).cloned().or_else(|| self.text(path))?;
+            Some(text.shared())
+        };
         let files: Vec<usize> = (0..change.count()).collect();
         let found = in_parallel(&files, |&number| {
             if !self.editor.client.is_waiting(&question.id) {
                 return Err(io::Error::other("cancelled by the editor"));
             }
-            Ok(change.in_file(number, values, &|path| self.committed(path)))
+            Ok(change.in_file(number, values, &before))
         })?;
-        let mut preview = Preview::default();
+        let mut preview = Preview {
+            from: question.path.clone(),
+            ..Preview::default()
+        };
         let (mut calls, mut declarations) = (0, 0);
         for one in found {
             let one = match one {

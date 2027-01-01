@@ -57,6 +57,9 @@ In this order, stopping at the first step that finds something:
 4. **Nowhere**: the name is outside the project, such as `printf`. The header that declares it is
    kept when it is known.
 
+- Some files only answer when no other one does: what a build made, and what a `.gitignore` names (LETO-134). The caller says which ones. They are
+  looked at once these steps have found nothing, or only a guess while the file includes one of them. For an `#include`, the other headers come
+  first too. See [the spec](spec.md#which-files-are-read).
 - A `static` definition is never linked from another file, except when a `.c` file includes it.
 - `struct a` and a function `a` are two different names.
 - A `__weak` function gives way to a normal one, when both are in the same program.
@@ -64,9 +67,9 @@ In this order, stopping at the first step that finds something:
   headers of the project that define it, as "can't tell".
 - When `X.h` is missing and the project has its template `X.h.in` at the same place, the template is
   read instead. `./configure` makes the real file from it, before the build.
-  - A real one that a build left behind only shows one compilation path, so the template is read. Git
-    doesn't track this file. Without git, `./configure` says it in the file: "Generated from X.h.in by
-    configure". Any other real one is a file of the project, and comes first.
+  - A real one that a build left behind only shows one compilation path, so the template is read. The build tool says that it made it, or a
+    `.gitignore` names it, or `./configure` says it in the file: "Generated from X.h.in by configure". Any other real one is a file of the
+    project, and comes first.
   - `#undef HAVE_EPOLL` in a template doesn't remove the macro: it means that `./configure` decides
     whether it exists, and its value. The macro is an option of the project, as `CONFIG_SMP` in Linux:
     a link to it "depends on the build", and is never certain. Every `#undef` of a template is read
@@ -199,7 +202,7 @@ In this order, stopping at the first step that finds something:
     by `build-files kbuild`.
   - (+) It says nothing of a `.c` file that another one includes, or that a plain Makefile also compiles.
   - (+) The include folders that Kbuild gives are used, for each architecture that the options of
-    the file allow. A header that is in none of them is made by the build: it is outside the project.
+    the file allow. A header that is in none of them is made by the build. It is outside the project when the build isn't there.
   - (+) In Linux, these folders are not used: most files can be compiled for every architecture, so they settle
     nothing, and reading the project takes twice the time.
   - (+) The macros that Kbuild gives, such as `__KERNEL__`, are used in both, as those of the Makefiles.

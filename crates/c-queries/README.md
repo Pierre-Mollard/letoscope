@@ -57,8 +57,7 @@ assert_eq!(found.places[0].word, 5..9);
 | `highlights` | the places of the same name in the same file, for the one under the cursor, and whether a variable is written or read there. For a keyword such as `break`, those that go with it |
 | `outline` | what a file declares outside its functions, with the fields and the values of the types inside them |
 | `partners` | the header that goes with a `.c` file, or the `.c` file that goes with a header. Several when nothing chooses between them |
-| `Version`, `forgotten` | what changed between two texts of a file, and the functions whose other version still has the old code |
-| `touched`, `names_left`, `reach`, `left_of` | what a change does to several files, and what uses it |
+| `reach` | how many times something is used, and under which conditions, file by file |
 | `missing_half` | the declaration of a function, or its empty definition, and where to write it |
 | `macro_steps` | what a macro becomes, step by step, for each of its definitions |
 | `extract_variable`, `extract_function` | some code in a variable or in a function of its own |
@@ -66,7 +65,7 @@ assert_eq!(found.places[0].word, 5..9);
 | `meanings`, `differences` | what the names of a file are, to compare them after a change |
 | `settle`, `tested_macro` | an option that is always on, or always off: what changes in a file |
 | `unused_without`, `delete` | what only some code used, and how to delete it |
-| `changed_parameters` | what follows when the parameters of a function changed since the last commit: the calls and the declarations, file by file |
+| `changed_parameters` | what follows when the parameters of a function changed since its file was opened: the calls and the declarations, file by file |
 | `paths` | the calls from the start of the program down to a function. The caller gives the threads, as `Threads` |
 | `versions` | all the versions of a function, a macro or a type, to put them side by side |
 | `about_place` | what is at a place, for a list: its condition, and the function around it |

@@ -12,9 +12,8 @@ use build_files::{Build, Condition, Macro, OneBuild};
 use c_linker::{GivenBuild, Project, Values};
 
 use super::disk::{self, BuildTexts};
-use super::modes::Modes;
 use super::together::Built;
-use super::with_path;
+use super::{Reader, with_path};
 
 /// The files that a build leaves behind, and that describe it.
 const NAMES: [&str; 2] = [".config", "compile_commands.json"];
@@ -130,7 +129,7 @@ impl Ways {
     }
 }
 
-/// The files that describe a build in a project, from its folder. Git ignores most of them.
+/// The files that describe a build in a project, from its folder.
 pub fn builds(folder: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut left = VecDeque::from([(PathBuf::new(), 0)]);
@@ -169,14 +168,15 @@ pub fn builds(folder: &Path) -> Vec<String> {
 
 /// The configurations that the project lists itself: its `defconfig` files, and the presets of CMake.
 pub fn configurations(folder: &Path) -> Vec<String> {
-    let paths = disk::paths(folder, &[], Modes::default()).unwrap_or_default();
+    let paths = disk::paths(&Reader::new(folder)).unwrap_or_default();
+    let paths = paths.first;
     let texts = BuildTexts::new(folder);
     build_files::configurations(paths.iter().map(String::as_str), &|path| texts.read(path))
 }
 
 /// One of [`configurations`].
 fn configured(folder: &Path, name: &str) -> Option<OneBuild> {
-    let paths = disk::paths(folder, &[], Modes::default()).ok()?;
+    let paths = disk::paths(&Reader::new(folder)).ok()?.first;
     let texts = BuildTexts::new(folder);
     let paths = paths.iter().map(String::as_str);
     OneBuild::configured(paths, &|path| texts.read(path), name)

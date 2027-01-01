@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use super::{FileChange, Owner, Reply, to_value};
+use super::{FileChange, NOT_KEPT, Owner, Reply, to_value};
 use crate::client::{Choice, Then};
 use crate::own;
 use crate::text::Text;
@@ -13,6 +13,8 @@ use crate::text::Text;
 pub(super) struct Preview {
     /// `change 41 calls and 3 declarations of push`
     pub title: String,
+    /// The file where the user asks it, if there is one.
+    pub from: String,
     pub sure: Vec<FileChange>,
     /// The others, and how many they are.
     pub unsure: Vec<FileChange>,
@@ -99,7 +101,14 @@ fn write_lines(out: &mut String, sign: char, text: &str) {
 
 impl Owner {
     /// Shows a change. Our plugin has a window for it, and the other editors a question.
-    pub(super) fn show_change(&self, preview: Preview) -> Reply {
+    pub(super) fn show_change(&self, mut preview: Preview) -> Reply {
+        let mut left = self.leave_second(&preview.from, &mut preview.sure);
+        left.extend(self.leave_second(&preview.from, &mut preview.all));
+        self.leave_second(&preview.from, &mut preview.unsure);
+        left.sort();
+        left.dedup();
+        let left = left.iter().map(|path| format!("{path} ({NOT_KEPT})"));
+        preview.left.extend(left);
         let shown = self.write_changes(&preview.sure);
         let unsure = self.write_changes(&preview.unsure);
         let sure_count: usize = preview.sure.iter().map(|(_, places)| places.len()).sum();

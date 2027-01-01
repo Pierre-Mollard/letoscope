@@ -13,8 +13,6 @@ vim.api.nvim_create_autocmd("LspProgress", {
 local function wait(done, message) check(vim.wait(5000, done, 5), message) end
 
 local ok, wrong = pcall(function()
-  vim.fn.system({ "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "one" })
-  check(vim.v.shell_error == 0, "there is no commit")
   vim.cmd.edit("queue.c")
   check(vim.wait(20000, function() return is_ready end, 5), "the project is not read")
   vim.api.nvim_buf_set_lines(0, 1, 2, true, { "void push(int a, bool wait) { }" })

@@ -3,7 +3,7 @@
 mod common;
 
 use c_queries::{
-    Commit, Diagnostic, DiagnosticKind, diagnostics, diagnostics_since, useless_in_header,
+    Before, Diagnostic, DiagnosticKind, diagnostics, diagnostics_since, useless_in_header,
 };
 
 use common::{World, read};
@@ -331,7 +331,7 @@ fn names_that_a_macro_makes() {
     assert_eq!(beside("", other).len(), 1);
 }
 
-/// What is said of the unknown names, once `old` is committed.
+/// What is said of the unknown names, when the file was opened with `old`.
 fn since(old: &str, code: &str, gone: &str) -> Vec<String> {
     since_with("", old, code, gone)
 }
@@ -340,11 +340,11 @@ fn since_with(others: &str, old: &str, code: &str, gone: &str) -> Vec<String> {
     let files = read(&format!("{others}\n// file: a.c\n{code}\n"));
     let last = files.last().unwrap();
     let found = World::new(&files).ask(|asked| {
-        let commit = Commit {
+        let before = Before {
             text: old.as_bytes(),
             is_gone: &|name| name == gone,
         };
-        diagnostics_since(asked, "a.c", last.code.as_bytes(), Some(commit))
+        diagnostics_since(asked, "a.c", last.code.as_bytes(), Some(before))
     });
     let found = found.into_iter();
     let found = found.filter(|one| one.kind == DiagnosticKind::UnknownName);
@@ -352,11 +352,11 @@ fn since_with(others: &str, old: &str, code: &str, gone: &str) -> Vec<String> {
 }
 
 #[test]
-fn names_since_the_last_commit() {
+fn names_that_are_new() {
     let code = |inside: &str| format!("#include \"made.h\"\nint a(void) {{ {inside} }}");
     let old = code("return lib_open();");
     let look = |inside: &str| since(&old, &code(inside), "");
-    // The header isn't there: it gives the names of the commit.
+    // The header isn't there: it gives the names that the file already had.
     assert_eq!(look("return lib_open();"), [""; 0]);
     assert_eq!(look("return lib_open() + conter;"), ["conter"]);
     // It can give this one too.
@@ -370,9 +370,14 @@ fn names_since_the_last_commit() {
     let defined = "static int b;\nint a(void) { return b; }";
     assert_eq!(since(defined, "int a(void) { return b; }", ""), ["b"]);
     // Another file had it.
+    assert_eq!(since(&old, &old, "lib_open"), ["lib_open"]);
+    // Nothing is missing, so it was already a mistake when the file was opened.
     let used = "int a(void) { return b; }";
-    assert_eq!(since(used, used, ""), [""; 0]);
-    assert_eq!(since(used, used, "b"), ["b"]);
+    assert_eq!(since(used, used, ""), ["b"]);
+    // It is right without the header that declares the structure.
+    let pointer = "int a(void) { struct d *b = 0; return b != 0; }";
+    let others = "// file: d.h\nstruct d { int a; };\n// file: e.c\n#include \"d.h\"\nstruct d e;";
+    assert_eq!(since_with(others, pointer, pointer, ""), [""; 0]);
 }
 
 /// Their function declares them, so a header that is missing changes nothing.
@@ -435,11 +440,11 @@ fn names_in_a_header() {
         let files = read(&format!("// file: a.h\n{code}\n{users}"));
         let text = &files[0].code;
         let found = World::new(&files).ask(|asked| {
-            let commit = Commit {
+            let before = Before {
                 text: b"",
                 is_gone: &|_| false,
             };
-            diagnostics_since(asked, "a.h", text.as_bytes(), Some(commit))
+            diagnostics_since(asked, "a.h", text.as_bytes(), Some(before))
         });
         let found = found.into_iter();
         let found = found.filter(|one| one.kind == DiagnosticKind::UnknownName);

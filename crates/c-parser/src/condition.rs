@@ -32,14 +32,6 @@ impl Condition {
         }
     }
 
-    pub(crate) fn is_opposite(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Not(inner), other) | (other, Self::Not(inner)) => **inner == *other,
-            (Self::Always, Self::Never) | (Self::Never, Self::Always) => true,
-            _ => false,
-        }
-    }
-
     /// True when all the parts are. A part written twice is kept once.
     pub fn all(parts: impl IntoIterator<Item = Condition>) -> Self {
         let mut kept = Vec::new();

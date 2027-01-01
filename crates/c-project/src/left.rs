@@ -7,7 +7,7 @@ use std::path::Path;
 
 use build_files::OneBuild;
 
-use super::disk::{BuildTexts, untracked};
+use super::disk::BuildTexts;
 use super::selected::{builds, file_of};
 
 pub const COMMANDS: &str = "compile_commands.json";
@@ -21,16 +21,8 @@ const MARKS: [&str; 5] = [
     "config.mk",
 ];
 
-/// The build files that a project can write: those that are read.
-const PATTERNS: [&str; 7] = [
-    "Makefile",
-    "*/Makefile",
-    "GNUmakefile",
-    "*/GNUmakefile",
-    "Kbuild",
-    "*/Kbuild",
-    "*.mk",
-];
+/// The build files that a project can write: those that are read, with the `*.mk`.
+const NAMES: [&str; 3] = ["Makefile", "GNUmakefile", "Kbuild"];
 
 /// Where they appear once the project is configured.
 const USUAL: [&str; 4] = [".config", "config.status", "Makefile", "build/Makefile"];
@@ -126,6 +118,20 @@ fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
+/// The folders of the builds of a project, except its own one, from the paths of its files.
+pub fn folders_of_builds<'p>(paths: impl Iterator<Item = &'p String>) -> BTreeSet<String> {
+    let marks = paths.filter(|path| MARKS.contains(&path.rsplit('/').next().unwrap_or(path)));
+    let folders = marks.map(|path| folder_of(path).to_owned());
+    folders.filter(|folder| !folder.is_empty()).collect()
+}
+
+/// The one around a file.
+pub fn around<'b>(builds: &'b BTreeSet<String>, path: &str) -> Option<&'b str> {
+    let ends = path.rmatch_indices('/').map(|(end, _)| &path[..end]);
+    let mut around = ends.filter_map(|folder| builds.get(folder));
+    around.next().map(String::as_str)
+}
+
 /// The folder of the build that wrote a file: the closest one around it. `""` is the one of the project.
 pub fn build_of<'p>(folder: &Path, path: &'p str) -> &'p str {
     let mut own = folder_of(path);
@@ -160,26 +166,35 @@ pub fn commands(folder: &Path) -> Vec<Left> {
     found.collect()
 }
 
+/// Whether a build file is one of those that a project can write.
+pub fn can_be_generated(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    NAMES.contains(&name) || name.ends_with(".mk")
+}
+
 /// The build files that the project wrote, in order. Those that only repeat what a file of the project says are left out: the
-/// ones that `./configure` makes from a template, and those of CMake. `tracked` are the files of the project, in order.
-pub fn generated(folder: &Path, tracked: &[String]) -> Vec<Left> {
-    let is_tracked = |path: &str| tracked.binary_search_by(|one| (**one).cmp(path)).is_ok();
+/// ones that `./configure` makes from a template, and those of CMake. `first` are the files that people wrote, and `second` the
+/// other ones, each list in order.
+pub fn generated(folder: &Path, first: &[String], second: &[Box<str>]) -> Vec<Left> {
+    let is_written = |path: &str| first.binary_search_by(|one| (**one).cmp(path)).is_ok();
     let mut found = Vec::new();
-    for path in untracked(folder, &PATTERNS) {
-        if is_tracked(&path) || !is_generated(&folder.join(&path)) {
+    for path in second.iter().filter(|path| can_be_generated(path)) {
+        if !is_generated(&folder.join(&**path)) {
             continue;
         }
-        let build = build_of(folder, &path).to_owned();
-        let inside = path.strip_prefix(&*build).unwrap_or(&path);
+        let build = build_of(folder, path).to_owned();
+        let inside = path.strip_prefix(&*build).unwrap_or(path);
         let inside = inside.trim_start_matches('/');
         let has_template = [".in", ".am"].iter().any(|end| {
-            is_tracked(&format!("{inside}{end}")) || is_tracked(&format!("{path}{end}"))
+            is_written(&format!("{inside}{end}")) || is_written(&format!("{path}{end}"))
         });
         if !has_template {
-            found.push(Left { path, build });
+            found.push(Left {
+                path: path.to_string(),
+                build,
+            });
         }
     }
-    found.sort_by(|one, other| one.path.cmp(&other.path));
     found
 }
 
@@ -203,8 +218,8 @@ pub fn wait_for_them(texts: &BuildTexts) {
 }
 
 /// The paths of a list, with those of the project, in order.
-pub fn with_tracked(tracked: &[String], left: &[Left]) -> Vec<String> {
-    let mut all: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
+pub fn with_written(written: &[String], left: &[Left]) -> Vec<String> {
+    let mut all: BTreeSet<&str> = written.iter().map(String::as_str).collect();
     all.extend(left.iter().map(|one| &*one.path));
     all.into_iter().map(str::to_owned).collect()
 }

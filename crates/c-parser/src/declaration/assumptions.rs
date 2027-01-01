@@ -1,9 +1,44 @@
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use super::flow::{Fork, Side};
 use crate::condition::Condition;
+use crate::hash::NameHasher;
 
-/// The conditions that are known to be true along a path.
+/// The conditions that are known to be true along a path. There can be hundreds of them in a generated file, and each `#if` is
+/// compared with all of them.
 #[derive(Clone, Default)]
-pub(crate) struct Assumptions(Vec<Condition>);
+pub(crate) struct Assumptions(Vec<Known>);
+
+#[derive(Clone)]
+struct Known {
+    key: Key,
+    /// Without its `!`.
+    condition: Rc<Condition>,
+}
+
+/// What is compared first: two different conditions nearly never have the same one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    hash: u64,
+    /// `!A` has the same hash as `A`.
+    is_true: bool,
+}
+
+impl Key {
+    /// With the condition without its `!`.
+    fn of(condition: &Condition) -> (Self, &Condition) {
+        let (is_true, inner) = match condition {
+            Condition::Not(inner) => (false, &**inner),
+            Condition::Never => (false, &Condition::Always),
+            other => (true, other),
+        };
+        let mut hasher = NameHasher::default();
+        inner.hash(&mut hasher);
+        let hash = hasher.finish();
+        (Self { hash, is_true }, inner)
+    }
+}
 
 impl Assumptions {
     pub fn add(&mut self, condition: &Condition) {
@@ -11,7 +46,7 @@ impl Assumptions {
             Condition::Always => {}
             // Its parts are already different: a long list of `#elif` is not compared with itself.
             Condition::All(parts) if self.0.is_empty() && parts.iter().all(is_simple) => {
-                self.0.clone_from(parts);
+                parts.iter().for_each(|part| self.push(part));
             }
             Condition::All(parts) => parts.iter().for_each(|part| self.add(part)),
             Condition::Not(inner) if let Condition::Any(parts) = &**inner => {
@@ -19,9 +54,25 @@ impl Assumptions {
                     self.add(&part.clone().negated());
                 }
             }
-            other if !self.0.contains(other) => self.0.push(other.clone()),
+            other if self.known(other) != Some(true) => self.push(other),
             _ => {}
         }
+    }
+
+    fn push(&mut self, condition: &Condition) {
+        let (key, condition) = Key::of(condition);
+        let condition = Rc::new(condition.clone());
+        self.0.push(Known { key, condition });
+    }
+
+    /// Whether this condition, or its opposite, is one of the assumptions.
+    fn known(&self, condition: &Condition) -> Option<bool> {
+        let (key, condition) = Key::of(condition);
+        let same = self.0.iter().filter(|known| known.key.hash == key.hash);
+        let same = same.filter(|known| *known.condition == *condition);
+        let mut is_same = same.map(|known| known.key.is_true == key.is_true);
+        let first = is_same.next()?;
+        Some(first || is_same.any(|is_same| is_same))
     }
 
     /// False when the condition can't be true at the same time as the others.
@@ -46,11 +97,9 @@ impl Assumptions {
     }
 
     fn value(&self, condition: &Condition) -> Option<bool> {
-        if self.0.contains(condition) {
-            return Some(true);
-        }
-        if self.0.iter().any(|known| known.is_opposite(condition)) {
-            return Some(false);
+        let known = self.known(condition);
+        if known.is_some() {
+            return known;
         }
         // `stop` is the value that decides for the whole list.
         let list = |parts: &[Condition], stop: bool| {

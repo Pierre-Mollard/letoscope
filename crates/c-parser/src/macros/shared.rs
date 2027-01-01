@@ -1,5 +1,7 @@
 //! The macros of all the headers of a project.
 
+use std::sync::Arc;
+
 use super::local::{Local, hash};
 use super::lookup::Shared;
 use super::recent::Recent;
@@ -121,6 +123,13 @@ impl Macros {
     pub fn set_choices(&mut self, choices: PathChoices) {
         self.recent.clear();
         self.headers.set_choices(choices);
+    }
+
+    /// Says which files only answer when nothing else does, such as those that a build made: `.c` files included, in order.
+    /// Once all the headers are added.
+    pub fn set_second(&mut self, second: Arc<[Box<str>]>) {
+        self.recent.clear();
+        self.headers.set_second(second);
     }
 
     /// Whether they are the ones that it has. What the files that have changed include doesn't count.

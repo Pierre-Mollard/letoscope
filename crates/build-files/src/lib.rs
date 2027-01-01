@@ -8,6 +8,7 @@ mod hash;
 mod json;
 mod kbuild;
 mod kconfig;
+mod made;
 mod make;
 mod meson;
 mod one_build;
@@ -28,6 +29,7 @@ use text::{Word, describe, unknown_of};
 
 pub use conditions::{Condition, Configuration, Partial, PartialPart, Test, Unclear, Unknown};
 pub use configurations::configurations;
+pub use made::Made;
 pub use one_build::{Command, OneBuild};
 pub use options::{
     OptionIndex, OptionName, OptionPlace, OptionText, SettledOption, has_options, options_in,

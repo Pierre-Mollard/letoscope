@@ -2,12 +2,11 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 use c_linker::{LinkKind, View};
 
 use crate::ask::Asked;
-use crate::load::files::is_configured;
+use crate::load::files::{is_configured, of_project};
 use crate::load::{
     Difference, Explained, Found, IndexFile, Leftovers, Modes, Old, Prepared, Reader, System,
     difference, in_order, project_and_build, read_project, read_with_index,
@@ -29,12 +28,6 @@ impl Folder {
             fs::write(path, text).unwrap();
         }
         folder
-    }
-
-    fn git(&self, arguments: &[&str]) {
-        let mut git = Command::new("git");
-        let output = git.arg("-C").arg(&self.0).args(arguments).output();
-        assert!(output.unwrap().status.success(), "git {arguments:?}");
     }
 
     /// The files that are read.
@@ -65,11 +58,6 @@ fn header_made_by_configure() {
     let modes = Modes::default();
     let folder = configured("signed", SIGNED);
     assert_eq!(folder.files(modes), ["a.c", "config.h.in"]);
-    let real_first = Modes {
-        templates_first: false,
-        ..modes
-    };
-    assert_eq!(folder.files(real_first), ["a.c", "config.h"]);
     // Nothing says that `./configure` made this one.
     let folder = configured("written", "#define SIZE 8\n");
     assert_eq!(folder.files(modes), ["a.c", "config.h"]);
@@ -132,15 +120,6 @@ fn makefile_made_by_configure() {
             "{found}"
         );
     }
-    let real_first = Modes {
-        templates_first: false,
-        ..modes
-    };
-    let found = answer(real_first, "a.c:1");
-    assert!(
-        found.contains("OLD, value: depends on the build"),
-        "{found}"
-    );
     assert_eq!(folder.files(modes), ["a.c", "b.c", "c.c"]);
 }
 
@@ -166,22 +145,211 @@ fn what_configure_says() {
     }
 }
 
+/// Puts some of them second.
+fn ranks(files: &[(&str, &str)], name: &str) -> (Vec<String>, Vec<String>) {
+    let folder = Folder::new(name, files);
+    let listed = of_project(&folder.0).unwrap();
+    (listed.first, listed.second)
+}
+
 #[test]
-fn files_that_git_tracks() {
-    let modes = Modes::default();
-    let folder = configured("tracked", SIGNED);
-    folder.git(&["init", "-q"]);
-    folder.git(&["add", "a.c", "config.h.in"]);
-    fs::write(folder.0.join("new.c"), "int b;\n").unwrap();
-    assert_eq!(folder.files(modes), ["a.c", "config.h.in"]);
-    let all = Modes {
-        only_tracked: false,
-        ..modes
+fn what_gitignore_names() {
+    let rules = "# a comment\n*.gen.c\n/top.c\nlib/\n!kept.gen.c\nsrc/*.h\ndocs/**/old.c\n\\#a.c\n[xy]?.c\nend/**\n";
+    let files = [
+        (".gitignore", rules),
+        // From any folder.
+        ("one.gen.c", ""),
+        ("src/two.gen.c", ""),
+        ("src/kept.gen.c", ""),
+        // From this one.
+        ("top.c", ""),
+        ("src/top.c", ""),
+        // A folder, and not a file.
+        ("lib/a.c", ""),
+        ("src/lib/inside/b.c", ""),
+        ("other/lib", ""),
+        ("src/a.h", ""),
+        ("src/inside/a.h", ""),
+        ("docs/old.c", ""),
+        ("docs/a/b/old.c", ""),
+        ("#a.c", ""),
+        ("x1.c", ""),
+        ("z1.c", ""),
+        ("end/a.c", ""),
+        // The closest file comes first, and nobody reads the one of a folder that is left out.
+        ("near/.gitignore", "!*.gen.c\nown.c\n"),
+        ("near/three.gen.c", ""),
+        ("near/own.c", ""),
+        ("lib/.gitignore", "!*\n"),
+        // Another project: what is around it says nothing of its files.
+        ("apart/.git", "gitdir: ../.git/modules/apart\n"),
+        ("apart/top.gen.c", ""),
+    ];
+    let (first, second) = ranks(&files, "gitignore");
+    let mut expected = [
+        "#a.c",
+        "docs/a/b/old.c",
+        "docs/old.c",
+        "end/a.c",
+        "lib/.gitignore",
+        "lib/a.c",
+        "near/own.c",
+        "one.gen.c",
+        "src/a.h",
+        "src/lib/inside/b.c",
+        "src/two.gen.c",
+        "top.c",
+        "x1.c",
+    ];
+    expected.sort();
+    assert_eq!(second, expected);
+    assert_eq!(first.len() + second.len(), files.len() - 1);
+}
+
+/// Without any `.gitignore`.
+#[test]
+fn what_a_build_made() {
+    let cache = "CMAKE_CACHEFILE_DIR:INTERNAL=/a/out\nCMAKE_HOME_DIRECTORY:INTERNAL=/a\n";
+    let inside = "CMAKE_CACHEFILE_DIR:INTERNAL=/a\nCMAKE_HOME_DIRECTORY:INTERNAL=/a\n";
+    let status = "srcdir='.'\nconfig_files=\" Makefile inc/names.h\"\nconfig_commands=\" inc/list.h:a.in\"\n";
+    let files = [
+        // CMake, in another folder then in the one of the sources.
+        ("one/main.c", ""),
+        ("one/out/CMakeCache.txt", cache),
+        ("one/out/made.c", ""),
+        ("two/CMakeCache.txt", inside),
+        ("two/main.c", ""),
+        ("two/CMakeFiles/try.c", ""),
+        // Meson.
+        ("three/build/meson-private/coredata.dat", ""),
+        ("three/build/made.h", ""),
+        ("three/main.c", ""),
+        // Autoconf.
+        ("four/config.status", status),
+        ("four/inc/names.h", ""),
+        ("four/inc/list.h", ""),
+        ("four/inc/written.h", ""),
+        ("five/config.status", "srcdir='../four'\n"),
+        ("five/made.h", ""),
+        // Kbuild.
+        ("six/.config", "CONFIG_A=y\n"),
+        ("six/main.c", ""),
+        ("six/include/generated/bounds.h", ""),
+        ("six/include/generated/autoconf.h", ""),
+        ("six/include/config/a.h", ""),
+        ("six/lib/table.c", ""),
+        ("six/lib/.table.c.cmd", ""),
+        ("seven/.config", ""),
+        ("seven/Makefile", "# Automatically generated: don't edit\n"),
+        ("seven/made.c", ""),
+    ];
+    let (first, second) = ranks(&files, "made");
+    let only_c = |all: Vec<String>| {
+        let all = all.into_iter();
+        let all = all.filter(|path| path.ends_with(".c") || path.ends_with(".h"));
+        all.collect::<Vec<_>>()
     };
-    assert_eq!(folder.files(all), ["a.c", "config.h.in", "new.c"]);
-    // It is then a file of the project.
-    folder.git(&["add", "config.h"]);
-    assert_eq!(folder.files(modes), ["a.c", "config.h"]);
+    assert_eq!(
+        only_c(first),
+        [
+            "four/inc/written.h",
+            "one/main.c",
+            "six/main.c",
+            "three/main.c",
+            "two/main.c"
+        ]
+    );
+    // What repeats the `.config` is not read.
+    assert_eq!(
+        only_c(second),
+        [
+            "five/made.h",
+            "four/inc/list.h",
+            "four/inc/names.h",
+            "one/out/made.c",
+            "seven/made.c",
+            "six/include/generated/bounds.h",
+            "six/lib/table.c",
+            "three/build/made.h",
+            "two/CMakeFiles/try.c"
+        ]
+    );
+}
+
+/// Another version that somebody works on, in the folder of the project.
+#[test]
+fn copy_of_the_project() {
+    let names = ["a.c", "b.c", "c.c", "inc/d.h", "src/e.c", "src/f.c"];
+    let texts: Vec<String> = names.iter().map(|name| format!("// {name}\n")).collect();
+    let copies: Vec<String> = names.iter().map(|name| format!("trees/x/{name}")).collect();
+    let examples: Vec<String> = names.iter().map(|name| format!("example/{name}")).collect();
+    let mut files: Vec<(&str, &str)> = Vec::new();
+    for ((name, text), (copy, example)) in
+        names.iter().zip(&texts).zip(copies.iter().zip(&examples))
+    {
+        files.extend([(*name, &**text), (&**copy, &**text)]);
+        // The same names, with something else in them.
+        files.push((&**example, "int other_one_that_is_longer;\n"));
+    }
+    files.push(("Makefile", ""));
+    let (first, second) = ranks(&files, "copy");
+    assert!(second.is_empty());
+    assert!(
+        !first.iter().any(|path| path.starts_with("trees/")),
+        "{first:?}"
+    );
+    assert!(first.contains(&"example/a.c".to_owned()));
+}
+
+/// What comes second only answers when nothing else does.
+#[test]
+fn ranks_in_the_links() {
+    let files = [
+        (".gitignore", "build/\nsdk/\n"),
+        (
+            "a.c",
+            "#include \"made.h\"\n#include \"sdk.h\"\nint a(void) { return shared() + sdk_open(MADE, SIZE); }\n",
+        ),
+        ("b.c", "#define SIZE 1\nint shared(void) { return SIZE; }\n"),
+        ("size.h", "#define SIZE 2\n"),
+        ("build/b.c", "int shared(void) { return 2; }\n"),
+        ("build/made.h", "#include \"size.h\"\n#define MADE 1\n"),
+        ("build/size.h", "#define SIZE 3\n"),
+        ("sdk/sdk.h", "int sdk_open(int a, int b);\n"),
+        (
+            "sdk/sdk.c",
+            "#include \"sdk.h\"\nint shared(void);\nint sdk_open(int a, int b) { return shared(); }\n",
+        ),
+        ("size.c", "#include \"size.h\"\nint size = SIZE;\n"),
+    ];
+    let folder = Folder::new("ranks", &files);
+    let (project, built) = project_and_build(&folder.0, Modes::default()).unwrap();
+    let asked = Asked::new(&project, &folder.0, built.as_ref(), None);
+    let found = name(&asked, "a.c:3").unwrap();
+    for one in [
+        "shared, call: certain",
+        "sdk_open, call: certain",
+        "MADE, value: certain",
+    ] {
+        assert!(found.contains(one), "{one} in {found}");
+    }
+    assert!(
+        found.contains("b.c:2") && !found.contains("build/b.c"),
+        "{found}"
+    );
+    assert!(
+        found.contains("sdk/sdk.c:3") && found.contains("build/made.h:2"),
+        "{found}"
+    );
+    // The header of the project, even if the build has another one.
+    let found = name(&asked, "size.c:2").unwrap();
+    assert!(
+        found.contains("size.h:1") && !found.contains("build/size.h"),
+        "{found}"
+    );
+    // For a file that comes second, all of them are the same.
+    let is_second = |path: &str| project.is_second(project.find_file(path).unwrap());
+    assert!(is_second("sdk/sdk.c") && !is_second("a.c"));
 }
 
 #[test]
@@ -201,21 +369,22 @@ fn build_files() {
     let modes = Modes::default();
     let found = answer(modes);
     assert!(found.contains("SIZE, value: certain") && !found.contains("other/a.h"));
-    let without = Modes {
-        build_files: false,
-        ..modes
-    };
+    let without = Modes { build_files: false };
     let found = answer(without);
     assert!(found.contains("SIZE, value: can't tell") && found.contains("other/a.h"));
 }
 
 /// Changes a folder, and what is different then.
 fn difference_after(folder: &Folder, change: impl FnOnce()) -> Difference {
-    let (modes, reader) = (Modes::default(), Reader::new(&folder.0));
-    let mut old = read_project(&reader, modes).unwrap();
+    let mut old = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
     change();
-    let stamps = (&old.stamps, &mut old.build);
-    let found = difference(&folder.0, &[], modes, stamps, |_| false);
+    let second = old.project.macros().headers().second().clone();
+    let found = difference(
+        &Reader::new(&folder.0),
+        (&old.stamps, &second),
+        &mut old.build,
+        |_| false,
+    );
     found.unwrap().0
 }
 
@@ -244,6 +413,35 @@ fn what_is_different_on_the_disk() {
     assert_eq!(difference_after(&folder, again), code(&[]));
     let remove = || fs::remove_file(folder.0.join("a.c")).unwrap();
     assert_eq!(difference_after(&folder, remove), Difference::More);
+}
+
+/// Without reading everything again.
+#[test]
+fn folders_that_change() {
+    let files = [("a.c", "int a;\n"), ("inc/a.h", "int a;\n")];
+    let folder = Folder::new("dates", &files);
+    let mut found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
+    let path = |path: &str| folder.0.join(path);
+    let mut has_changed = |change: &dyn Fn()| {
+        // The dates of some disks are not precise.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        change();
+        let has_other_dates = found.folders.dates() != found.folders.dates_now();
+        (has_other_dates, found.folders.have_changed(&found.stamps))
+    };
+    assert_eq!(has_changed(&|| ()), (false, false));
+    // Nobody reads what a build and an editor write all the time.
+    let write = |name: &str| fs::write(path(name), "int b;\n").unwrap();
+    assert_eq!(has_changed(&|| write("a.o")), (true, false));
+    assert_eq!(has_changed(&|| write("inc/.a.h.swp")), (true, false));
+    assert_eq!(has_changed(&|| ()), (false, false));
+    // A file that is replaced, as git does it, then a new one.
+    let replace = || {
+        write("inc/new~");
+        fs::rename(path("inc/new~"), path("inc/a.h")).unwrap();
+    };
+    assert_eq!(has_changed(&replace), (true, true));
+    assert_eq!(has_changed(&|| write("b.c")), (true, true));
 }
 
 /// The Makefile says that the other header of the same name is the right one.
@@ -468,8 +666,6 @@ fn of_meson(name: &str, others: &[(&str, &str)], options: &str) -> Folder {
     ];
     files.extend(others);
     let folder = Folder::new(name, &files);
-    folder.git(&["init", "--quiet"]);
-    folder.git(&["add", "."]);
     let root = fs::canonicalize(&folder.0).unwrap();
     let root = root.display();
     let text = format!(
@@ -512,15 +708,12 @@ fn folders_of_the_commands() {
     assert_eq!(first_include(&found, "src/a.c"), ["far/inc/size.h"]);
     // Nothing says it for this one: it is the closest.
     assert_eq!(first_include(&found, "src/b.c"), ["near/size.h"]);
-    // What the build made is with the headers of the system, and not in the project.
-    assert!(found.project.find_file("build/config.h").is_none());
-    assert_eq!(
-        headers_of_system(&found, &folder),
-        ["build/config.h", "build/more.h"]
-    );
-    let made = fs::canonicalize(&folder.0).unwrap().join("build/config.h");
-    let made = found.system.made(made.to_str().unwrap());
-    assert_eq!(made.as_deref(), Some("build/config.h"));
+    // What the build made is there too, but comes second.
+    for path in ["build/config.h", "build/more.h"] {
+        let file = found.project.find_file(path).unwrap();
+        assert!(found.project.is_second(file));
+    }
+    assert!(headers_of_system(&found, &folder).is_empty());
     // A build that is done later is seen.
     let json = folder.0.join("build/compile_commands.json");
     let text = fs::read_to_string(&json).unwrap();
@@ -830,10 +1023,7 @@ fn that_writes_makefiles(name: &str) -> Folder {
             "old.o: ../../src/old.c\n\tcc -c ../../src/old.c\n",
         ),
     ];
-    let folder = Folder::new(name, &files);
-    folder.git(&["init", "--quiet"]);
-    folder.git(&["add", "."]);
-    folder
+    Folder::new(name, &files)
 }
 
 #[test]
@@ -844,7 +1034,7 @@ fn generated_makefiles() {
     let found = read_project(&Reader::new(&folder.0), Modes::default()).unwrap();
     assert_eq!(explained(&found, "src/extra.c"), by_build);
     assert_eq!(first_include(&found, "src/extra.c"), ["far/size.h"]);
-    assert_eq!(headers_of_system(&found, &folder), ["build/made.h"]);
+    assert!(found.project.find_file("build/made.h").is_some());
     // What the project says itself stays the same.
     assert_eq!(explained(&found, "src/main.c"), Explained::ByProject);
     assert_eq!(first_include(&found, "src/main.c"), ["near/size.h"]);
@@ -860,7 +1050,7 @@ fn generated_makefiles() {
     };
     let found = read("A=1");
     assert_eq!(explained(&found, "src/extra.c"), Explained::ByNothing);
-    assert!(headers_of_system(&found, &folder).is_empty());
+    assert!(found.project.find_file("build/made.h").is_none());
     assert!(found.ways.left.builds.contains("build"));
     // This one is in the same folder.
     fs::write(folder.0.join("build/.config"), "CONFIG_A=y\n").unwrap();

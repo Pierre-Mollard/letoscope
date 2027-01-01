@@ -100,6 +100,7 @@ impl Owner {
         );
         Ok(self.show_change(Preview {
             title,
+            from: path,
             sure: moved.changes,
             left,
             ..Preview::default()

@@ -20,11 +20,11 @@ fn change(
         (file.path.clone(), offset)
     };
     let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
-    let committed = |file: &File| file.code.replace(old.1, old.0);
+    let before = |file: &File| file.code.replace(old.1, old.0);
     let world = World::new(&files);
     let found = world.ask(|code| {
         let own = files.iter().find(|file| file.path == path).unwrap();
-        let old_text = committed(own);
+        let old_text = before(own);
         let found = changed_parameters(
             code,
             &path,
@@ -37,7 +37,7 @@ fn change(
         };
         let read_old = |path: &str| -> Option<Arc<[u8]>> {
             let file = files.iter().find(|file| file.path == path)?;
-            Some(committed(file).into_bytes().into())
+            Some(before(file).into_bytes().into())
         };
         let changes = (0..found.count()).map(|number| found.in_file(number, &values, &read_old));
         let changes: Result<Vec<_>, String> = changes.collect();

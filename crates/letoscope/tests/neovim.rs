@@ -66,11 +66,8 @@ fn run_with(script: &str, init: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    for arguments in [&["init", "-q"][..], &["add", "."]] {
-        let mut git = Command::new("git");
-        let git = git.arg("-C").arg(&folder).args(arguments).status();
-        assert!(git.unwrap().success());
-    }
+    // The root of the project.
+    fs::create_dir_all(folder.join(".git")).unwrap();
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/neovim");
     let program = std::env::var("NVIM").unwrap_or_else(|_| "nvim".into());
     let mut child = Command::new(program)

@@ -27,6 +27,12 @@ const MAX_VARIANTS: usize = 64;
 /// A declaration doesn't cross more `#if` than this, those between its braces excluded.
 const MAX_CROSSED: usize = 200;
 
+/// A list of hundreds of macros without any `;`, as a build can write it, is cut in declarations that all reach these limits.
+/// After this number of them, the next ones have smaller limits: each `#if` would be crossed hundreds of times.
+const MAX_TOO_LONG: usize = 20;
+const FEW_VARIANTS: usize = 8;
+const FEW_CROSSED: usize = 10;
+
 /// Beyond this number of tests, the exact condition of a declaration is given up.
 const MAX_CONDITION: usize = 200;
 
@@ -44,6 +50,7 @@ pub(super) fn read(code: Code, directives: &Directives, flow: &Flow) -> Declarat
         found: Declarations::default(),
         arrivals: BTreeMap::new(),
         failed_searches: 0,
+        too_long: 0,
     };
     reader.read();
     let mut found = reader.found;
@@ -115,6 +122,8 @@ struct Reader<'s, 'a> {
     /// reach it are known.
     arrivals: BTreeMap<(usize, Place), Arrival>,
     failed_searches: usize,
+    /// How many declarations have too many `#if`.
+    too_long: usize,
 }
 
 /// How the reading reached a place between two declarations.
@@ -302,10 +311,18 @@ impl<'s> Reader<'s, '_> {
         }
         let mut left = vec![Variant::new(start, &base)];
         let mut endings = Vec::new();
+        let problems = self.found.problems.len();
+        let (most, most_crossed) = match self.too_long < MAX_TOO_LONG {
+            true => (MAX_VARIANTS, MAX_CROSSED),
+            false => (FEW_VARIANTS, FEW_CROSSED),
+        };
         while let Some(variant) = left.pop() {
-            let can_fork = left.len() + endings.len() < MAX_VARIANTS;
-            endings.extend(self.follow(variant, &mut left, can_fork));
+            let can_fork = left.len() + endings.len() < most;
+            endings.extend(self.follow(variant, &mut left, can_fork, most_crossed));
         }
+        let mut problems = self.found.problems[problems..].iter();
+        let is_too_long = problems.any(|one| one.kind == ProblemKind::TooManyVariants);
+        self.too_long += usize::from(is_too_long);
         for ending in &endings {
             if let Some(after) = ending.after {
                 self.arrive(after, Condition::Always);
@@ -321,11 +338,12 @@ impl<'s> Reader<'s, '_> {
         mut now: Variant,
         left: &mut Vec<Variant>,
         can_fork: bool,
+        most_crossed: usize,
     ) -> Option<Ending> {
         loop {
             match self.flow.next(now.place) {
                 None => return Some(self.finish(&now, None)),
-                Some((place, Step::If(fork))) if now.crossed == MAX_CROSSED => {
+                Some((place, Step::If(fork))) if now.crossed >= most_crossed => {
                     let start = fork.start;
                     now.place = place;
                     return Some(self.give_up(&now, start, ProblemKind::TooManyVariants));

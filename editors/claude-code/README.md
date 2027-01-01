@@ -15,7 +15,7 @@ It gives two things, with one server for both, and for the editors of the same p
   | `paths_to` | the calls from `main`, a system call or an interrupt down to a function, also through pointers |
   | `read_code` | the whole code of a function, a type or a macro, with what it needs |
   | `file_links` | what a file really uses in the others, and what uses it |
-  | `change_impact` | what a change of a name can break, or the files that use a field, or what the changes since the last commit touch |
+  | `change_impact` | what a change of a name can break, or the files that use a field |
 
 - **The `LSP` tool of Claude Code**, that asks by place, and the errors after an edit.
 
@@ -27,7 +27,7 @@ Claude Code starts the program `letoscope`, so it has to be in the `PATH`. From 
 cargo install --path crates/letoscope
 ```
 
-To try the plugin once, from the folder of a C project in git:
+To try the plugin once, from the folder of a C project:
 
 ```bash
 claude --plugin-dir ~/letoscope/editors/claude-code
@@ -82,7 +82,7 @@ difference says nothing.
 - It needs Claude Code 2.1.288 or later, for `requestTimeout`: the first question waits until the project is read, which
   takes less than a second for Redis, and about 30 seconds for Linux the first time, then 8.
 - Claude Code doesn't start any LSP server in its cloud sessions. The tools can still be there.
-- The tools look at the dates of the files before each answer, so they see the edits of Claude. A new C file counts even before `git add`.
+- The tools look at the dates of the files before each answer, so they see the edits of Claude. A new C file counts too.
 - `initializationOptions` has `"agent": true`. Without it, the server answers at once and explains the rest in messages that
   only a person sees: see the README of `lsp`.
 - A list doesn't say how sure it is, so the hover does it: how many uses in which folders, how many of them can be the ones of another

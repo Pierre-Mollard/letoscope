@@ -79,7 +79,7 @@ fn is_useless(kind: DiagnosticKind) -> bool {
 fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
     match found.kind {
         kind if is_useless(kind) => DiagnosticSeverity::Hint,
-        DiagnosticKind::ForgottenTwin | DiagnosticKind::Old => DiagnosticSeverity::Hint,
+        DiagnosticKind::Old => DiagnosticSeverity::Hint,
         kind if !kind.is_error() => DiagnosticSeverity::Warning,
         _ if found.is_always => DiagnosticSeverity::Error,
         _ => DiagnosticSeverity::Warning,
@@ -87,7 +87,7 @@ fn severity_of(found: &c_queries::Diagnostic) -> DiagnosticSeverity {
 }
 
 /// The code of each kind: to choose what to show, in the editor or in `letoscope.toml`.
-pub const KINDS: [(DiagnosticKind, &str); 42] = [
+pub const KINDS: [(DiagnosticKind, &str); 41] = [
     (DiagnosticKind::Syntax, "syntax"),
     (DiagnosticKind::MissingFile, "missing-file"),
     (DiagnosticKind::UnknownName, "unknown-name"),
@@ -98,7 +98,6 @@ pub const KINDS: [(DiagnosticKind, &str); 42] = [
     (DiagnosticKind::NeverTrue, "never-true"),
     (DiagnosticKind::Unused, "unused"),
     (DiagnosticKind::UnusedParameter, "unused-parameter"),
-    (DiagnosticKind::ForgottenTwin, "forgotten-twin"),
     (DiagnosticKind::Old, "old"),
     (DiagnosticKind::IgnoredResult, "ignored-result"),
     (DiagnosticKind::Repeated, "repeated"),

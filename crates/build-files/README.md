@@ -62,9 +62,9 @@ For Makefiles and CMake, with values at the end, only one configuration is read:
 `"uname -s=Linux"` for what a command prints (a part of the command is enough). For CMake, what the computer says is
 also an option: `UNIX=1`, `CMAKE_SYSTEM_NAME=Linux`, `HAVE_POLL=1`.
 
-What git doesn't track is ignored: it can be what a build left behind. Without git, all the files
-are read, except the headers and the Makefiles that `./configure` made from a template of the project: it says
-it at their start.
+What a build made, and what a `.gitignore` names, is not read by these commands: it only shows one configuration. `Made` recognizes the
+files of a build from what each tool leaves behind: `CMakeCache.txt`, `config.status`, the folder `meson-private`, the `.config` of Kbuild and
+its `.a.h.cmd` files. Without them, a header or a Makefile that `./configure` made from a template says it at its start.
 
 ## What it gives
 
@@ -204,7 +204,8 @@ For CMake:
 For both:
 
 - A condition with more than 1000 tests only says how many options it depends on, and the names of the first ones.
-- A new file is not seen before `git add`.
+- A file that a rule of a Makefile makes, such as `cc -o gen && ./gen > table.h`, is taken for a file that people wrote, unless a `.gitignore`
+  names it.
 
 For Meson:
 

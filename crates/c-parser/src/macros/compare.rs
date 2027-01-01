@@ -39,6 +39,10 @@ impl Macros {
         numbers.iter().flatten().for_each(|&id| added.remove(id));
         let has_other_includes = |(id, number): (HeaderId, &Option<HeaderId>)| {
             let same = number.is_some_and(|number| {
+                let path = old_headers.path(id);
+                if old_headers.is_second(path) != new_headers.is_second(path) {
+                    return false;
+                }
                 let (old, new) = (old_headers.includes_of(id), new_headers.includes_of(number));
                 let mut pairs = old.list.iter().zip(&new.list);
                 old.list.len() == new.list.len()

@@ -78,11 +78,10 @@ the signature of each function, macro, type and variable that it uses. Instead o
     Tool {
         name: "change_impact",
         own: "impact",
-        about: "With a name: what a change of it can break. Its uses by folder and by #if condition, the calls through pointers, and its \
-other definitions. For a field, with the path of its structure: the files that use it. Without a name: everything that changed in the C code since the last commit of git, what uses it, and what is not \
-used any more.",
+        about: "What a change of a name can break: its uses by folder and by #if condition, the calls through pointers, and its other \
+definitions. For a field, with the path of its structure: the files that use it.",
         arguments: &["name", "path"],
-        required: &[],
+        required: &["name"],
     },
 ];
 

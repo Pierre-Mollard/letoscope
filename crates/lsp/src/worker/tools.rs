@@ -7,14 +7,12 @@ use std::io;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use c_queries::files::is_code;
 use c_queries::{Call, Code, Named, NamedField};
 use lsp_server::RequestId;
 
-use c_project::{Stamp, untracked_files};
+use c_project::Stamp;
 
 use super::{Asked, Owner, Question, Reply, Task, in_parallel, without_crash};
-use crate::changes;
 use crate::hover::quoted;
 use crate::own::{Direction, ToolCall};
 
@@ -75,8 +73,6 @@ impl Owner {
 
     /// An agent changes files without saying it, and asks just after: an answer can't be about the files of before.
     fn look_at_files(&mut self) {
-        /// With more new files than this, they are not the work of an agent.
-        const MOST_NEW: usize = 50;
         let old: Vec<_> = self.disk.stamps.iter().collect();
         let changed = in_parallel(&old, |&(path, old)| {
             let now = Stamp::of(&self.folder.join(path));
@@ -89,14 +85,7 @@ impl Owner {
             self.options = OnceLock::new();
             self.changed.insert(path);
         }
-        let mut new = untracked_files(&self.folder);
-        new.retain(|path| {
-            is_code(path) && !self.disk.added.contains(path) && !self.disk.stamps.contains_key(path)
-        });
-        if !new.is_empty() && new.len() <= MOST_NEW {
-            self.disk.added.append(&mut new);
-            is_other_list = true;
-        }
+        is_other_list |= self.disk.folders.have_changed(&self.disk.stamps);
         if is_other_list {
             self.look();
         }
@@ -116,7 +105,12 @@ impl Owner {
             .unwrap_or(name)
             .trim_end_matches("()");
         let path = call.path.as_deref();
-        if name.is_empty() && matches!(&*call.tool, "find" | "call_tree" | "read" | "paths") {
+        if name.is_empty()
+            && matches!(
+                &*call.tool,
+                "find" | "call_tree" | "read" | "paths" | "impact"
+            )
+        {
             return Ok(Err("a name is needed".into()));
         }
         match &*call.tool {
@@ -125,11 +119,6 @@ impl Owner {
             "read" => Ok(self.read_named(&code, name, path)),
             "paths" => Ok(self.paths_to(&code, id, name, path)),
             "file_links" => Ok(self.links_of_file(&code, path)),
-            "impact" if name.is_empty() => {
-                let reply = self.changes(id)?;
-                let text = reply.result.as_str().map(str::to_owned);
-                Ok(text.ok_or_else(|| reply.refusal.unwrap_or_default()))
-            }
             "impact" => Ok(self.impact(&code, id, name, path)),
             other => Ok(Err(format!("{other} is not a tool"))),
         }
@@ -871,10 +860,8 @@ impl Owner {
             if let Some(summary) = question.and_then(|question| self.summary(code, &question)) {
                 let _ = writeln!(out, "{summary}");
             }
-            let reach = self
-                .reach(code, &one.path, one.word.start, id)
-                .unwrap_or_default();
-            out.push_str(&changes::conditions(&reach));
+            let conditions = self.conditions_of(code, &one.path, one.word.start);
+            out.push_str(&only_when(&conditions));
             out.push('\n');
         }
         if all.len() > 1 {
@@ -892,4 +879,21 @@ impl Owner {
         }
         Ok(out)
     }
+}
+
+/// How many uses are only there under some conditions, one for each line.
+fn only_when(conditions: &BTreeMap<String, usize>) -> String {
+    const MOST: usize = 12;
+    let mut all: Vec<_> = conditions.iter().collect();
+    all.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    let left = all.len().saturating_sub(MOST);
+    let mut out = String::new();
+    for (when, number) in all.into_iter().take(MOST) {
+        let s = if *number == 1 { "" } else { "s" };
+        let _ = writeln!(out, "- {number} use{s} only when {}", quoted(when));
+    }
+    if left > 0 {
+        let _ = writeln!(out, "- and {left} other conditions");
+    }
+    out
 }

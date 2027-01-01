@@ -20,7 +20,6 @@ local defaults = {
     build = "<leader>cb",
     needs = "<leader>cw",
     macro = "<leader>ce",
-    changes = "<leader>cg",
     versions = "<leader>cv",
     paths = "<leader>cp",
     targets = "<leader>ct",
@@ -38,10 +37,9 @@ local defaults = {
   completion = false,
   -- "clangd": the two work together, and each question goes to only one of them.
   beside = nil,
-  -- For the server: the build to look at, the folder of the index, and `twins = false`.
+  -- For the server: the build to look at, and the folder of the index.
   build = nil,
   index = nil,
-  twins = nil,
 }
 
 local titles = {
@@ -56,7 +54,6 @@ local titles = {
   build = "Look at one build",
   needs = "What this line needs to be compiled",
   macro = "Macro, step by step",
-  changes = "What my changes touch",
   versions = "Versions side by side",
   paths = "How the program arrives here",
   targets = "Everything that the project can build",
@@ -209,9 +206,6 @@ local function show_text(text, client, is_markdown)
   vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = buffer, desc = "Close" })
   vim.api.nvim_win_set_height(0, math.min(vim.api.nvim_buf_line_count(buffer) + 1, 20))
 end
-
---- What the changes since the last commit touch.
-function M.changes() command("letoscope.changes", {}, function(text) show_text(text, M.client()) end) end
 
 --- The programs, the libraries, the generated files, and the names such as `clean`.
 function M.targets() command("letoscope.targets", {}, function(text) show_text(text, M.client(), false) end) end
@@ -437,7 +431,6 @@ function M.setup(given)
       beside = options.beside,
       build = options.build,
       index = options.index,
-      twins = options.twins,
     },
     handlers = {
       -- The server says there that it isn't sure, or why there is no answer. A plugin can remove the one of Neovim: noice.nvim does it.

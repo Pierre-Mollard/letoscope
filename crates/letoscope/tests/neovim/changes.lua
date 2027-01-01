@@ -29,18 +29,12 @@ local function gd(file, word, to, line)
   press("gd", file, word, there, "gd on " .. word .. " has to lead to " .. to .. ":" .. line)
 end
 
-local function git(...) assert(vim.system({ "git", ... }):wait().code == 0) end
-local function commit()
-  git("add", "--all")
-  git("-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--message", "a")
-end
+local function move(from, to) assert(vim.uv.fs_rename(from, to)) end
 
 local ok, wrong = pcall(function()
   vim.cmd.edit("main.c")
   assert(vim.wait(20000, function() return is_ready end, 5), "the project is not read")
-  commit()
-  git("checkout", "--quiet", "-b", "other")
-  -- A new file, written in the editor: git doesn't know it yet.
+  -- A new file, written in the editor.
   vim.cmd.edit("new.c")
   vim.fn.setline(1, { '#include "queue.h"', "void fresh(void) { push(2); }" })
   vim.cmd.write()
@@ -51,13 +45,13 @@ local ok, wrong = pcall(function()
   vim.cmd.edit("main.c")
   vim.cmd("silent! bwipeout queue.c")
   vim.fn.mkdir("src")
-  git("mv", "queue.c", "src/queue.c")
+  move("queue.c", "src/queue.c")
   gd("main.c", "push", "src/queue.c", 2)
-  commit()
-  -- And back to the first branch, where the new file isn't.
+  -- And back, without the new file.
   vim.cmd.edit("main.c")
   vim.cmd("silent! bwipeout new.c src/queue.c")
-  git("checkout", "--quiet", "-")
+  move("src/queue.c", "queue.c")
+  assert(vim.uv.fs_unlink("new.c"))
   gd("main.c", "push", "queue.c", 2)
   press("gr", "main.c", "push", count(3), "gr on push has to give 3 places")
 end)

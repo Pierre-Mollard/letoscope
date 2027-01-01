@@ -154,6 +154,12 @@ impl Project {
     /// same build are only there when nothing else is: `has_own` says that the C code already gives one.
     pub(crate) fn symbols_for(&self, name: &str, path: &str, has_own: bool) -> Vec<OtherPlace> {
         let mut found: Vec<_> = self.symbols(name, true).collect();
+        // Those that come second are only there when there is no other one.
+        let headers = self.macros().headers();
+        let is_first = |place: &OtherPlace| !headers.is_second(self.other_name(*place).0);
+        if !headers.second().is_empty() && (has_own || found.iter().any(is_first)) {
+            found.retain(is_first);
+        }
         let is_together = |place: &OtherPlace| self.can_meet(path, self.other_name(*place).0);
         if has_own || found.len() > 1 && found.iter().any(is_together) {
             found.retain(is_together);
