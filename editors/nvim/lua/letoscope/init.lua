@@ -287,13 +287,37 @@ local function default_command()
   return { vim.uv.fs_stat(built) and built or "letoscope", "lsp" }
 end
 
+-- What the folder of a project has, when nothing else says where it is.
+local BUILD_FILES = { "Makefile", "makefile", "GNUmakefile", "Kbuild", "CMakeLists.txt", "meson.build", "configure.ac", "configure" }
+
+--- The folder of the project of a file, without git: an archive has no `.git`.
+local function root_without_git(file)
+  local home = vim.fs.normalize(vim.uv.os_homedir() or "/")
+  -- Neither the folder of the user nor what is around it is a project: all of it would be read.
+  local function can_be(folder) return folder ~= "/" and not vim.startswith(home .. "/", folder .. "/") end
+  local around = vim.iter(vim.fs.parents(file)):filter(can_be):totable()
+  for _, folder in ipairs(around) do
+    if vim.uv.fs_stat(folder .. "/letoscope.toml") then return folder end
+  end
+  -- The highest one: each folder of Linux has its `Makefile`.
+  for index = #around, 1, -1 do
+    for _, name in ipairs(BUILD_FILES) do
+      if vim.uv.fs_stat(around[index] .. "/" .. name) then return around[index] end
+    end
+  end
+  local here = vim.fs.normalize(vim.fn.getcwd())
+  return vim.list_contains(around, here) and here or nil
+end
+
 local function root(buffer, on_dir)
+  local file = vim.fs.normalize(vim.api.nvim_buf_get_name(buffer))
   -- A submodule only has a file `.git`: it is read with the project around it.
-  local file = vim.api.nvim_buf_get_name(buffer)
   local git = vim.fs.find(".git", { path = vim.fs.dirname(file), upward = true, type = "directory" })[1]
+  local folder = git and vim.fs.dirname(git) or vim.fs.root(buffer, ".git")
   -- A header of the system is in no project: the server that is already there answers for it.
+  if not folder and not vim.startswith(file, "/usr/") then folder = root_without_git(file) end
   local client = M.client()
-  on_dir(git and vim.fs.dirname(git) or vim.fs.root(buffer, ".git") or client and client.root_dir)
+  on_dir(folder or client and client.root_dir)
 end
 
 local function complete_each_letter(client, buffer)

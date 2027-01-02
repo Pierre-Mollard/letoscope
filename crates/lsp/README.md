@@ -75,6 +75,8 @@ vim.keymap.set("n", "gH", function()
 end)
 ```
 
+This short version only finds a project that has a `.git`. The plugin also finds the others.
+
 With LazyVim, only the last ones are needed: `<leader>cb`, `<leader>cw`, and `gH`, for example on `<leader>ch`. It has its own ones for the others: `gd`, `gr`,
 `gD`, `gI` and `<leader>cr`, `<leader>ss` for the outline, `<leader>sS` for the search. For the completion, a plugin such as blink.cmp or
 nvim-cmp asks the server by itself. Without any plugin, copy the part of

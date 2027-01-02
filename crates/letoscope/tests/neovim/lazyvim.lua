@@ -63,7 +63,9 @@ local ok, wrong = pcall(function()
     return window ~= nil
   end, "the window is not there")
   local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(window), 0, -1, true)
-  check(vim.deep_equal(lines, { "this line needs CONFIG_FAST" }), "the window says " .. vim.inspect(lines))
+  -- This project has no build file.
+  local unknown = "nothing says how the file is compiled: configure the project, or give a compile_commands.json"
+  check(vim.deep_equal(lines, { "this line needs CONFIG_FAST", unknown }), "the window says " .. vim.inspect(lines))
   check(#said == 0, "it is also in a message: " .. vim.inspect(said))
 end)
 if not ok then io.stderr:write(tostring(wrong) .. "\n") end

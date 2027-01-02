@@ -45,6 +45,12 @@ One point is one file, source or header.
 type, a macro. Includes are recorded separately, so that they can be displayed too, and so that
 unused includes can be shown.
 
+Decided by Pierre on 2027-01-02 (LETO-38):
+
+- The links that are not sure are in the graph too: "depends on the build", "can't tell" and "possible". Each one keeps its kind, so that
+  the map can filter them later.
+- Several uses between two files are one link, with their count and the list of the uses.
+
 Proposed: tell apart an include that is useless from one that is only used for what it includes
 itself. Removing the second one breaks the build.
 
@@ -620,6 +626,10 @@ Proposed, and already done, to be reviewed by Pierre:
   a parameter. (+) It is never said to be
   sure, even with only one function. (+) Without the structure, the functions of all the fields with this name are shown, with a
   message.
+- The plugin finds the folder of the project without git too, for example for an archive (Pierre, 2027-01-02). (+) It takes the first one that
+  exists: the folder around the file with a `.git`, the one with a `letoscope.toml`, the highest one with a build file, such as a `Makefile` or a
+  `CMakeLists.txt`, then the folder where Neovim was started, when the file is in it. (+) The folder of the user, and those around it, are never
+  a project. (+) For a file that is in none of them, such as a header of the system, the server that is already there answers.
 - A plugin for Neovim, in `editors/nvim`, shows what LSP can't: the conditions of the places in the lists, the selected build in the status
   line, and what a macro becomes step by step, in a window. It also has all the keys and the settings in one line. (+) At each step, all the
   macros that are there are replaced once. (+) It has its own search of the names in the C files, since the one of LazyVim hides the macros and

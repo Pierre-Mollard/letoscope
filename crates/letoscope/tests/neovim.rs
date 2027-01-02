@@ -106,6 +106,12 @@ fn navigation() {
 
 #[test]
 #[ignore = "needs Neovim"]
+fn project_folder() {
+    run_with("folder.lua", "with-plugin.lua");
+}
+
+#[test]
+#[ignore = "needs Neovim"]
 fn completion() {
     run("completion.lua");
 }

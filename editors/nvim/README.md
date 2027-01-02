@@ -48,6 +48,17 @@ require("letoscope").setup()
 
 Remove the configuration of `lsp/README.md` if it is there: the plugin has it.
 
+## The folder of the project
+
+The plugin takes the first one that exists:
+
+1. the folder around the file that has a `.git`;
+2. the one that has a `letoscope.toml`. An empty one is enough;
+3. the highest one that has a build file: `Makefile`, `CMakeLists.txt`, `meson.build`, `configure`...;
+4. the folder where Neovim was started, when the file is in it.
+
+Your home folder is never a project. For a header of the system, the project that is already open answers.
+
 ## The keys
 
 They are only in the C files, and replace the ones of LazyVim there.
