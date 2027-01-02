@@ -27,6 +27,8 @@ All the offsets are in bytes from the start of a file. `c_parser::Source::positi
 |---|---|
 | `Project::new(macros, contents)` | the project. `macros` must have all the headers, as those given to `FileContent::read` |
 | `files()`, `file(id)`, `find_file(path)` | the files: numbers, a `File`, or the number from a path |
+| `built_when(file)` | when a file is compiled, as the build files write it. `None` when they don't say it |
+| `texts_given_by(file)` | the texts that it gives to a field or to a macro: each with the field, and its offset |
 | `name(id)`, `find_name(text)` | the text of a name, or its number |
 | `declared_as(name)`, `places(file)` | the `Place`s that declare or define a name, or everything in a file |
 | `declared(place)`, `name_of(place)` | what is declared there: a `Declared`, and its name |

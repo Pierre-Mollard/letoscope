@@ -51,6 +51,26 @@ Decided by Pierre on 2027-01-02 (LETO-38):
   the map can filter them later.
 - Several uses between two files are one link, with their count and the list of the uses.
 
+Written (LETO-38): `letoscope graph <folder>` prints the files, the links and the includes. The precisions added while writing it, to be reviewed:
+
+- (+) The kind of a link is the one of its surest use. Each use keeps its own kind and its own condition.
+- (+) A call is linked with the file that defines the function, and with the header that only declares it. This second link is certain when it is
+  the only declaration that the file includes, even if nobody can tell which definition is called.
+- (+) A file in assembly, a linker script or a device tree is a point when it shares a name with the C code. A device tree uses its drivers.
+- (+) What a file uses in itself, or outside the project, is not in the graph.
+- (+) The types are always followed, to know what the calls through a pointer can reach. When they don't say it, the call goes to all that is stored in
+  a field with the same name, as "can't tell".
+
+Measured on 2027-01-02:
+
+| | Files | Links | Uses | Certain | Depends on the build | Possible | Can't tell | Time | Memory |
+|---|---|---|---|---|---|---|---|---|---|
+| Redis | 698 | 6,193 | 129,445 | 76 % | 8 % | 3 % | 13 % | 0.8 s | 0.2 GB |
+| U-Boot | 18,755 | 364,629 | 2.4 M | 30 % | 8 % | 4 % | 58 % | 8.5 s | 0.6 GB |
+| Linux | 62,778 | 3,518,954 | 25 M | 44 % | 5 % | 6 % | 44 % | 47 s | 5.7 GB |
+
+In Linux, many of the "can't tell" are a name that each processor has: a driver that calls `memcpy` is linked with the one of each processor.
+
 Proposed: tell apart an include that is useless from one that is only used for what it includes
 itself. Removing the second one breaks the build.
 

@@ -528,6 +528,12 @@ impl Project {
         compiled.as_ref()
     }
 
+    /// When a file is compiled, or can be read when it is a header, as the build files write it. `None` when they don't say it.
+    pub fn built_when(&self, file: FileId) -> Option<Condition> {
+        let compiled = self.compiled(file)?;
+        Some(Self::without_marks(&compiled.condition))
+    }
+
     /// How the `#include`s of a header are written, when the compiler looks for it in its folders. `None` when another
     /// file reads it from its own folder.
     fn written_includes(&self, file: FileId) -> Option<Vec<&str>> {

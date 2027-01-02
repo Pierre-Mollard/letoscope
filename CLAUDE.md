@@ -80,9 +80,9 @@ A name starts with `c-` when the crate knows C. A new language brings its own pa
   LSP or editors
 - `lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents (MCP). It
   knows nothing about C: it asks `c-queries`
-- `letoscope`: the only program. It reads the command, and starts the right part: `letoscope lsp`, `letoscope mcp`, and
-  later the map
-- `lang-c`: C code to graph, with `c-linker`
+- `letoscope`: the only program. It reads the command, and starts the right part: `letoscope lsp`, `letoscope mcp`,
+  `letoscope graph`, which prints the graph of a project, and later the map
+- `c-graph`: turns the links of `c-linker` into the graph of `model`. It doesn't read the disk
 - `store`: saves and loads the index, in SQLite
 - `editor`: opens code, Neovim first
 - `protocol`: messages between the server and the page

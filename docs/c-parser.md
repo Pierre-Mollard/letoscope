@@ -21,7 +21,7 @@
   everything.
 - No dependency outside the Rust standard library.
 - `c-linker` uses it, and finds which definition a name refers to across files (see
-  [c-linker.md](c-linker.md)). `lang-c` then turns the result into letoscope's graph.
+  [c-linker.md](c-linker.md)). `c-graph` then turns the result into letoscope's graph.
 
 ## Read the code as it is written
 

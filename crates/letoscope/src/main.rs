@@ -1,5 +1,7 @@
-//! The program `letoscope`: it reads the command, and starts the right part. For now, the LSP server, or the tools of a
-//! coding agent.
+//! The program `letoscope`: it reads the command, and starts the right part. For now, the LSP server, the tools of a
+//! coding agent, or the graph of a project.
+
+mod graph;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -12,7 +14,9 @@ Usage:
   letoscope mcp                      the tools of a coding agent, with the same server. The agent starts it
   letoscope lsp --stay <minutes>     the same as lsp, with another time. Also for mcp
   letoscope lsp --alone              a server for this editor only. Also for mcp
-  letoscope lsp --record <file>      the same, and all the messages are written in this file, with the code in them";
+  letoscope lsp --record <file>      the same, and all the messages are written in this file, with the code in them
+
+  letoscope graph <folder>           print the files of a project, and the links between them: what the map will draw";
 
 /// Reading a project asks for a lot of small pieces of memory, in several threads: it is faster than the one of the system.
 #[global_allocator]
@@ -36,6 +40,7 @@ fn main() -> ExitCode {
             lsp::mcp(Some(Duration::from_secs(60 * minutes)))
         }
         ["mcp", "--alone"] => lsp::mcp(None),
+        ["graph", folder] => graph::print(folder.as_ref()),
         ["lsp", "--record", path] => lsp::alone(Some(path.as_ref())),
         // The relay starts it.
         #[cfg(unix)]

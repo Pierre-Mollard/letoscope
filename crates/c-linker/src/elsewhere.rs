@@ -7,6 +7,7 @@ use std::ops::Range;
 use c_parser::{Condition, Includes};
 
 use crate::file::File;
+use crate::names::NameId;
 use crate::project::{FileId, Place, Project};
 use crate::view::{Link, LinkKind, Links};
 
@@ -234,6 +235,15 @@ impl Project {
             one.is_symbol() && !one.is_static() && one.is_defined()
         };
         places.iter().copied().filter(is_shared).collect()
+    }
+
+    /// The texts that a file gives to a field or to a macro: each one with the field, and its offset.
+    pub fn texts_given_by(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = (&str, Option<NameId>, u32)> {
+        let texts = self.file(file).texts.iter();
+        texts.map(|one| (self.name(one.text), one.field, one.start))
     }
 
     /// Where the C code gives a text to a field with this name, or to a macro: each file with an offset.
