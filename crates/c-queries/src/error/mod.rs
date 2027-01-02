@@ -485,19 +485,45 @@ impl Checker<'_> {
             MistakeKind::MissingRound => "a `)` is missing",
             MistakeKind::MissingSquare => "a `]` is missing",
             MistakeKind::ExtraRound => "this `)` closes nothing",
+            MistakeKind::MissingName => "a name is missing",
+            MistakeKind::MissingOpen => "a `(` is missing",
+            MistakeKind::MissingWhile => "the `while` of this `do` is missing",
+            MistakeKind::LoneElse => "there is no `if` before this `else`",
+            MistakeKind::ShortFor => "a `for` needs two `;`: one is missing",
+            MistakeKind::LongFor => "a `for` needs two `;`: there are too many of them",
+            MistakeKind::MissingParameter => "a parameter is missing",
+            MistakeKind::MissingComma => "a `,` is missing",
+            MistakeKind::CommaForSemicolon => "a `;` is needed here, and not a `,`",
+            MistakeKind::SemicolonForComma => "a `,` is needed here, and not a `;`",
         };
-        let after = if found.kind == MistakeKind::ExtraRound {
-            ""
-        } else {
-            " after this"
+        let after = match found.kind {
+            MistakeKind::ExtraRound
+            | MistakeKind::LoneElse
+            | MistakeKind::ShortFor
+            | MistakeKind::LongFor
+            | MistakeKind::CommaForSemicolon
+            | MistakeKind::SemicolonForComma => "",
+            _ => " after this",
         };
         let end = found.range.end;
-        let fix = (found.kind == MistakeKind::MissingSemicolon).then(|| Fix {
-            title: "add the `;`".into(),
-            edits: vec![(end..end, ";".into())],
+        let fix = match found.kind {
+            MistakeKind::MissingSemicolon => Some(("add the `;`", end..end, ";")),
+            MistakeKind::MissingComma => Some(("add the `,`", end..end, ",")),
+            MistakeKind::CommaForSemicolon => Some(("write a `;`", found.range.clone(), ";")),
+            MistakeKind::SemicolonForComma => Some(("write a `,`", found.range.clone(), ",")),
+            _ => None,
+        };
+        let fix = fix.map(|(title, range, text)| Fix {
+            title: title.into(),
+            edits: vec![(range, text.into())],
         });
+        let is_bracket = matches!(
+            found.kind,
+            MistakeKind::MissingRound | MistakeKind::MissingSquare
+        );
         let other = found
             .open
+            .filter(|_| is_bracket)
             .map(|open| (open..open + 1, "this one is not closed".to_owned()));
         Some(Diagnostic {
             range: found.range.clone(),

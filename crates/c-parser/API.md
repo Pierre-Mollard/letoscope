@@ -471,9 +471,9 @@ can't read. `list` gives the `Mistake`s, and `problems` all that the parser coul
 | Field | Type | Meaning |
 |---|---|---|
 | `range` | `Range<usize>` | the last word before what is missing |
-| `kind` | `MistakeKind` | a `;`, a `:`, an operator, a value, a `)` or a `]` that is missing, or a `)` too many |
+| `kind` | `MistakeKind` | what is missing: a `;`, a `:`, a `,`, an operator, a value, a name, a parameter, a bracket, a `while`... What is there and should not be: a `)`, an `else`. Or a `,` for a `;`, and the other way |
 | `at` | `usize` | what comes after it |
-| `open` | `Option<usize>` | the bracket that is not closed |
+| `open` | `Option<usize>` | the bracket that is not closed, or the start of what isn't finished |
 | `names` | `Vec<usize>` | names that make it right if one of them is a macro that the parser doesn't know. The caller has to check them |
 | `when` | `Condition` | when this code is there |
 

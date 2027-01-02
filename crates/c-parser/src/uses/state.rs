@@ -15,6 +15,12 @@ pub(super) struct State {
     pub locals: Vec<Local>,
     /// The statements that are not finished, when the end of one of them matters.
     pub unfinished: Vec<Unfinished>,
+    /// The `if`, `do`... whose end isn't read. Only when the mistakes are asked.
+    pub statements: Vec<Header>,
+    /// The last token ends a statement.
+    pub after_statement: bool,
+    /// The `while` that comes is the end of a `do`.
+    pub after_do: bool,
     /// The last token.
     pub previous: Option<usize>,
     /// The last token ends a value: a `*` or a `(` after it doesn't start another one.
@@ -103,6 +109,22 @@ pub(super) enum UnfinishedKind {
     If,
     /// `while` follows.
     Do,
+}
+
+/// The start of a statement that contains another one.
+#[derive(Clone, Copy)]
+pub(super) struct Header {
+    /// The number of open brackets around it.
+    pub depth: usize,
+    pub kind: HeaderKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum HeaderKind {
+    If,
+    Do,
+    /// Nothing comes after what it contains: a `for`, an `else`...
+    Other,
 }
 
 impl Local {
@@ -252,6 +274,9 @@ impl State {
             frames: vec![Frame::new(Kind::File)],
             locals: Vec::new(),
             unfinished: Vec::new(),
+            statements: Vec::new(),
+            after_statement: false,
+            after_do: false,
             previous: None,
             after_value: false,
             expected: Expected::Nothing,
@@ -387,10 +412,18 @@ impl State {
         {
             self.locals.pop();
         }
+        while self.statements.pop_if(|last| last.depth > length).is_some() {}
         let is_closed = |statement: &Unfinished| statement.depth > length;
         while self.unfinished.last().is_some_and(is_closed) {
             self.unfinished.pop();
         }
+    }
+
+    /// Takes the last header at this place.
+    pub fn pop_header(&mut self) -> Option<HeaderKind> {
+        let depth = self.frames.len();
+        let last = self.statements.pop_if(|last| last.depth == depth);
+        last.map(|last| last.kind)
     }
 
     /// How many statements are not finished. A file made by a machine can have more of them than what fits: the last

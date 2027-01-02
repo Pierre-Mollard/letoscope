@@ -10,7 +10,7 @@ use crate::code::Code;
 use crate::declaration::{Declaration, DeclarationKind, Declarations};
 use crate::file::Asked;
 use crate::hash::HashSet;
-use crate::mistake::{Mistake, MistakeKind};
+use crate::mistake::Mistake;
 use crate::problem::Problem;
 use crate::token::Token;
 use crate::uses::{LocalNames, SetId, Use, UseKind, Uses};
@@ -256,7 +256,7 @@ impl Restorer<'_, '_, '_> {
                 }
             )
         });
-        if found.kind == MistakeKind::MissingValue && has_macro {
+        if found.kind.can_be_cut() && has_macro {
             return None;
         }
         let is_from_macro = |offset: usize| {

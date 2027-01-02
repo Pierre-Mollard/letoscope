@@ -36,7 +36,6 @@ use crate::declaration::{DeclarationKind, Declarations};
 use crate::directive::Directives;
 use crate::file::{Asked, read_code};
 use crate::headers::Includes;
-use crate::mistake::MistakeKind;
 use crate::problem::{Problem, ProblemKind};
 use crate::source::Source;
 use crate::token::Token;
@@ -129,7 +128,7 @@ pub(crate) fn read(
     }
     for mistake in &mut first.uses.mistakes {
         // `MACRO(return a)`, `MACRO(a, ==, b)`: what it does with its arguments counts.
-        let is_around = mistake.open.is_some() || mistake.kind == MistakeKind::MissingValue;
+        let is_around = mistake.open.is_some() || mistake.kind.can_be_cut();
         let after = mistake.at;
         mistake.names.retain(|&name| {
             let is_value = !is_around && replacer.is_value(name, name == after);

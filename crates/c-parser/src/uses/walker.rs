@@ -850,6 +850,9 @@ impl<'s, 'a> Walker<'s, 'a> {
         if state.expected == Expected::Parentheses(Kind::Assembly) {
             return;
         }
+        if self.checker.is_some() {
+            self.start_header(state, &text);
+        }
         state.restart();
         state.set_mode(Mode::Expression);
         match &*text {
@@ -935,6 +938,7 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     fn end_statement(&self, state: &mut State, place: Place) {
+        state.after_statement = self.checker.is_some();
         if state.is_in_statement() {
             let next_is = |word| self.next_is(place, &[word]);
             state.end_statement(next_is("else"), next_is("while"));

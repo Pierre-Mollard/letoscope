@@ -286,7 +286,7 @@ missing after this, when `defined(CONFIG_SMP)`".
 
 | It shows | Its code |
 |---|---|
-| code that isn't C: a `;`, a bracket, a comma or a value that is missing, a brace that is never closed, an `#if` without its `#endif` | `syntax` |
+| code that isn't C: a `;`, a bracket, a comma, a value or a name that is missing, also outside the functions; an `else` without its `if`, a `do` without its `while`, a `for` without its two `;`; a brace that is never closed, an `#if` without its `#endif` | `syntax` |
 | a call with too many arguments, or not enough | `arguments` |
 | a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
 | a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter`. Also a local variable that is used outside of its block, or before its declaration | `unknown-name` |
@@ -379,7 +379,7 @@ or alone on the line before: `// letoscope: ignore missing-return`. Without any 
 it changes, and a message says when a name in it is wrong. What the configuration of the editor says comes before.
 
 A repair is a "code action": `gra` in Neovim, `<leader>ca` in LazyVim. It adds or removes an `#include`, corrects a name, a path or a
-guard, and adds a `;`. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
+guard, adds a `;` or a `,`, and replaces one by the other. When two names are as close, nothing is offered. When the project includes headers that nobody knows here, only a
 local variable is close enough to be sure, and the other names that nothing declares are not shown.
 
 In a header that a big part of the project includes, the useless `#include`s come after the rest: up to 3 s later in Linux. The server still

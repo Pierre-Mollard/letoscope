@@ -136,6 +136,191 @@ fn code_that_is_not_c() {
     }
 }
 
+/// A value, a name or a part of a statement.
+#[test]
+fn something_is_missing() {
+    let value = "a value is missing after this";
+    let name = "a name is missing after this";
+    for (code, at, message) in [
+        ("a = a * / 2;", "*", value),
+        ("a = a & ;", "&", value),
+        ("a = / a;", "=", value),
+        ("= a;", "{", value),
+        ("return / a;", "return", value),
+        ("int c[2]; a = c[];", "[", value),
+        ("a = ();", "(", value),
+        ("a = (int);", ")", value),
+        ("a = sizeof();", "(", value),
+        ("a = sizeof;", "sizeof", value),
+        ("if () stop();", "(", value),
+        ("while () stop();", "(", value),
+        ("a = a ? 1 : ;", ":", value),
+        ("int c[] = { 1, , 2 };", ",", value),
+        ("int c[] = { , 2 };", "{", value),
+        ("switch (a) { case : stop(); }", "case", value),
+        ("a = s->;", "->", name),
+        ("a = s->1;", "->", name),
+        ("goto ;", "goto", name),
+        ("int b, ;", ",", name),
+        ("a = a ? 1;", "1", "a `:` is missing after this"),
+        (
+            "switch (a) { default stop(); }",
+            "default",
+            "a `:` is missing after this",
+        ),
+        ("if a) stop();", "if", "a `(` is missing after this"),
+        ("while a stop();", "while", "a `(` is missing after this"),
+        ("if if (a) stop();", "if", "a `(` is missing after this"),
+        (
+            "else stop();",
+            "else",
+            "there is no `if` before this `else`",
+        ),
+        (
+            "if (a) stop(); stop(); else stop();",
+            "else",
+            "there is no `if` before this `else`",
+        ),
+        (
+            "while (a) stop(); else stop();",
+            "else",
+            "there is no `if` before this `else`",
+        ),
+        (
+            "do { a--; } stop();",
+            "}",
+            "the `while` of this `do` is missing after this",
+        ),
+        (
+            "do a--; while (a) stop();",
+            ")",
+            "a `;` is missing after this",
+        ),
+        (
+            "for (a = 0; a < 2) stop();",
+            "2",
+            "a `for` needs two `;`: one is missing",
+        ),
+        (
+            "for (a = 0; a < 2; a++; a) stop();",
+            "a",
+            "a `for` needs two `;`: there are too many of them",
+        ),
+        ("int b, int c;", ",", "a `;` is needed here, and not a `,`"),
+    ] {
+        let mut found = in_function(code);
+        found.retain(|one| !one.contains("nothing uses"));
+        assert_eq!(found, [format!("{at}: {message}")], "{code}");
+    }
+}
+
+fn is_about_syntax(message: &str) -> bool {
+    ["missing", "need", "no `if`"]
+        .iter()
+        .any(|part| message.contains(part))
+}
+
+#[test]
+fn nothing_is_missing() {
+    for code in [
+        "if (a) stop(); else if (a > 1) stop(); else stop();",
+        "if (a) for (;;) if (a) stop(); else stop(); else stop();",
+        "if (a) do a--; while (a); else stop();",
+        "do if (a) a--; else a++; while (a); while (a) a--;",
+        "if (a) { } else { } if (a) ; else ;",
+        // Each side has its own `if`, or its own `else`.
+        "#ifdef FAST\n    if (a)\n#else\n    if (a > 1)\n#endif\n        stop();\n    else\n        stop();",
+        "if (a) { stop(); }\n#ifdef FAST\n    else if (a > 1) { stop(); }\n#endif\n    else { stop(); }",
+        "if (a) { stop(); }\n#ifdef FAST\n#else\n    else { stop(); }\n#endif\n    stop();",
+        "#ifdef FAST\n    if (a)\n        stop();\n    else\n#endif\n        stop();",
+        "a = a ?: 1; a = a ? a ? 1 : 2 : 3; a = -a * -1 & ~a; a = *&a;",
+        "int c[2] = { [0] = 1, [1] = 2, }; struct shape t = { .size = 1, }; a = (int[]){ 1 }[0];",
+        "int (*f[])(int, int) = { run }; a = f[0](a, 1); a = sizeof(int *) + sizeof a;",
+        "a = (int)(unsigned char)-a; a = (int)*&a; end: ; goto end;",
+        "switch (a) { case 1: ; case 2 ... 3: break; default: ; }",
+        "for (;;) ; for (int b = 0, c = 1; b < c; b++, c--) { }",
+        "__asm__ goto (\"\" : : : : end); end: return 1;",
+    ] {
+        let found = in_function(code);
+        assert!(
+            !found.iter().any(|one| is_about_syntax(one)),
+            "{code}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn mistakes_outside_the_functions() {
+    let last = "int g(void) { return 1; }\n";
+    for (code, expected) in [
+        ("struct a { int b; }\n", "}: a `;` is missing after this"),
+        (
+            "struct a { int b int c; };\n",
+            "b: a `;` is missing after this",
+        ),
+        ("struct a { int b };\n", "b: a `;` is missing after this"),
+        (
+            "struct a {\n    int *b\n    int c;\n};\n",
+            "b: a `;` is missing after this",
+        ),
+        (
+            "struct a { int b, int c; };\n",
+            ",: a `;` is needed here, and not a `,`",
+        ),
+        ("int b\n", "b: a `;` is missing after this"),
+        ("int b = 1\n", "1: a `;` is missing after this"),
+        ("int f(int a)\n", "): a `;` is missing after this"),
+        ("int f(int a int b);\n", "a: a `,` is missing after this"),
+        ("int f(int a, );\n", ",: a parameter is missing after this"),
+        (
+            "enum a { B; C };\n",
+            ";: a `,` is needed here, and not a `;`",
+        ),
+        (
+            "enum a {\n    B\n    C\n};\n",
+            "B: a `,` is missing after this",
+        ),
+    ] {
+        assert_eq!(
+            wrong(&format!("// file: a.c\n{code}{last}")),
+            [expected],
+            "{code}"
+        );
+    }
+    for code in [
+        "int f(a, b) int a; char *b; { return a + *b; }\n",
+        "struct a { int b; } static c;\n",
+        "struct a { int b : 3, c : 2; int *d, e[2]; } __attribute__((packed));\n",
+        "struct a { int b NAME(c); int d OTHER; };\n",
+        "static int API\nf(void) { return f(); }\nint (*h)(void) = f;\n",
+        "enum a { B NAME, C NAME(1), D = 2 NAME, };\n",
+        "MACRO(a)\nint b;\n",
+    ] {
+        let found = wrong(&format!("// file: a.c\n{code}{last}"));
+        assert!(
+            !found.iter().any(|one| is_about_syntax(one)),
+            "{code}: {found:?}"
+        );
+    }
+}
+
+/// The repair is beside each one.
+#[test]
+fn repairs_of_the_syntax() {
+    for (code, expected) in [
+        ("struct a { int b int c; };", "struct a { int b; int c; };"),
+        ("struct a { int b, int c; };", "struct a { int b; int c; };"),
+        ("enum a { B; C };", "enum a { B, C };"),
+        ("int f(int a int b);", "int f(int a, int b);"),
+    ] {
+        let found = ask(&format!("// file: a.c\n{code}\n"));
+        let (range, text) = found[0].1.fix.as_ref().unwrap().edits[0].clone();
+        let mut code = code.to_owned();
+        code.replace_range(range, &text);
+        assert_eq!(code, expected);
+    }
+}
+
 #[test]
 fn braces() {
     let code = |code: &str| wrong(&format!("// file: a.c\n{code}"));

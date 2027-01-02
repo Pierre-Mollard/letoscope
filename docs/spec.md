@@ -535,6 +535,10 @@ Proposed, and already done, to be reviewed by Pierre:
   calls nothing. Nothing is said when a macro of the function has their name, or isn't known.
 - (+) On a name that nothing declares, the closest one that can be written there is offered: one letter can be wrong, or two in a long
   name. A missing `;` can be added.
+- What is missing in the code is shown while typing (LETO-141, groups 1 to 3, asked by Pierre on 2027-01-02): a value, a name, a `;` or a `,`
+  outside the functions, and the statements that are badly formed, such as an `else` without its `if`. (+) A missing `,` can be added, and a `;`
+  in the place of a `,` can be replaced. (+) Nothing is said of an `else` or a `do` when the braces of the file are wrong. (+) In an `enum`,
+  two names on the same line can be a value and its attribute: the second one must be known.
 - On a `switch` over an `enum`, a code action adds the missing `case`s, each one with a `break`. (+) A value that is under an `#if` is
   written under the same one. Nothing is offered when a `case` isn't a value of the `enum`: the same number could be there twice.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.
