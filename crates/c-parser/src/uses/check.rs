@@ -105,6 +105,13 @@ impl Walker<'_, '_> {
                 return Some(MistakeKind::MissingValue);
             }
         }
+        // `f(a, )`, `f(, a)`. What `f()` needs is another question.
+        let is_call = kind == Kind::Arguments(Callee::Any) && is_in_code;
+        let is_hole = code.is(previous, ",") && code.is_in(index, &[",", ")"])
+            || code.is(previous, "(") && code.is(index, ",");
+        if is_call && is_hole {
+            return Some(MistakeKind::MissingValue);
+        }
         if kind == Kind::Block && code.is(index, "}") {
             // `void (*a[])(void) = { b, c }`
             let open = self.open_before(index);

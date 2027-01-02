@@ -1,6 +1,6 @@
 //! What is shown above the functions: how many times each one is used.
 
-use gen_lsp_types::{CodeLens, CodeLensOptions, Command, Range};
+use gen_lsp_types::{CodeLens, CodeLensOptions, Command, Position, Range};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -14,6 +14,8 @@ pub struct Data {
     pub name: String,
     /// Where it was: a function can be there several times, on several `#if` sides.
     pub start: usize,
+    /// The same place, for the editor.
+    pub place: Position,
 }
 
 pub fn options() -> CodeLensOptions {
@@ -23,7 +25,7 @@ pub fn options() -> CodeLensOptions {
     }
 }
 
-/// The editor asks the number when it shows the line.
+/// The editor asks the number when it shows the line. Neovim writes it above the start of the range.
 pub fn unknown(range: Range, data: &Data) -> CodeLens {
     CodeLens {
         range,
@@ -46,13 +48,13 @@ pub fn known(lens: CodeLens, used: Used) -> CodeLens {
         Used::Times(count) => format!("{count} uses"),
         Used::InFiles(count) => format!("used in about {count} files"),
     };
-    let place = json!(lens.range.start);
+    let place = lens.data.as_ref().map(|data| data["place"].clone());
     CodeLens {
         command: Some(Command {
             title,
             tooltip: None,
             command: USES.into(),
-            arguments: Some(vec![place]),
+            arguments: place.map(|place| vec![place]),
         }),
         ..lens
     }

@@ -65,6 +65,9 @@ fn code_that_is_right() {
         "return say(\"a\" \"b\", (char)a, sizeof a, s->next->size);",
         "struct shape t = { .size = 1 }; t = (struct shape){ .size = a }; return t.size;",
         "run(PAIR(a)); CHECK(a, ==, b); return ({ int d = 1; d; });",
+        // A macro can have an empty argument.
+        "CHECK(a, , b); CHECK(, a, );",
+        "run(a,\n#ifdef FAST\n    1\n#else\n    2\n#endif\n    );",
         // C23
         "int *b = (static int[]){ 1, 2 }; return b[0] + (constexpr int){ 3 } + (static struct shape){ 4 }.size;",
         "bool b = true; if (b == false) b = nullptr == s; return b;",
@@ -106,6 +109,18 @@ fn code_that_is_not_c() {
             "a: a comma or an operator is missing after this",
         ),
         ("return a + ;", "+: a value is missing after this"),
+        ("run(a, );", ",: a value is missing after this"),
+        ("run(, a);", "(: a value is missing after this"),
+        // It can be a macro.
+        (
+            "UNKNOWN(a, );",
+            "UNKNOWN: `UNKNOWN` is not declared anywhere",
+        ),
+        ("run(run(a, ), 1);", ",: a value is missing after this"),
+        (
+            "s->next->size = run(a,\n        );",
+            ",: a value is missing after this",
+        ),
         (
             "switch (a) { case 1 stop(); }",
             "1: a `:` is missing after this",

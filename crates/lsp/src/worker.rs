@@ -2752,9 +2752,17 @@ impl Owner {
                 path: question.path.clone(),
                 name: one.name,
                 start: word.start,
+                place: question.text.range(&word, self.editor.encoding).start,
             };
+            // From the start of the line, where the type is.
+            let bytes = question.text.bytes();
+            let line = bytes[..word.start].iter().rposition(|byte| *byte == b'\n');
+            let line = line.map_or(0, |end| end + 1);
+            let indent = bytes[line..word.start].iter();
+            let indent = indent.take_while(|byte| byte.is_ascii_whitespace()).count();
+            let range = line + indent..word.end;
             Some(lens::unknown(
-                question.text.range(&word, self.editor.encoding),
+                question.text.range(&range, self.editor.encoding),
                 &data,
             ))
         });

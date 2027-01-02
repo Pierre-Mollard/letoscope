@@ -33,7 +33,7 @@ pub enum MistakeKind {
     MissingColon,
     /// `(a b)`
     MissingOperator,
-    /// `a = ;`
+    /// `a = ;`, `f(a, )`
     MissingValue,
     /// `f(a;`
     MissingRound,

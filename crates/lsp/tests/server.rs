@@ -1989,6 +1989,11 @@ fn uses_of_the_functions() {
             assert!(one.get("command").is_none());
             let known = editor.ask("codeLens/resolve", one).response_result.unwrap();
             let title = known["command"]["title"].as_str().unwrap();
+            // Above the type, and the list of the uses starts from the name.
+            assert_eq!(known["range"]["start"]["character"], 0);
+            let place = &known["command"]["arguments"][0];
+            assert_eq!(place["line"], known["range"]["start"]["line"]);
+            assert!(place["character"].as_u64().unwrap() >= 5);
             format!("{}: {title}", known["range"]["start"]["line"])
         });
         lines.collect::<Vec<_>>()
