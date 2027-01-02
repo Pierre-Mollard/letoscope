@@ -1166,3 +1166,24 @@ fn repairs() {
     assert_eq!(repaired("int f(int cat, int car) { return cab; }"), None);
     assert_eq!(repaired("int f(void) { return zz; }"), None);
 }
+
+/// The names that macros make are all looked for at once, and each one has its own answer.
+#[test]
+fn names_that_macros_make() {
+    let code = "// file: made.h
+#define GET(name) int get_##name(void)
+#define FLAG(name) FLAG_##name##_ON
+GET(size);
+GET(count);
+// WIDE is only written here.
+// file: a.c
+#include \"made.h\"
+int f(void) { return get_size() + get_count() + FLAG_WIDE_ON + get_siez() + FLAG_TALL_ON; }
+";
+    let found = about(code);
+    let unknown: Vec<&str> = found
+        .iter()
+        .filter_map(|one| one.split(':').next())
+        .collect();
+    assert_eq!(unknown, ["get_siez", "FLAG_TALL_ON"], "{found:?}");
+}

@@ -1032,7 +1032,12 @@ impl<'n, 'c, 'p, 't> Doubts<'n, 'c, 'p, 't> {
         if !is_type && (same.any(is_declared) || is_declared_in_macro(text, name)) {
             return true;
         }
-        let made = self.made.get_or_init(|| Made::read(known, *file, text));
+        let made = self.made.get_or_init(|| {
+            let made = Made::read(known, *file, text);
+            let names = self.unknown().iter().map(|name| project.name(*name));
+            made.look_for(known, text, names);
+            made
+        });
         made.has(known, text, name)
     }
 }

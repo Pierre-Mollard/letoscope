@@ -1,7 +1,8 @@
 //! What can declare a name that nothing seems to declare: a macro that makes it, or a header that isn't there. The text
 //! that the file had when it was opened tells them from a mistake: what it already had is often something that isn't understood.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use c_linker::types::Spot;
@@ -10,6 +11,7 @@ use c_parser::{CFile, DirectiveKind, Includes, Macros, Source, Token, TokenKind}
 
 use super::names::is_name;
 use crate::known::Known;
+use crate::late::is_late;
 
 /// The file before the user changed it.
 #[derive(Clone, Copy)]
@@ -85,6 +87,8 @@ pub struct Made {
     listed: HashSet<String>,
     /// The files that the code sees, its own one first.
     files: Vec<FileId>,
+    /// Whether each word that was asked is written in one of them.
+    written: RefCell<HashMap<Box<[u8]>, bool>>,
 }
 
 impl Made {
@@ -108,35 +112,76 @@ impl Made {
                 }
             }
         }
-        Self { all, listed, files }
+        Self {
+            all,
+            listed,
+            files,
+            written: RefCell::default(),
+        }
+    }
+
+    /// What a macro has to receive to make a name: `size` for `get_size`, from `get_##a`.
+    fn middles<'n>(&self, name: &'n str) -> impl Iterator<Item = &'n str> {
+        self.all.iter().filter_map(|one| {
+            let middle = name.strip_prefix(&*one.start)?;
+            middle.strip_suffix(&*one.end)
+        })
     }
 
     /// `text` is the one of the file.
     pub fn has(&self, known: &Known, text: &[u8], name: &str) -> bool {
-        let is_joined = |one: &Joined| {
-            let middle = name.strip_prefix(&*one.start);
-            let middle = middle.and_then(|rest| rest.strip_suffix(&*one.end));
-            // What the macro receives is written somewhere.
-            middle.is_some_and(|middle| {
-                let is_number = middle.bytes().all(|byte| byte.is_ascii_digit());
-                is_number || self.is_written(known, text, middle)
-            })
+        // What the macro receives is written somewhere.
+        let is_there = |middle: &str| {
+            let is_number = middle.bytes().all(|byte| byte.is_ascii_digit());
+            is_number || self.is_written(known, text, middle)
         };
-        self.listed.contains(name) || self.all.iter().any(is_joined)
+        self.listed.contains(name) || self.middles(name).any(is_there)
     }
-}
 
-impl Made {
+    /// Looks for what makes all these names at once: reading all the headers for each one takes seconds.
+    pub fn look_for<'n>(&self, known: &Known, text: &[u8], names: impl Iterator<Item = &'n str>) {
+        let words: HashSet<&[u8]> = names
+            .flat_map(|name| self.middles(name))
+            .map(str::as_bytes)
+            .collect();
+        self.search(known, text, words);
+    }
+
     fn is_written(&self, known: &Known, text: &[u8], word: &str) -> bool {
+        let answer = |word: &str| self.written.borrow().get(word.as_bytes()).copied();
+        if let Some(known) = answer(word) {
+            return known;
+        }
+        self.search(known, text, HashSet::from([word.as_bytes()]));
+        answer(word) == Some(true)
+    }
+
+    /// Whether each of these words is in one of the files.
+    fn search(&self, known: &Known, text: &[u8], mut words: HashSet<&[u8]>) {
         let is_letter = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-        let has = |text: &[u8]| {
-            let mut words = text.split(|byte| !is_letter(byte));
-            words.any(|one| one == word.as_bytes())
+        let mut answers = self.written.borrow_mut();
+        words.retain(|word| !word.is_empty() && !answers.contains_key(*word));
+        if words.is_empty() {
+            return;
+        }
+        let mut look_in = |text: &[u8]| {
+            for word in text.split(|byte| !is_letter(byte)) {
+                if !words.is_empty() && words.remove(word) {
+                    answers.insert(word.into(), true);
+                }
+            }
+            words.is_empty()
         };
-        let mut others = self.files.iter().skip(1);
-        !word.is_empty()
-            && (has(text)
-                || others.any(|&file| known.text(Spot::own(file)).is_some_and(|text| has(&text))))
+        let mut is_done = look_in(text);
+        for &file in self.files.iter().skip(1) {
+            if is_done || is_late() {
+                break;
+            }
+            is_done = known
+                .text(Spot::own(file))
+                .is_some_and(|text| look_in(&text));
+        }
+        answers.extend(words.into_iter().map(|word| (word.into(), false)));
     }
 }
 
