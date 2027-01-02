@@ -888,6 +888,11 @@ impl Project {
         self.pointers = Some(Box::new(links));
     }
 
+    /// Forgets them: they take memory, and a change of the code makes them wrong.
+    pub fn forget_pointers(&mut self) {
+        self.pointers = None;
+    }
+
     pub fn pointers(&self) -> Option<&PointerLinks> {
         self.pointers.as_deref()
     }

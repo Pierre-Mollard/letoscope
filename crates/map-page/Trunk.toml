@@ -1,0 +1,4 @@
+[build]
+release = true
+# The address has a secret key before the names of the files.
+public_url = "./"

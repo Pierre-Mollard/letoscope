@@ -72,7 +72,7 @@ impl Owner {
     }
 
     /// An agent changes files without saying it, and asks just after: an answer can't be about the files of before.
-    fn look_at_files(&mut self) {
+    pub(super) fn look_at_files(&mut self) {
         let old: Vec<_> = self.disk.stamps.iter().collect();
         let changed = in_parallel(&old, |&(path, old)| {
             let now = Stamp::of(&self.folder.join(path));

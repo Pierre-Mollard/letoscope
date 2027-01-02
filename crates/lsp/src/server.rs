@@ -567,6 +567,11 @@ impl Server {
                 let place = TextDocumentPositionParams::new(file, Position::default());
                 (Asked::Partner, place)
             })
+        } else if method == own::OUTLINE {
+            return match &self.work {
+                Some(work) => work.worker.outline(id),
+                None => self.client.refuse(id, MessageType::Info, NO_FOLDER),
+            };
         } else if method == own::TOOL {
             return match (read(request.params), &self.work) {
                 (Ok(call), Some(work)) => work.worker.use_tool(id, call),

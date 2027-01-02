@@ -9,6 +9,7 @@ mod hover;
 mod lens;
 mod mcp;
 mod memory;
+mod outline;
 mod own;
 mod record;
 mod selected;
@@ -24,6 +25,7 @@ mod uri;
 mod worker;
 
 pub use mcp::mcp;
+pub use outline::outline;
 pub use record::record;
 pub use server::{alone, serve};
 #[cfg(unix)]

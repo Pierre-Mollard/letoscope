@@ -15,6 +15,17 @@ use super::{Reader, in_parallel};
 /// Follows the types of all the files, to know which functions each call through a field can reach. For Linux, this takes
 /// longer than reading the project: nothing else needs it.
 pub fn follow_pointers(project: &mut Project, reader: &Reader, system: &System) -> io::Result<()> {
+    let links = pointer_links(project, reader, system)?;
+    project.set_pointers(links);
+    Ok(())
+}
+
+/// The same, for a project that something else can read in the meantime.
+pub fn pointer_links(
+    project: &Project,
+    reader: &Reader,
+    system: &System,
+) -> io::Result<PointerLinks> {
     let read = |path: &str| -> Option<Arc<[u8]>> { Some(reader.read(path).ok()?.into()) };
     let kept = Kept::default();
     let system = LinkedSystem {
@@ -28,7 +39,5 @@ pub fn follow_pointers(project: &mut Project, reader: &Reader, system: &System) 
     let found = in_parallel(&files, |&file| {
         Ok((file, FilePointers::read(&typed, file, &names)))
     })?;
-    let links = PointerLinks::new(&typed, found);
-    project.set_pointers(links);
-    Ok(())
+    Ok(PointerLinks::new(&typed, found))
 }

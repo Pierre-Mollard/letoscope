@@ -1,8 +1,9 @@
-//! The program `letoscope`: it reads the command, and starts the right part. For now, the LSP server, the tools of a
-//! coding agent, or the graph of a project.
+//! The program `letoscope`: it reads the command, and starts the right part. The LSP server, the tools of a coding
+//! agent, the map of a project, or its graph as a text.
 
 mod graph;
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -12,11 +13,12 @@ Usage:
                                      All the editors of a project use the same one: it is in the background, and stops
                                      10 minutes after the last one
   letoscope mcp                      the tools of a coding agent, with the same server. The agent starts it
-  letoscope lsp --stay <minutes>     the same as lsp, with another time. Also for mcp
+  letoscope lsp --stay <minutes>     the same as lsp, with another time. Also for mcp and map
   letoscope lsp --alone              a server for this editor only. Also for mcp
   letoscope lsp --record <file>      the same, and all the messages are written in this file, with the code in them
 
-  letoscope graph <folder>           print the files of a project, and the links between them: what the map will draw";
+  letoscope map <folder>             the map of a project, in a web page that only this computer can open
+  letoscope graph <folder>           print the files of a project, and the links between them: what the map draws";
 
 /// Reading a project asks for a lot of small pieces of memory, in several threads: it is faster than the one of the system.
 #[global_allocator]
@@ -40,6 +42,10 @@ fn main() -> ExitCode {
             lsp::mcp(Some(Duration::from_secs(60 * minutes)))
         }
         ["mcp", "--alone"] => lsp::mcp(None),
+        ["map", folder] => map(folder.as_ref(), STAY),
+        ["map", "--stay", minutes, folder] if minutes.parse::<u64>().is_ok() => {
+            map(folder.as_ref(), minutes.parse().unwrap_or(STAY))
+        }
         ["graph", folder] => graph::print(folder.as_ref()),
         ["lsp", "--record", path] => lsp::alone(Some(path.as_ref())),
         // The relay starts it.
@@ -61,6 +67,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The server of the editors reads the project, and this program shows it.
+fn map(folder: &Path, minutes: u64) -> Result<(), String> {
+    let wrong = |error| format!("{}: {error}", folder.display());
+    let folder = folder.canonicalize().map_err(wrong)?;
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let read = |progress: &map::Progress| {
+        let stay = Duration::from_secs(60 * minutes);
+        lsp::outline(&folder, stay, &|text| progress.say(text))
+    };
+    map::serve(&name, read, |address| {
+        println!("The map of {name} is at {address}\nCtrl-C stops it");
+    })
 }
 
 #[cfg(unix)]

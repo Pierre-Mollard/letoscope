@@ -133,6 +133,9 @@ pub struct FormatParams {
 /// The server says whether the files are formatted when they are saved.
 pub const FORMAT_ON_SAVE: &str = "letoscope/formatOnSave";
 
+/// The files of the project and the links between them, for the map. The answer is the path of a file with them: there can be millions.
+pub const OUTLINE: &str = "letoscope/outline";
+
 /// A tool of a coding agent. The answer is a text.
 pub const TOOL: &str = "letoscope/tool";
 

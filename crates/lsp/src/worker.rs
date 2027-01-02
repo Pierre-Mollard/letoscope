@@ -3,6 +3,7 @@
 
 mod extract;
 mod moving;
+mod outline;
 mod parameters;
 mod paths;
 mod preview;
@@ -163,6 +164,8 @@ enum Task {
     ChangeAll(RequestId, own::WholeChange),
     /// A tool of a coding agent.
     Tool(RequestId, own::ToolCall),
+    /// What the map draws.
+    Outline(RequestId),
     /// How many times a function is used.
     Count(RequestId, Box<CodeLens>),
     /// The names of the project with these letters.
@@ -305,6 +308,7 @@ impl Task {
                 | Self::Detail(..)
                 | Self::Targets(_)
                 | Self::Tool(..)
+                | Self::Outline(_)
                 | Self::Count(..)
                 | Self::Search(..)
         )
@@ -787,6 +791,10 @@ impl Worker {
         self.send(Task::Tool(id, call));
     }
 
+    pub fn outline(&self, id: RequestId) {
+        self.send(Task::Outline(id));
+    }
+
     pub fn targets(&self, id: RequestId) {
         self.send(Task::Targets(id));
     }
@@ -870,6 +878,7 @@ impl Owner {
                 Ok(Task::Targets(id)) => self.list_targets(id),
                 Ok(Task::ChangeAll(id, asked)) => self.change_all(id, asked),
                 Ok(Task::Tool(id, call)) => self.use_tool(id, call),
+                Ok(Task::Outline(id)) => self.give_outline(id),
                 Ok(Task::Save(path)) if is_elsewhere(&path) => {
                     self.options = OnceLock::new();
                     if !has_options(&path) {

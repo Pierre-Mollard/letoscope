@@ -8,9 +8,11 @@ publish.workspace = true
 
 [dependencies]
 build-files = { path = "../build-files" }
+c-graph = { path = "../c-graph" }
 c-queries = { path = "../c-queries" }
 c-linker = { path = "../c-linker" }
 c-project = { path = "../c-project" }
+model = { path = "../model" }
 gen-lsp-types = "0.11.0"
 lsp-server = "0.10.0"
 serde = "1.0.230"

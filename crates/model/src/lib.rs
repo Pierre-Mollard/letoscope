@@ -1,9 +1,11 @@
 #![doc = include_str!("../README.md")]
 
+mod outline;
 mod texts;
 
 use std::ops::Range;
 
+pub use outline::{Area, COLORS, Drawing, Outline, OutlineLink, WrongBytes};
 use texts::{TextId, Texts};
 
 /// The number of a file in its graph.

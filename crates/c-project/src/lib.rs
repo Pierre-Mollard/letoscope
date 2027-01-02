@@ -39,7 +39,7 @@ use left::Left;
 pub use left::Leftovers;
 pub use modes::Modes;
 pub use other::{has_other_names, other_file};
-pub use pointers::follow_pointers;
+pub use pointers::{follow_pointers, pointer_links};
 use selected::LeftWays;
 pub use selected::{Explained, SelectedBuild, Ways, builds, configurations};
 pub use system::{System, SystemFolders};

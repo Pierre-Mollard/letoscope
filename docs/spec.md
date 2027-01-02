@@ -77,6 +77,48 @@ itself. Removing the second one breaks the build.
 **Layout.** Files of the same folder stay close together, and links pull related folders closer
 to each other. To be tried first, and judged on real projects.
 
+## Map
+
+The files dimension, in a web page. The first version is LETO-5. Its look and its layout will probably change once they are seen on real
+projects.
+
+Decided by Pierre on 2027-01-02:
+
+- `letoscope map <folder>` serves the page, only on this computer. It asks the server that the editors of the project share, and starts it
+  when there is none: the map also works without an editor.
+- The map is in 3D first.
+- The first time can be long on a project as big as Linux. The map is then saved in the cache folder of the user, and stays there. It can be
+  cleared for each project, from the settings of the page.
+- No database for now. SQLite will be tried later, when the page shows more data (LETO-146).
+- A panel on the left, like a margin, has the settings. First: the kinds of links to show (certain, depends on the build, possible, can't
+  tell), the includes, fewer links while the camera moves, and the cache.
+- The look is simple, modern and dark, as on [Dashboard Icons](https://dashboardicons.com/icons/espressif): a black background, dark grey
+  cards with thin borders, a grid of fine lines that fades, and soft gradients.
+- Each project has its accent color, for the panel and what is selected. It is chosen from the name of the project, always the same, and
+  `letoscope.toml` can change it.
+- The points of each top folder have their own color, for now.
+
+Proposed by Claude, to be reviewed by Pierre:
+
+- (+) The command prints the address of the page and doesn't open the browser, since letoscope never runs another program. `Ctrl-C` stops it.
+- (+) The address has a secret key, new at each launch. Without it, nothing is answered: another web page can't read the project.
+- (+) While the project is read, the page shows how far it is.
+- (+) Depth has no meaning of its own: the points are free in the three directions. The grid is a floor under them, to see the depth.
+- (+) The same project always gives the same positions.
+- (+) Dragging turns the map, the right button or `Shift` moves it, and the wheel zooms.
+- (+) The name of a file is shown when the mouse is on its point. The names of the biggest folders are always shown.
+- (+) A click on a point selects it: its links are lit in the accent color, and the others are dimmed. `Esc` or a click beside it ends this.
+- (+) When one folder has more than a third of the files, as `deps` in Redis or `drivers` in Linux, its own folders get a color each. There are 12
+  colors at most, and the smallest folders are grey.
+- (+) The color is `color = "#e7352c"` in `[map]`, in `letoscope.toml`.
+- (+) When the code has changed since the map was made, the page says it, with a button to make it again. It doesn't do it by itself.
+- (+) The uses behind a link stay in letoscope: the page only gets the points, the links, their kind and their count.
+
+Not in the first version: 2D, the functions of a file (LETO-6), opening the code (LETO-9), following the cursor of the editor (LETO-116),
+a selected build (LETO-65), and filters other than those of the panel.
+
+Done when Redis, then Linux, can be explored, and Pierre has judged whether the layout is readable.
+
 ## All the compilation paths
 
 A project can have several targets, and so several ways to compile the same code. letoscope

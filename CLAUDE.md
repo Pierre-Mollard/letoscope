@@ -60,12 +60,11 @@ This project is fully vibe coded.
 
 ## Architecture (approved)
 
-Hexagonal: a pure core with adapters around it. The core knows nothing about C, SQLite, the
+Hexagonal: a pure core with adapters around it. The core knows nothing about C, the disk, the
 web or Neovim. One Rust crate per box, so the compiler enforces the separation.
 A name starts with `c-` when the crate knows C. A new language brings its own parser, linker, project and queries:
 
-- `model`: nodes, links and their kind (core)
-- `analysis`: layouts, architecture rules, flows (core)
+- `model`: nodes, links and their kind, and what the server of the map and its page say to each other (core)
 - `c-parser`: our own C parser, which knows nothing about letoscope
 - `c-linker`: finds which definition each name refers to across files, with `c-parser`. It knows
   nothing about letoscope either. The map and the LSP server both use it
@@ -81,15 +80,14 @@ A name starts with `c-` when the crate knows C. A new language brings its own pa
 - `lsp`: the LSP server, with the messages, the open files and the threads, and the tools of the coding agents (MCP). It
   knows nothing about C: it asks `c-queries`
 - `letoscope`: the only program. It reads the command, and starts the right part: `letoscope lsp`, `letoscope mcp`,
-  `letoscope graph`, which prints the graph of a project, and later the map
+  `letoscope map`, and `letoscope graph`, which prints the graph of a project
 - `c-graph`: turns the links of `c-linker` into the graph of `model`. It doesn't read the disk
-- `store`: saves and loads the index, in SQLite
-- `editor`: opens code, Neovim first
-- `protocol`: messages between the server and the page
-- `server`: wires everything together
-- `render`: draws the graph in 2D and 3D, knows nothing about code
-- `ui`: the web page, in the Elm pattern: one model, changed only by update from messages,
-  and a view that only draws it
+- `map`: the positions of the points, the saved map, and the local web server. It knows nothing about C: it gets a graph
+- `map-page`: the web page, compiled to WASM: the drawing, and the panel in the Elm pattern: one model, changed only by
+  update from messages, and a view that only draws it. Its drawing knows nothing about code. It is not in the workspace, and `trunk build` in its
+  folder comes before the build of `letoscope`, which has the page inside
+
+Pierre wants few crates: a part is a module first, and gets its own crate only when something needs it.
 
 The crates of `tools/` are only for the tests, and no crate of `crates/` uses them: `c-parser-compare` and `c-linker-compare`
 compare our results with clang and with a real linker.
@@ -109,5 +107,14 @@ Approved for `lsp`, and only there: `lsp-server`, `gen-lsp-types`, `serde`, `ser
 for `letoscope.toml`, the settings of a project. The tests of `letoscope` also use `lsp-server` and `serde_json`, to talk with the server.
 
 Approved for `letoscope`, and only there: `mimalloc`, to ask for memory faster.
+
+## Map (approved)
+
+Approved for `map`, and only there: `tiny_http`, the local web server.
+
+Approved for `map-page`, and only there: `wgpu`, `wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-sys`, `glam`, `bytemuck`, and as
+build tools `trunk` and the `wasm32-unknown-unknown` target.
+
+No SQLite for now: it will be tried later (LETO-146).
 
 Everything else, other dependencies included, is still to be decided.
