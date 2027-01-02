@@ -363,6 +363,22 @@ macro that isn't known here could change anything, so nothing is said around it.
 | the result of a function that must be used, and isn't: `get();`. It is a warning, and `(void)get();` says that it is wanted | `ignored-result` |
 | a name that is `deprecated`, with the text that says what to use instead. It is crossed out, also in the completion, where it comes later. Nothing is said in a file that hides these warnings: a `#pragma` for `-Wdeprecated-declarations`, or a macro such as `OPENSSL_SUPPRESS_DEPRECATED` | `old` |
 
+**A file that takes too long.** Each search stops after 10 s, and gives nothing. The first line then says that some errors are not looked for:
+`not-checked`. On a slow computer, choose another limit, in seconds, in the configuration of the editor. `0` is for no limit:
+
+```lua
+vim.lsp.config("letoscope", { init_options = { error_limit = 30 } })
+```
+
+With the plugin of Neovim, it is `opts = { error_limit = 30 }`. For a project with a file that needs more, it can be in its `letoscope.toml`:
+
+```toml
+[limits]
+errors = 30
+```
+
+The one of the editor comes first.
+
 **To turn some of them off** for everybody who works on the project, write a `letoscope.toml` in its folder:
 
 ```toml

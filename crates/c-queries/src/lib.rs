@@ -28,6 +28,7 @@ mod hover;
 mod include;
 mod kind;
 mod known;
+mod late;
 mod lens;
 mod local;
 mod matching;
@@ -72,7 +73,8 @@ pub use definition::{Definitions, Place, Sure, declaration, definition};
 pub use doc::{Described, Doc};
 pub use elsewhere::{declaration_of, definition_from, uses_from};
 pub use error::{
-    Before, Diagnostic, DiagnosticKind, Fix, diagnostics, diagnostics_since, useless_in_header,
+    Before, Diagnostic, DiagnosticKind, Fix, LIMIT as ERROR_LIMIT, diagnostics, diagnostics_since,
+    diagnostics_within, useless_in_header,
 };
 pub use expand::{MacroSteps, Step, macro_steps};
 pub use extract::{Extracted, extract_function, extract_variable};

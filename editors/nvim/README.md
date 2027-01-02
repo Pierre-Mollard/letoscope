@@ -95,6 +95,7 @@ opts = {
   beside = nil,         -- "clangd" when clangd is there too: the plugin also does what is needed in clangd
   build = nil,          -- "build/.config"
   index = nil,          -- "none", or a folder
+  error_limit = nil,    -- seconds for each search of the errors: 10 without it, more on a slow computer, 0 for no limit
 }
 ```
 

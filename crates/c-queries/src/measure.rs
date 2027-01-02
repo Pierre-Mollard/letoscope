@@ -20,6 +20,7 @@ use c_parser::{Condition, Source, TokenKind, UseKind};
 
 use crate::expand::{Expander, Piece, is_given, pieces};
 use crate::known::Known;
+use crate::late::is_late;
 use crate::text::Text;
 pub(crate) use types::{
     Base, Derived, Marks, Reader, Signature, Takes, Type, TypedSignature, as_parameter, parts,
@@ -140,7 +141,7 @@ impl<'k, 'p> Measurer<'k, 'p> {
     fn step(&self) -> Answer<()> {
         let steps = self.steps.get() + 1;
         self.steps.set(steps);
-        if steps > MOST_STEPS || self.depth.get() > DEEPEST {
+        if steps > MOST_STEPS || self.depth.get() > DEEPEST || is_late() {
             return Err(Why::Unknown);
         }
         Ok(())

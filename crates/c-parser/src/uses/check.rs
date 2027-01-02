@@ -139,6 +139,10 @@ impl Walker<'_, '_> {
         if !starts_value || state.expected != Expected::Nothing {
             return None;
         }
+        // A macro that gives nothing, or only an attribute, stays there as one: `WARNINGS_OFF`, then `a = b;`.
+        if matches!(self.word(previous), Word::Attribute) && code.is_word(previous) {
+            return None;
+        }
         // `(foo_t)++a`
         if code.is_in(previous, &["++", "--"]) {
             return None;

@@ -327,3 +327,51 @@ fn definition_unlike_its_declaration() {
         assert_eq!(wrong(code), [""; 0], "{code}");
     }
 }
+
+/// Each one that contains the next one must not double the time: these never ended.
+#[test]
+fn statements_inside_each_other() {
+    const DEEP: usize = 60;
+    let wanted = ["b: `b` has no value yet"];
+    for start in ["while (run(a, 1))\n", "for_each(a, 3)\n", "if (a)\n"] {
+        let code = |first: &str| {
+            let all = start.repeat(DEEP);
+            wrong(&format!(
+                "int f(int a)\n{{\nint b;\n{first}{all}run(a, b);\nreturn a;\n}}"
+            ))
+        };
+        assert_eq!(code(""), wanted, "{start}");
+        assert_eq!(code("b = 1;\n"), [""; 0], "{start}");
+    }
+    // `CASE(a, ...)` has its own statements, and no `;` after it.
+    let all: String = (0..DEEP)
+        .map(|one| format!("CASE({one},\n    for (b = 0; b < a; b++) {{ stop(); }}\n)\n"))
+        .collect();
+    let macros = "#define CASE_2(on, a, ...) CASE_##on(a, __VA_ARGS__)\n#define CASE(a, ...) CASE_2(ON_##a, a, __VA_ARGS__)\n#define IF_SET(a) if (a)\n";
+    let code = format!(
+        "{macros}int f(int a)\n{{\nint b;\nswitch (a) {{\n{all}default: break;\n}}\nreturn a;\n}}"
+    );
+    assert_eq!(wrong(&code), [""; 0]);
+    let all = "IF_SET(a)\n".repeat(DEEP);
+    let code = format!("{macros}int f(int a)\n{{\n{all}stop();\nreturn a;\n}}");
+    assert_eq!(wrong(&code), [""; 0]);
+}
+
+/// What the end of a loop gives is there at its start, and a loop can be in another one.
+#[test]
+fn values_from_the_end_of_a_loop() {
+    check(&[
+        (
+            "int c; while (a) { while (b) { if (a > 1) stop(); else run(c, 1); } c = 1; } return 0;",
+            &[],
+        ),
+        (
+            "int c; while (a) { while (b) { run(c, 1); break; } } return 0;",
+            &["c: `c` has no value yet"],
+        ),
+        (
+            "int c; do { do { if (b) c = 1; } while (a); run(c, 1); } while (b); return 0;",
+            &[],
+        ),
+    ]);
+}

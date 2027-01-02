@@ -23,6 +23,7 @@ use c_parser::{Condition, Directives, Locals, Source, Token, TokenKind, UseKind,
 
 use crate::error::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::known::Known;
+use crate::late::is_late;
 use macros::{Effect, Hidden, Macros};
 use reach::{Reach, Test};
 use tree::{Reader, Statement};
@@ -753,6 +754,9 @@ fn in_code(
         !is_table || last.replace(start) != Some(start)
     });
     for place in functions.skip(part).step_by(parts) {
+        if is_late() {
+            break;
+        }
         let declared = project.declared(place);
         let range = declared.range();
         let first = tokens.partition_point(|token| token.start() < range.start);
@@ -851,6 +855,9 @@ impl Checker<'_, '_> {
         };
         let mut found: Vec<(Report, Vec<usize>)> = Vec::new();
         for (number, build) in builds.iter().enumerate() {
+            if is_late() {
+                break;
+            }
             let is_there =
                 |token: &&Token| zone_of(token.start()).is_some_and(|zone| build.zones[zone]);
             let tokens = self.tokens.iter().filter(is_there).copied().collect();

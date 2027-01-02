@@ -1,6 +1,7 @@
 //! The settings of a project, from the `letoscope.toml` of its folder.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use c_queries::{Diagnostic, DiagnosticKind};
 use serde::de::Error;
@@ -14,7 +15,7 @@ pub const FILE: &str = "letoscope.toml";
 /// Before a kind of warning, in a comment: this line, or the next one when the comment is alone.
 const IGNORE: &[u8] = b"letoscope: ignore";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
     /// `None` when there is no `[format]`.
@@ -26,6 +27,29 @@ pub struct Settings {
     /// Whether each kind is shown.
     warnings: Warnings,
     folder: Vec<Folder>,
+    limits: Limits,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Limits {
+    /// The longest time of each search of the errors, in seconds. 0 for no limit.
+    #[serde(deserialize_with = "seconds")]
+    errors: Option<f64>,
+}
+
+fn seconds<'de, D: Deserializer<'de>>(from: D) -> Result<Option<f64>, D::Error> {
+    let found = f64::deserialize(from)?;
+    match is_time(found) {
+        true => Ok(Some(found)),
+        false => Err(D::Error::custom(
+            "a limit is a number of seconds, or 0 for no limit",
+        )),
+    }
+}
+
+pub fn is_time(seconds: f64) -> bool {
+    seconds.is_finite() && seconds >= 0.0
 }
 
 /// What the build files don't say.
@@ -124,6 +148,17 @@ impl Settings {
         &self.build.include
     }
 
+    /// The longest time of each search of the errors. `own` is the one of the editor, in seconds, and comes first: a computer can be
+    /// slow for all the projects. `None` for no limit.
+    pub fn error_limit(&self, own: Option<f64>) -> Option<Duration> {
+        let Some(seconds) = own.or(self.limits.errors) else {
+            return Some(c_queries::ERROR_LIMIT);
+        };
+        // Too many seconds are no limit either.
+        let limit = Duration::try_from_secs_f64(seconds).ok();
+        limit.filter(|limit| !limit.is_zero())
+    }
+
     /// Whether a kind is shown in a file. What is said for the smallest folder comes first.
     fn shows(&self, path: &str, kind: DiagnosticKind) -> bool {
         let name = name_of(kind);
@@ -203,6 +238,27 @@ mod tests {
         assert!(!settings.shows("a.c", kind));
         let asked = Settings::read("[warnings]\nsign-compared = true\n").unwrap();
         assert!(asked.shows("a.c", kind));
+    }
+
+    #[test]
+    fn limit_of_time() {
+        let limit = |text: &str, own| Settings::read(text).unwrap().error_limit(own);
+        let seconds = |count| Some(Duration::from_secs(count));
+        assert_eq!(limit("", None), seconds(10));
+        assert_eq!(limit("[limits]\nerrors = 30\n", None), seconds(30));
+        assert_eq!(limit("[limits]\nerrors = 0\n", None), None);
+        let half = Some(Duration::from_millis(500));
+        assert_eq!(limit("[limits]\nerrors = 0.5\n", None), half);
+        // The computer knows better than the project.
+        assert_eq!(limit("[limits]\nerrors = 30\n", Some(60.0)), seconds(60));
+        assert_eq!(limit("[limits]\nerrors = 30\n", Some(0.0)), None);
+        for text in ["[limits]\nerrors = -1\n", "[limits]\nerrors = nan\n"] {
+            let error = Settings::read(text).unwrap_err();
+            assert!(
+                error.contains("line 2: a limit is a number of seconds"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

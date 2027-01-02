@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use super::Function;
 use super::tree::{LoopKind, Statement};
+use crate::late::is_late;
 
 /// Whether the program can arrive somewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,6 +60,12 @@ impl<'f, 'w, 't> Reacher<'f, 'w, 't> {
     }
 
     fn after(&self, one: &Statement, before: Reach) -> Out {
+        if is_late() {
+            return Out {
+                next: Maybe,
+                breaks: Maybe,
+            };
+        }
         let words = self.function.words;
         let on = |next: Reach| Out {
             next: next.min(before),

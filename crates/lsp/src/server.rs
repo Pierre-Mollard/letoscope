@@ -43,6 +43,7 @@ use crate::own;
 use crate::selected::{
     DELETE, KINDS, MARKS, MOVE, NAME, NEEDS, PARAMETERS, PATHS, SELECT, SETTLE, TARGETS,
 };
+use crate::settings::is_time;
 use crate::signature;
 use crate::text::{Encoding, Text};
 use crate::uri;
@@ -147,6 +148,9 @@ fn talk(
         build: text_of("build"),
         index: text_of("index"),
         is_beside: text_of("beside").as_deref() == Some(OTHER),
+        error_limit: options
+            .and_then(|options| options.get("error_limit")?.as_f64())
+            .filter(|limit| is_time(*limit)),
     };
     // Neovim warns when two servers of a file count in another way, and clangd often only has this one.
     let encoding = if first.is_beside {

@@ -26,6 +26,7 @@ use crate::attributes::Attributes;
 use crate::error::DiagnosticKind;
 use crate::expand::Piece;
 use crate::known::Known;
+use crate::late::is_late;
 use crate::measure::{
     Base, Derived, Kept, Marks, Measurer, Reader, Target, Type, as_parameter, parts,
 };
@@ -332,6 +333,9 @@ impl Walk<'_, '_, '_> {
     }
 
     fn statement(&self, one: &Statement) {
+        if is_late() {
+            return;
+        }
         match one {
             Statement::Block { list, .. } => list.iter().for_each(|one| self.statement(one)),
             Statement::If {

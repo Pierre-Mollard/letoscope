@@ -568,7 +568,16 @@ impl<'a> Walker<'_, 'a> {
             // `(foo_t[]){ a, b }`
             let is_array = self.code.is(inside[1], "[")
                 && after.is_some_and(|after| self.code.is_in(after, &["{", "<%"]));
-            return if is_pointer || is_function || are_words || is_array {
+            // `(foo_t *[]){ &a }`
+            let is_list = after.is_some_and(|after| self.code.is_in(after, &["{", "<%"]))
+                && inside
+                    .iter()
+                    .position(|&index| self.code.is(index, "["))
+                    .is_some_and(|open| {
+                        let mut words = inside[..open].iter();
+                        words.all(|&index| self.code.is_word(index) || self.is_star(index))
+                    });
+            return if is_pointer || is_function || are_words || is_array || is_list {
                 cast
             } else {
                 group

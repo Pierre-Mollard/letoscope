@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::tree::{LoopKind, Statement};
 use super::{Function, Report};
+use crate::late::is_late;
 
 /// The variables that can have a value. A place that nothing reaches has all of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +113,9 @@ impl<'f, 'w, 't> Values<'f, 'w, 't> {
     }
 
     fn statement(&mut self, one: &Statement, state: &mut State) {
+        if is_late() {
+            return;
+        }
         match one {
             Statement::Empty(_) | Statement::Case { .. } | Statement::Default(_) => {}
             Statement::Block { list, .. } => {
@@ -220,7 +224,10 @@ impl<'f, 'w, 't> Values<'f, 'w, 't> {
                 self.words(&first, state);
                 // What the end of the loop gives is there at its start too, from the second time.
                 let was_first = self.is_first_time;
-                for time in 0..2 {
+                // In the first time of a loop around it, nothing is said yet: once is enough, since what the end gives is
+                // already in what comes after the loop. Twice would double the time for each loop that is inside another.
+                let times = if was_first { 1 } else { 2 };
+                for time in 0..times {
                     self.is_first_time = was_first || time == 0;
                     if *kind != LoopKind::Do {
                         // The first test is always done, at least its first part.

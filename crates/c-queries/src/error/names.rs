@@ -20,6 +20,7 @@ use super::{Diagnostic, DiagnosticKind, Fix, with_condition};
 use crate::definition::Sure;
 use crate::include::{AddedInclude, Includer};
 use crate::known::Known;
+use crate::late::is_late;
 use crate::system::System;
 use crate::text::Text;
 use c_linker::system::value;
@@ -189,6 +190,9 @@ impl<'p> Names<'_, 'p, '_> {
         let inside = OnceCell::new();
         let (mut searched, mut is_lost) = (0, false);
         for used in view.file().uses() {
+            if is_late() {
+                break;
+            }
             if used.is_local() || used.is_test() || used.is_in_macro() || !is_name(used.kind) {
                 continue;
             }
@@ -556,6 +560,9 @@ impl<'p> Names<'_, 'p, '_> {
         for used in uses
             .filter(|used| used.kind == UseKind::Call && !used.is_in_macro() && !used.is_local())
         {
+            if is_late() {
+                break;
+            }
             let count = counts
                 .entry(used.name())
                 .or_insert_with(|| self.count_of(&view, used));
@@ -740,6 +747,9 @@ impl<'p> Names<'_, 'p, '_> {
         let directives = Directives::read(&source, &source.tokens());
         let mut found = Vec::new();
         for used in &types.types.fields {
+            if is_late() {
+                break;
+            }
             let word = used.name.start()..used.name.end();
             let name = String::from_utf8_lossy(&self.text[word.clone()]).into_owned();
             let mut lines = directives.list.iter();

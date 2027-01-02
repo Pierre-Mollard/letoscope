@@ -14,18 +14,20 @@ mod unused;
 mod written;
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use c_linker::{FileId, Kind, Place, Project, View};
 use c_parser::{
-    Condition, Directives, Mistake, MistakeKind, Mistakes, Problem, ProblemKind, Source, TokenKind,
-    UseKind, is_header, is_template,
+    Condition, Directives, Mistake, MistakeKind, Mistakes, Problem, ProblemKind, Source, UseKind,
+    is_header, is_template,
 };
 
 use crate::Code;
 use crate::definition::shown_condition;
 use crate::known::Known;
+use crate::late::within;
 pub use doubt::Before;
 use names::Names;
 use sure::Sure;
@@ -141,6 +143,8 @@ pub enum DiagnosticKind {
     /// `{ .a = 1, .a = 2 }`
     GivenTwice,
     MacroRedefined,
+    /// A search took too long, and its answers are not there.
+    NotChecked,
 }
 
 impl DiagnosticKind {
@@ -196,7 +200,8 @@ impl DiagnosticKind {
             | Self::TextCompared
             | Self::NoOrder
             | Self::GivenTwice
-            | Self::MacroRedefined => false,
+            | Self::MacroRedefined
+            | Self::NotChecked => false,
         }
     }
 }
@@ -221,6 +226,18 @@ pub fn diagnostics_since(
     path: &str,
     text: &[u8],
     before: Option<Before>,
+) -> Vec<Diagnostic> {
+    diagnostics_within(code, path, text, before, Some(LIMIT))
+}
+
+/// The same, with the longest time of each search, or `None` for no limit. What a search that is too long found isn't given, and
+/// [`DiagnosticKind::NotChecked`] says it.
+pub fn diagnostics_within(
+    code: &Code,
+    path: &str,
+    text: &[u8],
+    before: Option<Before>,
+    limit: Option<Duration>,
 ) -> Vec<Diagnostic> {
     let Some(file) = code.project.find_file(path) else {
         return Vec::new();
@@ -278,7 +295,7 @@ pub fn diagnostics_since(
         before,
     };
     // A line that isn't finished is not in the project.
-    let others = if code.project.has_text(file, text) {
+    let (others, is_whole) = if code.project.has_text(file, text) {
         let directives = Directives::read(&source, &source.tokens());
         let sure = Sure {
             project: code.project,
@@ -297,33 +314,36 @@ pub fn diagnostics_since(
             found.retain(|one| !is_same_place(one, &repeated));
             found
         };
-        together(&[
-            &|| names.includes(),
-            &|| names.names(),
-            &|| names.arguments(),
-            &|| names.fields(),
-            &includes,
-            &|| repeated.clone(),
-            &|| sure.guard().into_iter().collect(),
-            &|| sure.never_true(),
-            &|| sure.unused(),
-            &|| unused::unused_locals(&known, file, text),
-            &|| attributes::ignored(&known, file, text),
-            &|| crate::ways::mistakes(&known, file, text),
-            &|| crate::ways::wrong_types(&known, file, text, (0, 4)),
-            &|| crate::ways::wrong_types(&known, file, text, (1, 4)),
-            &|| crate::ways::wrong_types(&known, file, text, (2, 4)),
-            &|| crate::ways::wrong_types(&known, file, text, (3, 4)),
-            &|| escapes::unknown(project_when, text, &source, &directives),
-            &|| declared::twice(&known, file, text),
-            &|| declared::different(&known, file),
-            &|| declared::missing_cases(&known, file, text),
-            &|| declared::variables(&known, file, text),
-            &|| written.all(),
-            &|| crate::ways::wrong_tables(&known, file, text),
-        ])
+        together(
+            limit,
+            &[
+                &|| names.includes(),
+                &|| names.names(),
+                &|| names.arguments(),
+                &|| names.fields(),
+                &includes,
+                &|| repeated.clone(),
+                &|| sure.guard().into_iter().collect(),
+                &|| sure.never_true(),
+                &|| sure.unused(),
+                &|| unused::unused_locals(&known, file, text),
+                &|| attributes::ignored(&known, file, text),
+                &|| crate::ways::mistakes(&known, file, text),
+                &|| crate::ways::wrong_types(&known, file, text, (0, 4)),
+                &|| crate::ways::wrong_types(&known, file, text, (1, 4)),
+                &|| crate::ways::wrong_types(&known, file, text, (2, 4)),
+                &|| crate::ways::wrong_types(&known, file, text, (3, 4)),
+                &|| escapes::unknown(project_when, text, &source, &directives),
+                &|| declared::twice(&known, file, text),
+                &|| declared::different(&known, file),
+                &|| declared::missing_cases(&known, file, text),
+                &|| declared::variables(&known, file, text),
+                &|| written.all(),
+                &|| crate::ways::wrong_tables(&known, file, text),
+            ],
+        )
     } else {
-        Vec::new()
+        (Vec::new(), true)
     };
     // `START { int a = f();`, when nobody knows that the macro starts a function.
     let is_outside = |one: &Problem| one.kind == ProblemKind::StatementOutsideFunction;
@@ -331,6 +351,17 @@ pub fn diagnostics_since(
     let others = others.into_iter();
     let others = others.filter(|one| !is_hidden || one.kind != DiagnosticKind::NotAConstant);
     list.extend(others.filter(|one| end.is_none_or(|end| one.range.start < end)));
+    if !is_whole {
+        let first = text.iter().position(|byte| *byte == b'\n');
+        list.push(Diagnostic {
+            range: 0..first.unwrap_or(text.len()),
+            kind: DiagnosticKind::NotChecked,
+            message: "this file takes too long: some of its errors are not looked for".to_owned(),
+            is_always: true,
+            other: None,
+            fix: None,
+        });
+    }
     list.sort_by_key(|one| (one.range.start, one.range.end));
     list
 }
@@ -338,9 +369,17 @@ pub fn diagnostics_since(
 /// The code can be deep.
 const STACK: usize = 8 << 20;
 
-/// Does all the searches, with all the cores. What they find stays in order.
-fn together(searches: &[&(dyn Fn() -> Vec<Diagnostic> + Sync)]) -> Vec<Diagnostic> {
+/// The longest time of one search, when nobody chooses another one. The slowest file of the projects that were tried needs half
+/// of it.
+pub const LIMIT: Duration = Duration::from_secs(10);
+
+/// Does all the searches, with all the cores. What they find stays in order. `false` when one of them took too long.
+fn together(
+    limit: Option<Duration>,
+    searches: &[&(dyn Fn() -> Vec<Diagnostic> + Sync)],
+) -> (Vec<Diagnostic>, bool) {
     let next = AtomicUsize::new(0);
+    let is_whole = AtomicBool::new(true);
     let work = || {
         let mut found = Vec::new();
         loop {
@@ -348,7 +387,10 @@ fn together(searches: &[&(dyn Fn() -> Vec<Diagnostic> + Sync)]) -> Vec<Diagnosti
             let Some(search) = searches.get(number) else {
                 return found;
             };
-            found.push((number, search()));
+            match within(limit, search) {
+                Some(list) => found.push((number, list)),
+                None => is_whole.store(false, Ordering::Relaxed),
+            }
         }
     };
     let threads = thread::available_parallelism().map_or(1, |count| count.get());
@@ -369,7 +411,8 @@ fn together(searches: &[&(dyn Fn() -> Vec<Diagnostic> + Sync)]) -> Vec<Diagnosti
         all
     });
     all.sort_by_key(|(number, _)| *number);
-    all.into_iter().flat_map(|(_, found)| found).collect()
+    let all = all.into_iter().flat_map(|(_, found)| found).collect();
+    (all, is_whole.into_inner())
 }
 
 /// Whether one of the others is at the same place.
@@ -441,7 +484,7 @@ fn wrong_brace(source: &Source) -> Option<Diagnostic> {
     for token in &tokens {
         while lines.next_if(|line| line.end <= token.start()).is_some() {}
         let is_directive = lines.peek().is_some_and(|line| line.start <= token.start());
-        if is_directive || token.kind != TokenKind::Symbol {
+        if is_directive || !token.is_brace() {
             continue;
         }
         let at = token.start();

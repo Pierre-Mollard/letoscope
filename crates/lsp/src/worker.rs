@@ -515,6 +515,8 @@ pub struct First {
     pub index: Option<String>,
     /// Another server answers for the same files: only what it can't say is shown.
     pub is_beside: bool,
+    /// The longest time of each search of the errors, in seconds. 0 for no limit.
+    pub error_limit: Option<f64>,
 }
 
 /// The build that is selected.
@@ -1248,7 +1250,8 @@ impl Owner {
             text: text.bytes(),
             is_gone: &is_gone,
         });
-        let find = || c_queries::diagnostics_since(&code, path, text.bytes(), before);
+        let limit = self.settings.error_limit(self.editor.first.error_limit);
+        let find = || c_queries::diagnostics_within(&code, path, text.bytes(), before, limit);
         let found = without_crash(|| Ok(find()));
         found.unwrap_or_else(|error| {
             eprintln!("letoscope: errors of {path}: {error}");

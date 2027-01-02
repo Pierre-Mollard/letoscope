@@ -545,6 +545,11 @@ Proposed, and already done, to be reviewed by Pierre:
   of arguments of a function that goes in a pointer is compared, and not their types. (+) In a header, nothing is said when it is in C++.
   (+) A macro can be defined again after an `#include`, that can use it. (+) Nothing is said of `a = b` between a `NULL` and a type that
   another header gives as an `int`, outside the functions.
+- Each search of the errors stops after 10 s, so that a strange file never keeps the cores busy (LETO-143, approved by Pierre on 2027-01-02).
+  The limit can be changed, for the slow computers. (+) `error_limit` in the configuration of the editor comes first, then `errors` under
+  `[limits]` in `letoscope.toml`. Both are in seconds, and 0 is for no limit.
+  (+) What this search had found is not shown, since it can be wrong, and the first line says that the file isn't fully checked. The syntax
+  is always looked at.
 - On a `switch` over an `enum`, a code action adds the missing `case`s, each one with a `break`. (+) A value that is under an `#if` is
   written under the same one. Nothing is offered when a `case` isn't a value of the `enum`: the same number could be there twice.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.

@@ -3,7 +3,8 @@
 mod common;
 
 use c_queries::{
-    Before, Diagnostic, DiagnosticKind, diagnostics, diagnostics_since, useless_in_header,
+    Before, Diagnostic, DiagnosticKind, diagnostics, diagnostics_since, diagnostics_within,
+    useless_in_header,
 };
 
 use common::{World, read};
@@ -475,6 +476,54 @@ fn declarations_that_are_wrong() {
         "int g(void); int b = sizeof(g()); int (*c)(void) = g;",
     ] {
         assert_eq!(about(&format!("// file: a.c\n{code}\n")), [""; 0], "{code}");
+    }
+}
+
+/// A search that is too long gives nothing, and the first line says it. The syntax is always there.
+#[test]
+fn searches_that_take_too_long() {
+    let all = "    if (a) { a = a + 1; }\n".repeat(200);
+    let code = format!(
+        "// file: a.c\nint f(int a)\n{{\n    int b;\n{all}    a = a + ;\n    return b;\n}}\n"
+    );
+    let files = read(&code);
+    let within = |limit: u64| {
+        let found = World::new(&files).ask(|code| {
+            let limit = std::time::Duration::from_secs(limit);
+            diagnostics_within(code, "a.c", files[0].code.as_bytes(), None, Some(limit))
+        });
+        found
+            .into_iter()
+            .map(|one| (one.kind, one.range.start))
+            .collect::<Vec<_>>()
+    };
+    let syntax = files[0].code.find("+ ;").unwrap();
+    assert_eq!(
+        within(0),
+        [
+            (DiagnosticKind::NotChecked, 0),
+            (DiagnosticKind::Syntax, syntax)
+        ]
+    );
+    assert_eq!(within(60), [(DiagnosticKind::Syntax, syntax)]);
+}
+
+/// A macro can make a text from its arguments: a brace can be alone there.
+#[test]
+fn braces_in_a_text() {
+    let macros = "#define LINE(n, s) do { add(#s); } while (0)\n#define ON\n#define OFF\nvoid add(const char *a);\nint run(int a);\n";
+    let of = |code: &str| about(&format!("// file: a.c\n{macros}{code}\n"));
+    let right = "void f(int a)\n{\n    LINE(0, void main()    );\n    LINE(0, {          );\n    if (a) {\n        LINE(1, if (b) {   );\n        LINE(1, }          );\n    }\n    LINE(0, }          );\n}\nint g(int a) { return run(a); }";
+    assert_eq!(of(right), [""; 0]);
+    // In a call of a function, something is missing.
+    assert!(!of("int g(int a)\n{\n    run(a };\n    return a;\n}").is_empty());
+    assert!(!of("int g(int a)\n{\n    if (a) {\n        run(a);\n    return a;\n}").is_empty());
+    for code in [
+        "struct s { int a; }; int h(struct s **a, int n); int g(struct s *a) { return h((struct s *[]){ a, a }, 2); }",
+        "typedef int t; int h(t *const *a); int g(t *a) { return h((t *const [2]){ a, a }); }",
+        "struct s { int a, b; }; void g(struct s *a)\n{\n    run(1);\n#ifdef A\nOFF\n    a->a = 1;\nON\n#endif\n#ifdef B\nOFF\n    a->a = 1;\n    a->b = 2;\nON\n#endif\n}",
+    ] {
+        assert_eq!(of(code), [""; 0], "{code}");
     }
 }
 

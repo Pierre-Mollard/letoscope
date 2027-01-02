@@ -55,6 +55,12 @@ impl Token {
         self.mark
     }
 
+    /// Whether it is a `{` or a `}` of the code, and not in the text that a macro makes.
+    pub fn is_brace(&self) -> bool {
+        use crate::code::Shape::Curly;
+        matches!(self.mark, Mark::Open(Curly) | Mark::Close(Curly))
+    }
+
     pub(crate) fn is_number(&self) -> bool {
         self.kind == TokenKind::Number
     }
@@ -202,6 +208,62 @@ fn long_symbols(first: u8) -> &'static [&'static [u8]] {
     }
 }
 
+/// `LINE(0, } );`: a macro can make a text from its arguments, where a brace is alone. It is then not a brace of this file. Only
+/// when the parentheses are closed on the same line: in `run(a };`, it is a `)` that is missing.
+fn forget_lone_braces(tokens: &mut [Token]) {
+    use crate::code::Shape::{Curly, Round};
+    // The brackets that are open on this line, and the closed braces that nothing opens there.
+    let mut open: Vec<(Mark, usize)> = Vec::new();
+    let mut closed: Vec<usize> = Vec::new();
+    let mut previous = Mark::None;
+    for at in 0..tokens.len() {
+        let token = tokens[at];
+        if token.kind == TokenKind::Newline {
+            open.clear();
+            closed.clear();
+            continue;
+        }
+        if !token.kind.is_significant() {
+            continue;
+        }
+        let is_after_name = previous == Mark::None;
+        previous = match token.kind {
+            TokenKind::Word => token.mark,
+            // Not the one of a name.
+            _ => Mark::Comma,
+        };
+        match token.mark {
+            // `if (a) {`, and `({ a; })`: the braces of the last one go together.
+            Mark::Open(Round) if is_after_name => open.push((token.mark, at)),
+            Mark::Open(Round) => open.push((Mark::None, at)),
+            Mark::Open(Curly) if !open.is_empty() => open.push((token.mark, at)),
+            Mark::Close(Curly) if !open.is_empty() => match open.last() {
+                Some((Mark::Open(Curly), _)) => _ = open.pop(),
+                _ => closed.push(at),
+            },
+            Mark::Close(Round) => {
+                let Some(start) = open
+                    .iter()
+                    .rposition(|(mark, _)| *mark != Mark::Open(Curly))
+                else {
+                    continue;
+                };
+                let (mark, place) = open[start];
+                let is_call = mark != Mark::None;
+                for (_, brace) in open.drain(start..).skip(1).filter(|_| is_call) {
+                    tokens[brace].forget_mark();
+                }
+                while let Some(brace) = closed.pop_if(|brace| *brace > place) {
+                    if is_call {
+                        tokens[brace].forget_mark();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// # Panics
 ///
 /// When the file is longer than 2 GB.
@@ -256,6 +318,7 @@ pub(crate) fn tokenize(source: &Source) -> Vec<Token> {
         });
     }
     names::restore(source, &mut tokens, &newer);
+    forget_lone_braces(&mut tokens);
     if source.is_template() {
         tokens = join_unknowns(source, &tokens);
     }

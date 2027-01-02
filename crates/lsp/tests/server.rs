@@ -3004,3 +3004,36 @@ fn settings_of_the_project() {
         "{message}"
     );
 }
+
+/// The limit of time of the errors: the one of `letoscope.toml`, and the one of the editor, that comes first.
+#[test]
+fn limit_of_the_errors() {
+    let all = "    if (a) { a = a + 1; }\n".repeat(200);
+    let code = format!("int f(int a)\n{{\n    int b;\n{all}    return a;\n}}\n");
+    let message = "0: this file takes too long: some of its errors are not looked for";
+    let is_late = |settings: &str, own: Value| {
+        let mut editor = Editor::new(&[("a.c", &code), ("letoscope.toml", settings)]);
+        let folder = editor.uri("");
+        let options = json!({ "index": "none", "error_limit": own });
+        editor.start_with(json!([{ "uri": folder, "name": "a" }]), &["utf-8"], options);
+        editor.wait_for_the_project();
+        editor.open("a.c", &code);
+        for _ in 0..50 {
+            if let Some(found) = editor.wrong.get("a.c") {
+                return found.iter().any(|one| one == message);
+            }
+            // They come once nothing is asked for a moment.
+            thread::sleep(Duration::from_millis(400));
+            editor.ask("workspace/symbol", json!({ "query": "f" }));
+        }
+        panic!("{settings} {own}: {:?}", editor.wrong);
+    };
+    let (short, long) = ("[limits]\nerrors = 1e-9\n", "[limits]\nerrors = 60\n");
+    assert!(!is_late("", Value::Null));
+    assert!(is_late(short, Value::Null));
+    assert!(!is_late(short, json!(60)));
+    assert!(!is_late(short, json!(0)));
+    assert!(is_late(long, json!(1e-9)));
+    // What isn't a limit changes nothing.
+    assert!(!is_late("", json!(-1)));
+}

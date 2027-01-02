@@ -10,6 +10,7 @@ use super::names::Called;
 use super::{Walk, decayed};
 use crate::error::DiagnosticKind;
 use crate::expand::Piece;
+use crate::late::is_late;
 use crate::measure::{
     Base, Derived, INT, Number, Reader, Takes, Type, Word, letter, strength, text_size, wrapped,
 };
@@ -976,7 +977,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
     fn one(&mut self) -> Option<Operand> {
         self.deep += 1;
         let start = self.at;
-        let found = if self.deep > 100 {
+        let found = if self.deep > 100 || is_late() {
             None
         } else {
             self.with_sign()

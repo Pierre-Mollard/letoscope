@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use super::macros::Effect;
 use super::words::Words;
+use crate::late::is_late;
 
 /// A statement. The numbers are the ones of its words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +132,7 @@ impl Reader<'_, '_> {
     /// The statement at a place, and the place after it.
     fn statement(&self, at: usize, deepest: usize) -> Option<(Statement, usize)> {
         let words = self.words;
-        let deepest = deepest.checked_sub(1)?;
+        let deepest = deepest.checked_sub(1).filter(|_| !is_late())?;
         let lone = |statement: Statement| Some((statement, self.semicolon(at + 1)?));
         match words.raw(at) {
             b";" => Some((Statement::Empty(at), at + 1)),
@@ -139,7 +140,8 @@ impl Reader<'_, '_> {
             b"" | b"}" | b")" | b"]" | b"else" => None,
             b"if" => {
                 let (test, next) = self.inside(at)?;
-                self.choice(at, test, next, deepest)
+                let then = self.body(next, deepest)?;
+                self.choice(at, test, then, deepest)
             }
             b"while" | b"for" => {
                 let (test, next) = self.inside(at)?;
@@ -220,14 +222,14 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// An `if`, whose first statement is already read, with the place after it.
     fn choice(
         &self,
         at: usize,
         test: Range<usize>,
-        next: usize,
+        (then, mut next): (Statement, usize),
         deepest: usize,
     ) -> Option<(Statement, usize)> {
-        let (then, mut next) = self.body(next, deepest)?;
         let mut other = None;
         if self.words.is(next, &["else"]) {
             let (one, end) = self.body(next + 1, deepest)?;
@@ -268,7 +270,8 @@ impl Reader<'_, '_> {
             // `if_likely(a) { ... } else { ... }`
             let (body, end) = self.body(next, deepest)?;
             if effect.is_choice || !effect.is_loop && words.is(end, &["else"]) {
-                return self.choice(at, test, next, deepest);
+                // Reading it again would double the time at each macro that is inside another one.
+                return self.choice(at, test, (body, end), deepest);
             }
             let one = Statement::Loop {
                 at,

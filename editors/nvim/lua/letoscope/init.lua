@@ -40,6 +40,8 @@ local defaults = {
   -- For the server: the build to look at, and the folder of the index.
   build = nil,
   index = nil,
+  -- The longest time of each search of the errors in a file, in seconds: 10 without it, 0 for no limit.
+  error_limit = nil,
 }
 
 local titles = {
@@ -455,6 +457,7 @@ function M.setup(given)
       beside = options.beside,
       build = options.build,
       index = options.index,
+      error_limit = options.error_limit,
     },
     handlers = {
       -- The server says there that it isn't sure, or why there is no answer. A plugin can remove the one of Neovim: noice.nvim does it.
