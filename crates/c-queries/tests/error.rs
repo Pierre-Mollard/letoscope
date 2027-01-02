@@ -304,6 +304,180 @@ fn mistakes_outside_the_functions() {
     }
 }
 
+/// Each one with what is underlined, without the warnings about what nothing uses.
+fn about(code: &str) -> Vec<String> {
+    let mut found = wrong(code);
+    found.retain(|one| !one.contains("nothing uses") && !one.contains("the end is reached"));
+    found
+}
+
+#[test]
+fn words_that_are_wrong() {
+    for (code, expected) in [
+        (
+            "a = 089;",
+            "089: `089` isn't a number: after a first `0`, the digits go from 0 to 7",
+        ),
+        (
+            "a = 0xZZ;",
+            "0xZZ: `0xZZ` isn't a number: its digits are missing",
+        ),
+        (
+            "a = 12abc;",
+            "12abc: `12abc` isn't a number: `abc` can't be at its end",
+        ),
+        ("a = '';", "'': a letter is missing between these"),
+        (
+            "int char b;",
+            "char: there is already a type before this one",
+        ),
+        (
+            "static extern int b;",
+            "extern: only one of `static`, `extern` and `typedef` can be there",
+        ),
+        (
+            "int for = 1;",
+            "for: this is a word of C: it can't be a name",
+        ),
+        ("int 2b = 1;", "2b: a name can't start with a digit"),
+        (
+            "shape b;",
+            "shape: `shape` is the name of a `struct`: it needs `struct` before it",
+        ),
+        (
+            "PAIR(1, 2);",
+            "PAIR: the macro `PAIR` takes 1 argument, and not 2",
+        ),
+        (
+            "CHECK(1);",
+            "CHECK: the macro `CHECK` takes 3 arguments, and not 1",
+        ),
+    ] {
+        let code =
+            format!("{HEADER}int f(struct shape *s, int a) {{\n    {code}\n    return a;\n}}\n");
+        let found = about(&code);
+        assert!(found.contains(&expected.to_owned()), "{code}: {found:?}");
+    }
+    for code in [
+        "a = 0777 + 0x1fUL + 08.5 + '\\'' + '\\0';",
+        "unsigned long int b = 1; long long unsigned c = 2; a = b + c;",
+        "CHECK(a, , ); PAIR(a); PAIR();",
+    ] {
+        let code =
+            format!("{HEADER}int f(struct shape *s, int a) {{\n    {code}\n    return a;\n}}\n");
+        assert_eq!(about(&code), [""; 0], "{code}");
+    }
+}
+
+#[test]
+fn lines_that_are_wrong() {
+    for (code, expected) in [
+        (
+            "#inclde \"a.h\"\n",
+            "#inclde \"a.h\": nothing in C starts with this",
+        ),
+        ("#define\n", "#define: a name is missing in this line"),
+        ("#ifdef\n#endif\n", "#ifdef: a name is missing in this line"),
+        (
+            "#if\n#endif\n",
+            "#if: this isn't a test that an `#if` can read",
+        ),
+        (
+            "#define A(1) 1\n",
+            "#define A(1) 1: these can't be the parameters of a macro",
+        ),
+        (
+            "#define A(x) #y\n",
+            "#y: `#` needs the name of a parameter of the macro",
+        ),
+        (
+            "#include stdio.h\n",
+            "stdio.h: the name of this file needs `\"` or `<` and `>` around it",
+        ),
+        (
+            "#define A 1\n#define A 2\n",
+            "A: the macro `A` is already defined, as something else",
+        ),
+    ] {
+        assert_eq!(
+            about(&format!("// file: a.c\n{code}int a;\n")),
+            [expected],
+            "{code}"
+        );
+    }
+    for code in [
+        "#if 0\n#inclde a\n#define A(1) 1\n089 ''\n#endif\n",
+        "#define A 1\n#undef A\n#define A 2\n",
+        "#define A(x) (x)\n#define A(x)   (x)\n",
+        "#ifdef B\n#define A 1\n#else\n#define A 2\n#endif\n",
+        "#define A(x, ...) #x #__VA_ARGS__\n#error \"089\"\n",
+    ] {
+        assert_eq!(
+            about(&format!("// file: a.c\n{code}int a;\n")),
+            [""; 0],
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn declarations_that_are_wrong() {
+    for (code, expected) in [
+        (
+            "struct a { int b; int b; };",
+            "b: the field `b` is already there",
+        ),
+        (
+            "struct a { struct a b; };",
+            "a: `a` can't contain itself: a pointer to it can be there",
+        ),
+        (
+            "struct a { int b : 40; };",
+            "40: this field has 40 bits, and its type only has 32",
+        ),
+        (
+            "struct a { int b = 1; };",
+            "=: a field of a structure can't have a value here",
+        ),
+        (
+            "int b = 1; int b = 2;",
+            "b: `b` already has a value in this file",
+        ),
+        (
+            "int b; long b;",
+            "b: `b` is already declared with another type",
+        ),
+        (
+            "typedef int b; typedef long b;",
+            "b: `b` is already declared with another type",
+        ),
+        (
+            "int b(void); static int b(void) { return 1; }",
+            "b: `b` is `static` here, and not where it is declared first",
+        ),
+        (
+            "int g(void); int b = g();",
+            "g: a global variable can't start from the result of `g`",
+        ),
+    ] {
+        assert_eq!(
+            about(&format!("// file: a.c\n{code}\n")),
+            [expected],
+            "{code}"
+        );
+    }
+    for code in [
+        "struct a { int b, c; struct a *d; struct { int b; } e; unsigned f : 32; int g __packed; int h __packed; };",
+        "struct a {\n#ifdef A\n    int b;\n#else\n    long b;\n#endif\n};",
+        "int b; int b; extern int b; int b = 1; extern char c[]; char c[3];",
+        "typedef int b; typedef int b;",
+        "static int b(void); static int b(void) { return b(); }",
+        "int g(void); int b = sizeof(g()); int (*c)(void) = g;",
+    ] {
+        assert_eq!(about(&format!("// file: a.c\n{code}\n")), [""; 0], "{code}");
+    }
+}
+
 /// The repair is beside each one.
 #[test]
 fn repairs_of_the_syntax() {

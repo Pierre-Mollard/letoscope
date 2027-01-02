@@ -1,5 +1,6 @@
 //! Reads the types, and measures them.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -22,6 +23,42 @@ pub(crate) struct Type {
     pub align: Option<u64>,
     /// What is `const`: the bit 0 is for the base, the bit 1 for what is made from it, and so on until the name.
     pub consts: u32,
+    /// What its function takes, when it has one.
+    pub takes: Option<Takes>,
+}
+
+/// How many arguments a function takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Takes {
+    pub count: usize,
+    /// `...`
+    pub is_open: bool,
+}
+
+impl Takes {
+    /// From what is between its parentheses. `None` for `()`, that says nothing.
+    fn read(inside: &[Piece]) -> Option<Self> {
+        if inside.is_empty() || inside.iter().any(|piece| piece.is(MAYBE)) {
+            return None;
+        }
+        let all = parts(inside);
+        let is_open = all
+            .last()
+            .is_some_and(|last| last.len() == 1 && last[0].is("..."));
+        let is_nothing = inside.len() == 1 && inside[0].is("void");
+        Some(Self {
+            count: if is_nothing {
+                0
+            } else {
+                all.len() - usize::from(is_open)
+            },
+            is_open,
+        })
+    }
+
+    pub fn accepts(self, given: usize) -> bool {
+        given == self.count || self.is_open && given > self.count
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +103,7 @@ pub(crate) struct Marks {
     mode: Option<u64>,
     /// As the one of a [`Type`].
     consts: u32,
+    takes: Option<Takes>,
 }
 
 impl Marks {
@@ -82,6 +120,7 @@ impl Marks {
         self.vector = self.vector.or(other.vector);
         self.mode = self.mode.or(other.mode);
         self.consts |= other.consts;
+        self.takes = self.takes.or(other.takes);
     }
 }
 
@@ -257,7 +296,14 @@ impl Type {
             derived: Vec::new(),
             align: None,
             consts: 0,
+            takes: None,
         }
+    }
+
+    /// What the only function in it takes.
+    pub fn taken(&self) -> Option<Takes> {
+        let functions = self.derived.iter().filter(|one| **one == Derived::Function);
+        self.takes.filter(|_| functions.count() == 1)
     }
 
     pub fn has_body(&self) -> bool {
@@ -420,6 +466,15 @@ impl Measurer<'_, '_> {
             base,
             derived: derived.collect(),
         })
+    }
+
+    /// Whether two names are declared with types that are never the same.
+    pub fn is_other_type(&self, file: Spot, one: Place, other: Place) -> bool {
+        let shape = |place| self.typed(file, place).and_then(|kind| self.shape(kind));
+        match (shape(one), shape(other)) {
+            (Ok(one), Ok(other)) => !one.is_same(&other),
+            _ => false,
+        }
     }
 
     /// What a function takes and gives, from the code before its `{`.
@@ -625,6 +680,7 @@ impl Measurer<'_, '_> {
             derived: Vec::new(),
             align: None,
             consts: 0,
+            takes: None,
         };
         let mut is_const = false;
         loop {
@@ -821,7 +877,7 @@ impl Measurer<'_, '_> {
                     }));
                 }
                 "(" => {
-                    reader.inside()?;
+                    marks.takes = Takes::read(reader.inside()?);
                     derived.push(Derived::Function);
                 }
                 _ => break,
@@ -863,6 +919,7 @@ impl Measurer<'_, '_> {
             found = Type::number(base.file, self.target.integer(size, false));
         }
         found.align = marks.align.or(found.align);
+        found.takes = marks.takes.or(found.takes);
         Ok(found)
     }
 
@@ -996,6 +1053,7 @@ impl Measurer<'_, '_> {
             let marks = Marks {
                 align: kind.align,
                 consts: kind.known_consts(),
+                takes: kind.takes,
                 ..Marks::default()
             };
             let mut found = self.plain(self.with(&base, kind.derived.clone(), &marks)?)?;
@@ -1496,12 +1554,39 @@ impl Measurer<'_, '_> {
         self.deeper(|| {
             let project = self.known.project_of(file);
             let declared = project.declared(place);
-            let around = self.braces(file, declared.start()).ok_or(Why::Unknown)?;
-            let code = self.code(file, around.start + 1..around.end - 1, declared.start())?;
+            let start = declared.start();
             let name = project.name(declared.name());
+            let when = project.condition_at(file.file, start);
+            let is_same = |at: usize| project.condition_at(file.file, at) == when;
+            let of = |values: &HashMap<String, Answer<i128>>| {
+                values.get(name).copied().unwrap_or(Err(Why::Unknown))
+            };
+            let known = self
+                .enums
+                .borrow()
+                .iter()
+                .find_map(|(other, inside, values)| {
+                    let is_there =
+                        *other == file && inside.contains(&start) && is_same(inside.start);
+                    is_there.then(|| values.clone())
+                });
+            if let Some(values) = known {
+                return of(&values);
+            }
+            let around = self.braces(file, start).ok_or(Why::Unknown)?;
+            let inside = around.start + 1..around.end - 1;
+            let code = self.code(file, inside.clone(), start)?;
+            // The next names of this `enum` get the same answer, whatever was done before this one.
+            let steps = self.steps.replace(0);
             let values = self.enum_values(file, &code);
-            let found = values.iter().rev().find(|(known, _)| known == name);
-            found.map_or(Err(Why::Unknown), |(_, value)| *value)
+            self.steps.set(steps);
+            let values = Rc::new(values.into_iter().collect::<HashMap<_, _>>());
+            // What is in an `#if` inside doesn't see the same values.
+            if is_same(inside.start) {
+                let mut all = self.enums.borrow_mut();
+                all.push((file, inside, values.clone()));
+            }
+            of(&values)
         })
     }
 

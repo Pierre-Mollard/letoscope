@@ -618,7 +618,20 @@ pub(crate) fn is_other_language(path: &str, text: &[u8]) -> bool {
         b"private:",
         b"using ",
     ];
-    const INSIDE: [&[u8]; 4] = [b"std::", b"enum class ", b" override", b"virtual "];
+    const INSIDE: [&[u8]; 6] = [
+        b"std::",
+        b"enum class ",
+        b" override",
+        b"virtual ",
+        b"_cast<",
+        b" = nullptr",
+    ];
+    // `Shape::gen()`
+    let is_letter = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let has_scope = |line: &[u8]| {
+        let mut parts = line.windows(4);
+        parts.any(|one| is_letter(one[0]) && one[1..3] == *b"::" && is_letter(one[3]))
+    };
     let mut lines = text
         .split(|byte| *byte == b'\n')
         .map(<[u8]>::trim_ascii_start);
@@ -627,7 +640,7 @@ pub(crate) fn is_other_language(path: &str, text: &[u8]) -> bool {
             let has = |part: &&[u8]| line.windows(part.len()).any(|one| one == *part);
             let is_comment = line.starts_with(b"*") || line.starts_with(b"/");
             STARTS.iter().any(|start| line.starts_with(start))
-                || !is_comment && INSIDE.iter().any(has)
+                || !is_comment && (INSIDE.iter().any(has) || has_scope(line))
         })
 }
 
@@ -653,6 +666,15 @@ pub fn wrong_types(
         types::check(&types, function, reports);
     };
     in_functions(known, file, text, &check, part)
+}
+
+/// The same for the first values of the global variables.
+pub fn wrong_tables(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic> {
+    let types = types::Types::new(known, file, text);
+    let check = |table: &Function, reports: &mut Vec<Report>| {
+        types::check_table(&types, table, reports);
+    };
+    in_code(known, file, text, &check, (0, 1), true)
 }
 
 /// The types that `auto` hides: the offset after the name of each variable, and its type. Only when all the builds agree.
@@ -681,7 +703,19 @@ fn in_functions(
     file: FileId,
     text: &[u8],
     look: &Check,
+    part: (usize, usize),
+) -> Vec<Diagnostic> {
+    in_code(known, file, text, look, part, false)
+}
+
+/// In the functions, or in the global variables that have a value.
+fn in_code(
+    known: &Known,
+    file: FileId,
+    text: &[u8],
+    look: &Check,
     (part, parts): (usize, usize),
+    is_table: bool,
 ) -> Vec<Diagnostic> {
     let project = known.code.project;
     let path = project.file(file).path();
@@ -706,7 +740,17 @@ fn in_functions(
     let mut found = Vec::new();
     let functions = project.places(file).filter(|&place| {
         let declared = project.declared(place);
+        if is_table {
+            let code = text.get(declared.range()).unwrap_or_default();
+            return declared.kind == Kind::Variable && code.contains(&b'=');
+        }
         declared.kind == Kind::Function && declared.is_defined()
+    });
+    // `int a = 1, b = 2;` is read once.
+    let mut last = None;
+    let functions = functions.filter(move |&place| {
+        let start = project.declared(place).range().start;
+        !is_table || last.replace(start) != Some(start)
     });
     for place in functions.skip(part).step_by(parts) {
         let declared = project.declared(place);
@@ -724,7 +768,8 @@ fn in_functions(
             names_in: &|name| macros.names_in(name),
             is_only_called: is_only_called(project, file, declared, (text, &tokens)),
             look,
-            has_types: parts > 1,
+            has_types: parts > 1 || is_table,
+            is_table,
         };
         found.extend(checker.check(&zones));
     }
@@ -775,6 +820,8 @@ struct Checker<'c, 't> {
     is_only_called: bool,
     look: &'c Check<'c>,
     has_types: bool,
+    /// It is a global variable, and not a function.
+    is_table: bool,
 }
 
 impl Checker<'_, '_> {
@@ -906,6 +953,27 @@ impl Checker<'_, '_> {
     fn in_build(&self, tokens: Vec<Token>) -> Option<Vec<Report>> {
         let words = Words::new(self.text, tokens)?;
         let name = words.at(self.declared.start())?;
+        if self.is_table {
+            // A table that a program made.
+            const MOST: usize = 4000;
+            let end = words
+                .len()
+                .checked_sub(1)
+                .filter(|end| *end > 0 && *end <= MOST)?;
+            let table = Function {
+                words: &words,
+                body: Statement::Simple(0..end),
+                head: 0..0,
+                name,
+                locals: self.locals,
+                effect: self.effect,
+                names_in: self.names_in,
+                is_only_called: false,
+            };
+            let mut reports = Vec::new();
+            (self.look)(&table, &mut reports);
+            return Some(reports);
+        }
         let open = (name..words.len()).find(|&at| words.is(at, &["{"]))?;
         // What is before is something else, that isn't understood.
         let has_other = (0..name).any(|at| words.is(at, &["{", ";"]));

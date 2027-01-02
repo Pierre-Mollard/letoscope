@@ -287,14 +287,16 @@ missing after this, when `defined(CONFIG_SMP)`".
 | It shows | Its code |
 |---|---|
 | code that isn't C: a `;`, a bracket, a comma, a value or a name that is missing, also outside the functions; an `else` without its `if`, a `do` without its `while`, a `for` without its two `;`; a brace that is never closed, an `#if` without its `#endif` | `syntax` |
-| a call with too many arguments, or not enough | `arguments` |
+| a call with too many arguments, or not enough, also through a pointer, and of a macro | `arguments` |
 | a field that the structure doesn't have. It can write the one that is close to it: `cuont` becomes `count` | `unknown-field` |
 | a name that nothing declares, or whose header isn't included. It can add the `#include`, or write the name that is close to it: `conter` becomes `counter`. Also a local variable that is used outside of its block, or before its declaration | `unknown-name` |
 | an `#include` that leads nowhere, when it looks like another one: `"quue.h"`. It can repair it | `missing-file` |
-| the same variable twice in a block, the same function or type twice in a file, the same `case` or label twice | `repeated` |
+| the same variable twice in a block, the same function, type, field or value twice in a file, the same `case` or label twice. Also the same name with two types, or a `static` function that isn't when it is declared first | `repeated` |
 | a function that isn't the same as in its header: its result, or its parameters | `different-declaration` |
 | a `goto` to a label that isn't in the function | `unknown-label` |
 | a `break`, a `continue` or a `case` outside of a loop or of a `switch` | `misplaced` |
+| a variable in a `case`, or a call in the first value of a global variable | `not-a-constant` |
+| `void a;`, an array without its size or with less than 0 values, a structure that contains itself, a field with a value or with more bits than its type | `wrong-declaration` |
 
 **What compiles, but is probably a mistake**, is a warning:
 
@@ -314,12 +316,13 @@ missing after this, when `defined(CONFIG_SMP)`".
 | It shows | Its code |
 |---|---|
 | the arguments of `printf`, of `scanf` and of the functions with the attribute `format`: one that is missing, one too many, or one of another type: "`%d` wants an `int`, and this is a `long`" | `format` |
-| a pointer for a number, a number for a pointer, or a pointer to something else | `wrong-pointer` |
+| a pointer for a number, a number for a pointer, a pointer to something else, or a function that doesn't take as many arguments. Also in the lists between braces, outside the functions too | `wrong-pointer` |
 | a structure for something else. It is an error | `wrong-type` |
 | `->` on a structure, `.` on a pointer, `*` or `[ ]` on a number. It is an error | `not-a-pointer` |
 | `5 = a`, `f() = a`, `5++`: something that can't receive a value. It is an error | `not-a-place` |
-| a calculation or a comparison on a structure. It is an error | `not-a-number` |
-| `a(1)`, when `a` is a number or a structure. It is an error | `not-a-function` |
+| a calculation, a comparison or a test on a structure, `i + i` or `i * 2` on pointers, `%` or `~` on a `double`, a `switch` on a pointer. It is an error | `not-a-number` |
+| the value of a function that gives none, or of `*a` when `a` is a `void *`. It is an error | `void-value` |
+| `a(1)`, when `a` is a number, a structure or a pointer to one of them. It is an error | `not-a-function` |
 | a pointer to something `const` that goes in one that could change it | `const-removed` |
 | a change of something `const`. It is an error | `const-written` |
 | a constant that is too big for where it goes: `unsigned char a = 300;`. Nothing is said for `-1` in a type without a sign, nor for `0xff` in a `char` | `too-big` |
@@ -329,10 +332,16 @@ missing after this, when `defined(CONFIG_SMP)`".
 | `memset(a, 0, sizeof(a))`, where `a` is a pointer. Also `memcpy`, `memmove`, `memcmp`, `strncpy` and `strncmp` | `pointer-size` |
 | the address of a local variable that the function returns | `returned-local` |
 | a letter that means nothing after a `\`: `"\q"` | `unknown-escape` |
+| what C does in another order than it looks: `a & 1 == 0`, `a << 1 + b`, `a \|\| b && c`, `!a == b` | `order` |
+| a test that is always true or always false: `1 < a < 3`, `a != 1 \|\| a != 2`, `if (f)` when `f` is a function | `always-same` |
+| `a == "b"`, that compares where the texts are | `text-compared` |
+| `a = a++`, `a++ + a`: C doesn't say what is done first | `no-order` |
+| the same field twice between braces: `{ .a = 1, .a = 2 }` | `given-twice` |
+| a macro that is defined again as something else, without `#undef` before | `macro-redefined` |
 | `a < b`, where only one of them can be less than 0. **It is off**: write `sign-compared = true` under `[warnings]` to have it | `sign-compared` |
 
 As soon as a type isn't sure, for example because a header is missing or because it depends on an `#if`, nothing is said. Without a
-selected build, the sizes are those of 64 bits, and those of small processors are not looked at. Only the code of the functions is looked at, and what a macro does wrong by itself isn't shown.
+selected build, the sizes are those of 64 bits, and those of small processors are not looked at. What a macro does wrong by itself isn't shown.
 
 All of them are looked for on all the sides of the `#if`s, and the message says when: "the end is reached without a `return`, when `!defined(FAST)`". A
 macro that isn't known here could change anything, so nothing is said around it.
@@ -389,8 +398,8 @@ answers in the meantime. When more than 500 files include it, nothing is said: n
 come from it, and nothing is said. A new one is probably a mistake, and is shown. So a mistake that you save, close and open again can be
 left out then. When nothing is missing, it is always shown.
 
-**What it doesn't show.** Some mistakes on types: the arguments of a call through a pointer, the first values of a global variable or of a
-structure, too many values for an array, `a == "b"`, a test that is always true. And what can come
+**What it doesn't show.** Some mistakes on types: the types of the arguments of a call through a pointer, too many values for an array, a
+conversion that loses something. And what can come
 from something that the project doesn't know, such as a library that isn't installed or a header that the build makes: a name
 that another file also uses is never shown as unknown.
 

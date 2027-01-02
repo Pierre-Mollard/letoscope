@@ -22,7 +22,7 @@ use crate::expand::{Expander, Piece, is_given, pieces};
 use crate::known::Known;
 use crate::text::Text;
 pub(crate) use types::{
-    Base, Derived, Marks, Reader, Signature, Type, TypedSignature, as_parameter, parts,
+    Base, Derived, Marks, Reader, Signature, Takes, Type, TypedSignature, as_parameter, parts,
 };
 pub(crate) use value::{letter, strength, text_size, wrapped};
 
@@ -82,6 +82,8 @@ type Unfolded = Rc<[Piece]>;
 /// What a name can be.
 pub(crate) type Places = Rc<[(Spot, Place)]>;
 
+type ValuesByName = Rc<HashMap<String, Answer<i128>>>;
+
 /// What was already found.
 pub(crate) type Kept<K, V> = RefCell<HashMap<K, V>>;
 
@@ -93,6 +95,8 @@ pub(crate) struct Measurer<'k, 'p> {
     codes: Kept<(Spot, usize, usize), Answer<Unfolded>>,
     layouts: RefCell<HashMap<(Spot, usize), Rc<Layout>>>,
     names: Kept<(Spot, String, UseKind), Answer<Places>>,
+    /// The `enum`s whose values are known, by what is between their braces.
+    enums: RefCell<Vec<(Spot, Range<usize>, ValuesByName)>>,
     locals: Vec<(String, Type)>,
     depth: Cell<usize>,
     steps: Cell<usize>,
@@ -107,6 +111,7 @@ impl<'k, 'p> Measurer<'k, 'p> {
             codes: RefCell::default(),
             layouts: RefCell::default(),
             names: RefCell::default(),
+            enums: RefCell::default(),
             locals: Vec::new(),
             depth: Cell::new(0),
             steps: Cell::new(0),
@@ -119,6 +124,7 @@ impl<'k, 'p> Measurer<'k, 'p> {
         self.expanders.borrow_mut().clear();
         self.codes.borrow_mut().clear();
         self.layouts.borrow_mut().clear();
+        self.enums.borrow_mut().clear();
         self.locals.clear();
         self.steps.set(0);
     }

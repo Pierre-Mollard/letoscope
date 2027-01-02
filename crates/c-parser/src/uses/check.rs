@@ -464,6 +464,9 @@ impl Walker<'_, '_> {
             Kind::File | Kind::Fields | Kind::Block => {}
             _ => return None,
         }
+        if let Some(kind) = self.wrong_words(state, index, previous) {
+            return Some(kind);
+        }
         // `int a, ;`, and `int a, int b;`
         if after(",") && mode == BeforeName {
             if is(";") {
@@ -496,9 +499,77 @@ impl Walker<'_, '_> {
             .then_some(MistakeKind::MissingSemicolon)
     }
 
+    /// The last tokens before this one, until a directive.
+    fn code_before(&self, index: usize) -> impl Iterator<Item = usize> {
+        let bytes = self.code.source.bytes();
+        let is_directive = move |at: usize| {
+            let mut start = self.code.tokens[at].start();
+            loop {
+                let end = bytes[..start].iter().rposition(|byte| *byte == b'\n');
+                let line = end.map_or(0, |end| end + 1);
+                // The line before continues on this one.
+                if let Some(end) = end.filter(|&end| bytes[..end].ends_with(b"\\")) {
+                    start = end;
+                    continue;
+                }
+                return bytes[line..].trim_ascii_start().starts_with(b"#");
+            }
+        };
+        let before = self.code.significant(0..index).rev();
+        before.take_while(move |&at| !is_directive(at))
+    }
+
+    /// Words that can't follow each other at the start of a declaration.
+    fn wrong_words(&self, state: &State, index: usize, previous: usize) -> Option<MistakeKind> {
+        let code = self.code;
+        let is_type = |at: usize| code.mark(at) == Mark::Type;
+        if state.mode() == Mode::BeforeName && is_type(previous) {
+            if code.tokens[index].kind == TokenKind::Number {
+                return Some(MistakeKind::NumberForName);
+            }
+            if code.mark(index) == Mark::Statement {
+                return Some(MistakeKind::KeywordForName);
+            }
+        }
+        if !matches!(code.mark(index), Mark::Type | Mark::Storage) || !code.is_word(previous) {
+            return None;
+        }
+        let words: Vec<usize> = self
+            .code_before(index)
+            .take_while(|&at| matches!(code.mark(at), Mark::Type | Mark::Storage | Mark::Qualifier))
+            .collect();
+        // The side of another `#if` is between them.
+        if words.first() != Some(&previous) {
+            return None;
+        }
+        if code.mark(index) == Mark::Storage {
+            const ONE: [&str; 3] = ["static", "extern", "typedef"];
+            let is_second = code.is_in(index, &ONE)
+                && words
+                    .iter()
+                    .any(|&at| code.is_in(at, &ONE) && code.text(at) != code.text(index));
+            return is_second.then_some(MistakeKind::TwoStorages);
+        }
+        // `typedef unsigned char bool;`
+        const WHOLE: [&str; 5] = ["void", "char", "int", "float", "double"];
+        let has = |texts: &[&str]| words.iter().any(|&at| code.is_in(at, texts));
+        let is_wrong = match &*code.text(index) {
+            b"int" => has(&WHOLE),
+            b"char" => has(&WHOLE) || has(&["short", "long"]),
+            b"void" | b"float" => has(&WHOLE) || has(&["short", "long", "signed", "unsigned"]),
+            b"double" => has(&WHOLE) || has(&["short", "signed", "unsigned"]),
+            b"short" => has(&["void", "char", "float", "double", "short", "long"]),
+            b"long" => has(&["void", "char", "float", "short"]),
+            b"signed" => has(&["void", "float", "double", "unsigned"]),
+            b"unsigned" => has(&["void", "float", "double", "signed"]),
+            _ => false,
+        };
+        is_wrong.then_some(MistakeKind::TwoTypes)
+    }
+
     /// Whether a name comes after something that ends a type: `a` in `int a`, `foo_t *a`, `struct b a`.
     fn is_after_type(&self, name: usize) -> bool {
-        let mut before = self.code.significant(0..name).rev();
+        let mut before = self.code_before(name);
         let Some(last) = before.next() else {
             return false;
         };
@@ -692,7 +763,13 @@ impl Walker<'_, '_> {
         names.extend(called.filter_map(|name| self.unknown_name(state, name)));
         let is_here = matches!(
             kind,
-            MistakeKind::ExtraRound | MistakeKind::LoneElse | MistakeKind::SemicolonForComma
+            MistakeKind::ExtraRound
+                | MistakeKind::LoneElse
+                | MistakeKind::SemicolonForComma
+                | MistakeKind::TwoTypes
+                | MistakeKind::TwoStorages
+                | MistakeKind::KeywordForName
+                | MistakeKind::NumberForName
         );
         let shown = if is_here { index } else { previous };
         self.found.mistakes.push(Mistake {

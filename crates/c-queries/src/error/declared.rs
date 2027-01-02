@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use c_linker::types::{EnumPlace, FileTypes, Follower, Spot};
-use c_linker::{FileId, Kind, Place, View, can_be_true};
+use c_linker::{Declared, FileId, Kind, Place, View, can_be_true};
 use c_parser::{Condition, FieldOf, Source, Token, TokenKind};
 
 use super::{Diagnostic, DiagnosticKind, with_condition};
@@ -68,6 +68,87 @@ pub fn twice(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic> {
                 range: declared.word(),
                 kind: DiagnosticKind::Repeated,
                 message: with_condition(format!("`{name}` is already defined in this file"), &when),
+                is_always: when == Condition::Always,
+                other: Some((
+                    project.declared(same).word(),
+                    "the first one is here".to_owned(),
+                )),
+                fix: None,
+            });
+        }
+        others.push(place);
+    }
+    found
+}
+
+/// The variables and the `typedef`s that the file declares twice: with another type, or with two values. And the functions
+/// that are `static` after a declaration that isn't.
+pub fn variables(known: &Known, file: FileId, text: &[u8]) -> Vec<Diagnostic> {
+    let project = known.code.project;
+    if crate::ways::is_other_language(project.file(file).path(), text) {
+        return Vec::new();
+    }
+    let target = Target::all(known.code.build.map(|build| &**build))[0];
+    let measurer = Measurer::new(known, target);
+    let mut first: HashMap<_, Vec<Place>> = HashMap::new();
+    let mut found = Vec::new();
+    for place in project.places(file) {
+        let declared = project.declared(place);
+        let is_written = text.get(declared.word()) == Some(project.name_of(place).as_bytes());
+        let is_wanted = matches!(
+            declared.kind,
+            Kind::Variable | Kind::Typedef | Kind::Function
+        );
+        if !is_wanted || declared.is_alias() || !is_written {
+            continue;
+        }
+        let others = first.entry(declared.name()).or_default();
+        let when = project.condition(place).for_c();
+        let same = others.iter().find(|&&other| {
+            let one = project.declared(other);
+            one.kind == declared.kind
+                && one.start() != declared.start()
+                && project.condition(other).for_c() == when
+        });
+        let name = project.name_of(place);
+        let has_value = |one: &Declared| {
+            let rest = text.get(one.word().end..one.range().end);
+            let end = |byte: &u8| matches!(byte, b'=' | b',' | b';' | b'(');
+            let next = rest.and_then(|rest| rest.iter().find(|byte| end(byte)).copied());
+            next == Some(b'=')
+        };
+        let message = same.and_then(|&same| {
+            let one = project.declared(same);
+            if declared.kind == Kind::Function {
+                // `INLINE int f(void);`, when nobody knows what this macro gives.
+                let head = text.get(one.range().start..one.word().start);
+                let head = String::from_utf8_lossy(head.unwrap_or_default()).into_owned();
+                let mut words = head.split(|one: char| !one.is_alphanumeric() && one != '_');
+                let has_macro = words.any(|word| {
+                    let id = project.find_name(word);
+                    let mut all = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+                    let is_loud = !word.contains(|one: char| one.is_ascii_lowercase());
+                    !word.is_empty() && is_loud
+                        || all.any(|&place| project.declared(place).kind == Kind::Macro)
+                });
+                let is_late =
+                    declared.is_static() && !one.is_static() && !has_macro && declared.is_defined();
+                return is_late.then(|| {
+                    format!("`{name}` is `static` here, and not where it is declared first")
+                });
+            }
+            if declared.kind == Kind::Variable && has_value(declared) && has_value(one) {
+                return Some(format!("`{name}` already has a value in this file"));
+            }
+            measurer.start_again();
+            let is_other = measurer.is_other_type(Spot::own(file), same, place);
+            is_other.then(|| format!("`{name}` is already declared with another type"))
+        });
+        if let Some((message, &same)) = message.zip(same) {
+            found.push(Diagnostic {
+                range: declared.word(),
+                kind: DiagnosticKind::Repeated,
+                message: with_condition(message, &when),
                 is_always: when == Condition::Always,
                 other: Some((
                     project.declared(same).word(),

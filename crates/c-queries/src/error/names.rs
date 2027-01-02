@@ -630,7 +630,25 @@ impl<'p> Names<'_, 'p, '_> {
         text.is_none_or(|text| text.contains(&b','))
     }
 
-    fn bytes(&self, file: Spot) -> Option<Arc<[u8]>> {
+    pub(super) fn is_function_of_system(&self, name: &str) -> bool {
+        self.is_of_system(name, &[Kind::Function])
+    }
+
+    /// Whether the system gives a type with this name.
+    pub(super) fn is_type_of_system(&self, name: &str) -> bool {
+        self.is_of_system(name, &[Kind::Typedef, Kind::Macro])
+    }
+
+    fn is_of_system(&self, name: &str, kinds: &[Kind]) -> bool {
+        let system = self.known.code.system.map(|system| system.project);
+        let found = system.and_then(|project| Some((project, project.find_name(name)?)));
+        found.is_some_and(|(project, id)| {
+            let mut all = project.declared_as(id).iter();
+            all.any(|&place| kinds.contains(&project.declared(place).kind))
+        })
+    }
+
+    pub(super) fn bytes(&self, file: Spot) -> Option<Arc<[u8]>> {
         if file == Spot::own(self.file) {
             Some(Arc::from(self.text))
         } else {
@@ -1106,7 +1124,7 @@ pub fn distance(one: &[u8], other: &[u8]) -> usize {
 }
 
 /// The number of arguments between the first parentheses. `None` when something isn't clear.
-fn count_arguments(source: &Source, tokens: &[Token]) -> Option<usize> {
+pub(super) fn count_arguments(source: &Source, tokens: &[Token]) -> Option<usize> {
     let mut depth = 0;
     let mut commas = 0;
     let mut is_empty = true;

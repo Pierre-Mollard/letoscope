@@ -539,6 +539,12 @@ Proposed, and already done, to be reviewed by Pierre:
   outside the functions, and the statements that are badly formed, such as an `else` without its `if`. (+) A missing `,` can be added, and a `;`
   in the place of a `,` can be replaced. (+) Nothing is said of an `else` or a `do` when the braces of the file are wrong. (+) In an `enum`,
   two names on the same line can be a value and its attribute: the second one must be known.
+- The rest of what clang says is shown too (LETO-141, groups 4 to 8): what is declared twice or differently, the types that don't go together, the
+  `#` lines and the macros, the wrong numbers and declarations, and the suspicious code that compiles. (+) The warnings on suspicious code are
+  on by default, each one with its own name: in the projects that were tried, nearly all that they show deserves a look. (+) Only the number
+  of arguments of a function that goes in a pointer is compared, and not their types. (+) In a header, nothing is said when it is in C++.
+  (+) A macro can be defined again after an `#include`, that can use it. (+) Nothing is said of `a = b` between a `NULL` and a type that
+  another header gives as an `int`, outside the functions.
 - On a `switch` over an `enum`, a code action adds the missing `case`s, each one with a `break`. (+) A value that is under an `#if` is
   written under the same one. Nothing is offered when a `case` isn't a value of the `enum`: the same number could be there twice.
 - (+) From a definition, the same key goes to the declaration. On an `#include`, it opens the file.

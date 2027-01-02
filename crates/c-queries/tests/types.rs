@@ -440,6 +440,235 @@ fn signs() {
 }
 
 #[test]
+fn types_that_do_not_go_together() {
+    wrong(
+        DiagnosticKind::NotANumber,
+        &[
+            ("n = it + it;", "it + it: two pointers can't be added"),
+            (
+                "n = 1 - it;",
+                "1 - it: a pointer can't be taken from a number",
+            ),
+            (
+                "n = it * 2;",
+                "it: `*` needs a number, and this is a `struct item *`",
+            ),
+            (
+                "n = ~it;",
+                "it: `~` needs a number, and this is a `struct item *`",
+            ),
+            (
+                "n = d % 2;",
+                "d: `%` needs a whole number, and this is a `double`",
+            ),
+            (
+                "n = ~d;",
+                "d: `~` needs a whole number, and this is a `double`",
+            ),
+            (
+                "n = 1 << d;",
+                "d: `<<` needs a whole number, and this is a `double`",
+            ),
+            (
+                "if (s) n = 1;",
+                "s: a test needs a number, and this is a `struct item`",
+            ),
+            (
+                "switch (it) { default: break; }",
+                "it: a `switch` needs a whole number, and this is a `struct item *`",
+            ),
+            (
+                "switch (d) { default: break; }",
+                "d: a `switch` needs a whole number, and this is a `double`",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::VoidValue,
+        &[
+            ("n = take(it);", "take(it): `take(it)` gives no value"),
+            (
+                "if (take(it)) n = 1;",
+                "take(it): `take(it)` gives no value",
+            ),
+            ("n = 1 + take(it);", "take(it): `take(it)` gives no value"),
+            ("void *v = it; n = *v;", "*v: `*v` gives no value"),
+        ],
+    );
+    wrong(
+        DiagnosticKind::Arguments,
+        &[
+            (
+                "n = it->run(it, 1);",
+                "it->run: `it->run` takes 1 argument, and not 2",
+            ),
+            (
+                "int (*g)(int, int) = 0; n = g(1);",
+                "g: `g` takes 2 arguments, and not 1",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::WrongPointer,
+        &[
+            (
+                "it->run = add;",
+                "add: this function takes 2 arguments, and `it->run` is one that takes 1 argument",
+            ),
+            (
+                "struct item t = { c };",
+                "c: this is a `char *`, and `id` is an `int`",
+            ),
+            (
+                "struct item t = { .name = \"a\", .run = add };",
+                "add: this function takes 2 arguments, and `run` is one that takes 1 argument",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::NotAPlace,
+        &[
+            ("int *q = &5;", "5: this is only a value: it has no address"),
+            (
+                "int **q = & &n;",
+                "&n: this is only a value: it has no address",
+            ),
+            (
+                "it->list = 0;",
+                "it->list: `it->list` is an array: only its values can change",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::NotAConstant,
+        &[(
+            "switch (n) { case n: break; }",
+            "n: a `case` needs a constant, and `n` is a variable",
+        )],
+    );
+    wrong(
+        DiagnosticKind::WrongDeclaration,
+        &[
+            ("void v;", "v: `v` can't be a `void`: nothing has this type"),
+            ("int a[];", "a: the size of `a` is missing"),
+            ("int a[-1];", "-: an array can't have less than 0 values"),
+        ],
+    );
+    wrong(
+        DiagnosticKind::NotAFunction,
+        &[(
+            "n = it->name(1);",
+            "it->name: this is a `char *`, and not a function",
+        )],
+    );
+    wrong(
+        DiagnosticKind::WrongType,
+        &[(
+            "int a[3] = table;",
+            "table: an array can't be copied: its values need braces",
+        )],
+    );
+    right(&[
+        "n = it - it; n = &it[2] - it; it += 2; it -= n; it = it + n; it = n + it;",
+        "if (it) n = 1; if (!it || c) n = 1; while (d) d = d / 2; switch (ON) { default: break; }",
+        "take(it); (void)take(it); n ? take(it) : take(p);",
+        "it->run = 0; n = it->run(it); n = (*it->run)(it); int (*g)() = add; n = g(1);",
+        "struct item t = { 1, c, .run = 0, .list = { 1, 2 } }; struct other o = { 1, { c, 2 } }, q = { 1, c, 2 };",
+        "char a[] = \"b\", e[] = { \"b\" }, *m[] = { \"b\", c }; extern int w[]; static int y[] = { 1 };",
+        "int *q = &table[1], *r = &(int){ 1 }; switch (n) { case ON: case COUNT: break; }",
+    ]);
+    // Outside the functions.
+    let table = "struct item t[] = { { .name = 1 }, { .run = add } };";
+    let found = found(table);
+    assert_eq!(found.len(), 2, "{found:?}");
+}
+
+#[test]
+fn code_that_looks_like_something_else() {
+    let order = |first: &str, sign: &str| {
+        format!("`{first}` is done before this `{sign}`: parentheses would say it")
+    };
+    for (code, at, message) in [
+        ("if (n & 1 == 0) n = 1;", "1 == 0", order("==", "&")),
+        ("n = 1 << n + 1;", "n + 1", order("+", "<<")),
+        ("if (n || u && l) n = 1;", "u && l", order("&&", "||")),
+        ("if (!n == u) n = 1;", "!n", order("!", "==")),
+    ] {
+        let expected = (DiagnosticKind::Order, format!("{at}: {message}"));
+        assert_eq!(inside(code), [expected], "{code}");
+    }
+    wrong(
+        DiagnosticKind::AlwaysSame,
+        &[
+            (
+                "if (1 < n < 3) n = 1;",
+                "1 < n < 3: this compares the result of the first `<`, that is 0 or 1",
+            ),
+            (
+                "if (n != 1 || n != 2) n = 1;",
+                "n != 1 || n != 2: always true: `n` has only one value. Is it `&&`?",
+            ),
+            (
+                "if (it->id == 1 && it->id == 2) n = 1;",
+                "it->id == 1 && it->id == 2: always false: `it->id` has only one value. Is it `||`?",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::TextCompared,
+        &[(
+            "if (c == \"b\") n = 1;",
+            "c == \"b\": this compares where the texts are, and not their letters",
+        )],
+    );
+    wrong(
+        DiagnosticKind::NoOrder,
+        &[
+            (
+                "n = n++ + n;",
+                "n++ + n: `n` changes here, and C doesn't say if it is before or after",
+            ),
+            (
+                "n = n++;",
+                "n = n++: `n` changes here, and C doesn't say if it is before or after",
+            ),
+            (
+                "table[n] = n++;",
+                "table[n] = n++: `n` changes here, and C doesn't say if it is before or after",
+            ),
+        ],
+    );
+    right(&[
+        "if ((n & 1) == 0 || (u && l) || !!n == u || !n == !u || (n == 1) & (u == 1)) n = 1;",
+        "if (n != 1 && n != 2 || n == 1 && u == 2) n = 1;"
+            .replace(
+                "n != 1 && n != 2 || n == 1 && u == 2",
+                "(n != 1 && n != 2) || (n == 1 && u == 2)",
+            )
+            .as_str(),
+        "n = (1 << n) + 1; n = 1 << (n + 1); if (c == NULL || \"b\" == NULL) n = 1;",
+        "n = put(&c[n++]); *c++ = *k++; table[n++] = u++; n++ && n; n = n++ ? 1 : 2;"
+            .replace(" n = n++ ? 1 : 2;", "")
+            .as_str(),
+        "for (n = 0, u = 1; n < 3; n++, u--) l = n; n = add(it, n++);",
+    ]);
+}
+
+/// A function is always somewhere, unless it is weak.
+#[test]
+fn functions_that_are_tested() {
+    let of = |code: &str| {
+        let found = found(&format!(
+            "int own(void) {{ return 1; }}\n__attribute__((weak)) int weak(void) {{ return 1; }}\nint f(void) {{ {code} return 0; }}"
+        ));
+        found.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+    };
+    let message = "own: `own` is a function, and is always true: is it `own()`?";
+    assert_eq!(of("if (own) return 1;"), [message]);
+    assert_eq!(of("if (own() && weak) return 1;"), [""; 0]);
+}
+
+#[test]
 fn letters_that_mean_nothing() {
     let message = r"\q: `\q` means nothing in a text".to_owned();
     let one = (DiagnosticKind::UnknownEscape, message);

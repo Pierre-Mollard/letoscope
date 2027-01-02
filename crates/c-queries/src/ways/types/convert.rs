@@ -8,7 +8,7 @@ use super::names::{Called, MEMORY};
 use super::value::{Class, Expression, Operand};
 use crate::error::DiagnosticKind;
 use crate::expand::Piece;
-use crate::measure::{Base, Derived, Number, Type, Word};
+use crate::measure::{Base, Derived, Number, Takes, Type, Word};
 
 /// Where a value goes.
 pub enum How {
@@ -34,6 +34,13 @@ impl How {
 fn with_article(name: &str) -> String {
     let is_vowel = name.starts_with(['a', 'e', 'i', 'o']) || name.starts_with("un");
     format!("{} `{name}`", if is_vowel { "an" } else { "a" })
+}
+
+/// `2 arguments`
+fn many(takes: Takes) -> String {
+    let least = if takes.is_open { "at least " } else { "" };
+    let end = if takes.count == 1 { "" } else { "s" };
+    format!("{least}{} argument{end}", takes.count)
 }
 
 fn name_of_number(number: Number) -> &'static str {
@@ -131,7 +138,10 @@ impl Expression<'_, '_, '_, '_> {
             self.report(&from.span, kind, message);
         };
         match (own, wanted) {
-            (_, Class::Void) | (Class::Void, _) => {}
+            (_, Class::Void) => {}
+            (Class::Void, _) => {
+                self.is_sure(from).then(|| self.nothing(from));
+            }
             (Class::Group(own), Class::Group(wanted)) => {
                 let is_other = self.is_other_group(&own, &wanted);
                 is_other.then(|| wrong(DiagnosticKind::WrongType));
@@ -143,6 +153,8 @@ impl Expression<'_, '_, '_, '_> {
                 self.pointers(from, (own, wanted), to, how);
             }
             (Class::Pointer(_), Class::Number(number)) if number.word == Word::Bool => {}
+            // `static HWND a = NULL;`, when a header for something else says that it is an `int`.
+            (Class::Pointer(_), _) if self.walk.is_outside && from.value == Some(0) => {}
             (Class::Pointer(_), _) => wrong(DiagnosticKind::WrongPointer),
             (_, Class::Pointer(_)) if from.value == Some(0) => {}
             (_, Class::Pointer(_)) => wrong(DiagnosticKind::WrongPointer),
@@ -200,6 +212,7 @@ impl Expression<'_, '_, '_, '_> {
             return;
         };
         let is_void = |one: &Type| one.derived.is_empty() && matches!(one.base, Base::Void);
+        let is_function = |one: &Type| one.derived.first() == Some(&Derived::Function);
         let name = |kind: Option<&Type>| match kind.map(|kind| &kind.base) {
             Some(Base::Name(name)) => Some(name.clone()),
             _ => None,
@@ -209,12 +222,23 @@ impl Expression<'_, '_, '_, '_> {
         let has_same_name = names.is_some_and(|(one, other)| one == other)
             && own.derived.len() == wanted.derived.len();
         if !is_void(&own) && !is_void(&wanted) && !has_same_name && self.is_other(&own, &wanted) {
-            let to = with_article(&shown(&to.clone().without_const()));
-            let message = format!("this is {}, and {} {to}", self.name_of(from), how.wants());
+            let taken = own.taken().zip(wanted.taken());
+            let taken = taken.filter(|(one, other)| one != other && is_function(&own));
+            let message = match taken {
+                Some((one, other)) => format!(
+                    "this function takes {}, and {} one that takes {}",
+                    many(one),
+                    how.wants(),
+                    many(other)
+                ),
+                None => {
+                    let to = with_article(&shown(&to.clone().without_const()));
+                    format!("this is {}, and {} {to}", self.name_of(from), how.wants())
+                }
+            };
             self.report(&from.span, DiagnosticKind::WrongPointer, message);
             return;
         }
-        let is_function = |one: &Type| one.derived.first() == Some(&Derived::Function);
         // `NULL` can be anything.
         if own.is_const()
             && !wanted.is_const()
@@ -235,8 +259,10 @@ impl Expression<'_, '_, '_, '_> {
     fn is_other(&self, own: &Type, wanted: &Type) -> bool {
         let is_function = |one: &Type| one.derived.first() == Some(&Derived::Function);
         if is_function(own) || is_function(wanted) {
-            // What they take isn't compared.
-            return is_function(own) != is_function(wanted);
+            // Only how many arguments they take is compared.
+            let taken = own.taken().zip(wanted.taken());
+            return is_function(own) != is_function(wanted)
+                || taken.is_some_and(|(one, other)| one != other);
         }
         let deep = |kind: &Type| -> Vec<_> {
             let all = kind.derived.iter();

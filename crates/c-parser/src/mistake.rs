@@ -61,6 +61,14 @@ pub enum MistakeKind {
     CommaForSemicolon,
     /// `enum { A; B }`
     SemicolonForComma,
+    /// `int char a;`
+    TwoTypes,
+    /// `static extern int a;`
+    TwoStorages,
+    /// `int for;`
+    KeywordForName,
+    /// `int 2a;`
+    NumberForName,
 }
 
 impl MistakeKind {

@@ -544,6 +544,7 @@ impl Evaluator<'_, '_, '_> {
                     derived: vec![Derived::Pointer],
                     align: None,
                     consts: 0,
+                    takes: None,
                 };
                 return Ok(Operand {
                     kind,

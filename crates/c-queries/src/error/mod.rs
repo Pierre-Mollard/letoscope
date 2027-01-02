@@ -11,6 +11,7 @@ mod scopes;
 mod similar;
 mod sure;
 mod unused;
+mod written;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,7 +20,7 @@ use std::thread;
 use c_linker::{FileId, Kind, Place, Project, View};
 use c_parser::{
     Condition, Directives, Mistake, MistakeKind, Mistakes, Problem, ProblemKind, Source, TokenKind,
-    UseKind, is_header,
+    UseKind, is_header, is_template,
 };
 
 use crate::Code;
@@ -28,6 +29,7 @@ use crate::known::Known;
 pub use doubt::Before;
 use names::Names;
 use sure::Sure;
+use written::Written;
 
 /// Something to show under the code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +124,23 @@ pub enum DiagnosticKind {
     ReturnedLocal,
     /// `"\q"`
     UnknownEscape,
+    /// The value of something that gives none: a function that returns `void`.
+    VoidValue,
+    /// A variable in a `case`, or a call in the first value of a global variable.
+    NotAConstant,
+    /// `void a;`, `int a[];`
+    WrongDeclaration,
+    /// `a & 1 == 0`
+    Order,
+    /// `a != 1 || a != 2`
+    AlwaysSame,
+    /// `a == "b"`
+    TextCompared,
+    /// `a++ + a`
+    NoOrder,
+    /// `{ .a = 1, .a = 2 }`
+    GivenTwice,
+    MacroRedefined,
 }
 
 impl DiagnosticKind {
@@ -142,6 +161,9 @@ impl DiagnosticKind {
             | Self::NotAPlace
             | Self::NotANumber
             | Self::NotAFunction
+            | Self::VoidValue
+            | Self::NotAConstant
+            | Self::WrongDeclaration
             | Self::ConstWritten => true,
             Self::BrokenGuard
             | Self::UselessInclude
@@ -168,7 +190,13 @@ impl DiagnosticKind {
             | Self::LongShift
             | Self::PointerSize
             | Self::ReturnedLocal
-            | Self::UnknownEscape => false,
+            | Self::UnknownEscape
+            | Self::Order
+            | Self::AlwaysSame
+            | Self::TextCompared
+            | Self::NoOrder
+            | Self::GivenTwice
+            | Self::MacroRedefined => false,
         }
     }
 }
@@ -261,6 +289,7 @@ pub fn diagnostics_since(
         };
         let project_when = &|at: usize| code.project.condition_at(file, at);
         let repeated = sure.repeated_includes();
+        let written = Written::new(&names, &source, &directives);
         let includes = || {
             // They can take a long time in a header: `useless_in_header`.
             let found = (!is_header(path)).then(|| sure.includes(&|| false));
@@ -289,11 +318,18 @@ pub fn diagnostics_since(
             &|| declared::twice(&known, file, text),
             &|| declared::different(&known, file),
             &|| declared::missing_cases(&known, file, text),
+            &|| declared::variables(&known, file, text),
+            &|| written.all(),
+            &|| crate::ways::wrong_tables(&known, file, text),
         ])
     } else {
         Vec::new()
     };
+    // `START { int a = f();`, when nobody knows that the macro starts a function.
+    let is_outside = |one: &Problem| one.kind == ProblemKind::StatementOutsideFunction;
+    let is_hidden = found.problems.iter().any(is_outside);
     let others = others.into_iter();
+    let others = others.filter(|one| !is_hidden || one.kind != DiagnosticKind::NotAConstant);
     list.extend(others.filter(|one| end.is_none_or(|end| one.range.start < end)));
     list.sort_by_key(|one| (one.range.start, one.range.end));
     list
@@ -495,6 +531,10 @@ impl Checker<'_> {
             MistakeKind::MissingComma => "a `,` is missing",
             MistakeKind::CommaForSemicolon => "a `;` is needed here, and not a `,`",
             MistakeKind::SemicolonForComma => "a `,` is needed here, and not a `;`",
+            MistakeKind::TwoTypes => "there is already a type before this one",
+            MistakeKind::TwoStorages => "only one of `static`, `extern` and `typedef` can be there",
+            MistakeKind::KeywordForName => "this is a word of C: it can't be a name",
+            MistakeKind::NumberForName => "a name can't start with a digit",
         };
         let after = match found.kind {
             MistakeKind::ExtraRound
@@ -502,7 +542,11 @@ impl Checker<'_> {
             | MistakeKind::ShortFor
             | MistakeKind::LongFor
             | MistakeKind::CommaForSemicolon
-            | MistakeKind::SemicolonForComma => "",
+            | MistakeKind::SemicolonForComma
+            | MistakeKind::TwoTypes
+            | MistakeKind::TwoStorages
+            | MistakeKind::KeywordForName
+            | MistakeKind::NumberForName => "",
             _ => " after this",
         };
         let end = found.range.end;
@@ -536,12 +580,31 @@ impl Checker<'_> {
     }
 
     fn problem(&self, found: &Problem) -> Option<Diagnostic> {
+        use ProblemKind::*;
+        let is_in_line = matches!(
+            found.kind,
+            UnknownDirective | MissingName | InvalidParameters | InvalidCondition
+        );
+        // In an `#if 0`, a line can have anything.
+        let when = self.code.project.condition_at(self.file, found.offset);
+        let path = self.code.project.file(self.file).path();
+        if is_in_line && (*when == Condition::Never || is_template(path)) {
+            return None;
+        }
+        // Some headers are for the assembly, where a `#` can start a comment.
+        if found.kind == UnknownDirective && !path.ends_with(".c") {
+            return None;
+        }
         let message = match found.kind {
             ProblemKind::WithoutIf => "there is no `#if` before it",
             ProblemKind::AfterElse => "it comes after the `#else`",
             ProblemKind::IfNeverClosed => "its `#endif` is missing",
             ProblemKind::BraceNeverClosed => "this `{` is never closed",
             ProblemKind::StatementOutsideFunction => "this statement is outside the functions",
+            ProblemKind::UnknownDirective => "nothing in C starts with this",
+            ProblemKind::MissingName => "a name is missing in this line",
+            ProblemKind::InvalidParameters => "these can't be the parameters of a macro",
+            ProblemKind::InvalidCondition => "this isn't a test that an `#if` can read",
             ProblemKind::NotUnderstood
                 if self.can_be_strange
                     && !matches!(self.text.get(found.offset), Some(b'{' | b'}')) =>

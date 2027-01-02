@@ -141,6 +141,21 @@ struct Walk<'w, 'k, 'p> {
     growing: RefCell<HashMap<usize, bool>>,
     /// What each `auto` is.
     guessed: RefCell<Vec<(usize, String)>>,
+    /// It is a global variable, and not a function.
+    is_outside: bool,
+}
+
+/// The first values of a global variable.
+pub fn check_table(types: &Types, function: &Function, reports: &mut Vec<Report>) {
+    let mut walk = Walk::new(types, function);
+    walk.is_outside = true;
+    /// A table that macros make: nobody writes its values by hand.
+    const MOST: usize = 20_000;
+    let code = walk.pieces(&(0..function.words.len() - 1));
+    if let Some(code) = code.filter(|code| code.len() <= MOST) {
+        walk.declaration(&code);
+    }
+    reports.append(&mut walk.reports.into_inner());
 }
 
 pub fn check(types: &Types, function: &Function, reports: &mut Vec<Report>) {
@@ -183,6 +198,7 @@ impl<'w, 'k, 'p> Walk<'w, 'k, 'p> {
             reports: RefCell::default(),
             growing: RefCell::default(),
             guessed: RefCell::default(),
+            is_outside: false,
         };
         walk.tags();
         walk.head();
@@ -326,7 +342,7 @@ impl Walk<'_, '_, '_> {
             } => {
                 // `if_likely(a)` says more than its test.
                 let is_plain = self.function.words.is(*at, &["if"]);
-                let value = is_plain.then(|| self.value_of(test)).flatten();
+                let value = is_plain.then(|| self.test(test, false)).flatten();
                 self.quietly(value == Some(0), || self.statement(then));
                 if let Some((_, other)) = other {
                     self.quietly(value.is_some_and(|value| value != 0), || {
@@ -339,12 +355,12 @@ impl Walk<'_, '_, '_> {
             } => {
                 let mut value = None;
                 match kind {
-                    LoopKind::While => value = self.value_of(test),
-                    LoopKind::Do => _ = self.value_of(test),
+                    LoopKind::While => value = self.test(test, false),
+                    LoopKind::Do => _ = self.test(test, false),
                     LoopKind::For => {
                         let (first, test, next) = self.function.parts_of_for(test);
                         self.simple(&first);
-                        value = self.value_of(&test);
+                        value = self.test(&test, false);
                         self.simple(&next);
                     }
                     LoopKind::Macro => {}
@@ -352,18 +368,45 @@ impl Walk<'_, '_, '_> {
                 self.quietly(value == Some(0), || self.statement(body));
             }
             Statement::Switch { value, body, .. } => {
-                self.value_of(value);
+                self.test(value, true);
                 self.statement(body);
             }
+            Statement::Case { value, .. } => self.case(value),
             Statement::Return(at, value) => self.returned(*at, value),
             Statement::Simple(range) => self.simple(range),
             _ => {}
         }
     }
 
-    fn value_of(&self, range: &Range<usize>) -> Option<i128> {
+    /// What decides an `if`, a loop or a `switch`.
+    fn test(&self, range: &Range<usize>, is_switch: bool) -> Option<i128> {
         let code = self.pieces(range).filter(|code| !code.is_empty())?;
-        self.expression(&code, |_, found| found.value).flatten()
+        let found = self.expression(&code, |expression, found| {
+            expression.tested(&found, is_switch);
+            found.value
+        });
+        found.flatten()
+    }
+
+    /// `case a:`, when `a` is a variable.
+    fn case(&self, value: &Range<usize>) {
+        let words = self.function.words;
+        let declared = self.function.variable(value.start);
+        let Some(declared) = declared.filter(|_| value.len() == 1) else {
+            return;
+        };
+        let is_const = |local: &Local| local.kind.is_const();
+        if self
+            .locals
+            .borrow()
+            .get(&declared)
+            .is_some_and(|local| !is_const(local))
+        {
+            let name = words.string(value.start);
+            let message = format!("a `case` needs a constant, and `{name}` is a variable");
+            let report = Report::new(words.places(value), DiagnosticKind::NotAConstant, message);
+            self.reports.borrow_mut().push(report);
+        }
     }
 
     /// Reads a whole expression. When it isn't understood until its end, what was said of it is forgotten.
@@ -525,6 +568,21 @@ impl Walk<'_, '_, '_> {
             return;
         }
         reader.at = 0;
+        // `int a[-1];`
+        let head = code
+            .iter()
+            .position(|piece| piece.is("="))
+            .unwrap_or(code.len());
+        let negative = code[..head].windows(3).find(|three| {
+            three[0].is("[") && three[1].is("-") && three[2].kind == TokenKind::Number
+        });
+        if let Some([_, sign, _]) = negative
+            && let Some(at) = sign.at
+        {
+            let message = "an array can't have less than 0 values".to_owned();
+            let report = Report::new(at..at + 1, DiagnosticKind::WrongDeclaration, message);
+            self.reports.borrow_mut().push(report);
+        }
         let Ok((base, marks)) = measurer.specifiers(self.types.file, &mut reader) else {
             return;
         };
@@ -539,6 +597,8 @@ impl Walk<'_, '_, '_> {
             let Some(mut kind) = kind else {
                 return;
             };
+            let has_value = reader.text() == "=";
+            self.wrong_declaration(name, &kind, has_value || !is_short);
             let mut value = None;
             if reader.take("=") {
                 if kind.derived.first() == Some(&Derived::Array(None)) {
@@ -558,10 +618,12 @@ impl Walk<'_, '_, '_> {
             if let Some(value) = value {
                 reader.at += value.len();
                 match value.first() {
-                    Some(first) if first.is("{") => self.list(value),
+                    Some(first) if first.is("{") => self.list(value, Some(&kind)),
                     _ => {
                         self.expression(value, |expression, found| {
-                            if !matches!(kind.derived.first(), Some(Derived::Array(_))) {
+                            if matches!(kind.derived.first(), Some(Derived::Array(_))) {
+                                expression.copied_array(&found);
+                            } else {
                                 let how = How::Assigned(name.text.clone());
                                 expression.convert(&expression.decayed(found), &kind, &how);
                             }
@@ -575,27 +637,144 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    /// `{ 1, .a = 2, [3] = 4 }`: only what is wrong inside each value.
-    fn list(&self, code: &[Piece]) {
+    /// `void a;`, and `int a[];`
+    fn wrong_declaration(&self, name: &Piece, kind: &Type, has_size: bool) {
+        let Some(at) = name.at.filter(|_| !self.is_outside) else {
+            return;
+        };
+        let Some(plain) = self.plain(kind) else {
+            return;
+        };
+        let message = match plain.derived.first() {
+            None if matches!(plain.base, Base::Void) => {
+                format!("`{}` can't be a `void`: nothing has this type", name.text)
+            }
+            Some(Derived::Array(None)) if !has_size => {
+                format!("the size of `{}` is missing", name.text)
+            }
+            _ => return,
+        };
+        let range = at..at + name.text.len();
+        let report = Report::new(range, DiagnosticKind::WrongDeclaration, message);
+        self.reports.borrow_mut().push(report);
+    }
+
+    /// The names of the fields of a structure, in their order. Until the first one that has none.
+    fn names_of(&self, kind: &Type) -> Option<Vec<String>> {
+        let measurer = &self.types.measurer;
+        let structure = measurer.structure(kind.clone()).ok()?;
+        let Base::Body(body) = &structure.base else {
+            return None;
+        };
+        if body.kind != UseKind::Struct {
+            return None;
+        }
+        let layout = measurer.layout(&structure).ok()?;
+        let all = layout.fields.iter().filter(|one| !one.is_inside);
+        let named = all.take_while(|one| !one.name.is_empty() && !one.name.contains('.'));
+        Some(named.map(|one| one.name.clone()).collect())
+    }
+
+    /// `{ 1, .a = 2, [3] = 4 }`
+    fn list(&self, code: &[Piece], kind: Option<&Type>) {
         let Ok(inside) = Reader::new(code).inside() else {
             return;
         };
+        let kind = kind.and_then(|kind| self.plain(kind));
+        let element = kind.clone().and_then(|kind| {
+            let is_array = matches!(kind.derived.first(), Some(Derived::Array(_)));
+            kind.inside().ok().filter(|_| is_array)
+        });
+        let structure = kind.filter(|kind| {
+            kind.derived.is_empty() && matches!(kind.base, Base::Tag(..) | Base::Body(_))
+        });
+        // The next field, when it is known.
+        let mut names = None;
+        let mut next = Some(0);
         for one in parts(inside) {
-            let value = match one.first().map(|first| &*first.text) {
+            let (value, name) = match one.first().map(|first| &*first.text) {
                 None => continue,
-                Some("{") => one,
-                Some("." | "[") => match one.iter().position(|piece| piece.is("=")) {
-                    Some(at) => &one[at + 1..],
+                Some(sign @ ("." | "[")) => match one.iter().position(|piece| piece.is("=")) {
+                    Some(2) if sign == "." => (&one[3..], Some(one[1].text.clone())),
+                    Some(at) => {
+                        let value = &one[at + 1..];
+                        // `[1].a = 2`
+                        let is_deep = sign == "." || !one[at - 1].is("]");
+                        if is_deep {
+                            next = None;
+                            self.element(value, None, "");
+                            continue;
+                        }
+                        (value, None)
+                    }
                     None => continue,
                 },
-                _ => one,
+                _ => (one, None),
             };
-            if value.first().is_some_and(|first| first.is("{")) {
-                self.list(value);
-            } else {
-                self.expression(value, |_, _| ());
+            if let Some(element) = &element {
+                if !self.element(value, Some(element), "") {
+                    return;
+                }
+                continue;
+            }
+            let Some(structure) = &structure else {
+                self.element(value, None, "");
+                continue;
+            };
+            let name = match name {
+                Some(name) => {
+                    next = None;
+                    Some(name)
+                }
+                None => {
+                    let names = names.get_or_insert_with(|| self.names_of(structure));
+                    let own = next.and_then(|at: usize| names.as_ref()?.get(at).cloned());
+                    next = next.map(|at| at + 1).filter(|_| own.is_some());
+                    own
+                }
+            };
+            let field = name.as_ref().and_then(|name| self.field(structure, name));
+            let field = field.and_then(|(kind, is_bits)| (!is_bits).then_some(kind));
+            let name = name.unwrap_or_default();
+            if !self.element(value, field.as_ref(), &name) {
+                next = None;
             }
         }
+    }
+
+    /// One value of a list. `false` when it can be the first of several that go in the same place: `{ 1, 2 }` for
+    /// `{ { 1, 2 } }`.
+    fn element(&self, value: &[Piece], kind: Option<&Type>, name: &str) -> bool {
+        if value.first().is_some_and(|first| first.is("{")) {
+            self.list(value, kind);
+            return true;
+        }
+        // `char a[] = { "b" };`
+        let is_text = value
+            .first()
+            .is_some_and(|first| first.kind == TokenKind::String);
+        let plain = kind.and_then(|kind| self.plain(kind));
+        let is_number =
+            |kind: &Type| kind.derived.is_empty() && matches!(kind.base, Base::Number(_));
+        if is_text && name.is_empty() && plain.as_ref().is_some_and(is_number) {
+            return false;
+        }
+        let is_large = plain.as_ref().is_some_and(|plain| {
+            matches!(plain.derived.first(), Some(Derived::Array(_)))
+                || plain.derived.is_empty()
+                    && !matches!(plain.base, Base::Number(_) | Base::Void)
+                    && !matches!(&plain.base, Base::Tag(UseKind::Enum, _))
+                    && !matches!(&plain.base, Base::Body(body) if body.kind == UseKind::Enum)
+        });
+        self.expression(value, |expression, found| {
+            // `NULL`, where a header for something else says that a type is an `int`.
+            let is_nothing = found.value == Some(0);
+            if let Some(kind) = kind.filter(|_| !is_large && !is_nothing) {
+                let how = How::Assigned(name.to_owned());
+                expression.convert(&expression.decayed(found), kind, &how);
+            }
+        });
+        !is_large
     }
 
     /// The same type without its `typedef`s. `None` when it isn't known.
@@ -623,7 +802,9 @@ impl Walk<'_, '_, '_> {
         })?;
         let marks = Marks::of_consts(kind.known_consts());
         let measurer = &self.types.measurer;
-        measurer.with(&base, kind.derived.clone(), &marks).ok()
+        let mut found = measurer.with(&base, kind.derived.clone(), &marks).ok()?;
+        found.takes = kind.takes.or(found.takes);
+        Some(found)
     }
 
     /// The type of a field, and whether it is only some bits.

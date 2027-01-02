@@ -26,6 +26,8 @@ pub struct Called {
     pub result: Option<Type>,
     /// `None` when they say nothing: `int f()`.
     pub parameters: Option<Vec<Type>>,
+    /// `...`
+    pub is_open: bool,
     pub format: Option<Format>,
     /// It is only in the headers of the system: this computer has its own.
     pub is_outside: bool,
@@ -158,6 +160,7 @@ impl Types<'_, '_> {
             name: name.to_owned(),
             result: None,
             parameters: None,
+            is_open: true,
             format,
             is_outside: true,
         };
@@ -203,6 +206,7 @@ impl Types<'_, '_> {
             name: name.to_owned(),
             result: Some(found.result),
             parameters: found.parameters,
+            is_open: found.is_open,
             format,
             is_outside,
         })

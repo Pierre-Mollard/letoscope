@@ -11,7 +11,7 @@ use super::{Walk, decayed};
 use crate::error::DiagnosticKind;
 use crate::expand::Piece;
 use crate::measure::{
-    Base, Derived, INT, Number, Reader, Type, Word, letter, strength, text_size, wrapped,
+    Base, Derived, INT, Number, Reader, Takes, Type, Word, letter, strength, text_size, wrapped,
 };
 use crate::ways::Report;
 
@@ -40,6 +40,21 @@ pub struct Operand {
     edge: Option<usize>,
     /// Only a macro says what it is, and it isn't known.
     pub is_hidden: bool,
+    /// The sign that made it, when the user wrote it without parentheses around: `+` for `a + b`.
+    pub sign: &'static str,
+    /// `a == 1` or `a != 1`.
+    test: Option<Rc<Test>>,
+    /// It is `f`, and not `f()`.
+    is_function: bool,
+    /// 0 or 1: the result of a test.
+    is_truth: bool,
+}
+
+/// A name that is compared with a number.
+struct Test {
+    name: String,
+    is_equal: bool,
+    value: i128,
 }
 
 /// A type, once it is known.
@@ -58,6 +73,14 @@ pub struct Expression<'e, 'w, 'k, 'p> {
     at: usize,
     deep: usize,
 }
+
+const COMPARES: [&str; 6] = ["==", "!=", "<", ">", "<=", ">="];
+
+/// Those that the messages about the order need.
+const SIGNS: [&str; 19] = [
+    "==", "!=", "<", ">", "<=", ">=", "&&", "||", "&", "|", "^", "<<", ">>", "+", "-", "*", "/",
+    "%", "!",
+];
 
 const ASSIGNS: [&str; 10] = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
 
@@ -208,6 +231,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
     fn truth(&self, value: Option<bool>) -> Operand {
         Operand {
             is_positive: true,
+            is_truth: true,
             ..self.number(INT, value.map(i128::from))
         }
     }
@@ -268,6 +292,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         let right = self.assign()?;
         if self.is_written(place) {
             self.written(&left);
+            self.assigned(is_plain, &left, &right);
             if is_plain && let Some(kind) = &left.kind {
                 let name = self.shown(&left.span);
                 let how = super::How::Assigned(name);
@@ -276,6 +301,12 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         }
         if matches!(sign, "/=" | "%=") {
             self.divided(place, &left, &right);
+        }
+        // `p += 1` is right for a pointer.
+        if !is_plain && !matches!(sign, "+=" | "-=") {
+            let sign = sign.trim_end_matches('=');
+            self.calculated(sign, place, &left);
+            self.calculated(sign, place, &self.decayed(right));
         }
         Some(Operand {
             kind: left.kind,
@@ -309,7 +340,17 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             };
             self.report(&place.span, DiagnosticKind::NotAPlace, message);
         }
-        if place.is_place && (place.is_const || kind.is_const()) {
+        if place.is_place
+            && matches!(kind.derived.first(), Some(Derived::Array(_)))
+            && self.is_simple(&place.span)
+            && self.has_one_type(place)
+        {
+            let message = match &*self.shown(&place.span) {
+                "" => "this is an array: only its values can change".to_owned(),
+                name => format!("`{name}` is an array: only its values can change"),
+            };
+            self.report(&place.span, DiagnosticKind::NotAPlace, message);
+        } else if place.is_place && (place.is_const || kind.is_const()) {
             let name = self.shown(&place.span);
             let message = match &*name {
                 "" => "this is `const`: nothing can change it".to_owned(),
@@ -351,6 +392,8 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             is_place: false,
             root: None,
             text: None,
+            sign: "",
+            test: None,
             ..self.decayed(found)
         })
     }
@@ -444,8 +487,12 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             };
             let walk = self.walk;
             let right = walk.quietly(never, || self.sides(found + 1))?;
+            self.ordered(sign, place, &left, &right);
+            let test = self.test_of(sign, &left, &right);
             left = Operand {
                 span: start..self.at,
+                sign: self.sign_at(place),
+                test,
                 ..self.apply(sign, place, left, right)
             };
         }
@@ -454,8 +501,11 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
 
     fn apply(&self, sign: &str, place: usize, left: Operand, right: Operand) -> Operand {
         let (left, right) = (self.decayed(left), self.decayed(right));
-        self.calculated(sign, place, &left);
-        self.calculated(sign, place, &right);
+        // `MACRO(a) *b = c;`
+        if !left.is_hidden && !right.is_hidden {
+            self.calculated(sign, place, &left);
+            self.calculated(sign, place, &right);
+        }
         if matches!(sign, "&&" | "||") {
             let is_or = sign == "||";
             let decides = |value: Option<i128>| value.map(|value| (value != 0) == is_or);
@@ -475,6 +525,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             if matches!(sign, "/" | "%") {
                 self.divided(place, &left, &right);
             }
+            self.added(sign, place, &left, &right);
             let is_added = |one: &Operand| self.as_number(one).is_some();
             return match sign {
                 "-" if is_pointer(&left) && is_pointer(&right) => {
@@ -577,8 +628,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         // `WNDPROC`, from another system, is often written as an `int`.
         let is_loud = !name.contains(|one: char| one.is_ascii_lowercase());
         match count.count() {
-            0 => true,
-            1 => !is_loud,
+            0 | 1 => !is_loud,
             _ => false,
         }
     }
@@ -594,19 +644,332 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         all.any(|&place| project.declared(place).kind != Kind::EnumValue)
     }
 
-    /// A structure can only be copied.
+    /// What the user wrote, whose type is the same in all the builds.
+    pub fn is_sure(&self, operand: &Operand) -> bool {
+        self.is_all_written(&operand.span) && self.has_one_type(operand)
+    }
+
+    /// A structure can only be copied, and a pointer can't be multiplied.
     fn calculated(&self, sign: &str, place: usize, operand: &Operand) {
-        if self.is_written(place)
-            && self.is_all_written(&operand.span)
-            && matches!(self.class_of(operand), Some(Class::Group(_)))
-            && self.has_one_type(operand)
-        {
-            let message = format!(
-                "`{sign}` needs a number, and this is {}",
-                self.name_of(operand)
-            );
+        if !self.is_written(place) || operand.kind.is_none() {
+            return;
+        }
+        let Some(class) = self.class_of(operand).filter(|_| self.is_sure(operand)) else {
+            return;
+        };
+        let is_logic = matches!(sign, "&&" | "||" | "!");
+        if is_logic {
+            self.always_there(operand);
+        }
+        let wanted = match class {
+            Class::Void => return self.nothing(operand),
+            Class::Group(_) => "a number",
+            Class::Pointer(_)
+                if matches!(sign, "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^" | "~") =>
+            {
+                "a number"
+            }
+            Class::Number(number)
+                if number.is_float && matches!(sign, "%" | "<<" | ">>" | "&" | "|" | "^" | "~") =>
+            {
+                "a whole number"
+            }
+            _ => return,
+        };
+        let message = format!(
+            "`{sign}` needs {wanted}, and this is {}",
+            self.name_of(operand)
+        );
+        self.report(&operand.span, DiagnosticKind::NotANumber, message);
+    }
+
+    /// The value of a function that gives nothing, or of `*a` when `a` is a `void *`.
+    pub fn nothing(&self, operand: &Operand) {
+        // `static RETSIGTYPE f ARGUMENTS;` isn't always read as a function.
+        if operand.span.len() == 1 {
+            return;
+        }
+        let message = match &*self.shown(&operand.span) {
+            "" => "this gives no value".to_owned(),
+            text => format!("`{text}` gives no value"),
+        };
+        self.report(&operand.span, DiagnosticKind::VoidValue, message);
+    }
+
+    /// `if (f)`: a function is always somewhere, unless it is weak.
+    fn always_there(&self, operand: &Operand) {
+        if !operand.is_function {
+            return;
+        }
+        let project = self.walk.types.known.code.project;
+        let name = self.shown(&operand.span);
+        let id = project.find_name(name.trim_matches(['(', ')']));
+        let all = id.map_or(&[][..], |id| project.declared_as(id)).iter();
+        let mut all = all.map(|&place| project.declared(place));
+        let is_plain = |one: &c_linker::Declared| one.kind == Kind::Function && !one.is_weak();
+        let has_code = all.clone().any(|one| one.is_defined());
+        if has_code && all.all(is_plain) {
+            let message = format!("`{name}` is a function, and is always true: is it `{name}()`?");
+            self.report(&operand.span, DiagnosticKind::AlwaysSame, message);
+        }
+    }
+
+    /// What decides an `if`, a loop, or a `switch`.
+    pub fn tested(&self, operand: &Operand, is_switch: bool) {
+        let operand = self.decayed(operand.clone());
+        let Some(class) = self.class_of(&operand).filter(|_| self.is_sure(&operand)) else {
+            return;
+        };
+        self.always_there(&operand);
+        let is_wrong = match class {
+            Class::Void => return self.nothing(&operand),
+            Class::Group(_) => true,
+            Class::Pointer(_) => is_switch,
+            Class::Number(number) => is_switch && number.is_float,
+            Class::Enum => false,
+        };
+        if is_wrong {
+            let what = if is_switch {
+                "a `switch` needs a whole number"
+            } else {
+                "a test needs a number"
+            };
+            let message = format!("{what}, and this is {}", self.name_of(&operand));
             self.report(&operand.span, DiagnosticKind::NotANumber, message);
         }
+    }
+
+    /// `int a[4] = b;`
+    pub fn copied_array(&self, from: &Operand) {
+        let is_variable = from.is_place && from.text.is_none() && self.is_simple(&from.span);
+        if is_variable && from.kind.is_some() && self.is_sure(from) {
+            let message = "an array can't be copied: its values need braces".to_owned();
+            self.report(&from.span, DiagnosticKind::WrongType, message);
+        }
+    }
+
+    /// Two pointers, or a pointer after a `-`.
+    fn added(&self, sign: &str, place: usize, left: &Operand, right: &Operand) {
+        let is_pointer = |one: &Operand| matches!(self.class_of(one), Some(Class::Pointer(_)));
+        if !self.is_written(place) || !is_pointer(right) {
+            return;
+        }
+        let message = match sign {
+            "+" if is_pointer(left) => "two pointers can't be added",
+            "-" if self.as_number(left).is_some() => "a pointer can't be taken from a number",
+            _ => return,
+        };
+        if self.is_sure(left) && self.is_sure(right) {
+            let span = left.span.start..right.span.end;
+            self.report(&span, DiagnosticKind::NotANumber, message.to_owned());
+        }
+    }
+
+    /// The sign at a place, when the user wrote it.
+    fn sign_at(&self, place: usize) -> &'static str {
+        let text = &*self.code[place].text;
+        let known = SIGNS.iter().find(|one| **one == text);
+        known
+            .filter(|_| self.is_written(place))
+            .map_or("", |one| one)
+    }
+
+    fn joined(&self, span: &Range<usize>) -> String {
+        let all = self.pieces(span).iter().map(|piece| &*piece.text);
+        all.collect::<Vec<_>>().join(" ")
+    }
+
+    /// Whether some code is only a place: `a`, `a->b[1]`.
+    fn is_simple(&self, span: &Range<usize>) -> bool {
+        self.is_all_written(span)
+            && self.pieces(span).iter().all(|piece| {
+                piece.kind != TokenKind::Symbol || [".", "->", "[", "]"].contains(&&*piece.text)
+            })
+            && !self.is_macro_in(span)
+    }
+
+    fn is_macro_in(&self, span: &Range<usize>) -> bool {
+        let pieces = self.pieces(span).iter();
+        let mut words = pieces.filter(|piece| piece.kind == TokenKind::Word);
+        words.any(|piece| (self.walk.function.effect)(&piece.text).is_macro)
+    }
+
+    fn test_of(&self, sign: &str, left: &Operand, right: &Operand) -> Option<Rc<Test>> {
+        if !matches!(sign, "==" | "!=") {
+            return None;
+        }
+        let (name, value) = match (left.value, right.value) {
+            (None, Some(value)) => (left, value),
+            (Some(value), None) => (right, value),
+            _ => return None,
+        };
+        self.is_simple(&name.span).then(|| {
+            Rc::new(Test {
+                name: self.joined(&name.span),
+                is_equal: sign == "==",
+                value,
+            })
+        })
+    }
+
+    /// What C does first isn't always what the code looks like.
+    fn ordered(&self, sign: &str, place: usize, left: &Operand, right: &Operand) {
+        if !self.is_written(place) {
+            return;
+        }
+        let span = left.span.start..right.span.end;
+        let is_compared = |one: &Operand| COMPARES.contains(&one.sign);
+        let is_truth = |one: &Operand| {
+            let class = self.class_of(one);
+            one.is_truth
+                || matches!(class, Some(Class::Number(number)) if number.word == Word::Bool)
+        };
+        let first = match sign {
+            "&" | "|" | "^" if is_truth(left) != is_truth(right) => {
+                [left, right].into_iter().find(|one| is_compared(one))
+            }
+            "<<" | ">>" => {
+                let mut both = [left, right].into_iter();
+                both.find(|one| matches!(one.sign, "+" | "-"))
+            }
+            "||" => [left, right].into_iter().find(|one| one.sign == "&&"),
+            _ => None,
+        };
+        if let Some(first) = first {
+            let message = format!(
+                "`{}` is done before this `{sign}`: parentheses would say it",
+                first.sign
+            );
+            self.report(&first.span, DiagnosticKind::Order, message);
+        }
+        if COMPARES.contains(&sign) && left.sign == "!" && !is_truth(right) {
+            let message = format!("`!` is done before this `{sign}`: parentheses would say it");
+            self.report(&left.span, DiagnosticKind::Order, message);
+        }
+        let is_order = |sign: &str| matches!(sign, "<" | ">" | "<=" | ">=");
+        if is_order(sign) && is_order(left.sign) {
+            let message = format!(
+                "this compares the result of the first `{}`, that is 0 or 1",
+                left.sign
+            );
+            self.report(&span, DiagnosticKind::AlwaysSame, message);
+        }
+        if let ("&&" | "||", Some(one), Some(other)) = (sign, &left.test, &right.test)
+            && one.name == other.name
+            && one.value != other.value
+            && one.is_equal == other.is_equal
+            && one.is_equal == (sign == "&&")
+        {
+            let name = one.name.replace(' ', "");
+            let (answer, better) = match sign {
+                "&&" => ("false", "||"),
+                _ => ("true", "&&"),
+            };
+            let message =
+                format!("always {answer}: `{name}` has only one value. Is it `{better}`?");
+            self.report(&span, DiagnosticKind::AlwaysSame, message);
+        }
+        let is_text = |one: &Operand| one.text.is_some() && self.is_all_written(&one.span);
+        if matches!(sign, "==" | "!=")
+            && (is_text(left) && right.value.is_none() || is_text(right) && left.value.is_none())
+        {
+            let message = "this compares where the texts are, and not their letters".to_owned();
+            self.report(&span, DiagnosticKind::TextCompared, message);
+        }
+        if !matches!(sign, "&&" | "||") {
+            self.changed_twice(&left.span, &right.span, false);
+        }
+    }
+
+    /// `a = a;`, `a = a++;`
+    fn assigned(&self, is_plain: bool, left: &Operand, right: &Operand) {
+        if is_plain
+            && self.is_simple(&left.span)
+            && self.joined(&left.span) == self.joined(&right.span)
+        {
+            let name = self.joined(&left.span).replace(' ', "");
+            let message = format!("this gives `{name}` to itself");
+            let span = left.span.start..right.span.end;
+            self.report(&span, DiagnosticKind::DoesNothing, message);
+        }
+        self.changed_twice(&left.span, &right.span, true);
+    }
+
+    /// `a++ + a`: C doesn't say which side is done first.
+    fn changed_twice(&self, left: &Range<usize>, right: &Range<usize>, is_assigned: bool) {
+        let changed = |span: &Range<usize>| -> Vec<&str> {
+            let is_change = |at: &usize| matches!(&*self.code[*at].text, "++" | "--");
+            let signs = span
+                .clone()
+                .filter(is_change)
+                .filter(|&at| self.is_written(at));
+            let is_field = |at: usize| {
+                let before = at.checked_sub(1).and_then(|at| self.code.get(at));
+                before.is_some_and(|before| before.is(".") || before.is("->"))
+            };
+            let names = signs.filter_map(|at| {
+                let is_name =
+                    |at: &usize| span.contains(at) && self.is_local(*at) && !is_field(*at);
+                let after = Some(at + 1).filter(is_name).filter(|at| {
+                    let next = self.code.get(at + 1).map_or("", |next| &*next.text);
+                    !matches!(next, "." | "->" | "[" | "(")
+                });
+                let name = at.checked_sub(1).filter(is_name).or(after)?;
+                // `a = f(a++)`: the function is done before the `=`.
+                let is_given = is_assigned && self.is_in_call(span, name);
+                (!is_given).then(|| &*self.code[name].text)
+            });
+            names.collect()
+        };
+        let uses = |span: &Range<usize>, name: &str| {
+            span.clone().any(|at| {
+                let is_there = self.code[at].is(name) && self.is_written(at);
+                let before = |far: usize| {
+                    at.checked_sub(far)
+                        .and_then(|at| self.code.get(at))
+                        .map_or("", |one| &*one.text)
+                };
+                let is_read =
+                    !matches!(before(1), "." | "->" | "sizeof" | "&") && before(2) != "sizeof";
+                is_there && is_read
+            })
+        };
+        let found = changed(left).into_iter().find(|name| uses(right, name));
+        let found = found.or_else(|| changed(right).into_iter().find(|name| uses(left, name)));
+        if let Some(name) = found {
+            let message =
+                format!("`{name}` changes here, and C doesn't say if it is before or after");
+            let span = left.start..right.end;
+            // `a = a++ + a`: once is enough.
+            let place = self.place(&span);
+            let is_inside = |one: &Report| {
+                let place = place.as_ref();
+                one.kind == DiagnosticKind::NoOrder
+                    && place.is_some_and(|place| place.contains(&one.range.start))
+            };
+            let is_said = self.walk.reports.borrow().iter().any(is_inside);
+            if !is_said {
+                self.report(&span, DiagnosticKind::NoOrder, message);
+            }
+        }
+    }
+
+    fn is_in_call(&self, span: &Range<usize>, at: usize) -> bool {
+        let mut depth = 0;
+        for before in (span.start..at).rev() {
+            match &*self.code[before].text {
+                ")" | "]" => depth += 1,
+                "(" if depth == 0 => {
+                    let word = before.checked_sub(1).and_then(|at| self.code.get(at));
+                    if word.is_some_and(|word| word.kind == TokenKind::Word) {
+                        return true;
+                    }
+                }
+                "(" | "[" if depth > 0 => depth -= 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// With what is before it: `-a`, `(int)a`, `sizeof a`.
@@ -647,8 +1010,14 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             "!" => {
                 self.at += 1;
                 let inside = self.one()?;
+                let inside = self.decayed(inside);
                 self.calculated(sign, place, &inside);
-                Some(self.truth(inside.value.map(|value| value == 0)))
+                // `!!a == b` is wanted.
+                let is_double = inside.sign == "!";
+                Some(Operand {
+                    sign: if is_double { "" } else { self.sign_at(place) },
+                    ..self.truth(inside.value.map(|value| value == 0))
+                })
             }
             "++" | "--" => {
                 self.at += 1;
@@ -671,6 +1040,15 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                 let inside = self.one()?;
                 if let Some(edge) = inside.edge {
                     self.walk.reports.borrow_mut().remove(edge);
+                }
+                let is_value = inside.kind.is_some() && !inside.is_place;
+                let is_name = self
+                    .pieces(&inside.span)
+                    .iter()
+                    .any(|one| one.text.starts_with("__"));
+                if is_value && self.is_written(place) && self.is_sure(&inside) && !is_name {
+                    let message = "this is only a value: it has no address".to_owned();
+                    self.report(&inside.span, DiagnosticKind::NotAPlace, message);
                 }
                 let is_whole = inside.is_place && !inside.is_const;
                 // The address of something in a `const` structure would need its own type.
@@ -968,15 +1346,30 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         }
         if let Some(called) = &operand.called {
             self.given(called, &given, &start);
+            if self.walk.is_outside
+                && !called.name.starts_with("__builtin_")
+                && called.result.is_some()
+                && self.is_all_written(&start)
+            {
+                let message = format!(
+                    "a global variable can't start from the result of `{}`",
+                    called.name
+                );
+                self.report(&start, DiagnosticKind::NotAConstant, message);
+            }
             return Some(Operand {
                 kind: called.result.clone().map(Type::without_const),
                 ..Operand::default()
             });
         }
-        let is_other = matches!(
-            self.class_of(&operand),
-            Some(Class::Number(_) | Class::Enum | Class::Group(_))
-        );
+        let is_other = match self.class_of(&operand) {
+            Some(Class::Number(_) | Class::Enum | Class::Group(_)) => true,
+            // `name(1)`, when `name` is a `char *`.
+            Some(Class::Pointer(kind)) => {
+                kind.derived.get(1) != Some(&Derived::Function) && !matches!(kind.base, Base::Void)
+            }
+            _ => false,
+        };
         // `#define max(a, b)`, and a variable with the same name. `int f OF((a_t));` isn't always read as a function.
         let project = self.walk.types.known.code.project;
         let can_be_called = |at: usize| {
@@ -996,6 +1389,28 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             let message = format!("this is {}, and not a function", self.name_of(&operand));
             self.report(&start, DiagnosticKind::NotAFunction, message);
             return Some(self.unknown());
+        }
+        let taken = operand.kind.as_ref().and_then(|kind| self.walk.plain(kind));
+        let taken = taken.and_then(|kind| kind.taken());
+        if let Some(takes) = taken
+            && !takes.accepts(given.len())
+            && !given.iter().any(|one| one.is_hidden)
+            && self.is_all_written(&start)
+            && self.has_one_type(&operand)
+        {
+            let count = match (takes.count, takes.is_open) {
+                (1, false) => "1 argument".to_owned(),
+                (count, false) => format!("{count} arguments"),
+                (count, true) => format!("at least {count} of them"),
+            };
+            let name = self.shown(&start);
+            let what = if name.is_empty() {
+                "this".to_owned()
+            } else {
+                format!("`{name}`")
+            };
+            let message = format!("{what} takes {count}, and not {}", given.len());
+            self.report(&start, DiagnosticKind::Arguments, message);
         }
         // Through a pointer.
         let kind = operand.kind.and_then(|kind| self.walk.plain(&kind));
@@ -1041,7 +1456,8 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                 if self.code[inside.start].is("{") {
                     return Some(self.unknown());
                 }
-                return self.within(&inside);
+                let found = self.within(&inside)?;
+                return Some(Operand { sign: "", ..found });
             }
             _ => return None,
         }
@@ -1196,12 +1612,18 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         let kind = called.result.clone().map(|mut kind| {
             kind.consts = kind.known_consts();
             kind.derived.insert(0, Derived::Function);
+            let count = called.parameters.as_ref().map(Vec::len);
+            kind.takes = count.map(|count| Takes {
+                count,
+                is_open: called.is_open,
+            });
             kind
         });
         Some(Operand {
             kind,
             is_place: true,
             called: Some(called),
+            is_function: true,
             ..Operand::default()
         })
     }
