@@ -20,7 +20,7 @@ pub enum How {
 }
 
 impl How {
-    fn wants(&self) -> String {
+    pub fn wants(&self) -> String {
         match self {
             Self::Assigned(name) if name.is_empty() => "what receives it is".to_owned(),
             Self::Assigned(name) => format!("`{name}` is"),
@@ -31,7 +31,7 @@ impl How {
 }
 
 /// `an int`
-fn with_article(name: &str) -> String {
+pub fn with_article(name: &str) -> String {
     let is_vowel = name.starts_with(['a', 'e', 'i', 'o']) || name.starts_with("un");
     format!("{} `{name}`", if is_vowel { "an" } else { "a" })
 }
@@ -137,6 +137,9 @@ impl Expression<'_, '_, '_, '_> {
             let message = format!("this is {}, and {} {to}", self.name_of(from), how.wants());
             self.report(&from.span, kind, message);
         };
+        if matches!(wanted, Class::Enum) {
+            self.enum_in(from, to, how);
+        }
         match (own, wanted) {
             (_, Class::Void) => {}
             (Class::Void, _) => {
@@ -160,6 +163,7 @@ impl Expression<'_, '_, '_, '_> {
             (_, Class::Pointer(_)) => wrong(DiagnosticKind::WrongPointer),
             (Class::Number(own), Class::Number(number)) => {
                 self.too_big(from, own, number, to);
+                self.number_in(from, own, number, to, how);
             }
             _ => {}
         }
@@ -239,6 +243,7 @@ impl Expression<'_, '_, '_, '_> {
             self.report(&from.span, DiagnosticKind::WrongPointer, message);
             return;
         }
+        self.sign_of_pointers(from, &own, &wanted, how);
         // `NULL` can be anything.
         if own.is_const()
             && !wanted.is_const()
@@ -256,7 +261,7 @@ impl Expression<'_, '_, '_, '_> {
     }
 
     /// Whether what two pointers point to is never the same.
-    fn is_other(&self, own: &Type, wanted: &Type) -> bool {
+    pub fn is_other(&self, own: &Type, wanted: &Type) -> bool {
         let is_function = |one: &Type| one.derived.first() == Some(&Derived::Function);
         if is_function(own) || is_function(wanted) {
             // Only how many arguments they take is compared.
@@ -325,6 +330,7 @@ impl Expression<'_, '_, '_, '_> {
             self.formatted(called, format, given, name);
         }
         self.size_of_pointer(called, given);
+        self.absolute(&called.name, given);
     }
 
     /// `memset(a, 0, sizeof(a))`, where `a` is a pointer.

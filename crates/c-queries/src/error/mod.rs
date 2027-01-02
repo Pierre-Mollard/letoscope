@@ -145,9 +145,48 @@ pub enum DiagnosticKind {
     MacroRedefined,
     /// A search took too long, and its answers are not there.
     NotChecked,
+    /// `2147483647 + 1`.
+    Overflow,
+    /// `long c = a * b;`, with two `int`s.
+    EarlyOverflow,
+    /// `int a = 1.5;`, or 5 in 2 bits.
+    LostValue,
+    /// A value of an `enum` in another one.
+    MixedEnums,
+    /// A pointer with a number, or with another type of pointer.
+    PointerCompared,
+    /// `(int)pointer`.
+    CutPointer,
+    /// `abs(a)`, when `a` has no sign.
+    UselessAbs,
+    /// A `size_t` in a `short`.
+    SizeLost,
+    /// Every conversion that can lose something.
+    LossyConversion,
+    /// Every conversion that can change a sign.
+    SignConversion,
+    /// `char *` for `unsigned char *`.
+    PointerSign,
+    /// A cast that removes `const`.
+    ConstCast,
+    /// `(int *)text`.
+    CastAlign,
 }
 
 impl DiagnosticKind {
+    /// Whether it is shown when nobody asks for it. The others are there too often in code that works.
+    pub fn is_usual(self) -> bool {
+        !matches!(
+            self,
+            Self::SignCompared
+                | Self::LossyConversion
+                | Self::SignConversion
+                | Self::PointerSign
+                | Self::ConstCast
+                | Self::CastAlign
+        )
+    }
+
     /// Whether the compiler refuses it. The others compile, and are only useless or dangerous.
     pub fn is_error(self) -> bool {
         match self {
@@ -201,7 +240,20 @@ impl DiagnosticKind {
             | Self::NoOrder
             | Self::GivenTwice
             | Self::MacroRedefined
-            | Self::NotChecked => false,
+            | Self::NotChecked
+            | Self::Overflow
+            | Self::EarlyOverflow
+            | Self::LostValue
+            | Self::MixedEnums
+            | Self::PointerCompared
+            | Self::CutPointer
+            | Self::UselessAbs
+            | Self::SizeLost
+            | Self::LossyConversion
+            | Self::SignConversion
+            | Self::PointerSign
+            | Self::ConstCast
+            | Self::CastAlign => false,
         }
     }
 }

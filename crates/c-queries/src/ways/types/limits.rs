@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use super::bounds::Asked;
 use super::value::{Class, Expression, Operand};
 use crate::error::DiagnosticKind;
 use crate::measure::{Derived, Number};
@@ -77,7 +78,17 @@ impl Expression<'_, '_, '_, '_> {
             _ => return,
         };
         // In a larger one, all the values stay the same.
-        if signed.2 || signed.1.size > unsigned.1.size || !self.is_written(place) {
+        let is_positive = self.bounds(signed.0).is_some_and(|own| own.least >= 0);
+        if signed.2
+            || is_positive
+            || signed.1.size > unsigned.1.size
+            || signed.0.is_cast
+            || unsigned.0.is_cast
+            // `a == -1`, when `a` has no sign, is the usual way to ask for the largest number.
+            || signed.0.value == Some(-1)
+            || !self.is_written(place)
+            || self.was_asked(signed.0, Asked::Sign)
+        {
             return;
         }
         let what = |one: &Operand| match &*self.shown(&one.span) {

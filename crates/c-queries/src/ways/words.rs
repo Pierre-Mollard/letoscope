@@ -105,6 +105,11 @@ impl<'t> Words<'t> {
         at.ok()
     }
 
+    /// The first word at an offset, or after it.
+    pub fn index_from(&self, offset: usize) -> usize {
+        self.list.partition_point(|token| token.start() < offset)
+    }
+
     /// Whether two words are on the same line.
     pub fn is_same_line(&self, one: usize, other: usize) -> bool {
         let between = self.place(one).end..self.place(other).start;

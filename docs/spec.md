@@ -545,6 +545,13 @@ Proposed, and already done, to be reviewed by Pierre:
   of arguments of a function that goes in a pointer is compared, and not their types. (+) In a header, nothing is said when it is in C++.
   (+) A macro can be defined again after an `#include`, that can use it. (+) Nothing is said of `a = b` between a `NULL` and a type that
   another header gives as an `int`, outside the functions.
+- What a number loses is shown (LETO-142, asked by Pierre on 2027-01-02): each warning can be turned on and off in `letoscope.toml`, and the
+  defaults show more than clang. (+) What is on by default: a constant that is too large or that loses something, a test that is always the
+  same, the values of two `enum`s, a pointer compared with something else, a pointer that is cut, `abs` of what has no sign, a product that
+  is calculated as an `int` before it becomes larger, and a size in 1 or 2 bytes. (+) Off by default, since they are there hundreds of times
+  in code that works: `sign-compared`, `lossy-conversion`, `sign-conversion`, `pointer-sign`, `const-cast` and `cast-align`.
+  (+) letoscope knows between which numbers a value is: `a & 0xff` fits in a byte, and a value that was compared before is not open any more.
+  (+) A cast says that a conversion is wanted, except for a pointer that is cut, and for a product that was already too large.
 - Each search of the errors stops after 10 s, so that a strange file never keeps the cores busy (LETO-143, approved by Pierre on 2027-01-02).
   The limit can be changed, for the slow computers. (+) `error_limit` in the configuration of the editor comes first, then `errors` under
   `[limits]` in `letoscope.toml`. Both are in seconds, and 0 is for no limit.
@@ -741,8 +748,7 @@ Proposed, and already done, to be reviewed by Pierre:
   pointer in `memset`, the address of a local variable that is returned, an unknown `\q` in a text, something written in what is only a
   value (`5 = a`), a calculation on a structure, a call of something that isn't a function (LETO-135). When a type isn't sure, nothing is said.
   (+) A pointer that only differs by the sign, such as `unsigned char *` for `char *`, isn't shown: many projects do it on purpose.
-  (+) The comparison of a signed number with an unsigned one is off, unless `letoscope.toml` has `sign-compared = true`: 101 of them in
-  226 files of git, that work. (+) Without a selected build, the sizes are those of 64 bits.
+  (+) Without a selected build, the sizes are those of 64 bits.
   The type that `auto` hides is shown in grey.
 - What compiles but does nothing is greyed out: an `#include` that nothing needs, a `static` function that nothing uses, the
   side of an `#if` that no build can have. A guard that protects nothing is a warning. In a header, an

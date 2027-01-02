@@ -13,6 +13,7 @@ extern int sscanf(const char *text, const char *format, ...);
 extern void *memset(void *s, int c, size_t n);
 extern void *memcpy(void *to, const void *from, size_t n);
 extern size_t strlen(const char *s);
+extern int abs(int n);
 #define strncpy(to, from, n) __check(strncpy, to, from, n)
 // file: a.h
 #include <stdio.h>
@@ -28,6 +29,9 @@ typedef struct { int x, y; } point_t;
 struct item { int id; char *name; const char *label; int list[4]; char rest[1]; unsigned size : 3;
     struct item *next; int (*run)(struct item *it); int PRIVATE(key); const char *PRIVATE(text); };
 struct other { int id; struct { char *id; int in; } inner; };
+struct bits { unsigned two : 2; int one : 1; unsigned char byte; unsigned short half; };
+enum color { RED, GREEN };
+typedef enum { LEFT, RIGHT } side_t;
 enum mode { OFF, ON };
 int add(struct item *it, int n);
 int put(const char *text);
@@ -60,6 +64,7 @@ fn found(code: &str) -> Vec<(DiagnosticKind, String)> {
     found
         .iter()
         .filter(|one| !others.contains(&one.kind))
+        .filter(|one| one.kind.is_usual() || one.kind == DiagnosticKind::SignCompared)
         .map(|one| {
             let code = &last.code[one.range.clone()];
             (one.kind, format!("{code}: {}", one.message))
@@ -435,7 +440,7 @@ fn signs() {
     right(&[
         "return u > 3 && n < 3 && z > u && n < (int)u;",
         "for (int i = 0; i < z; i++) add(it, i);",
-        "return n == u; return l < u; return (byte)n < u;",
+        "return u == -1; return l < u; return (byte)n < u; return (int)u < n;",
     ]);
 }
 
@@ -666,6 +671,210 @@ fn functions_that_are_tested() {
     let message = "own: `own` is a function, and is always true: is it `own()`?";
     assert_eq!(of("if (own) return 1;"), [message]);
     assert_eq!(of("if (own() && weak) return 1;"), [""; 0]);
+}
+
+/// Those that are on, and what looks like them.
+#[test]
+fn numbers_that_lose_something() {
+    wrong(
+        DiagnosticKind::Overflow,
+        &[
+            (
+                "n = 2147483647 + 1;",
+                "2147483647 + 1: 2147483648 is too large for an `int`, and this is calculated as one",
+            ),
+            (
+                "l = 1000000 * 1000000;",
+                "1000000 * 1000000: 1000000000000 is too large for an `int`, and this is calculated as one",
+            ),
+        ],
+    );
+    let early = |code: &str, sign: &str, kind: &str| {
+        format!(
+            "{code}: this `{sign}` is calculated as an `{kind}`, and can be too large for it: it only becomes larger after"
+        )
+    };
+    for (code, expected) in [
+        ("l = n * u;", early("n * u", "*", "unsigned int")),
+        ("l = n * n;", early("n * n", "*", "int")),
+        ("l = (long)(n * n);", early("(n * n)", "*", "int")),
+        ("z = n * n * sizeof(int);", early("n * n", "*", "int")),
+        ("z = 1 << n;", early("1 << n", "<<", "int")),
+        ("memset(c, 0, n * n);", early("n * n", "*", "int")),
+        (
+            "unsigned long long v = (c[0] & 1) + ((byte *)k)[0]; byte *b = (byte *)k; v = b[0] << 24;",
+            early("b[0] << 24", "<<", "int"),
+        ),
+    ] {
+        assert_eq!(
+            inside(code),
+            [(DiagnosticKind::EarlyOverflow, expected)],
+            "{code}"
+        );
+    }
+    wrong(
+        DiagnosticKind::LostValue,
+        &[
+            (
+                "n = 1.5;",
+                "1.5: 1.5 loses what is after its point in an `int`",
+            ),
+            (
+                "struct bits b; b.two = 5;",
+                "5: 5 is too large for 2 bits: the largest value is 3",
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::SizeLost,
+        &[(
+            "struct bits b; b.half = strlen(k);",
+            "strlen(k): this is a `size_t`, and `b.half` is an `unsigned short`: a large size is cut",
+        )],
+    );
+    wrong(
+        DiagnosticKind::CutPointer,
+        &[(
+            "n = (int)it;",
+            "it: a pointer has 8 bytes, and only 4 are kept",
+        )],
+    );
+    wrong(
+        DiagnosticKind::UselessAbs,
+        &[(
+            "n = abs(u);",
+            "u: `abs` does nothing here: this is never less than 0",
+        )],
+    );
+    right(&[
+        "n = 2147483647; l = 1000000L * 1000000; u = 4000000000u * 2; n = 1 << 31;",
+        // Nobody can do it after: the size was tested, or both are small.
+        "if (n > 100) return 1; l = n * n; z = 1 << n;",
+        "if (n < 32) l = 1 << n; l = (long)n * n; n = n * n; l = n * 4;",
+        "byte a = 1, b = 2; l = a * b; l = (n & 0xff) * (u % 100);",
+        "n = 2.0; d = 1.5; float g = 1.5; n = (int)1.5;",
+        "struct bits b; b.two = 3; b.one = 1; b.one = -1; b.byte = z & 0xff; b.byte = z >> 8; b.half = sizeof(struct item);",
+        "l = (long)it; z = (size_t)it; n = (int)(c - k); n = (int)&((struct item *)0)->name; n = (int)l;",
+    ]);
+}
+
+#[test]
+fn kinds_that_are_mixed() {
+    let other = "these are not of the same `enum`";
+    wrong(
+        DiagnosticKind::MixedEnums,
+        &[
+            (
+                "enum mode m = RED;",
+                "RED: this is from another `enum`, and `m` is an `enum mode`",
+            ),
+            (
+                "enum mode m = ON; enum color o = m;",
+                "m: this is from another `enum`, and `o` is an `enum color`",
+            ),
+            (
+                "side_t m = RED;",
+                "RED: this is from another `enum`, and `m` is a `side_t`",
+            ),
+            (
+                "enum mode m = ON; if (m == GREEN) n = 1;",
+                &format!("m == GREEN: {other}"),
+            ),
+        ],
+    );
+    wrong(
+        DiagnosticKind::PointerCompared,
+        &[
+            (
+                "if (it == 5) n = 1;",
+                "it == 5: this compares a pointer with a number",
+            ),
+            (
+                "if (it == c) n = 1;",
+                "it == c: this compares a `struct item *` with a `char *`",
+            ),
+        ],
+    );
+    right(&[
+        "enum mode m = ON; enum color o = GREEN; side_t t = LEFT; if (m == OFF || o != RED || t == RIGHT) n = 1;",
+        "enum mode m = 1; m = n; n = RED; n = ON + RED; m = (enum mode)RED;",
+        "if (it == NULL || it == 0 || c == k || (void *)it == c || it->next == it) n = 1;",
+    ]);
+}
+
+/// A test that only depends on the types.
+#[test]
+fn tests_that_never_change() {
+    wrong(
+        DiagnosticKind::AlwaysSame,
+        &[
+            (
+                "if (u < 0) n = 1;",
+                "u < 0: always false: `u` is never less than 0",
+            ),
+            (
+                "if (0 <= z) n = 1;",
+                "0 <= z: always true: `z` is never less than 0",
+            ),
+            (
+                "byte b = n; if (b == 300) n = 1;",
+                "b == 300: always false: `b` is always from 0 to 255",
+            ),
+            (
+                "if (*c == 200) n = 1;",
+                "*c == 200: always false: `*c` is always from -128 to 127 where a `char` has a sign",
+            ),
+            (
+                "if ((n & 3) == 4) n = 1;",
+                "(n & 3) == 4: always false: `(n & 3)` is always from 0 to 3",
+            ),
+        ],
+    );
+    right(&[
+        "if (u == -1 || u > 0 || n < 0 || n == 0xffffffff || l > 0xffffffff) n = 1;",
+        "byte b = n; if (b == 255 || b > 0 || *c == '\\xff' || *c < 0) n = 1;",
+        "if (n == -1) n = 1; n = 1; while (n < 0) n++;",
+        "int i = 0; LOG(\"%p\", (void *)&i); if (i == -1) n = 1;",
+    ]);
+}
+
+/// Those that are only shown when the project asks for it.
+#[test]
+fn conversions_that_are_asked() {
+    let all = |code: &str| {
+        let text = format!(
+            "{FILES}int f(struct item *it, int n, unsigned u, long l, char *c, const char *k, double d, size_t z)\n{{\n{code}\nreturn 0;\n}}\n"
+        );
+        let files = read(&text);
+        let last = files.last().unwrap();
+        let found =
+            World::new(&files).ask(|code| diagnostics(code, &last.path, last.code.as_bytes()));
+        let found = found.into_iter().filter(|one| !one.kind.is_usual());
+        found
+            .map(|one| (one.kind, last.code[one.range].to_owned()))
+            .collect::<Vec<_>>()
+    };
+    use DiagnosticKind::*;
+    for (code, kind, at) in [
+        ("n = l;", LossyConversion, "l"),
+        ("*c = n;", LossyConversion, "n"),
+        ("n = d;", LossyConversion, "d"),
+        ("n = strlen(k);", LossyConversion, "strlen(k)"),
+        ("u = n;", SignConversion, "n"),
+        ("n = u;", SignConversion, "u"),
+        ("z = n;", SignConversion, "n"),
+        ("byte *b = c;", PointerSign, "c"),
+        ("c = (char *)k;", ConstCast, "k"),
+        ("int *p = (int *)c;", CastAlign, "c"),
+    ] {
+        assert_eq!(all(code), [(kind, at.to_owned())], "{code}");
+    }
+    for code in [
+        "*c = n & 0x7f; *c = n & 0xff; n = l % 100; n = (int)l; u = (unsigned)n; l = n; l = u; d = n; z = u;",
+        "if (n == ON) n = 1; *c = 'a'; n = 'a' + 1; u = n == 1; c = (char *)it->name; void *v = c; c = (char *)v;",
+    ] {
+        assert_eq!(all(code), [], "{code}");
+    }
 }
 
 #[test]

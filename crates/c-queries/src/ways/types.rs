@@ -4,10 +4,12 @@
 //! The macros are replaced first, and each expression gets a type. As soon as something isn't known, it has none, and nothing
 //! is said of what uses it.
 
+mod bounds;
 mod convert;
 mod format;
 mod limits;
 mod names;
+mod numbers;
 mod value;
 
 use std::cell::{Cell, RefCell};
@@ -21,6 +23,7 @@ use c_linker::{FileId, Kind, Place};
 use c_parser::{DirectiveKind, Directives, Source, TokenKind, UseKind};
 
 use super::tree::{LoopKind, Statement};
+use super::values::Use;
 use super::{Function, Report};
 use crate::attributes::Attributes;
 use crate::error::DiagnosticKind;
@@ -40,6 +43,9 @@ type Unfolded = Option<Rc<[Piece]>>;
 /// Its name, or where its first field is.
 type StructurePlace = (String, usize);
 
+/// With its number of bits, when it is only some of them.
+type FieldType = (Type, Option<u64>);
+
 /// What is known of the names of a file, for all its functions.
 pub struct Types<'k, 'p> {
     known: &'k Known<'p>,
@@ -52,8 +58,8 @@ pub struct Types<'k, 'p> {
     statements: Kept<(usize, usize, usize), Unfolded>,
     /// The structures with their fields, by their place.
     structures: Kept<(Spot, StructurePlace), Option<Type>>,
-    /// The type of each field, by the place of its structure, and whether it is only some bits.
-    fields: Kept<(Spot, StructurePlace, String), Option<(Type, bool)>>,
+    /// The type of each field, by the place of its structure, and its number of bits when it is only some of them.
+    fields: Kept<(Spot, StructurePlace, String), Option<FieldType>>,
     /// What each `typedef` is.
     plain: Kept<(Spot, String), Option<Type>>,
     /// The macros that an `#undef` of the file removes, and where: they are something else after it.
@@ -300,11 +306,44 @@ impl Walk<'_, '_, '_> {
         let function = self.function;
         let words = function.words;
         let is_number = |at: usize| words.kind(at) == Some(TokenKind::Number);
+        // Nobody knows where a parameter starts.
+        let is_parameter = words
+            .at(declared)
+            .is_none_or(|at| function.head.contains(&at));
+        // The expression around a word, without the `for` or the `if` that has it.
+        let start_of = |at: usize| {
+            let mut depth = 0;
+            let found = (0..at).rev().find(|&before| {
+                if words.is(before, &[")", "]"]) {
+                    depth += 1;
+                } else if words.is(before, &["(", "["]) {
+                    if depth > 0 {
+                        depth -= 1;
+                        return false;
+                    }
+                    return words.is(before.wrapping_sub(1), &["for", "if", "while", "switch"]);
+                }
+                depth == 0 && words.is(before, &[";", "{", "}"])
+            });
+            found.map_or(0, |before| before + 1)
+        };
+        // Its first value comes before all the rest.
         let mut has_value = false;
-        let mut uses = (0..words.len()).filter(|&at| function.variable(at) == Some(declared));
+        let whole = 0..words.len();
+        let mut uses = whole
+            .clone()
+            .filter(|&at| function.variable(at) == Some(declared));
         let is_up = uses.all(|at| {
             // `*i`, or `-i`, only reads it.
             if words.is(at.wrapping_sub(1), &["--", "&"]) {
+                return false;
+            }
+            let is_declared = words.place(at).start == declared;
+            if !is_declared && !has_value && !words.is(at + 1, &["="]) {
+                return false;
+            }
+            // A macro can change it.
+            if !is_declared && function.use_at(at, &(start_of(at)..whole.end)) == Use::Given {
                 return false;
             }
             match words.raw(at + 1) {
@@ -319,7 +358,7 @@ impl Walk<'_, '_, '_> {
                 _ => true,
             }
         });
-        let found = is_up && has_value;
+        let found = !is_parameter && is_up && has_value;
         self.growing.borrow_mut().insert(declared, found);
         found
     }
@@ -738,7 +777,7 @@ impl Walk<'_, '_, '_> {
                 }
             };
             let field = name.as_ref().and_then(|name| self.field(structure, name));
-            let field = field.and_then(|(kind, is_bits)| (!is_bits).then_some(kind));
+            let field = field.and_then(|(kind, bits)| bits.is_none().then_some(kind));
             let name = name.unwrap_or_default();
             if !self.element(value, field.as_ref(), &name) {
                 next = None;
@@ -811,8 +850,8 @@ impl Walk<'_, '_, '_> {
         Some(found)
     }
 
-    /// The type of a field, and whether it is only some bits.
-    fn field(&self, structure: &Type, name: &str) -> Option<(Type, bool)> {
+    /// The type of a field, and its number of bits when it is only some of them. 0 when they aren't known.
+    fn field(&self, structure: &Type, name: &str) -> Option<(Type, Option<u64>)> {
         let structure = self.plain(structure)?;
         // Where the structure is: a structure without a name is only itself.
         let place = match &structure.base {
@@ -840,7 +879,7 @@ impl Walk<'_, '_, '_> {
         found
     }
 
-    fn read_field(&self, structure: &Type, name: &str) -> Option<(Type, bool)> {
+    fn read_field(&self, structure: &Type, name: &str) -> Option<(Type, Option<u64>)> {
         let measurer = &self.types.measurer;
         let Base::Body(body) = &structure.base else {
             return None;
@@ -860,7 +899,11 @@ impl Walk<'_, '_, '_> {
             return None;
         }
         let is_bits = body.code.get(at + 1).is_some_and(|next| next.is(":"));
-        Some((kind, is_bits))
+        let count = body
+            .code
+            .get(at + 2)
+            .and_then(|count| count.text.parse().ok());
+        Some((kind, is_bits.then_some(count.unwrap_or(0))))
     }
 }
 

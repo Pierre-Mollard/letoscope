@@ -25,6 +25,8 @@ fn ask(text: &str) -> Vec<(String, Diagnostic)> {
         let (path, text) = (&*last.path, last.code.as_bytes());
         let mut found = diagnostics(code, path, text);
         found.extend(useless_in_header(code, path, text, &found, &|| false).unwrap());
+        // The others have their own tests.
+        found.retain(|one| one.kind.is_usual());
         found
     });
     found

@@ -4,8 +4,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use c_linker::Kind;
+use c_linker::types::Spot;
 use c_parser::TokenKind;
 
+use super::bounds::Bounds;
 use super::names::Called;
 use super::{Walk, decayed};
 use crate::error::DiagnosticKind;
@@ -48,7 +50,27 @@ pub struct Operand {
     /// It is `f`, and not `f()`.
     is_function: bool,
     /// 0 or 1: the result of a test.
-    is_truth: bool,
+    pub is_truth: bool,
+    /// When they say more than its type.
+    pub bounds: Option<Bounds>,
+    /// The value of an `enum`, by its place.
+    pub member: Option<(Spot, usize)>,
+    /// How many bits a field has, when it isn't all its type.
+    pub bits: Option<(Type, u64)>,
+    /// `*` or `<<`, when the result can be too large for its type, and nobody asked before.
+    pub is_overflowing: Option<&'static str>,
+    /// `(int)a`: the user wants this type.
+    pub is_cast: bool,
+}
+
+impl Operand {
+    /// Something of a type, and nothing else is known of it.
+    pub fn of(kind: &Type) -> Self {
+        Self {
+            kind: Some(kind.clone()),
+            ..Self::default()
+        }
+    }
 }
 
 /// A name that is compared with a number.
@@ -138,7 +160,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         self.code.get(at).is_some_and(|piece| piece.at.is_some())
     }
 
-    fn is_all_written(&self, span: &Range<usize>) -> bool {
+    pub fn is_all_written(&self, span: &Range<usize>) -> bool {
         span.clone().all(|at| self.is_written(at))
     }
 
@@ -233,6 +255,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         Operand {
             is_positive: true,
             is_truth: true,
+            bounds: Some(Bounds::TRUTH),
             ..self.number(INT, value.map(i128::from))
         }
     }
@@ -294,6 +317,9 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         if self.is_written(place) {
             self.written(&left);
             self.assigned(is_plain, &left, &right);
+            if let Some(bits) = left.bits.as_ref().filter(|_| is_plain) {
+                self.in_bits(&right, bits);
+            }
             if is_plain && let Some(kind) = &left.kind {
                 let name = self.shown(&left.span);
                 let how = super::How::Assigned(name);
@@ -404,6 +430,8 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         let points = one.points.clone().or(other.points.clone());
         let is_positive = one.is_positive && other.is_positive;
         let value = one.value.filter(|value| other.value == Some(*value));
+        let bounds = self.bounds(&one).zip(self.bounds(&other));
+        let bounds = bounds.map(|(one, other)| one.joined(other));
         let kind = match (self.class_of(&one), self.class_of(&other)) {
             (Some(Class::Pointer(kind)), Some(Class::Pointer(second))) => {
                 // `a ? b : NULL`
@@ -442,6 +470,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             value,
             points,
             is_positive,
+            bounds,
             ..Operand::default()
         }
     }
@@ -517,6 +546,9 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             });
         }
         let is_test = matches!(sign, "==" | "!=" | "<" | ">" | "<=" | ">=");
+        if is_test {
+            self.compared_kinds(place, &left, &right);
+        }
         let is_pointer = |one: &Operand| matches!(self.class_of(one), Some(Class::Pointer(_)));
         let both = self.as_number(&left).zip(self.as_number(&right));
         let Some(((one, first), (other, second))) = both else {
@@ -558,12 +590,20 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                 "<<" => wrapped(value << shift, one),
                 _ => value >> shift,
             });
+            let (bounds, is_overflowing) = self.result(sign, one, &left, &right);
             return Operand {
                 is_positive: first && sign == ">>" || value.is_some_and(|value| value >= 0),
+                bounds,
+                is_overflowing,
                 ..self.number(one, value)
             };
         }
         let common = self.common(one, other);
+        for (operand, own) in [(&left, one), (&right, other)] {
+            if own.size < common.size && !common.is_float && !is_test {
+                self.too_late(operand, common.size);
+            }
+        }
         let is_positive = common.is_unsigned
             || match sign {
                 "+" | "*" | "/" | "|" | "^" => first && second,
@@ -574,13 +614,19 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         let values = left.value.zip(right.value).filter(|_| !is_float);
         let Some((a, b)) = values.map(|(a, b)| (wrapped(a, common), wrapped(b, common))) else {
             if is_test {
-                if matches!(sign, "<" | ">" | "<=" | ">=") && !is_float {
+                if !is_float {
                     self.compared(place, (&left, one, first), (&right, other, second));
+                }
+                if !is_float {
+                    self.never_there(sign, place, &left, &right);
                 }
                 return self.truth(None);
             }
+            let (bounds, is_overflowing) = self.result(sign, common, &left, &right);
             return Operand {
                 is_positive,
+                bounds,
+                is_overflowing,
                 ..self.number(common, None)
             };
         };
@@ -604,6 +650,9 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             "/" => a.checked_div(b),
             _ => a.checked_rem(b),
         };
+        if let Some(value) = value.filter(|_| !common.is_unsigned) {
+            self.too_large(place, value, common, &left, &right);
+        }
         Operand {
             is_positive: value.map_or(is_positive, |value| value >= 0),
             ..self.number(common, value.map(|value| wrapped(value, common)))
@@ -611,7 +660,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
     }
 
     /// Whether its type is the same in all the builds: a `typedef` can also be a macro, or something else on another side.
-    fn has_one_type(&self, operand: &Operand) -> bool {
+    pub fn has_one_type(&self, operand: &Operand) -> bool {
         let Some(kind) = &operand.kind else {
             return false;
         };
@@ -781,7 +830,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
     }
 
     /// Whether some code is only a place: `a`, `a->b[1]`.
-    fn is_simple(&self, span: &Range<usize>) -> bool {
+    pub fn is_simple(&self, span: &Range<usize>) -> bool {
         self.is_all_written(span)
             && self.pieces(span).iter().all(|piece| {
                 piece.kind != TokenKind::Symbol || [".", "->", "[", "]"].contains(&&*piece.text)
@@ -789,7 +838,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             && !self.is_macro_in(span)
     }
 
-    fn is_macro_in(&self, span: &Range<usize>) -> bool {
+    pub fn is_macro_in(&self, span: &Range<usize>) -> bool {
         let pieces = self.pieces(span).iter();
         let mut words = pieces.filter(|piece| piece.kind == TokenKind::Word);
         words.any(|piece| (self.walk.function.effect)(&piece.text).is_macro)
@@ -1098,8 +1147,11 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                 });
                 // `int a[]`, or a size that isn't the same on all the computers.
                 let size = size.filter(|size| *size > 0 && is_same_size);
+                // It is seldom the same on all the computers, and always small.
+                const LARGE: i128 = 0xffff;
                 Some(Operand {
                     is_positive: true,
+                    bounds: Some(Bounds::new(0, size.unwrap_or(LARGE))),
                     ..self.number(measurer.target.long(true), size)
                 })
             }
@@ -1116,7 +1168,11 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                     return self.rest(operand, place);
                 }
                 let operand = self.one()?;
-                Some(self.cast(kind, operand))
+                let has_plain_type = self.is_all_written(&inside)
+                    && kind
+                        .as_ref()
+                        .is_some_and(|kind| matches!(kind.base, Base::Number(_)));
+                Some(self.cast(kind, operand, has_plain_type))
             }
             _ => {
                 let first = self.first()?;
@@ -1172,7 +1228,8 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
         types.measurer.type_name(types.file, code).ok()
     }
 
-    fn cast(&self, kind: Option<Type>, operand: Operand) -> Operand {
+    /// `has_plain_type`: the words of the type are those of C, and not a name that can be something else.
+    fn cast(&self, kind: Option<Type>, operand: Operand, has_plain_type: bool) -> Operand {
         let operand = self.decayed(operand);
         let class = kind.as_ref().and_then(|kind| self.class(kind));
         let value = match &class {
@@ -1182,8 +1239,12 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
             Some(Class::Enum | Class::Pointer(_)) => operand.value,
             _ => None,
         };
+        self.casted(class.as_ref(), &operand, has_plain_type);
         let is_pointer = matches!(class, Some(Class::Pointer(_)));
+        let bounds = self.bounds(&operand);
         Operand {
+            bounds,
+            is_cast: true,
             is_positive: value.is_some_and(|value| value >= 0),
             kind: kind.map(Type::without_const),
             value,
@@ -1281,9 +1342,12 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                             self.walk.plain(kind).is_some_and(|kind| kind.is_const())
                         });
                     let field = kind.and_then(|kind| self.walk.field(kind, &name.text));
+                    let (kind, bits) = field.unzip();
+                    let bits = bits.flatten();
                     operand = Operand {
                         // The type of some bits is not the one that is written.
-                        kind: field.and_then(|(kind, is_bits)| (!is_bits).then_some(kind)),
+                        bits: kind.clone().zip(bits),
+                        kind: kind.filter(|_| bits.is_none()),
                         is_place: true,
                         root: operand.root,
                         is_const,
@@ -1604,6 +1668,7 @@ impl<'e, 'w, 'k, 'p> Expression<'e, 'w, 'k, 'p> {
                 kind: Some(found.kind),
                 value: found.value,
                 is_place: found.is_variable,
+                member: found.member,
                 ..Operand::default()
             });
         }

@@ -333,12 +333,33 @@ missing after this, when `defined(CONFIG_SMP)`".
 | the address of a local variable that the function returns | `returned-local` |
 | a letter that means nothing after a `\`: `"\q"` | `unknown-escape` |
 | what C does in another order than it looks: `a & 1 == 0`, `a << 1 + b`, `a \|\| b && c`, `!a == b` | `order` |
-| a test that is always true or always false: `1 < a < 3`, `a != 1 \|\| a != 2`, `if (f)` when `f` is a function | `always-same` |
+| a test that is always true or always false: `1 < a < 3`, `a != 1 \|\| a != 2`, `if (f)` when `f` is a function, `a == 300` when `a` is an `unsigned char`, `a < 0` when `a` has no sign | `always-same` |
 | `a == "b"`, that compares where the texts are | `text-compared` |
 | `a = a++`, `a++ + a`: C doesn't say what is done first | `no-order` |
 | the same field twice between braces: `{ .a = 1, .a = 2 }` | `given-twice` |
 | a macro that is defined again as something else, without `#undef` before | `macro-redefined` |
-| `a < b`, where only one of them can be less than 0. **It is off**: write `sign-compared = true` under `[warnings]` to have it | `sign-compared` |
+| a calculation of constants that is too large for its type: `2147483647 + 1` | `overflow` |
+| a product that is calculated as an `int`, and only becomes larger after: `long c = a * b;`, `malloc(a * b)`, `1 << a` in an `unsigned long`. Nothing is said when the values are small, such as `a & 0xff`, or when they were compared with something before | `early-overflow` |
+| a constant that loses something: `int a = 1.5;`, or 5 in a field of 2 bits | `lost-value` |
+| a `size_t` that goes in 1 or 2 bytes, when nothing compared it before | `size-lost` |
+| a value of an `enum` in another one, or compared with it | `mixed-enums` |
+| a pointer that is compared with a number, or with another type of pointer | `pointer-compared` |
+| `(int)pointer`, that only keeps a part of it | `cut-pointer` |
+| `abs(a)`, when `a` has no sign | `useless-abs` |
+
+**Off, for who wants all of them.** They are there hundreds of times in code that works. To have one of them, write `sign-conversion = true`
+under `[warnings]` in `letoscope.toml`:
+
+| It shows | Its code |
+|---|---|
+| `a < b` or `a == b`, where only one of them can be less than 0, and nothing tested it before | `sign-compared` |
+| every conversion that can lose something: a `long` in an `int`, an `int` in a `char`, a `double` in an `int` | `lossy-conversion` |
+| every conversion that can change the sign: an `int` in an `unsigned`, and back | `sign-conversion` |
+| a `char *` for an `unsigned char *` | `pointer-sign` |
+| a cast that removes `const` | `const-cast` |
+| a cast to a pointer whose type can't start anywhere: `(int *)text` | `cast-align` |
+
+For all of them, a cast says that the conversion is wanted, and what is known of the value counts: `char c = a & 0x7f;` loses nothing.
 
 As soon as a type isn't sure, for example because a header is missing or because it depends on an `#if`, nothing is said. Without a
 selected build, the sizes are those of 64 bits, and those of small processors are not looked at. What a macro does wrong by itself isn't shown.
@@ -414,8 +435,7 @@ answers in the meantime. When more than 500 files include it, nothing is said: n
 come from it, and nothing is said. A new one is probably a mistake, and is shown. So a mistake that you save, close and open again can be
 left out then. When nothing is missing, it is always shown.
 
-**What it doesn't show.** Some mistakes on types: the types of the arguments of a call through a pointer, too many values for an array, a
-conversion that loses something. And what can come
+**What it doesn't show.** Some mistakes on types: the types of the arguments of a call through a pointer, and too many values for an array. And what can come
 from something that the project doesn't know, such as a library that isn't installed or a header that the build makes: a name
 that another file also uses is never shown as unknown.
 

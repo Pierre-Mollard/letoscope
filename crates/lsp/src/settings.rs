@@ -166,8 +166,7 @@ impl Settings {
         folders.sort_by_key(|one| std::cmp::Reverse(one.path.len()));
         let mut found = folders.iter().filter_map(|one| one.warnings.shows(name));
         let found = found.next().or_else(|| self.warnings.shows(name));
-        // In the projects that were tried, it is there hundreds of times in code that works.
-        found.unwrap_or(kind != DiagnosticKind::SignCompared)
+        found.unwrap_or(kind.is_usual())
     }
 
     /// Leaves out what the project, or a comment in the file, doesn't want.

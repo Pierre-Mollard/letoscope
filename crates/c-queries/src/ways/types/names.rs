@@ -17,6 +17,8 @@ pub struct Global {
     pub kind: Type,
     pub value: Option<i128>,
     pub is_variable: bool,
+    /// Where a value of an `enum` is.
+    pub member: Option<(Spot, usize)>,
 }
 
 /// A function, from its declarations.
@@ -256,6 +258,7 @@ impl Types<'_, '_> {
             kind: kind.ok().filter(|_| is_right)?,
             value: None,
             is_variable: true,
+            member: None,
         })
     }
 
@@ -271,10 +274,17 @@ impl Types<'_, '_> {
                 .map(|&(file, place)| self.measurer.value_of(file, place).ok());
             let first = values.next()?;
             let value = first.filter(|_| values.all(|one| one == first));
+            let member = match places[..] {
+                [(file, place)] => {
+                    Some((file, self.known.project_of(file).declared(place).start()))
+                }
+                _ => None,
+            };
             return Some(Global {
                 kind: Type::number(self.file, INT),
                 value,
                 is_variable: false,
+                member,
             });
         }
         let [(file, place)] = places[..] else {
@@ -293,6 +303,7 @@ impl Types<'_, '_> {
             kind,
             value: value.flatten(),
             is_variable: true,
+            member: None,
         })
     }
 }
